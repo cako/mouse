@@ -220,8 +220,9 @@ impl MetadataEngine {
                 tracing::info!("Searching CrossRef for bibliographic query: {}", title_cand);
                 let first_author_raw = author_raw.split(',').next().unwrap_or(author_raw).trim();
                 let first_author = crate::text_utils::clean_author_token(first_author_raw);
-                if let Ok(Some(cr_meta)) =
-                    self.crossref.search_bibliographic(title_cand, &first_author)
+                if let Ok(Some(cr_meta)) = self
+                    .crossref
+                    .search_bibliographic(title_cand, &first_author)
                 {
                     enriched_title = Some(clean_title(&cr_meta.title));
                     enriched_authors = cr_meta.authors;

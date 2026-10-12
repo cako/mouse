@@ -83,9 +83,8 @@ pub fn unescape_html(s: &str) -> String {
 pub fn clean_author_token(s: &str) -> String {
     let unescaped = unescape_html(s);
 
-    static SPEAKER_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\s*\(\s*(?:speaker|presenter|\*|†|‡)\s*\)").unwrap()
-    });
+    static SPEAKER_PAREN_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\s*\(\s*(?:speaker|presenter|\*|†|‡)\s*\)").unwrap());
 
     let without_paren = SPEAKER_PAREN_RE.replace_all(&unescaped, "");
 
@@ -103,9 +102,8 @@ pub fn clean_author_token(s: &str) -> String {
 pub fn clean_author_raw_str(s: &str) -> String {
     let unescaped = unescape_html(s);
 
-    static SPEAKER_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\s*\(\s*(?:speaker|presenter|\*|†|‡)\s*\)").unwrap()
-    });
+    static SPEAKER_PAREN_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\s*\(\s*(?:speaker|presenter|\*|†|‡)\s*\)").unwrap());
 
     let without_paren = SPEAKER_PAREN_RE.replace_all(&unescaped, "");
 

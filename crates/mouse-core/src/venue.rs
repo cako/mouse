@@ -532,7 +532,10 @@ mod tests {
     #[test]
     fn test_image_and_ampersand_unescaping() {
         let v1 = normalize_venue("International Meeting for Applied Geoscience &amp; Energy");
-        assert_eq!(v1.name, "International Meeting for Applied Geoscience & Energy");
+        assert_eq!(
+            v1.name,
+            "International Meeting for Applied Geoscience & Energy"
+        );
         assert_eq!(v1.short_name.as_deref(), Some("IMAGE"));
         assert_eq!(
             v1.publisher.as_deref(),
@@ -544,11 +547,17 @@ mod tests {
         );
 
         let v2 = normalize_venue("International Meeting for Applied Geoscience & Energy");
-        assert_eq!(v2.name, "International Meeting for Applied Geoscience & Energy");
+        assert_eq!(
+            v2.name,
+            "International Meeting for Applied Geoscience & Energy"
+        );
         assert_eq!(v2.short_name.as_deref(), Some("IMAGE"));
 
         let v3 = normalize_venue("IMAGE");
-        assert_eq!(v3.name, "International Meeting for Applied Geoscience & Energy");
+        assert_eq!(
+            v3.name,
+            "International Meeting for Applied Geoscience & Energy"
+        );
         assert_eq!(v3.short_name.as_deref(), Some("IMAGE"));
 
         let v4 = normalize_venue("Workshop on Systems &amp; Control");
