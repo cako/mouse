@@ -240,6 +240,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             publication_date: year.map(|y| y.to_string()),
             year,
             venue: None,
+            venue_short: None,
             author_keywords: Vec::new(),
             publisher: None,
             doi,
@@ -256,6 +257,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             tags: Vec::new(),
             file_size_bytes,
             duplicate_paths: Vec::new(),
+            simhash: None,
         })
     } else if let Some(caps) = ARXIV_RE.captures(&stem.to_lowercase()) {
         let arxiv_id = caps.name("id").map(|m| m.as_str().to_string());
@@ -271,6 +273,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             publication_date: None,
             year: None,
             venue: Some("arXiv".to_string()),
+            venue_short: Some("arXiv".to_string()),
             author_keywords: vec!["arXiv".to_string()],
             publisher: Some("arXiv".to_string()),
             doi: None,
@@ -287,6 +290,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             tags: vec!["arXiv".to_string()],
             file_size_bytes,
             duplicate_paths: Vec::new(),
+            simhash: None,
         })
     } else {
         // Fallback: clean up filename stem as title
@@ -301,6 +305,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             publication_date: None,
             year: None,
             venue: None,
+            venue_short: None,
             author_keywords: Vec::new(),
             publisher: None,
             doi: extract_doi(&stem),
@@ -317,6 +322,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             tags: Vec::new(),
             file_size_bytes,
             duplicate_paths: Vec::new(),
+            simhash: None,
         })
     }
 }

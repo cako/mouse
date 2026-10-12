@@ -108,6 +108,7 @@ impl Database {
                 publication_date TEXT,
                 year INTEGER,
                 venue TEXT,
+                venue_short TEXT,
                 publisher TEXT,
                 doi TEXT,
                 arxiv_id TEXT,
@@ -120,6 +121,7 @@ impl Database {
                 tags TEXT,
                 file_size_bytes INTEGER NOT NULL DEFAULT 0,
                 duplicate_paths TEXT,
+                simhash INTEGER,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
@@ -157,19 +159,29 @@ impl Database {
                 authors_json TEXT,
                 year INTEGER,
                 venue TEXT,
+                venue_short TEXT,
                 doi TEXT,
                 arxiv_id TEXT,
                 resolved_document_id TEXT,
+                simhash INTEGER,
                 FOREIGN KEY(source_document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi);
             CREATE INDEX IF NOT EXISTS idx_docs_arxiv ON documents(arxiv_id);
+            CREATE INDEX IF NOT EXISTS idx_docs_simhash ON documents(simhash);
             CREATE INDEX IF NOT EXISTS idx_ref_source ON references_graph(source_document_id);
             CREATE INDEX IF NOT EXISTS idx_ref_resolved ON references_graph(resolved_document_id);
+            CREATE INDEX IF NOT EXISTS idx_ref_simhash ON references_graph(simhash);
             CREATE INDEX IF NOT EXISTS idx_files_doc ON document_files(document_id);
             ",
         )?;
+
+        // Backward compatibility migrations if existing DB has older schema
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN venue_short TEXT", []);
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN simhash INTEGER", []);
+        let _ = conn.execute("ALTER TABLE references_graph ADD COLUMN venue_short TEXT", []);
+        let _ = conn.execute("ALTER TABLE references_graph ADD COLUMN simhash INTEGER", []);
 
         Ok(())
     }
@@ -187,13 +199,14 @@ impl Database {
 
         let tags_json = serde_json::to_string(&doc.tags)?;
         let dup_json = serde_json::to_string(&doc.duplicate_paths)?;
+        let doc_simhash = doc.simhash.unwrap_or_else(|| doc.calculate_simhash());
 
         tx.execute(
             "INSERT OR REPLACE INTO documents (
-                id, file_path, file_name, title, has_et_al, publication_date, year, venue, publisher,
+                id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                 doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                fulltext_format, tags, file_size_bytes, duplicate_paths, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, CURRENT_TIMESTAMP)",
+                fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, CURRENT_TIMESTAMP)",
             params![
                 doc.id,
                 doc.file_path.to_string_lossy(),
@@ -203,6 +216,7 @@ impl Database {
                 doc.publication_date,
                 doc.year,
                 doc.venue,
+                doc.venue_short,
                 doc.publisher,
                 doc.doi,
                 doc.arxiv_id,
@@ -215,6 +229,7 @@ impl Database {
                 tags_json,
                 doc.file_size_bytes as i64,
                 dup_json,
+                doc_simhash as i64,
             ],
         )?;
 
@@ -256,10 +271,11 @@ impl Database {
         tx.execute("DELETE FROM references_graph WHERE source_document_id = ?1", params![doc.id])?;
         for r in &doc.references {
             let authors_json = serde_json::to_string(&r.authors)?;
+            let ref_simhash = r.simhash.unwrap_or_else(|| r.calculate_simhash());
             tx.execute(
                 "INSERT OR REPLACE INTO references_graph (
-                    id, source_document_id, raw_citation, title, authors_json, year, venue, doi, arxiv_id, resolved_document_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    id, source_document_id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     r.id,
                     doc.id,
@@ -268,9 +284,11 @@ impl Database {
                     authors_json,
                     r.year,
                     r.venue,
+                    r.venue_short,
                     r.doi,
                     r.arxiv_id,
                     r.resolved_document_id,
+                    ref_simhash as i64,
                 ],
             )?;
         }
@@ -283,17 +301,18 @@ impl Database {
     pub fn get_all_documents(&self) -> Result<Vec<Document>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, publisher,
+            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                    fulltext_format, tags, file_size_bytes, duplicate_paths
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash
              FROM documents
              ORDER BY title ASC",
         )?;
 
         let rows = stmt.query_map([], |row| {
-            let fulltext_fmt_str: String = row.get(16)?;
-            let tags_json: Option<String> = row.get(17)?;
-            let dup_json: Option<String> = row.get(19)?;
+            let fulltext_fmt_str: String = row.get(17)?;
+            let tags_json: Option<String> = row.get(18)?;
+            let dup_json: Option<String> = row.get(20)?;
+            let simhash_raw: Option<i64> = row.get(21)?;
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
@@ -303,7 +322,7 @@ impl Database {
 
             let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let file_size: i64 = row.get(18)?;
+            let file_size: i64 = row.get(19)?;
 
             Ok(Document {
                 id: row.get(0)?,
@@ -314,15 +333,16 @@ impl Database {
                 publication_date: row.get(5)?,
                 year: row.get(6)?,
                 venue: row.get(7)?,
-                publisher: row.get(8)?,
-                doi: row.get(9)?,
-                arxiv_id: row.get(10)?,
-                journal: row.get(11)?,
-                volume: row.get(12)?,
-                pages: row.get(13)?,
-                abstract_text: row.get(14)?,
-                text_content: row.get(15)?,
-                fulltext_content: row.get(15)?,
+                venue_short: row.get(8)?,
+                publisher: row.get(9)?,
+                doi: row.get(10)?,
+                arxiv_id: row.get(11)?,
+                journal: row.get(12)?,
+                volume: row.get(13)?,
+                pages: row.get(14)?,
+                abstract_text: row.get(15)?,
+                text_content: row.get(16)?,
+                fulltext_content: row.get(16)?,
                 fulltext_format,
                 authors: Vec::new(),
                 author_keywords: Vec::new(),
@@ -331,6 +351,7 @@ impl Database {
                 tags,
                 file_size_bytes: file_size as u64,
                 duplicate_paths,
+                simhash: simhash_raw.map(|h| h as u64),
             })
         })?;
 
@@ -354,16 +375,17 @@ impl Database {
     pub fn get_document(&self, id: &str) -> Result<Option<Document>, DbError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, publisher,
+            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                    fulltext_format, tags, file_size_bytes, duplicate_paths
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash
              FROM documents WHERE id = ?1",
         )?;
 
         let doc_opt = stmt.query_row(params![id], |row| {
-            let fulltext_fmt_str: String = row.get(16)?;
-            let tags_json: Option<String> = row.get(17)?;
-            let dup_json: Option<String> = row.get(19)?;
+            let fulltext_fmt_str: String = row.get(17)?;
+            let tags_json: Option<String> = row.get(18)?;
+            let dup_json: Option<String> = row.get(20)?;
+            let simhash_raw: Option<i64> = row.get(21)?;
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
@@ -373,7 +395,7 @@ impl Database {
 
             let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let file_size: i64 = row.get(18)?;
+            let file_size: i64 = row.get(19)?;
 
             Ok(Document {
                 id: row.get(0)?,
@@ -384,15 +406,16 @@ impl Database {
                 publication_date: row.get(5)?,
                 year: row.get(6)?,
                 venue: row.get(7)?,
-                publisher: row.get(8)?,
-                doi: row.get(9)?,
-                arxiv_id: row.get(10)?,
-                journal: row.get(11)?,
-                volume: row.get(12)?,
-                pages: row.get(13)?,
-                abstract_text: row.get(14)?,
-                text_content: row.get(15)?,
-                fulltext_content: row.get(15)?,
+                venue_short: row.get(8)?,
+                publisher: row.get(9)?,
+                doi: row.get(10)?,
+                arxiv_id: row.get(11)?,
+                journal: row.get(12)?,
+                volume: row.get(13)?,
+                pages: row.get(14)?,
+                abstract_text: row.get(15)?,
+                text_content: row.get(16)?,
+                fulltext_content: row.get(16)?,
                 fulltext_format,
                 authors: Vec::new(),
                 author_keywords: Vec::new(),
@@ -401,6 +424,7 @@ impl Database {
                 tags,
                 file_size_bytes: file_size as u64,
                 duplicate_paths,
+                simhash: simhash_raw.map(|h| h as u64),
             })
         }).optional()?;
 
@@ -423,11 +447,12 @@ impl Database {
     }
 
     /// Resolves reference graph edges against local library documents
+    /// using matching DOI, arXiv ID, and 64-bit SimHash Hamming distance.
     pub fn resolve_reference_edges(&self) -> Result<usize, DbError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        // Link references by matching DOI
+        // 1. Link references by matching DOI
         let resolved_by_doi = tx.execute(
             "UPDATE references_graph
              SET resolved_document_id = (SELECT id FROM documents WHERE LOWER(documents.doi) = LOWER(references_graph.doi))
@@ -437,7 +462,7 @@ impl Database {
             [],
         )?;
 
-        // Link references by matching arXiv ID
+        // 2. Link references by matching arXiv ID
         let resolved_by_arxiv = tx.execute(
             "UPDATE references_graph
              SET resolved_document_id = (SELECT id FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id))
@@ -447,8 +472,54 @@ impl Database {
             [],
         )?;
 
+        // 3. Link references by 64-bit SimHash Hamming distance <= 5
+        let mut simhash_matches = Vec::new();
+        {
+            let mut ref_stmt = tx.prepare(
+                "SELECT id, simhash FROM references_graph WHERE resolved_document_id IS NULL AND simhash IS NOT NULL"
+            )?;
+            let unresolved_refs: Vec<(String, u64)> = ref_stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let hash_i64: i64 = row.get(1)?;
+                Ok((id, hash_i64 as u64))
+            })?.filter_map(|r| r.ok()).collect();
+
+            let mut doc_stmt = tx.prepare(
+                "SELECT id, simhash FROM documents WHERE simhash IS NOT NULL"
+            )?;
+            let docs: Vec<(String, u64)> = doc_stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let hash_i64: i64 = row.get(1)?;
+                Ok((id, hash_i64 as u64))
+            })?.filter_map(|r| r.ok()).collect();
+
+            const MAX_HAMMING_DISTANCE: u32 = 5;
+            for (ref_id, ref_hash) in &unresolved_refs {
+                let mut best_doc = None;
+                let mut min_dist = MAX_HAMMING_DISTANCE + 1;
+                for (doc_id, doc_hash) in &docs {
+                    let dist = crate::simhash::hamming_distance(*ref_hash, *doc_hash);
+                    if dist < min_dist {
+                        min_dist = dist;
+                        best_doc = Some(doc_id.clone());
+                    }
+                }
+                if let Some(target_id) = best_doc {
+                    simhash_matches.push((ref_id.clone(), target_id));
+                }
+            }
+        }
+
+        let mut resolved_by_simhash = 0;
+        for (ref_id, target_doc_id) in simhash_matches {
+            resolved_by_simhash += tx.execute(
+                "UPDATE references_graph SET resolved_document_id = ?1 WHERE id = ?2 AND resolved_document_id IS NULL",
+                params![target_doc_id, ref_id],
+            )?;
+        }
+
         tx.commit()?;
-        Ok(resolved_by_doi + resolved_by_arxiv)
+        Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash)
     }
 
     fn fetch_authors_for_doc(&self, conn: &Connection, doc_id: &str) -> Result<Vec<Author>, DbError> {
@@ -506,12 +577,13 @@ impl Database {
 
     fn fetch_references_for_doc(&self, conn: &Connection, doc_id: &str) -> Result<Vec<ReferenceNode>, DbError> {
         let mut stmt = conn.prepare(
-            "SELECT id, raw_citation, title, authors_json, year, venue, doi, arxiv_id, resolved_document_id
+            "SELECT id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
              FROM references_graph WHERE source_document_id = ?1",
         )?;
         let rows = stmt.query_map(params![doc_id], |row| {
             let authors_json: Option<String> = row.get(3)?;
             let authors: Vec<Author> = authors_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let simhash_raw: Option<i64> = row.get(10)?;
             Ok(ReferenceNode {
                 id: row.get(0)?,
                 raw_citation: row.get(1)?,
@@ -519,9 +591,11 @@ impl Database {
                 authors,
                 year: row.get(4)?,
                 venue: row.get(5)?,
-                doi: row.get(6)?,
-                arxiv_id: row.get(7)?,
-                resolved_document_id: row.get(8)?,
+                venue_short: row.get(6)?,
+                doi: row.get(7)?,
+                arxiv_id: row.get(8)?,
+                resolved_document_id: row.get(9)?,
+                simhash: simhash_raw.map(|h| h as u64),
             })
         })?;
         let mut refs = Vec::new();
@@ -548,7 +622,8 @@ mod tests {
             has_et_al: false,
             publication_date: Some("2017-06-12".to_string()),
             year: Some(2017),
-            venue: Some("NeurIPS".to_string()),
+            venue: Some("Advances in Neural Information Processing Systems".to_string()),
+            venue_short: Some("NeurIPS".to_string()),
             author_keywords: vec!["Transformers".to_string(), "Attention".to_string()],
             publisher: Some("NeurIPS Foundation".to_string()),
             doi: Some("10.1234/test".to_string()),
@@ -566,10 +641,12 @@ mod tests {
                 title: Some("Neural Machine Translation".to_string()),
                 authors: vec![Author::new("Dzmitry", "Bahdanau")],
                 year: Some(2014),
-                venue: Some("ICLR".to_string()),
+                venue: Some("International Conference on Learning Representations".to_string()),
+                venue_short: Some("ICLR".to_string()),
                 doi: Some("10.1234/bahdanau".to_string()),
                 arxiv_id: None,
                 resolved_document_id: None,
+                simhash: None,
             }],
             files: vec![
                 DocumentFile {
@@ -586,6 +663,7 @@ mod tests {
             tags: vec!["ai".to_string()],
             file_size_bytes: 5000,
             duplicate_paths: vec![],
+            simhash: None,
         };
 
         db.upsert_document(&doc).expect("upsert doc");
@@ -593,11 +671,199 @@ mod tests {
 
         let retrieved = db.get_document("doc123").expect("get doc").expect("exists");
         assert_eq!(retrieved.title, "Test Attention Paper");
+        assert_eq!(retrieved.venue_short.as_deref(), Some("NeurIPS"));
+        assert!(retrieved.simhash.is_some());
         assert_eq!(retrieved.authors.len(), 2);
         assert_eq!(retrieved.authors[0].first_name, "Ashish");
         assert_eq!(retrieved.authors[0].last_name, "Vaswani");
         assert_eq!(retrieved.files.len(), 2);
         assert_eq!(retrieved.references.len(), 1);
+        assert_eq!(retrieved.references[0].venue_short.as_deref(), Some("ICLR"));
         assert_eq!(retrieved.references[0].title.as_deref(), Some("Neural Machine Translation"));
+    }
+
+    #[test]
+    fn test_resolve_reference_edges() {
+        let db = Database::open_in_memory().expect("open memory db");
+
+        // Target Document 1: Matching by DOI
+        let target_doc_doi = Document {
+            id: "target_doi_doc".to_string(),
+            file_path: PathBuf::from("/tmp/target1.pdf"),
+            file_name: "target1.pdf".to_string(),
+            title: "Target Paper One".to_string(),
+            authors: vec![Author::new("First", "Author")],
+            has_et_al: false,
+            publication_date: Some("2020".to_string()),
+            year: Some(2020),
+            venue: Some("Geophysics".to_string()),
+            venue_short: Some("Geophysics".to_string()),
+            author_keywords: vec![],
+            publisher: None,
+            doi: Some("10.1190/target.doi.1".to_string()),
+            arxiv_id: None,
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![],
+            files: vec![],
+            tags: vec![],
+            file_size_bytes: 100,
+            duplicate_paths: vec![],
+            simhash: None,
+        };
+
+        // Target Document 2: Matching by arXiv ID
+        let target_doc_arxiv = Document {
+            id: "target_arxiv_doc".to_string(),
+            file_path: PathBuf::from("/tmp/target2.pdf"),
+            file_name: "target2.pdf".to_string(),
+            title: "Target Paper Two".to_string(),
+            authors: vec![Author::new("Second", "Author")],
+            has_et_al: false,
+            publication_date: Some("2021".to_string()),
+            year: Some(2021),
+            venue: Some("arXiv".to_string()),
+            venue_short: Some("arXiv".to_string()),
+            author_keywords: vec![],
+            publisher: None,
+            doi: None,
+            arxiv_id: Some("2101.99999".to_string()),
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![],
+            files: vec![],
+            tags: vec![],
+            file_size_bytes: 100,
+            duplicate_paths: vec![],
+            simhash: None,
+        };
+
+        // Target Document 3: Matching by SimHash (no DOI, no arXiv)
+        let target_doc_simhash = Document {
+            id: "target_simhash_doc".to_string(),
+            file_path: PathBuf::from("/tmp/target3.pdf"),
+            file_name: "target3.pdf".to_string(),
+            title: "Variational Seismic Inversion Under Uncertainty".to_string(),
+            authors: vec![Author::new("Andrew", "Curtis")],
+            has_et_al: false,
+            publication_date: Some("2018".to_string()),
+            year: Some(2018),
+            venue: Some("Geophysical Journal International".to_string()),
+            venue_short: Some("Geophys. J. Int.".to_string()),
+            author_keywords: vec![],
+            publisher: None,
+            doi: None,
+            arxiv_id: None,
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![],
+            files: vec![],
+            tags: vec![],
+            file_size_bytes: 100,
+            duplicate_paths: vec![],
+            simhash: Some(crate::simhash::compute_paper_simhash("Variational Seismic Inversion Under Uncertainty", Some("Curtis"), Some(2018))),
+        };
+
+        db.upsert_document(&target_doc_doi).unwrap();
+        db.upsert_document(&target_doc_arxiv).unwrap();
+        db.upsert_document(&target_doc_simhash).unwrap();
+
+        // Source document with 3 references to the above targets
+        let source_doc = Document {
+            id: "source_doc".to_string(),
+            file_path: PathBuf::from("/tmp/source.pdf"),
+            file_name: "source.pdf".to_string(),
+            title: "A Comprehensive Review".to_string(),
+            authors: vec![Author::new("Reviewer", "One")],
+            has_et_al: false,
+            publication_date: Some("2023".to_string()),
+            year: Some(2023),
+            venue: None,
+            venue_short: None,
+            author_keywords: vec![],
+            publisher: None,
+            doi: None,
+            arxiv_id: None,
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![
+                ReferenceNode {
+                    id: "ref_doi".to_string(),
+                    raw_citation: None,
+                    title: Some("Target Paper One".to_string()),
+                    authors: vec![Author::new("First", "Author")],
+                    year: Some(2020),
+                    venue: None,
+                    venue_short: None,
+                    doi: Some("10.1190/target.doi.1".to_string()),
+                    arxiv_id: None,
+                    resolved_document_id: None,
+                    simhash: None,
+                },
+                ReferenceNode {
+                    id: "ref_arxiv".to_string(),
+                    raw_citation: None,
+                    title: Some("Target Paper Two".to_string()),
+                    authors: vec![Author::new("Second", "Author")],
+                    year: Some(2021),
+                    venue: None,
+                    venue_short: None,
+                    doi: None,
+                    arxiv_id: Some("2101.99999".to_string()),
+                    resolved_document_id: None,
+                    simhash: None,
+                },
+                ReferenceNode {
+                    id: "ref_simhash".to_string(),
+                    raw_citation: None,
+                    title: Some("Variational Seismic Inversion Under Uncertainty".to_string()),
+                    authors: vec![Author::new("Andrew", "Curtis")],
+                    year: Some(2018),
+                    venue: None,
+                    venue_short: None,
+                    doi: None,
+                    arxiv_id: None,
+                    resolved_document_id: None,
+                    simhash: Some(crate::simhash::compute_paper_simhash("Variational Seismic Inversion Under Uncertainty", Some("Curtis"), Some(2018))),
+                },
+            ],
+            files: vec![],
+            tags: vec![],
+            file_size_bytes: 100,
+            duplicate_paths: vec![],
+            simhash: None,
+        };
+
+        db.upsert_document(&source_doc).unwrap();
+
+        // Resolve edges
+        let resolved_count = db.resolve_reference_edges().expect("resolve edges");
+        assert_eq!(resolved_count, 3, "All three references should be resolved to targets");
+
+        // Verify in DB
+        let retrieved_source = db.get_document("source_doc").unwrap().unwrap();
+        assert_eq!(retrieved_source.references[0].resolved_document_id.as_deref(), Some("target_doi_doc"));
+        assert_eq!(retrieved_source.references[1].resolved_document_id.as_deref(), Some("target_arxiv_doc"));
+        assert_eq!(retrieved_source.references[2].resolved_document_id.as_deref(), Some("target_simhash_doc"));
     }
 }

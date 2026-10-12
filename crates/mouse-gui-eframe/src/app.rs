@@ -1431,9 +1431,9 @@ impl MouseApp {
                                 ui.end_row();
                             }
 
-                            if let Some(venue) = &doc.venue {
+                            if let Some(venue_disp) = doc.venue_display() {
                                 ui.label(RichText::new("Venue / Journal:").color(colors.text_muted));
-                                ui.label(RichText::new(venue).color(colors.text_secondary));
+                                ui.label(RichText::new(venue_disp).color(colors.text_secondary));
                                 ui.end_row();
                             } else if let Some(journal) = &doc.journal {
                                 ui.label(RichText::new("Journal:").color(colors.text_muted));

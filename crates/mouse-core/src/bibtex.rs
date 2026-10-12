@@ -29,6 +29,7 @@ mod tests {
             publication_date: Some("2017".to_string()),
             year: Some(2017),
             venue: Some("NeurIPS".to_string()),
+            venue_short: Some("NeurIPS".to_string()),
             author_keywords: vec![],
             publisher: None,
             doi: Some("10.1234/test".to_string()),
@@ -49,6 +50,7 @@ mod tests {
             tags: vec![],
             file_size_bytes: 1024,
             duplicate_paths: vec![],
+            simhash: None,
         };
 
         let bib = generate_bibtex(&doc);
@@ -72,6 +74,7 @@ mod tests {
             publication_date: Some("2017".to_string()),
             year: Some(2017),
             venue: None,
+            venue_short: None,
             author_keywords: vec![],
             publisher: None,
             doi: None,
@@ -92,6 +95,7 @@ mod tests {
             tags: vec![],
             file_size_bytes: 1024,
             duplicate_paths: vec![],
+            simhash: None,
         };
 
         let apa = generate_formatted_citation(&doc, CitationStyle::Apa);

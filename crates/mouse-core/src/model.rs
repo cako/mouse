@@ -201,6 +201,30 @@ impl std::fmt::Display for FulltextFormat {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Venue {
+    pub name: String,
+    pub short_name: Option<String>,
+}
+
+impl Venue {
+    pub fn new(name: impl Into<String>, short_name: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            short_name,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        if let Some(short) = &self.short_name {
+            if !short.is_empty() && short != &self.name {
+                return format!("{} ({})", self.name, short);
+            }
+        }
+        self.name.clone()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ReferenceNode {
     pub id: String,
@@ -215,11 +239,15 @@ pub struct ReferenceNode {
     #[serde(default)]
     pub venue: Option<String>,
     #[serde(default)]
+    pub venue_short: Option<String>,
+    #[serde(default)]
     pub doi: Option<String>,
     #[serde(default)]
     pub arxiv_id: Option<String>,
     #[serde(default)]
     pub resolved_document_id: Option<String>,
+    #[serde(default)]
+    pub simhash: Option<u64>,
 }
 
 impl ReferenceNode {
@@ -241,8 +269,19 @@ impl ReferenceNode {
 
         let year_str = self.year.map(|y| format!(" ({y})")).unwrap_or_default();
         let title_str = self.title.as_deref().unwrap_or("Untitled");
-        let venue_str = self.venue.as_deref().map(|v| format!(". {v}")).unwrap_or_default();
+        let venue_str = match (&self.venue, &self.venue_short) {
+            (Some(v), Some(s)) if !s.is_empty() && s != v => format!(". {v} ({s})"),
+            (Some(v), _) => format!(". {v}"),
+            (None, Some(s)) => format!(". {s}"),
+            (None, None) => String::new(),
+        };
         format!("{author_str}{year_str}. {title_str}{venue_str}")
+    }
+
+    pub fn calculate_simhash(&self) -> u64 {
+        let title = self.title.as_deref().or(self.raw_citation.as_deref()).unwrap_or_default();
+        let first_author = self.authors.first().map(|a| a.last_name.as_str());
+        crate::simhash::compute_paper_simhash(title, first_author, self.year)
     }
 }
 
@@ -259,6 +298,8 @@ pub struct Document {
     pub publication_date: Option<String>,
     pub year: Option<i32>,
     pub venue: Option<String>,
+    #[serde(default)]
+    pub venue_short: Option<String>,
     #[serde(default)]
     pub author_keywords: Vec<String>,
     pub publisher: Option<String>,
@@ -280,6 +321,8 @@ pub struct Document {
     pub file_size_bytes: u64,
     #[serde(default)]
     pub duplicate_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub simhash: Option<u64>,
 }
 
 /// Backward-compatibility alias for Document
@@ -305,6 +348,22 @@ impl Document {
         }
 
         format!("{} et al.", self.authors[0].display_name())
+    }
+
+    /// Display string for venue showing "Long Title (Short Title)" or single string if no pair exists
+    pub fn venue_display(&self) -> Option<String> {
+        match (&self.venue, &self.venue_short) {
+            (Some(v), Some(s)) if !s.is_empty() && s != v => Some(format!("{v} ({s})")),
+            (Some(v), _) => Some(v.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// Computes the 64-bit SimHash of this document using title, primary author surname, and year.
+    pub fn calculate_simhash(&self) -> u64 {
+        let first_author = self.authors.first().map(|a| a.last_name.as_str());
+        crate::simhash::compute_paper_simhash(&self.title, first_author, self.year)
     }
 
     /// Primary author (first author or single author).

@@ -157,19 +157,19 @@ impl MetadataEngine {
         if let Some(ref d) = enriched_doi {
             tracing::info!("Resolving via CrossRef DOI: {}", d);
             if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
-                if enriched_title.is_none() {
-                    enriched_title = Some(cr_meta.title);
+                if enriched_title.is_none() || !resolved_via_api {
+                    enriched_title = Some(clean_title(&cr_meta.title));
                 }
-                if enriched_authors.is_empty() {
+                if !cr_meta.authors.is_empty() && (!resolved_via_api || enriched_authors.is_empty()) {
                     enriched_authors = cr_meta.authors;
                 }
-                if enriched_pub_date.is_none() {
+                if cr_meta.publication_date.is_some() && (!resolved_via_api || enriched_pub_date.is_none()) {
                     enriched_pub_date = cr_meta.publication_date;
                 }
-                if enriched_year.is_none() {
+                if cr_meta.year.is_some() && (!resolved_via_api || enriched_year.is_none()) {
                     enriched_year = cr_meta.year;
                 }
-                if enriched_venue.is_none() {
+                if cr_meta.venue.is_some() && (!resolved_via_api || enriched_venue.is_none()) {
                     enriched_venue = cr_meta.venue;
                 }
                 if cr_meta.publisher.is_some() {
@@ -285,7 +285,36 @@ impl MetadataEngine {
         }
 
         let final_year = enriched_year.or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
-        let final_publisher = enriched_publisher.map(|p| normalize_publisher(&p));
+
+        // Normalize venue into long title, short title, and publisher
+        let mut final_venue = enriched_venue;
+        let mut final_venue_short = None;
+        let mut final_publisher = enriched_publisher;
+
+        if let Some(ref v) = final_venue {
+            let norm_v = crate::venue::normalize_venue(v);
+            final_venue = Some(norm_v.name);
+            final_venue_short = norm_v.short_name;
+            if final_publisher.is_none() {
+                final_publisher = norm_v.publisher;
+            }
+        }
+        let final_publisher = final_publisher.map(|p| normalize_publisher(&p));
+
+        // Normalize references and calculate reference simhashes
+        for r in &mut references {
+            if let Some(ref v) = r.venue {
+                let norm_v = crate::venue::normalize_venue(v);
+                r.venue = Some(norm_v.name);
+                r.venue_short = norm_v.short_name;
+            }
+            if r.simhash.is_none() {
+                r.simhash = Some(r.calculate_simhash());
+            }
+        }
+
+        let first_author = enriched_authors.first().map(|a| a.last_name.as_str());
+        let simhash = Some(crate::simhash::compute_paper_simhash(&final_title, first_author, final_year));
 
         let id = format!("{:016x}", compute_path_hash(path));
 
@@ -298,7 +327,8 @@ impl MetadataEngine {
             has_et_al: false,
             publication_date: enriched_pub_date,
             year: final_year,
-            venue: enriched_venue,
+            venue: final_venue,
+            venue_short: final_venue_short,
             author_keywords: enriched_keywords,
             publisher: final_publisher,
             doi: enriched_doi,
@@ -315,6 +345,7 @@ impl MetadataEngine {
             tags: Vec::new(),
             file_size_bytes,
             duplicate_paths: Vec::new(),
+            simhash,
         };
 
         // Save into SQLite
@@ -528,7 +559,21 @@ fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> 
 }
 
 fn clean_title(title: &str) -> String {
-    title.trim().replace('_', " ")
+    let unescaped = title
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("‐", "-")
+        .replace("—", "-")
+        .replace('_', " ");
+
+    unescaped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn compute_path_hash(path: &Path) -> u64 {

@@ -342,9 +342,11 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
                 authors: ref_authors,
                 year: ref_year,
                 venue: ref_venue,
+                venue_short: None,
                 doi: ref_doi,
                 arxiv_id: None,
                 resolved_document_id: None,
+                simhash: None,
             });
         }
     }

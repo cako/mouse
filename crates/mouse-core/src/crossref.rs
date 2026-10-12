@@ -218,9 +218,11 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
                 authors: ref_author.into_iter().collect(),
                 year: ref_year,
                 venue: ref_venue,
+                venue_short: None,
                 doi: ref_doi,
                 arxiv_id: None,
                 resolved_document_id: None,
+                simhash: None,
             });
         }
     }

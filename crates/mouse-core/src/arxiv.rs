@@ -92,7 +92,19 @@ impl ArxivClient {
         let raw_title = TITLE_RE
             .captures(entry)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .map(|m| {
+                m.as_str()
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&apos;", "'")
+                    .replace('\n', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .unwrap_or_else(|| format!("arXiv:{clean_id}"));
 
         let mut authors = Vec::new();
@@ -126,7 +138,19 @@ impl ArxivClient {
         let abstract_text = SUMMARY_RE
             .captures(entry)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" "));
+            .map(|m| {
+                m.as_str()
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&apos;", "'")
+                    .replace('\n', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
 
         let doi = DOI_RE.captures(entry).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
         let venue = JOURNAL_RE
@@ -280,9 +304,11 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
             authors: Vec::new(),
             year,
             venue: None,
+            venue_short: None,
             doi: None,
             arxiv_id: None,
             resolved_document_id: None,
+            simhash: None,
         });
     }
     refs
