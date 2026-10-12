@@ -685,6 +685,52 @@ impl MetadataEngine {
         Ok(updated)
     }
 
+    /// Fetches the original LaTeX source (.tex) from arXiv and updates database
+    pub fn fetch_arxiv_source_tex(&self, doc: &Document) -> Result<Document, EngineError> {
+        let aid = doc.arxiv_id.as_deref().ok_or_else(|| {
+            EngineError::Extractor(
+                "No arXiv ID found on document. Run Stage 1 or 2a first.".to_string(),
+            )
+        })?;
+
+        let arxiv_meta = self.arxiv.fetch(aid).map_err(|e| {
+            EngineError::Extractor(format!("Failed to fetch arXiv record for {aid}: {e}"))
+        })?;
+
+        let tex = arxiv_meta.tex_source.ok_or_else(|| {
+            EngineError::Extractor(format!("arXiv does not provide LaTeX source for {aid}"))
+        })?;
+
+        let mut updated = doc.clone();
+        updated.tex_content = Some(tex.clone());
+        updated.fulltext_content = Some(tex);
+        updated.fulltext_format = FulltextFormat::Tex;
+        self.db.upsert_document(&updated)?;
+
+        Ok(updated)
+    }
+
+    /// Extracts plain text fulltext using pdftotext and updates database
+    pub fn extract_pdftotext_only(&self, doc: &Document) -> Result<Document, EngineError> {
+        let (text_opt, fmt) = extract_fulltext(&doc.file_path);
+        let text = text_opt.ok_or_else(|| {
+            EngineError::Extractor(format!(
+                "Failed to extract pdftotext from {}",
+                doc.file_name
+            ))
+        })?;
+
+        let mut updated = doc.clone();
+        updated.pdftotext_content = Some(text.clone());
+        if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
+            updated.fulltext_content = Some(text);
+            updated.fulltext_format = fmt;
+        }
+        self.db.upsert_document(&updated)?;
+
+        Ok(updated)
+    }
+
     /// Button 2 Action: Extracts metadata, identifiers (DOI/arXiv), and references from PDF text using Google Gemini LLM.
     /// If Gemini discovers a DOI or arXiv ID, it also queries CrossRef/arXiv to pull verified authoritative records.
     pub fn extract_with_llm(&self, doc: &Document) -> Result<Document, EngineError> {

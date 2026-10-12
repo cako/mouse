@@ -518,66 +518,107 @@ impl Document {
         }
     }
 
-    /// Stage 1: Local PDF Extraction (title, authors, DOI/arXiv identifiers, pdftotext fulltext)
-    pub fn has_stage_1(&self) -> bool {
-        let has_text = self.pdftotext_content.is_some()
-            || self.fulltext_content.is_some()
-            || self.text_content.is_some();
+    /// Checks if this paper is identified as an arXiv document
+    pub fn is_arxiv(&self) -> bool {
+        self.arxiv_id.is_some()
+            || self.file_name.to_lowercase().contains("arxiv")
+            || self
+                .doi
+                .as_deref()
+                .map(|d| d.to_lowercase().contains("arxiv"))
+                .unwrap_or(false)
+    }
+
+    /// Checks if essential metadata (Title, Authors, and DOI/arXiv identifiers) is populated
+    pub fn has_metadata(&self) -> bool {
         let has_title = !self.title.is_empty() && self.title != "Untitled";
         let has_author = !self.authors.is_empty() && self.authors[0].last_name != "Unknown";
         let has_id = self.doi.is_some() || self.arxiv_id.is_some();
-        let is_tagged = self
-            .tags
-            .iter()
-            .any(|t| t == "stage1:completed" || t == "stage1");
-        is_tagged || (has_text && (has_title || has_author || has_id))
+        let is_tagged = self.tags.iter().any(|t| {
+            t == "extracted:local"
+                || t == "stage1:completed"
+                || t == "stage1"
+                || t.starts_with("enriched_by:")
+                || t == "stage2:completed"
+                || t == "stage2:api"
+                || t == "stage2:gemini"
+        });
+        is_tagged || (has_title && (has_author || has_id))
     }
 
-    /// Stage 2: Metadata & TeX Enrichment (Stage 2a via DOI/arXiv API OR Stage 2b via Gemini LLM)
-    pub fn has_stage_2(&self) -> bool {
-        self.is_enriched()
-            || self.tex_content.is_some()
-            || self
-                .tags
-                .iter()
-                .any(|t| t.starts_with("enriched_by:") || t == "stage2:completed")
-    }
-
-    /// Distinguishes how Stage 2 was populated: 2a (DOI / arXiv API) vs 2b (Gemini LLM)
-    pub fn stage_2_source_label(&self) -> Option<&'static str> {
+    /// Label describing the origin and status of bibliographic metadata
+    pub fn metadata_source_label(&self) -> &'static str {
         if self
             .tags
             .iter()
             .any(|t| t == "enriched_by:gemini" || t == "stage2:gemini")
         {
-            Some("Gemini LLM (Stage 2b)")
+            "✓ Gemini LLM"
         } else if self
             .tags
             .iter()
             .any(|t| t == "enriched_by:api" || t == "stage2:api")
-            || self.tex_content.is_some()
+            || self.is_enriched()
         {
-            Some("DOI / arXiv API (Stage 2a)")
-        } else if self.arxiv_id.is_some() {
-            Some("arXiv API (Stage 2a)")
-        } else if self.doi.is_some() {
-            Some("CrossRef DOI (Stage 2a)")
-        } else if self.is_enriched() {
-            Some("Enriched (Stage 2)")
+            if self.arxiv_id.is_some() {
+                "✓ arXiv API"
+            } else if self.doi.is_some() {
+                "✓ CrossRef DOI"
+            } else {
+                "✓ API Enriched"
+            }
+        } else if self.has_metadata() {
+            "✓ Local Extracted"
         } else {
-            None
+            "○ Incomplete"
         }
     }
 
-    /// Stage 3: LanceDB 384-d semantic embeddings generated
-    pub fn has_stage_3(&self) -> bool {
+    /// Checks if fulltext is available (LaTeX .tex, decompiled LaTeX, or pdftotext)
+    pub fn has_fulltext(&self) -> bool {
+        self.tex_content.is_some()
+            || self.decompiled_content.is_some()
+            || self.pdftotext_content.is_some()
+            || self.fulltext_content.is_some()
+    }
+
+    /// Label describing available fulltext source format
+    pub fn fulltext_source_label(&self) -> &'static str {
+        if self.tex_content.is_some() {
+            "✓ LaTeX (.tex)"
+        } else if self.decompiled_content.is_some() {
+            "✓ Decompiled LLM"
+        } else if self.pdftotext_content.is_some() {
+            "✓ pdftotext"
+        } else if self.fulltext_content.is_some() {
+            match self.fulltext_format {
+                FulltextFormat::Tex => "✓ LaTeX (.tex)",
+                FulltextFormat::Decompiled => "✓ Decompiled LLM",
+                _ => "✓ pdftotext",
+            }
+        } else {
+            "○ No text extracted"
+        }
+    }
+
+    /// Checks if vector embeddings have been generated and indexed in LanceDB
+    pub fn has_embeddings(&self) -> bool {
         self.tags
             .iter()
             .any(|t| t == "vectorized" || t == "embedded")
     }
 
-    /// Stage 4: Full LaTeX Decompilation via LLM
-    pub fn has_stage_4(&self) -> bool {
+    /// Label describing vector embeddings status
+    pub fn embeddings_status_label(&self) -> &'static str {
+        if self.has_embeddings() {
+            "✓ LanceDB (384-d)"
+        } else {
+            "○ Not generated"
+        }
+    }
+
+    /// Checks if decompiled LaTeX fulltext is available
+    pub fn has_decompiled(&self) -> bool {
         self.decompiled_content.is_some()
             || self
                 .tags
@@ -585,27 +626,82 @@ impl Document {
                 .any(|t| t == "decompiled" || t == "stage4:completed")
     }
 
-    /// Count of completed stages (0 to 4)
-    pub fn completed_stages_count(&self) -> usize {
+    /// Count of completed steps across the 3 core pipeline items (0 to 3)
+    pub fn completed_pipeline_steps(&self) -> usize {
         let mut count = 0;
-        if self.has_stage_1() {
+        if self.has_metadata() {
             count += 1;
         }
-        if self.has_stage_2() {
+        if self.has_fulltext() {
             count += 1;
         }
-        if self.has_stage_3() {
-            count += 1;
-        }
-        if self.has_stage_4() {
+        if self.has_embeddings() {
             count += 1;
         }
         count
     }
 
     /// Percentage of pipeline completion (0% to 100%)
+    pub fn pipeline_progress_percent(&self) -> u32 {
+        match self.completed_pipeline_steps() {
+            0 => 0,
+            1 => 33,
+            2 => 66,
+            3 => 100,
+            _ => 100,
+        }
+    }
+
+    // --- Aliases for backward compatibility ---
+
+    #[inline]
+    pub fn has_stage_1(&self) -> bool {
+        self.has_metadata()
+    }
+
+    #[inline]
+    pub fn stage_1_source_label(&self) -> &'static str {
+        self.metadata_source_label()
+    }
+
+    #[inline]
+    pub fn has_stage_2(&self) -> bool {
+        self.has_fulltext()
+    }
+
+    #[inline]
+    pub fn stage_2_fulltext_label(&self) -> &'static str {
+        self.fulltext_source_label()
+    }
+
+    #[inline]
+    pub fn stage_2_source_label(&self) -> Option<&'static str> {
+        Some(self.fulltext_source_label())
+    }
+
+    #[inline]
+    pub fn has_stage_3(&self) -> bool {
+        self.has_embeddings()
+    }
+
+    #[inline]
+    pub fn stage_3_embeddings_label(&self) -> &'static str {
+        self.embeddings_status_label()
+    }
+
+    #[inline]
+    pub fn has_stage_4(&self) -> bool {
+        self.has_decompiled()
+    }
+
+    #[inline]
+    pub fn completed_stages_count(&self) -> usize {
+        self.completed_pipeline_steps()
+    }
+
+    #[inline]
     pub fn stage_progress_percent(&self) -> u32 {
-        (self.completed_stages_count() as u32) * 25
+        self.pipeline_progress_percent()
     }
 
     /// Determines the effective processing status, falling back to heuristic inference
