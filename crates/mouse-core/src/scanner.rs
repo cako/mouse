@@ -205,7 +205,8 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Document> {
 
 /// Splits author strings like "Vaswani et al.", "Sanders, Kandrot", "Grimbergen, Dessing, Wapenaar"
 pub fn parse_authors_string(raw: &str) -> Vec<Author> {
-    let mut trimmed = raw.trim();
+    let unescaped = crate::text_utils::unescape_html(raw);
+    let mut trimmed = unescaped.trim();
 
     // Strip "et al." or "et al" suffix so the person's actual name is preserved
     if let Some(rest) = trimmed.strip_suffix("et al.") {

@@ -52,7 +52,9 @@ static VENUE_INDEX: LazyLock<VenueIndex> = LazyLock::new(|| {
 });
 
 pub fn clean_venue_str(s: &str) -> String {
-    s.to_lowercase()
+    let unescaped = crate::text_utils::unescape_html(s);
+    unescaped
+        .to_lowercase()
         .replace(
             [
                 '.', ',', ';', ':', '-', '(', ')', '[', ']', '"', '\'', '&', '/',
@@ -172,6 +174,19 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
             "seg expanded abstracts",
             "society of exploration geophysicists annual meeting",
             "seg annual meeting",
+        ],
+    },
+    VenueEntry {
+        name: "International Meeting for Applied Geoscience & Energy",
+        short_name: "IMAGE",
+        publisher: "Society of Exploration Geophysicists (SEG) / AAPG",
+        aliases: &[
+            "international meeting for applied geoscience & energy",
+            "international meeting for applied geoscience &amp; energy",
+            "international meeting for applied geoscience and energy",
+            "image",
+            "image expanded abstracts",
+            "seg/aapg image",
         ],
     },
     VenueEntry {
@@ -333,7 +348,8 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
 /// Normalizes a venue string into a long title, an optional short title, and an optional publisher.
 /// If a venue cannot be resolved to a short and long pair, returns the trimmed raw string as the single title.
 pub fn normalize_venue(raw: &str) -> NormalizedVenue {
-    let trimmed = raw.trim();
+    let unescaped = crate::text_utils::unescape_html(raw);
+    let trimmed = unescaped.trim();
     if trimmed.is_empty() {
         return NormalizedVenue::default();
     }
@@ -511,5 +527,31 @@ mod tests {
         let v3 = normalize_venue("Journal of Applied Geophysics");
         assert_eq!(v3.name, "Journal of Applied Geophysics");
         assert_eq!(v3.short_name.as_deref(), Some("J. Appl. Geophys."));
+    }
+
+    #[test]
+    fn test_image_and_ampersand_unescaping() {
+        let v1 = normalize_venue("International Meeting for Applied Geoscience &amp; Energy");
+        assert_eq!(v1.name, "International Meeting for Applied Geoscience & Energy");
+        assert_eq!(v1.short_name.as_deref(), Some("IMAGE"));
+        assert_eq!(
+            v1.publisher.as_deref(),
+            Some("Society of Exploration Geophysicists (SEG) / AAPG")
+        );
+        assert_eq!(
+            v1.display(),
+            "International Meeting for Applied Geoscience & Energy (IMAGE)"
+        );
+
+        let v2 = normalize_venue("International Meeting for Applied Geoscience & Energy");
+        assert_eq!(v2.name, "International Meeting for Applied Geoscience & Energy");
+        assert_eq!(v2.short_name.as_deref(), Some("IMAGE"));
+
+        let v3 = normalize_venue("IMAGE");
+        assert_eq!(v3.name, "International Meeting for Applied Geoscience & Energy");
+        assert_eq!(v3.short_name.as_deref(), Some("IMAGE"));
+
+        let v4 = normalize_venue("Workshop on Systems &amp; Control");
+        assert_eq!(v4.name, "Workshop on Systems & Control");
     }
 }

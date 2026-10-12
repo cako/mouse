@@ -218,11 +218,12 @@ impl MetadataEngine {
         if !resolved_via_api {
             if let Some((author_raw, year_opt, title_cand)) = &mendeley_parsed {
                 tracing::info!("Searching CrossRef for bibliographic query: {}", title_cand);
-                let first_author = author_raw.split(',').next().unwrap_or(author_raw).trim();
+                let first_author_raw = author_raw.split(',').next().unwrap_or(author_raw).trim();
+                let first_author = crate::text_utils::clean_author_token(first_author_raw);
                 if let Ok(Some(cr_meta)) =
-                    self.crossref.search_bibliographic(title_cand, first_author)
+                    self.crossref.search_bibliographic(title_cand, &first_author)
                 {
-                    enriched_title = Some(cr_meta.title);
+                    enriched_title = Some(clean_title(&cr_meta.title));
                     enriched_authors = cr_meta.authors;
                     enriched_pub_date = cr_meta.publication_date;
                     enriched_year = cr_meta.year.or(*year_opt);
@@ -415,7 +416,7 @@ impl MetadataEngine {
         if let Some(ref aid) = updated.arxiv_id {
             tracing::info!("Populating from arXiv API: {}", aid);
             if let Ok(arxiv_meta) = self.arxiv.fetch(aid) {
-                updated.title = arxiv_meta.title;
+                updated.title = clean_title(&arxiv_meta.title);
                 if !arxiv_meta.authors.is_empty() {
                     updated.authors = arxiv_meta.authors;
                 }
@@ -993,13 +994,7 @@ pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<Stri
 }
 
 pub fn clean_title(title: &str) -> String {
-    let unescaped = title
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    let unescaped = crate::text_utils::unescape_html(title)
         .replace("‐", "-")
         .replace("—", "-")
         .replace('_', " ");

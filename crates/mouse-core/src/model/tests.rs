@@ -92,10 +92,63 @@ fn test_venue_display_formatting() {
     doc.venue_short = Some("Geophysics".to_string());
     assert_eq!(doc.venue_display(), Some("Geophysics".to_string()));
 
+    // Venue with HTML entity &amp; is unescaped
+    doc.venue = Some("International Meeting for Applied Geoscience &amp; Energy".to_string());
+    doc.venue_short = Some("IMAGE".to_string());
+    assert_eq!(
+        doc.venue_display(),
+        Some("International Meeting for Applied Geoscience & Energy (IMAGE)".to_string())
+    );
+
+    // Venue with HTML entity &amp; without short venue
+    doc.venue_short = None;
+    assert_eq!(
+        doc.venue_display(),
+        Some("International Meeting for Applied Geoscience & Energy".to_string())
+    );
+
     // No venue
     doc.venue = None;
     doc.venue_short = None;
     assert_eq!(doc.venue_display(), None);
+}
+
+#[test]
+fn test_author_speaker_asterisk_and_footnote_cleaning() {
+    let a1 = Author::parse("Ping Wang*");
+    assert_eq!(a1.first_name, "Ping");
+    assert_eq!(a1.last_name, "Wang");
+    assert_eq!(a1.full_name(), "Ping Wang");
+    assert_eq!(a1.display_name(), "Wang");
+    assert_eq!(a1.to_bibtex_author(), "Wang, Ping");
+
+    let a2 = Author::parse("Wang*, Ping");
+    assert_eq!(a2.first_name, "Ping");
+    assert_eq!(a2.last_name, "Wang");
+
+    let a3 = Author::new("Ping", "Wang*");
+    assert_eq!(a3.first_name, "Ping");
+    assert_eq!(a3.last_name, "Wang");
+
+    let a4 = Author::new("Ping*", "Wang");
+    assert_eq!(a4.first_name, "Ping");
+    assert_eq!(a4.last_name, "Wang");
+
+    let a5 = Author::parse("Ping Wang *");
+    assert_eq!(a5.first_name, "Ping");
+    assert_eq!(a5.last_name, "Wang");
+
+    let a6 = Author::parse("Ping Wang (*)");
+    assert_eq!(a6.first_name, "Ping");
+    assert_eq!(a6.last_name, "Wang");
+
+    let a7 = Author::parse("Ping Wang (speaker)");
+    assert_eq!(a7.first_name, "Ping");
+    assert_eq!(a7.last_name, "Wang");
+
+    let a8 = Author::parse("Wang*");
+    assert_eq!(a8.first_name, "");
+    assert_eq!(a8.last_name, "Wang");
 }
 
 #[test]

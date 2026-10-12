@@ -143,14 +143,14 @@ impl CrossRefClient {
 }
 
 fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefError> {
-    let title = message
+    let raw_title = message
         .get("title")
         .and_then(|t| t.as_array())
         .and_then(|arr| arr.first())
         .and_then(|v| v.as_str())
         .unwrap_or("Untitled")
-        .trim()
-        .to_string();
+        .trim();
+    let title = crate::text_utils::unescape_html(raw_title);
 
     let mut authors = Vec::new();
     if let Some(author_arr) = message.get("author").and_then(|a| a.as_array()) {
@@ -212,14 +212,15 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string());
+        .map(|s| crate::text_utils::unescape_html(s.trim()));
 
     let raw_publisher = message
         .get("publisher")
         .and_then(|p| p.as_str())
         .unwrap_or("");
     let publisher = if !raw_publisher.is_empty() {
-        Some(normalize_publisher(raw_publisher))
+        let clean_pub = crate::text_utils::unescape_html(raw_publisher);
+        Some(normalize_publisher(&clean_pub))
     } else {
         None
     };
@@ -233,7 +234,7 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
     if let Some(subj_arr) = message.get("subject").and_then(|s| s.as_array()) {
         for subj in subj_arr {
             if let Some(s) = subj.as_str() {
-                author_keywords.push(s.trim().to_string());
+                author_keywords.push(crate::text_utils::unescape_html(s.trim()));
             }
         }
     }
@@ -249,7 +250,7 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
             let ref_title = r_val
                 .get("article-title")
                 .and_then(|t| t.as_str())
-                .map(|s| s.trim().to_string());
+                .map(|s| crate::text_utils::unescape_html(s.trim()));
             let ref_author = r_val
                 .get("author")
                 .and_then(|a| a.as_str())
@@ -270,7 +271,7 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
             let ref_venue = r_val
                 .get("journal-title")
                 .and_then(|j| j.as_str())
-                .map(|s| s.trim().to_string());
+                .map(|s| crate::text_utils::unescape_html(s.trim()));
             let raw_citation = r_val
                 .get("unstructured")
                 .and_then(|u| u.as_str())

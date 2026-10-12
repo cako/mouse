@@ -18,8 +18,8 @@ pub struct Author {
 impl Author {
     pub fn new(first_name: impl Into<String>, last_name: impl Into<String>) -> Self {
         Self {
-            first_name: first_name.into().trim().to_string(),
-            last_name: last_name.into().trim().to_string(),
+            first_name: crate::text_utils::clean_author_token(&first_name.into()),
+            last_name: crate::text_utils::clean_author_token(&last_name.into()),
         }
     }
 
@@ -60,7 +60,8 @@ impl Author {
     /// and handles compound surnames with particles (da, de, do, van, von)
     /// and generational suffixes (Filho, Neto, Junior, Jr., etc.).
     pub fn parse(s: &str) -> Self {
-        let s = s.trim();
+        let cleaned = crate::text_utils::clean_author_raw_str(s);
+        let s = cleaned.trim();
         if s.is_empty() {
             return Self::new("", "");
         }
@@ -285,9 +286,15 @@ impl ReferenceNode {
         let year_str = self.year.map(|y| format!(" ({y})")).unwrap_or_default();
         let title_str = self.title.as_deref().unwrap_or("Untitled");
         let venue_str = match (&self.venue, &self.venue_short) {
-            (Some(v), Some(s)) if !s.is_empty() && s != v => format!(". {v} ({s})"),
-            (Some(v), _) => format!(". {v}"),
-            (None, Some(s)) => format!(". {s}"),
+            (Some(v), Some(s)) if !s.is_empty() && s != v => {
+                format!(
+                    ". {} ({})",
+                    crate::text_utils::unescape_html(v),
+                    crate::text_utils::unescape_html(s)
+                )
+            }
+            (Some(v), _) => format!(". {}", crate::text_utils::unescape_html(v)),
+            (None, Some(s)) => format!(". {}", crate::text_utils::unescape_html(s)),
             (None, None) => String::new(),
         };
         format!("{author_str}{year_str}. {title_str}{venue_str}")
@@ -433,9 +440,13 @@ impl Document {
     /// Display string for venue showing "Long Title (Short Title)" or single string if no pair exists
     pub fn venue_display(&self) -> Option<String> {
         match (&self.venue, &self.venue_short) {
-            (Some(v), Some(s)) if !s.is_empty() && s != v => Some(format!("{v} ({s})")),
-            (Some(v), _) => Some(v.clone()),
-            (None, Some(s)) => Some(s.clone()),
+            (Some(v), Some(s)) if !s.is_empty() && s != v => Some(format!(
+                "{} ({})",
+                crate::text_utils::unescape_html(v),
+                crate::text_utils::unescape_html(s)
+            )),
+            (Some(v), _) => Some(crate::text_utils::unescape_html(v)),
+            (None, Some(s)) => Some(crate::text_utils::unescape_html(s)),
             (None, None) => None,
         }
     }

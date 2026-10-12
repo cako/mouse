@@ -211,6 +211,45 @@ impl Database {
             [],
         );
 
+        // Data sanitization migrations for speaker asterisks and HTML entities
+        let _ = conn.execute(
+            "UPDATE document_authors SET 
+                last_name = TRIM(REPLACE(last_name, '*', '')),
+                first_name = TRIM(REPLACE(first_name, '*', ''))
+             WHERE last_name LIKE '%*%' OR first_name LIKE '%*%'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE documents SET 
+                venue = REPLACE(REPLACE(venue, '&amp;', '&'), '&amp ', '& '),
+                title = REPLACE(REPLACE(title, '&amp;', '&'), '&amp ', '& ')
+             WHERE venue LIKE '%&amp%' OR title LIKE '%&amp%'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE references_graph SET 
+                venue = REPLACE(REPLACE(venue, '&amp;', '&'), '&amp ', '& '),
+                title = REPLACE(REPLACE(title, '&amp;', '&'), '&amp ', '& ')
+             WHERE venue LIKE '%&amp%' OR title LIKE '%&amp%'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE documents SET 
+                venue_short = 'IMAGE'
+             WHERE (venue = 'International Meeting for Applied Geoscience & Energy' 
+                    OR venue = 'International Meeting for Applied Geoscience &amp; Energy')
+               AND (venue_short IS NULL OR venue_short = '')",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE references_graph SET 
+                venue_short = 'IMAGE'
+             WHERE (venue = 'International Meeting for Applied Geoscience & Energy' 
+                    OR venue = 'International Meeting for Applied Geoscience &amp; Energy')
+               AND (venue_short IS NULL OR venue_short = '')",
+            [],
+        );
+
         Ok(())
     }
 

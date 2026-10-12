@@ -10,8 +10,11 @@ pub mod publisher;
 pub mod scanner;
 pub mod simhash;
 pub mod test_utils;
+pub mod text_utils;
 pub mod vector_db;
 pub mod venue;
+
+pub use text_utils::{clean_author_raw_str, clean_author_token, unescape_html};
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
 pub use db::Database;

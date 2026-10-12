@@ -106,13 +106,8 @@ impl ArxivClient {
                 .captures(entry)
                 .and_then(|c| c.get(1))
                 .map(|m| {
-                    m.as_str()
-                        .replace("&amp;", "&")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&quot;", "\"")
-                        .replace("&#39;", "'")
-                        .replace("&apos;", "'")
+                    let unescaped = crate::text_utils::unescape_html(m.as_str());
+                    unescaped
                         .replace('\n', " ")
                         .split_whitespace()
                         .collect::<Vec<_>>()
@@ -149,13 +144,8 @@ impl ArxivClient {
             }
 
             let abstract_text = SUMMARY_RE.captures(entry).and_then(|c| c.get(1)).map(|m| {
-                m.as_str()
-                    .replace("&amp;", "&")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"")
-                    .replace("&#39;", "'")
-                    .replace("&apos;", "'")
+                let unescaped = crate::text_utils::unescape_html(m.as_str());
+                unescaped
                     .replace('\n', " ")
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -169,7 +159,7 @@ impl ArxivClient {
             let venue = JOURNAL_RE
                 .captures(entry)
                 .and_then(|c| c.get(1))
-                .map(|m| m.as_str().trim().to_string())
+                .map(|m| crate::text_utils::unescape_html(m.as_str().trim()))
                 .or_else(|| author_keywords.first().map(|k| format!("arXiv [{k}]")))
                 .or_else(|| Some("arXiv".to_string()));
 
