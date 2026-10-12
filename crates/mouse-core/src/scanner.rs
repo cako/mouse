@@ -28,16 +28,56 @@ impl LibraryScanner {
         }
     }
 
+    /// Experiment dataset directory (`sample_articles/`)
+    pub fn default_experiment_dir() -> PathBuf {
+        if let Ok(curr) = std::env::current_dir() {
+            let candidate = curr.join("sample_articles");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        let sample = PathBuf::from("./sample_articles");
+        if sample.exists() {
+            sample
+        } else {
+            Self::default_articles_dir()
+        }
+    }
+
     pub fn root_path(&self) -> &Path {
         &self.root_path
     }
 
-    /// Recursively scan the root path for all `.pdf` files and parse them into Articles.
+    /// Scan a single arbitrary PDF file anywhere on the system.
+    pub fn scan_single_file(path: impl AsRef<Path>) -> Option<Article> {
+        let p = path.as_ref();
+        let expanded = expand_tilde(p);
+        if expanded.is_file() {
+            parse_article_from_pdf_path(&expanded)
+        } else {
+            None
+        }
+    }
+
+    /// Recursively scan the root path for `.pdf` files, supporting single files or folders.
     pub fn scan(&self) -> Vec<Article> {
+        self.scan_with_limit(None)
+    }
+
+    /// Scan with an optional count limit.
+    pub fn scan_with_limit(&self, limit: Option<usize>) -> Vec<Article> {
         let mut articles = Vec::new();
 
         if !self.root_path.exists() {
-            tracing::warn!("Target library directory {:?} does not exist", self.root_path);
+            tracing::warn!("Target path {:?} does not exist", self.root_path);
+            return articles;
+        }
+
+        // Handle single file input
+        if self.root_path.is_file() {
+            if let Some(article) = parse_article_from_pdf_path(&self.root_path) {
+                articles.push(article);
+            }
             return articles;
         }
 
@@ -47,7 +87,6 @@ impl LibraryScanner {
             .into_iter()
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
-                // Skip hidden dirs or paperly metadata dirs
                 !name.starts_with('.') && !name.ends_with(".paperly")
             })
             .filter_map(|e| e.ok())
@@ -58,6 +97,11 @@ impl LibraryScanner {
                     if ext.eq_ignore_ascii_case("pdf") {
                         if let Some(article) = parse_article_from_pdf_path(path) {
                             articles.push(article);
+                            if let Some(max) = limit {
+                                if articles.len() >= max {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }

@@ -11,15 +11,27 @@ pub struct MouseApp {
     search_query: String,
     selected_article_id: Option<String>,
     library_path: PathBuf,
+    is_experiment_mode: bool,
+    custom_pdf_input: String,
+    show_add_dialog: bool,
     status_message: String,
     notification: Option<(String, Instant)>,
     gemini_key_detected: bool,
+    mathpix_key_detected: bool,
     clipboard: Option<Clipboard>,
 }
 
 impl MouseApp {
     pub fn new(_cc: &eframe::CreationContext) -> Self {
-        let library_path = LibraryScanner::default_articles_dir();
+        // Start in experiment mode if sample_articles exists, else full articles dir
+        let experiment_dir = LibraryScanner::default_experiment_dir();
+        let is_experiment_mode = experiment_dir.exists() && experiment_dir != LibraryScanner::default_articles_dir();
+        let library_path = if is_experiment_mode {
+            experiment_dir
+        } else {
+            LibraryScanner::default_articles_dir()
+        };
+
         let scanner = LibraryScanner::new(&library_path);
 
         tracing::info!("Scanning library at {:?}", library_path);
@@ -31,11 +43,12 @@ impl MouseApp {
         let filtered_indices = (0..count).collect();
         let selected_article_id = articles.first().map(|a| a.id.clone());
 
-        // Check for Gemini API key in env or .env
+        // Check for Gemini & Mathpix API keys in env or .env
+        let env_content = std::fs::read_to_string(".env").unwrap_or_default();
         let gemini_key_detected = std::env::var("GEMINI_API_KEY").is_ok()
-            || std::fs::read_to_string(".env")
-                .map(|content| content.contains("GEMINI_API_KEY="))
-                .unwrap_or(false);
+            || env_content.contains("GEMINI_API_KEY=");
+        let mathpix_key_detected = std::env::var("MATHPIX_API_KEY").is_ok()
+            || env_content.contains("MATHPIX_API_KEY=");
 
         let clipboard = Clipboard::new().ok();
 
@@ -45,15 +58,29 @@ impl MouseApp {
             search_query: String::new(),
             selected_article_id,
             library_path,
+            is_experiment_mode,
+            custom_pdf_input: String::new(),
+            show_add_dialog: false,
             status_message: format!(
-                "Indexed {} articles in {:.1} ms from ~/Articles",
+                "Indexed {} articles in {:.1} ms",
                 count,
                 duration.as_secs_f64() * 1000.0
             ),
             notification: None,
             gemini_key_detected,
+            mathpix_key_detected,
             clipboard,
         }
+    }
+
+    fn switch_dataset(&mut self, experiment: bool) {
+        self.is_experiment_mode = experiment;
+        self.library_path = if experiment {
+            LibraryScanner::default_experiment_dir()
+        } else {
+            LibraryScanner::default_articles_dir()
+        };
+        self.rescan();
     }
 
     fn rescan(&mut self) {
@@ -62,11 +89,28 @@ impl MouseApp {
         self.articles = scanner.scan();
         let duration = start.elapsed();
         self.update_filter();
+        let label = if self.is_experiment_mode { "experiment set" } else { "full library" };
         self.set_notification(format!(
-            "Rescanned {} articles in {:.1} ms",
+            "Loaded {} articles from {} in {:.1} ms",
             self.articles.len(),
+            label,
             duration.as_secs_f64() * 1000.0
         ));
+    }
+
+    fn add_arbitrary_pdf(&mut self, path_str: &str) {
+        let path = PathBuf::from(path_str.trim().trim_matches('"'));
+        if let Some(article) = LibraryScanner::scan_single_file(&path) {
+            let id = article.id.clone();
+            self.articles.insert(0, article);
+            self.selected_article_id = Some(id);
+            self.update_filter();
+            self.set_notification("Added custom PDF to library!");
+            self.show_add_dialog = false;
+            self.custom_pdf_input.clear();
+        } else {
+            self.set_notification("Could not load PDF from path. Verify file exists.");
+        }
     }
 
     fn update_filter(&mut self) {
@@ -83,7 +127,6 @@ impl MouseApp {
                 .collect();
         }
 
-        // If current selection is not in filtered list, select first filtered item
         if let Some(sel_id) = &self.selected_article_id {
             let still_visible = self
                 .filtered_indices
@@ -152,32 +195,76 @@ impl eframe::App for MouseApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("🔄 Rescan Library").clicked() {
+                        if ui.button("🔄 Rescan").clicked() {
                             self.rescan();
+                        }
+
+                        if ui.button("➕ Add PDF").clicked() {
+                            self.show_add_dialog = !self.show_add_dialog;
+                        }
+
+                        // Dataset mode switch button
+                        if self.is_experiment_mode {
+                            if ui
+                                .button(RichText::new("🧪 Mode: 100 Experiment PDFs").color(colors::ACCENT))
+                                .clicked()
+                            {
+                                self.switch_dataset(false);
+                            }
+                        } else {
+                            if ui
+                                .button(RichText::new("📚 Mode: Full Library (1,400+)").color(Color32::WHITE))
+                                .clicked()
+                            {
+                                self.switch_dataset(true);
+                            }
+                        }
+
+                        // Mathpix API key badge
+                        if self.mathpix_key_detected {
+                            ui.label(
+                                RichText::new("● Mathpix Active")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(100, 180, 255)),
+                            );
                         }
 
                         // Gemini API key badge
                         if self.gemini_key_detected {
                             ui.label(
-                                RichText::new("● Gemini API Active")
-                                    .size(12.0)
+                                RichText::new("● Gemini Active")
+                                    .size(11.5)
                                     .color(colors::SUCCESS),
                             );
                         } else {
                             ui.label(
-                                RichText::new("○ Gemini API Missing (.env)")
-                                    .size(12.0)
+                                RichText::new("○ Gemini Missing")
+                                    .size(11.5)
                                     .color(colors::MUTED),
                             );
                         }
-
-                        ui.label(
-                            RichText::new(format!("📁 {}", self.library_path.display()))
-                                .size(12.0)
-                                .color(colors::MUTED),
-                        );
                     });
                 });
+
+                // Add Arbitrary PDF Row (toggleable)
+                if self.show_add_dialog {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Enter arbitrary PDF path:").size(12.0).color(colors::MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_pdf_input)
+                                .hint_text("/path/to/any/paper.pdf")
+                                .desired_width(400.0),
+                        );
+                        if ui.button("Import PDF").clicked() {
+                            let input = self.custom_pdf_input.clone();
+                            self.add_arbitrary_pdf(&input);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_add_dialog = false;
+                        }
+                    });
+                }
 
                 ui.add_space(8.0);
 
@@ -187,7 +274,7 @@ impl eframe::App for MouseApp {
                     let search_field = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text("Search title, authors, year, arXiv code, DOI, or filename...")
-                            .desired_width(ui.available_width() - 150.0),
+                            .desired_width(ui.available_width() - 170.0),
                     );
 
                     if search_field.changed() {
@@ -230,7 +317,7 @@ impl eframe::App for MouseApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Tip: Double click an article to open in default system viewer")
+                            RichText::new("Double-click any paper to open in system viewer • Click 'Mode' to toggle datasets")
                                 .size(11.0)
                                 .italics()
                                 .color(colors::MUTED),
@@ -556,9 +643,22 @@ impl MouseApp {
 
                         render_submodule_status(
                             ui,
+                            "Mathpix OCR Engine",
+                            if self.mathpix_key_detected {
+                                "Key Present in .env"
+                            } else {
+                                "Missing Key"
+                            },
+                            self.mathpix_key_detected,
+                        );
+
+                        render_submodule_status(
+                            ui,
                             "LaTeX Math Decompiler",
                             if article.arxiv_id.is_some() {
                                 "arXiv Source Ready (.tex)"
+                            } else if self.mathpix_key_detected {
+                                "Mathpix OCR Ready"
                             } else {
                                 "Gemini Vision Ready"
                             },

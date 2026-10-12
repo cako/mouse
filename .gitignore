@@ -1,4 +1,26 @@
-/target/
+# By default, ignore everything
+/*
+
+# Explicitly allow project configuration and root documentation
+!/Cargo.toml
+!/Cargo.lock
+!/LICENSE
+!/README.md
+!/.gitignore
+!/.env.example
+
+# Explicitly allow Rust source trees and design artifacts
+!/crates/
+!/crates/**
+!/artifacts/
+!/artifacts/**
+
+# Re-ignore all PDFs, data files, build artifacts, and secrets
+**/*.pdf
+sample_articles/
+**/target/
+**/.env
+**/.env*
+!**/.env.example
 **/*.rs.bk
-.env~
 .mouse/
