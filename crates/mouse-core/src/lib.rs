@@ -9,6 +9,7 @@ pub mod publisher;
 pub mod scanner;
 pub mod simhash;
 pub mod venue;
+pub mod vector_db;
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
 pub use db::Database;
@@ -18,3 +19,4 @@ pub use publisher::normalize_publisher;
 pub use scanner::{expand_tilde, parse_article_from_pdf_path, parse_document_from_pdf_path, LibraryScanner};
 pub use simhash::{compute_paper_simhash, hamming_distance, is_simhash_match};
 pub use venue::{normalize_venue, NormalizedVenue};
+pub use vector_db::{compute_pseudo_embedding, VectorDatabase, VectorMatch, VectorRecord};
