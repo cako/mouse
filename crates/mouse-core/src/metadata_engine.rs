@@ -693,10 +693,8 @@ impl MetadataEngine {
             .map_err(|e| EngineError::Extractor(format!("Gemini batch embedding failed: {e}")))?;
 
         let chunk_count = vectors.len();
-        let indexed_chunks: Vec<(String, Vec<f32>)> = chunks
-            .into_iter()
-            .zip(vectors.into_iter())
-            .collect();
+        let indexed_chunks: Vec<(String, Vec<f32>)> =
+            chunks.into_iter().zip(vectors.into_iter()).collect();
 
         crate::vector_db::VectorDatabase::index_document_chunks_sync(doc, indexed_chunks)
             .map_err(|e| EngineError::Extractor(format!("LanceDB vector indexing error: {e}")))?;
@@ -704,7 +702,9 @@ impl MetadataEngine {
         let mut updated = doc.clone();
         updated.tags.retain(|t| !t.starts_with("vectorized"));
         updated.tags.push("vectorized".to_string());
-        updated.tags.push(format!("vectorized:{}chunks", chunk_count));
+        updated
+            .tags
+            .push(format!("vectorized:{}chunks", chunk_count));
 
         self.db.upsert_document(&updated)?;
 
@@ -1248,4 +1248,3 @@ pub fn smart_extract_local(path: &Path) -> Document {
 
 #[cfg(test)]
 mod tests;
-

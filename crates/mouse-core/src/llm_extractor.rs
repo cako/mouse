@@ -127,9 +127,7 @@ impl GeminiExtractor {
                 let values_val = item
                     .get("values")
                     .and_then(|v| v.as_array())
-                    .ok_or_else(|| {
-                        LlmError::Json("Missing 'values' in embedding item".into())
-                    })?;
+                    .ok_or_else(|| LlmError::Json("Missing 'values' in embedding item".into()))?;
 
                 let mut vector = Vec::with_capacity(values_val.len());
                 for val in values_val {

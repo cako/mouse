@@ -22,7 +22,8 @@ fn test_prepare_document_chunks_long_paper() {
     doc.authors = vec![mock_author("Alice", "Smith"), mock_author("Bob", "Jones")];
     doc.year = Some(2022);
     doc.venue = Some("Geophysical Journal International".to_string());
-    doc.abstract_text = Some("We explore acoustic wave propagation in heterogeneous media.".to_string());
+    doc.abstract_text =
+        Some("We explore acoustic wave propagation in heterogeneous media.".to_string());
 
     // Generate ~12,000 characters of body text
     let paragraph = "Wavefield propagation in elastic and acoustic media obeys hyperbolic partial differential equations. Boundary conditions and source terms dictate the Green's function response in complex subsurface geologies.\n";
