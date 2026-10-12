@@ -56,13 +56,20 @@ impl Default for ArxivClient {
     }
 }
 
-static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
-static AUTHOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap());
-static PUBLISHED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<published>(\d{4})-(\d{2})-(\d{2})").unwrap());
-static SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap());
-static CATEGORY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<category term="([^"]+)""#).unwrap());
-static DOI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<arxiv:doi>([^<]+)</arxiv:doi>").unwrap());
-static JOURNAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<arxiv:journal_ref>([^<]+)</arxiv:journal_ref>").unwrap());
+static TITLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
+static AUTHOR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap());
+static PUBLISHED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<published>(\d{4})-(\d{2})-(\d{2})").unwrap());
+static SUMMARY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap());
+static CATEGORY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<category term="([^"]+)""#).unwrap());
+static DOI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<arxiv:doi>([^<]+)</arxiv:doi>").unwrap());
+static JOURNAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<arxiv:journal_ref>([^<]+)</arxiv:journal_ref>").unwrap());
 
 impl ArxivClient {
     pub fn new() -> Self {
@@ -84,7 +91,10 @@ impl ArxivClient {
 
             let resp = client.get(&api_url).send()?;
             if !resp.status().is_success() {
-                return Err(ArxivError::Status(resp.status().as_u16(), resp.text().unwrap_or_default()));
+                return Err(ArxivError::Status(
+                    resp.status().as_u16(),
+                    resp.text().unwrap_or_default(),
+                ));
             }
 
             let xml = resp.text().map_err(|e| ArxivError::Parse(e.to_string()))?;
@@ -138,24 +148,24 @@ impl ArxivClient {
                 }
             }
 
-            let abstract_text = SUMMARY_RE
+            let abstract_text = SUMMARY_RE.captures(entry).and_then(|c| c.get(1)).map(|m| {
+                m.as_str()
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&apos;", "'")
+                    .replace('\n', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+
+            let doi = DOI_RE
                 .captures(entry)
                 .and_then(|c| c.get(1))
-                .map(|m| {
-                    m.as_str()
-                        .replace("&amp;", "&")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&quot;", "\"")
-                        .replace("&#39;", "'")
-                        .replace("&apos;", "'")
-                        .replace('\n', " ")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                });
-
-            let doi = DOI_RE.captures(entry).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
+                .map(|m| m.as_str().trim().to_string());
             let venue = JOURNAL_RE
                 .captures(entry)
                 .and_then(|c| c.get(1))
@@ -197,7 +207,6 @@ impl ArxivClient {
             None => return (None, Vec::new()),
         };
 
-
         // Decompress Gzip
         let gz = GzDecoder::new(&bytes[..]);
         let mut archive = Archive::new(gz);
@@ -230,7 +239,9 @@ impl ArxivClient {
         if tex_files.is_empty() {
             let mut decompressed = String::new();
             let mut single_gz = GzDecoder::new(&bytes[..]);
-            if single_gz.read_to_string(&mut decompressed).is_ok() && decompressed.contains("\\documentclass") {
+            if single_gz.read_to_string(&mut decompressed).is_ok()
+                && decompressed.contains("\\documentclass")
+            {
                 let refs = parse_tex_bibitem_references(&decompressed);
                 return (Some(decompressed), refs);
             }
@@ -240,7 +251,9 @@ impl ArxivClient {
         let main_tex = tex_files
             .iter()
             .find(|(name, content)| {
-                name.contains("main.tex") || (content.contains("\\documentclass") && content.contains("\\begin{document}"))
+                name.contains("main.tex")
+                    || (content.contains("\\documentclass")
+                        && content.contains("\\begin{document}"))
             })
             .or_else(|| tex_files.iter().max_by_key(|(_, content)| content.len()))
             .map(|(_, content)| content.clone());
@@ -284,7 +297,12 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
             }
         }
 
-        let raw = rest.trim().replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        let raw = rest
+            .trim()
+            .replace('\n', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if raw.is_empty() {
             continue;
         }
@@ -297,7 +315,9 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
             .replace('}', "")
             .replace('~', " ");
 
-        let year = year_re.captures(&clean_raw).and_then(|c| c[1].parse::<i32>().ok());
+        let year = year_re
+            .captures(&clean_raw)
+            .and_then(|c| c[1].parse::<i32>().ok());
 
         refs.push(ReferenceNode {
             id: format!("bibitem:{}", key.trim()),

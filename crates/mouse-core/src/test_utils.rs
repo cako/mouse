@@ -1,5 +1,7 @@
+use crate::model::{
+    Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
+};
 use std::path::PathBuf;
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode};
 
 /// Creates a mock `Author` for unit tests and fixtures.
 pub fn mock_author(first: impl Into<String>, last: impl Into<String>) -> Author {

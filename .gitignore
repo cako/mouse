@@ -12,6 +12,8 @@
 !/.agents/**
 !/.gitignore
 !/.env.example
+!/.vscode/
+!/.vscode/**
 
 # Explicitly allow Rust source trees and design artifacts
 !/crates/

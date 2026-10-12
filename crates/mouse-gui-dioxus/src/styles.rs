@@ -157,43 +157,42 @@ body {
   gap: 8px;
 }
 
-/* Window Controls */
-.window-controls {
+/* Clickable Paths */
+.meta-clickable-path {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  word-break: break-all;
+  transition: opacity 0.1s ease;
+}
+
+.meta-clickable-path:hover {
+  opacity: 0.8;
+  color: var(--accent-hover);
+}
+
+.path-actions {
   display: flex;
   align-items: center;
-  gap: 3px;
-  margin-left: 6px;
-  border-left: 1px solid var(--border);
-  padding-left: 8px;
+  gap: 8px;
+  margin-top: 4px;
 }
 
-.win-btn {
-  width: 28px;
-  height: 28px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
+.path-btn {
+  font-size: 11px;
+  padding: 2px 7px;
   border-radius: 4px;
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 600;
-  transition: all 0.1s ease;
-  user-select: none;
-}
-
-.win-btn:hover {
   background: var(--bg-hover);
+  border: 1px solid var(--border);
   color: var(--text-primary);
-  border-color: var(--border);
+  cursor: pointer;
+  transition: all 0.1s ease;
 }
 
-.win-btn-close:hover {
-  background: #EF4444;
+.path-btn:hover {
+  background: var(--accent);
   color: #FFFFFF;
-  border-color: #DC2626;
+  border-color: var(--accent);
 }
 
 /* Tactile Buttons */

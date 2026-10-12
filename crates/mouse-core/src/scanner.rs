@@ -16,7 +16,9 @@ impl LibraryScanner {
     pub fn new(path: impl AsRef<Path>) -> Self {
         let p = path.as_ref();
         let expanded = expand_tilde(p);
-        Self { root_path: expanded }
+        Self {
+            root_path: expanded,
+        }
     }
 
     /// Default documents directory
@@ -72,8 +74,10 @@ impl LibraryScanner {
     /// Scan with an optional count limit and automatic deduplication.
     pub fn scan_with_limit(&self, limit: Option<usize>) -> Vec<Document> {
         let mut documents: Vec<Document> = Vec::new();
-        let mut meta_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let mut content_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let mut meta_map: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut content_map: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
 
         if !self.root_path.exists() {
             tracing::warn!("Target path {:?} does not exist", self.root_path);
@@ -107,19 +111,27 @@ impl LibraryScanner {
                             let content_fp = quick_file_fingerprint(path);
 
                             // Check if this document already exists by metadata fingerprint or content hash
-                            let existing_idx = meta_map.get(&fp).copied().or_else(|| {
-                                content_fp.and_then(|h| content_map.get(&h).copied())
-                            });
+                            let existing_idx = meta_map
+                                .get(&fp)
+                                .copied()
+                                .or_else(|| content_fp.and_then(|h| content_map.get(&h).copied()));
 
                             if let Some(idx) = existing_idx {
                                 let existing = &mut documents[idx];
                                 if is_better_canonical(&doc, existing) {
                                     let mut new_canonical = doc;
-                                    new_canonical.duplicate_paths.push(existing.file_path.clone());
-                                    new_canonical.duplicate_paths.append(&mut existing.duplicate_paths);
-                                    new_canonical.duplicate_paths.retain(|p| p != &new_canonical.file_path);
+                                    new_canonical
+                                        .duplicate_paths
+                                        .push(existing.file_path.clone());
+                                    new_canonical
+                                        .duplicate_paths
+                                        .append(&mut existing.duplicate_paths);
+                                    new_canonical
+                                        .duplicate_paths
+                                        .retain(|p| p != &new_canonical.file_path);
                                     let new_fp = new_canonical.fingerprint();
-                                    let new_content_fp = quick_file_fingerprint(&new_canonical.file_path);
+                                    let new_content_fp =
+                                        quick_file_fingerprint(&new_canonical.file_path);
                                     documents[idx] = new_canonical;
                                     meta_map.insert(new_fp, idx);
                                     if let Some(h) = new_content_fp {
@@ -192,17 +204,14 @@ static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?P<authors>.+?)\s*-\s*(?P<year>\d{4})\s*-\s*(?P<title>.+)$").unwrap()
 });
 
-static ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:arxiv[._-]?)?(?P<id>\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap()
-});
+static ARXIV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:arxiv[._-]?)?(?P<id>\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap());
 
-static EXTRACT_ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:arxiv[:\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
-});
+static EXTRACT_ARXIV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:arxiv[:\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap());
 
-static EXTRACT_DOI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap()
-});
+static EXTRACT_DOI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap());
 
 /// Parses a `Document` from a PDF path using Mendeley conventions and filename heuristics.
 pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
@@ -218,7 +227,10 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
     };
 
     if let Some(caps) = MENDELEY_RE.captures(&stem) {
-        let raw_authors = caps.name("authors").map(|m| m.as_str()).unwrap_or("Unknown");
+        let raw_authors = caps
+            .name("authors")
+            .map(|m| m.as_str())
+            .unwrap_or("Unknown");
         let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
         let raw_title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
 
@@ -349,9 +361,7 @@ pub fn parse_authors_string(raw: &str) -> Vec<Author> {
     trimmed = trimmed.trim_end_matches([',', ';', '.']).trim();
 
     // Normalize Oxford comma and ampersands
-    let normalized = trimmed
-        .replace(", and ", ", ")
-        .replace(", & ", ", ");
+    let normalized = trimmed.replace(", and ", ", ").replace(", & ", ", ");
 
     let raw_parts: Vec<String> = if normalized.contains(';') {
         normalized
@@ -366,9 +376,15 @@ pub fn parse_authors_string(raw: &str) -> Vec<Author> {
             .split(',')
             .flat_map(|chunk| {
                 if chunk.contains(" and ") {
-                    chunk.split(" and ").map(|s| s.trim().to_string()).collect::<Vec<_>>()
+                    chunk
+                        .split(" and ")
+                        .map(|s| s.trim().to_string())
+                        .collect::<Vec<_>>()
                 } else if chunk.contains(" & ") {
-                    chunk.split(" & ").map(|s| s.trim().to_string()).collect::<Vec<_>>()
+                    chunk
+                        .split(" & ")
+                        .map(|s| s.trim().to_string())
+                        .collect::<Vec<_>>()
                 } else {
                     vec![chunk.trim().to_string()]
                 }
@@ -396,9 +412,8 @@ pub fn parse_authors_string(raw: &str) -> Vec<Author> {
     raw_parts.into_iter().map(|s| Author::parse(&s)).collect()
 }
 
-static DUP_COUNTER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s*\((?:copy|[1-9]\d{0,2})\)$").unwrap()
-});
+static DUP_COUNTER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*\((?:copy|[1-9]\d{0,2})\)$").unwrap());
 
 /// Check whether a file's name stem indicates it is a browser/system duplicate copy (e.g. `(2)`, `(3)`, `(copy)`).
 pub fn is_duplicate_filename(path: &Path) -> bool {
@@ -492,11 +507,17 @@ fn clean_title(raw: &str) -> String {
 }
 
 fn extract_arxiv_id(text: &str) -> Option<String> {
-    EXTRACT_ARXIV_RE.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+    EXTRACT_ARXIV_RE
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 fn extract_doi(text: &str) -> Option<String> {
-    EXTRACT_DOI_RE.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+    EXTRACT_DOI_RE
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 #[cfg(test)]
@@ -550,9 +571,18 @@ mod tests {
         let doc2 = parse_document_from_pdf_path(p2).unwrap();
         let doc3 = parse_document_from_pdf_path(p3).unwrap();
 
-        assert_eq!(doc1.title, "Emerging Properties in Self-Supervised Vision Transformers");
-        assert_eq!(doc2.title, "Emerging Properties in Self-Supervised Vision Transformers");
-        assert_eq!(doc3.title, "Emerging Properties in Self-Supervised Vision Transformers");
+        assert_eq!(
+            doc1.title,
+            "Emerging Properties in Self-Supervised Vision Transformers"
+        );
+        assert_eq!(
+            doc2.title,
+            "Emerging Properties in Self-Supervised Vision Transformers"
+        );
+        assert_eq!(
+            doc3.title,
+            "Emerging Properties in Self-Supervised Vision Transformers"
+        );
 
         assert_eq!(doc1.fingerprint(), doc2.fingerprint());
         assert_eq!(doc1.fingerprint(), doc3.fingerprint());

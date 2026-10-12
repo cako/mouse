@@ -104,6 +104,9 @@ mod tests {
         assert_eq!(apa, "Vaswani & Shazeer (2017). Attention Is All You Need.");
 
         let ieee = generate_formatted_citation(&doc, CitationStyle::Ieee);
-        assert_eq!(ieee, "Vaswani & Shazeer, \"Attention Is All You Need,\" 2017.");
+        assert_eq!(
+            ieee,
+            "Vaswani & Shazeer, \"Attention Is All You Need,\" 2017."
+        );
     }
 }

@@ -5,7 +5,10 @@ use std::time::Instant;
 fn test_scan_user_documents_directory() {
     let documents_dir = LibraryScanner::default_documents_dir();
     if !documents_dir.exists() {
-        println!("Skipping real documents test, {:?} does not exist", documents_dir);
+        println!(
+            "Skipping real documents test, {:?} does not exist",
+            documents_dir
+        );
         return;
     }
 
@@ -28,18 +31,41 @@ fn test_scan_user_documents_directory() {
     );
 
     // Verify Caron document is deduplicated
-    if let Some(caron) = documents.iter().find(|d| d.title.contains("Emerging Properties in Self-Supervised Vision")) {
+    if let Some(caron) = documents.iter().find(|d| {
+        d.title
+            .contains("Emerging Properties in Self-Supervised Vision")
+    }) {
         println!("Caron canonical: {:?}", caron.file_path);
-        println!("Caron duplicate paths (count={}): {:?}", caron.duplicate_paths.len(), caron.duplicate_paths);
-        assert_eq!(caron.title, "Emerging Properties in Self-Supervised Vision Transformers");
-        assert!(!caron.duplicate_paths.is_empty(), "Caron should have detected duplicates");
+        println!(
+            "Caron duplicate paths (count={}): {:?}",
+            caron.duplicate_paths.len(),
+            caron.duplicate_paths
+        );
+        assert_eq!(
+            caron.title,
+            "Emerging Properties in Self-Supervised Vision Transformers"
+        );
+        assert!(
+            !caron.duplicate_paths.is_empty(),
+            "Caron should have detected duplicates"
+        );
     }
 
     // Verify Oquab document is deduplicated
     if let Some(oquab) = documents.iter().find(|d| d.title.contains("DINOv2")) {
         println!("Oquab canonical: {:?}", oquab.file_path);
-        println!("Oquab duplicate paths (count={}): {:?}", oquab.duplicate_paths.len(), oquab.duplicate_paths);
-        assert_eq!(oquab.title, "DINOv2 Learning Robust Visual Features without Supervision");
-        assert!(!oquab.duplicate_paths.is_empty(), "Oquab should have detected duplicates");
+        println!(
+            "Oquab duplicate paths (count={}): {:?}",
+            oquab.duplicate_paths.len(),
+            oquab.duplicate_paths
+        );
+        assert_eq!(
+            oquab.title,
+            "DINOv2 Learning Robust Visual Features without Supervision"
+        );
+        assert!(
+            !oquab.duplicate_paths.is_empty(),
+            "Oquab should have detected duplicates"
+        );
     }
 }

@@ -92,10 +92,10 @@ impl MouseApp {
 
         // Check for Gemini & Mathpix API keys in env or .env
         let env_content = std::fs::read_to_string(".env").unwrap_or_default();
-        let gemini_key_detected = std::env::var("GEMINI_API_KEY").is_ok()
-            || env_content.contains("GEMINI_API_KEY=");
-        let mathpix_key_detected = std::env::var("MATHPIX_API_KEY").is_ok()
-            || env_content.contains("MATHPIX_API_KEY=");
+        let gemini_key_detected =
+            std::env::var("GEMINI_API_KEY").is_ok() || env_content.contains("GEMINI_API_KEY=");
+        let mathpix_key_detected =
+            std::env::var("MATHPIX_API_KEY").is_ok() || env_content.contains("MATHPIX_API_KEY=");
 
         let clipboard = Clipboard::new().ok();
 
@@ -212,7 +212,11 @@ impl MouseApp {
 
                 // Author filter
                 if let Some(target_author) = auth {
-                    if !doc.authors.iter().any(|name| name.eq_ignore_ascii_case(target_author)) {
+                    if !doc
+                        .authors
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(target_author))
+                    {
                         return false;
                     }
                 }
@@ -434,11 +438,9 @@ impl eframe::App for MouseApp {
                     .fill(colors.bg_surface)
                     .inner_margin(Margin::ZERO),
             )
-            .show(ui, |ui| {
-                match self.view_mode {
-                    ViewMode::Table => self.render_table_view(ui, &colors),
-                    ViewMode::StackedList => self.render_stacked_list_view(ui, &colors),
-                }
+            .show(ui, |ui| match self.view_mode {
+                ViewMode::Table => self.render_table_view(ui, &colors),
+                ViewMode::StackedList => self.render_stacked_list_view(ui, &colors),
             });
     }
 }
@@ -513,15 +515,23 @@ impl MouseApp {
                 ui.horizontal(|ui| {
                     let is_table = self.view_mode == ViewMode::Table;
                     let table_btn = ui.add(
-                        egui::Button::new(
-                            RichText::new("☰ Table")
-                                .size(12.0)
-                                .color(if is_table { colors.accent } else { colors.text_secondary }),
-                        )
-                        .fill(if is_table { colors.accent_subtle } else { colors.bg_surface })
+                        egui::Button::new(RichText::new("☰ Table").size(12.0).color(if is_table {
+                            colors.accent
+                        } else {
+                            colors.text_secondary
+                        }))
+                        .fill(if is_table {
+                            colors.accent_subtle
+                        } else {
+                            colors.bg_surface
+                        })
                         .stroke(Stroke::new(
                             1.0,
-                            if is_table { colors.accent } else { colors.border },
+                            if is_table {
+                                colors.accent
+                            } else {
+                                colors.border
+                            },
                         )),
                     );
                     if table_btn.clicked() {
@@ -529,15 +539,25 @@ impl MouseApp {
                     }
 
                     let list_btn = ui.add(
-                        egui::Button::new(
-                            RichText::new("☷ Stacked")
-                                .size(12.0)
-                                .color(if !is_table { colors.accent } else { colors.text_secondary }),
-                        )
-                        .fill(if !is_table { colors.accent_subtle } else { colors.bg_surface })
+                        egui::Button::new(RichText::new("☷ Stacked").size(12.0).color(
+                            if !is_table {
+                                colors.accent
+                            } else {
+                                colors.text_secondary
+                            },
+                        ))
+                        .fill(if !is_table {
+                            colors.accent_subtle
+                        } else {
+                            colors.bg_surface
+                        })
                         .stroke(Stroke::new(
                             1.0,
-                            if !is_table { colors.accent } else { colors.border },
+                            if !is_table {
+                                colors.accent
+                            } else {
+                                colors.border
+                            },
                         )),
                     );
                     if list_btn.clicked() {
@@ -632,7 +652,13 @@ impl MouseApp {
 
                 // Gemini & Mathpix API key status pills
                 if self.gemini_key_detected {
-                    render_pill(ui, "● Gemini Active", colors.success, colors.bg_surface, colors.border);
+                    render_pill(
+                        ui,
+                        "● Gemini Active",
+                        colors.success,
+                        colors.bg_surface,
+                        colors.border,
+                    );
                 }
                 if self.mathpix_key_detected {
                     render_pill(
@@ -735,7 +761,8 @@ impl MouseApp {
                     self.update_filter();
                 }
 
-                let unprocessed_count = self.documents.iter().filter(|d| d.is_unprocessed()).count();
+                let unprocessed_count =
+                    self.documents.iter().filter(|d| d.is_unprocessed()).count();
                 let is_unprocessed = self.library_tab == LibraryTab::Unprocessed;
                 if ui
                     .selectable_label(
@@ -806,7 +833,9 @@ impl MouseApp {
                 let authors = self.author_counts();
                 let filtered_authors: Vec<_> = authors
                     .into_iter()
-                    .filter(|(name, _)| author_q.is_empty() || name.to_lowercase().contains(&author_q))
+                    .filter(|(name, _)| {
+                        author_q.is_empty() || name.to_lowercase().contains(&author_q)
+                    })
                     .take(25)
                     .collect();
 
@@ -945,8 +974,7 @@ impl MouseApp {
                     let row_idx = row.index();
                     let doc_idx = self.filtered_indices[row_idx];
                     let doc = &self.documents[doc_idx];
-                    let is_selected =
-                        self.selected_document_id.as_deref() == Some(&doc.id);
+                    let is_selected = self.selected_document_id.as_deref() == Some(&doc.id);
                     let is_star = self.is_starred(&doc.id);
 
                     row.set_selected(is_selected);
@@ -955,7 +983,11 @@ impl MouseApp {
 
                     // 1. Star Col
                     row.col(|col_ui| {
-                        let interact = col_ui.interact(col_ui.max_rect(), row_id.with(1), egui::Sense::click());
+                        let interact = col_ui.interact(
+                            col_ui.max_rect(),
+                            row_id.with(1),
+                            egui::Sense::click(),
+                        );
                         if interact.clicked() {
                             toggled_star = Some(doc.id.clone());
                         }
@@ -970,47 +1002,53 @@ impl MouseApp {
 
                     // 2. Authors Col
                     row.col(|col_ui| {
-                        let interact = col_ui.interact(col_ui.max_rect(), row_id.with(2), egui::Sense::click());
+                        let interact = col_ui.interact(
+                            col_ui.max_rect(),
+                            row_id.with(2),
+                            egui::Sense::click(),
+                        );
                         if interact.clicked() {
                             clicked_id = Some(doc.id.clone());
                         }
                         if interact.double_clicked() {
                             double_clicked_doc = Some(doc.clone());
                         }
-                        col_ui.label(
-                            RichText::new(doc.display_authors())
-                                .size(13.5)
-                                .color(if is_selected {
-                                    colors.accent
-                                } else {
-                                    colors.text_primary
-                                }),
-                        );
+                        col_ui.label(RichText::new(doc.display_authors()).size(13.5).color(
+                            if is_selected {
+                                colors.accent
+                            } else {
+                                colors.text_primary
+                            },
+                        ));
                     });
 
                     // 3. Title Col
                     row.col(|col_ui| {
-                        let interact = col_ui.interact(col_ui.max_rect(), row_id.with(3), egui::Sense::click());
+                        let interact = col_ui.interact(
+                            col_ui.max_rect(),
+                            row_id.with(3),
+                            egui::Sense::click(),
+                        );
                         if interact.clicked() {
                             clicked_id = Some(doc.id.clone());
                         }
                         if interact.double_clicked() {
                             double_clicked_doc = Some(doc.clone());
                         }
-                        col_ui.label(
-                            RichText::new(&doc.title)
-                                .size(13.5)
-                                .color(if is_selected {
-                                    colors.accent
-                                } else {
-                                    colors.text_secondary
-                                }),
-                        );
+                        col_ui.label(RichText::new(&doc.title).size(13.5).color(if is_selected {
+                            colors.accent
+                        } else {
+                            colors.text_secondary
+                        }));
                     });
 
                     // 4. Year Col
                     row.col(|col_ui| {
-                        let interact = col_ui.interact(col_ui.max_rect(), row_id.with(4), egui::Sense::click());
+                        let interact = col_ui.interact(
+                            col_ui.max_rect(),
+                            row_id.with(4),
+                            egui::Sense::click(),
+                        );
                         if interact.clicked() {
                             clicked_id = Some(doc.id.clone());
                         }
@@ -1021,16 +1059,16 @@ impl MouseApp {
                             .year
                             .map(|y| y.to_string())
                             .unwrap_or_else(|| "—".to_string());
-                        col_ui.label(
-                            RichText::new(yr_str)
-                                .size(13.0)
-                                .color(colors.text_muted),
-                        );
+                        col_ui.label(RichText::new(yr_str).size(13.0).color(colors.text_muted));
                     });
 
                     // 5. Status / Source Col
                     row.col(|col_ui| {
-                        let interact = col_ui.interact(col_ui.max_rect(), row_id.with(5), egui::Sense::click());
+                        let interact = col_ui.interact(
+                            col_ui.max_rect(),
+                            row_id.with(5),
+                            egui::Sense::click(),
+                        );
                         if interact.clicked() {
                             clicked_id = Some(doc.id.clone());
                         }
@@ -1063,19 +1101,18 @@ impl MouseApp {
                                     colors.badge_arxiv_text,
                                 );
                             } else if doc.doi.is_some() {
-                                render_badge(
-                                    ui,
-                                    "DOI",
-                                    colors.badge_doi_bg,
-                                    colors.badge_doi_text,
-                                );
+                                render_badge(ui, "DOI", colors.badge_doi_bg, colors.badge_doi_text);
                             }
                         });
                     });
 
                     // 6. Size Col
                     row.col(|col_ui| {
-                        let interact = col_ui.interact(col_ui.max_rect(), row_id.with(6), egui::Sense::click());
+                        let interact = col_ui.interact(
+                            col_ui.max_rect(),
+                            row_id.with(6),
+                            egui::Sense::click(),
+                        );
                         if interact.clicked() {
                             clicked_id = Some(doc.id.clone());
                         }
@@ -1130,8 +1167,7 @@ impl MouseApp {
 
                 for &idx in &self.filtered_indices {
                     let doc = &self.documents[idx];
-                    let is_selected =
-                        self.selected_document_id.as_deref() == Some(&doc.id);
+                    let is_selected = self.selected_document_id.as_deref() == Some(&doc.id);
 
                     let bg = if is_selected {
                         colors.bg_selected
@@ -1143,7 +1179,11 @@ impl MouseApp {
                         .fill(bg)
                         .stroke(Stroke::new(
                             if is_selected { 1.0 } else { 0.5 },
-                            if is_selected { colors.accent } else { colors.border_subtle },
+                            if is_selected {
+                                colors.accent
+                            } else {
+                                colors.border_subtle
+                            },
                         ))
                         .inner_margin(Margin::symmetric(14, 10));
 
@@ -1155,23 +1195,17 @@ impl MouseApp {
                             if is_selected {
                                 // Linear-style accent indicator
                                 ui.label(
-                                    RichText::new("▎")
-                                        .size(14.0)
-                                        .color(colors.accent)
-                                        .strong(),
+                                    RichText::new("▎").size(14.0).color(colors.accent).strong(),
                                 );
                             }
 
-                            ui.label(
-                                RichText::new(&doc.title)
-                                    .size(14.0)
-                                    .strong()
-                                    .color(if is_selected {
-                                        colors.accent
-                                    } else {
-                                        colors.text_primary
-                                    }),
-                            );
+                            ui.label(RichText::new(&doc.title).size(14.0).strong().color(
+                                if is_selected {
+                                    colors.accent
+                                } else {
+                                    colors.text_primary
+                                },
+                            ));
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if let Some(year) = doc.year {
@@ -1236,11 +1270,7 @@ impl MouseApp {
 
                             if let Some(venue) = &doc.venue {
                                 ui.label(RichText::new("•").size(10.0).color(colors.text_muted));
-                                ui.label(
-                                    RichText::new(venue)
-                                        .size(12.0)
-                                        .color(colors.text_muted),
-                                );
+                                ui.label(RichText::new(venue).size(12.0).color(colors.text_muted));
                             }
 
                             if !doc.references.is_empty() {
@@ -1254,11 +1284,8 @@ impl MouseApp {
                         });
                     });
 
-                    let interact = ui.interact(
-                        resp.response.rect,
-                        Id::new(&doc.id),
-                        egui::Sense::click(),
-                    );
+                    let interact =
+                        ui.interact(resp.response.rect, Id::new(&doc.id), egui::Sense::click());
                     if interact.clicked() {
                         clicked_id = Some(doc.id.clone());
                     }
@@ -1860,34 +1887,18 @@ fn render_badge(ui: &mut egui::Ui, text: &str, bg: Color32, text_color: Color32)
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(11.0)
-                    .strong()
-                    .color(text_color),
-            );
+            ui.label(RichText::new(text).size(11.0).strong().color(text_color));
         });
 }
 
-fn render_pill(
-    ui: &mut egui::Ui,
-    text: &str,
-    text_color: Color32,
-    bg: Color32,
-    border: Color32,
-) {
+fn render_pill(ui: &mut egui::Ui, text: &str, text_color: Color32, bg: Color32, border: Color32) {
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(11.5)
-                    .strong()
-                    .color(text_color),
-            );
+            ui.label(RichText::new(text).size(11.5).strong().color(text_color));
         });
 }
 
@@ -1912,11 +1923,7 @@ fn render_submodule_status(
                 .color(colors.text_primary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(status)
-                    .size(11.5)
-                    .color(colors.text_muted),
-            );
+            ui.label(RichText::new(status).size(11.5).color(colors.text_muted));
         });
     });
 }

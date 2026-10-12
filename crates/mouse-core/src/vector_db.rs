@@ -10,9 +10,9 @@ use lancedb::query::{ExecutableQuery, QueryBase};
 
 use crate::model::Document;
 
-pub use lancedb::DistanceType;
 pub use lancedb::index::Index;
 pub use lancedb::table::OptimizeAction;
+pub use lancedb::DistanceType;
 
 pub const DEFAULT_VECTOR_DIM: usize = 384;
 pub const TABLE_NAME: &str = "paper_embeddings";
@@ -76,7 +76,10 @@ impl VectorDatabase {
             Field::new("year", DataType::Int32, true),
             Field::new(
                 "vector",
-                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim as i32),
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
                 false,
             ),
         ]));
@@ -148,7 +151,8 @@ impl VectorDatabase {
         let table = self.connection.open_table(TABLE_NAME).execute().await?;
 
         // Delete existing IDs in batch to ensure idempotency
-        let id_conditions: Vec<String> = records.iter().map(|r| format!("id = '{}'", r.id)).collect();
+        let id_conditions: Vec<String> =
+            records.iter().map(|r| format!("id = '{}'", r.id)).collect();
         let delete_predicate = id_conditions.join(" OR ");
         let _ = table.delete(&delete_predicate).await;
 
@@ -167,8 +171,15 @@ impl VectorDatabase {
         query_vector: &[f32],
         limit: usize,
     ) -> Result<Vec<VectorMatch>, VectorDbError> {
-        self.search_nearest_with_options(query_vector, limit, None, Some(DistanceType::Cosine), None, None)
-            .await
+        self.search_nearest_with_options(
+            query_vector,
+            limit,
+            None,
+            Some(DistanceType::Cosine),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Searches for nearest vector records with advanced options:
@@ -217,21 +228,47 @@ impl VectorDatabase {
         let mut matches = Vec::new();
         for batch in results {
             let row_count = batch.num_rows();
-            let id_col = batch.column_by_name("id").and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let doc_id_col = batch.column_by_name("document_id").and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let title_col = batch.column_by_name("title").and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let authors_col = batch.column_by_name("authors").and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let text_col = batch.column_by_name("text").and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let year_col = batch.column_by_name("year").and_then(|c| c.as_any().downcast_ref::<Int32Array>());
-            let dist_col = batch.column_by_name("_distance").and_then(|c| c.as_any().downcast_ref::<Float32Array>());
+            let id_col = batch
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let doc_id_col = batch
+                .column_by_name("document_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let title_col = batch
+                .column_by_name("title")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let authors_col = batch
+                .column_by_name("authors")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let text_col = batch
+                .column_by_name("text")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let year_col = batch
+                .column_by_name("year")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
+            let dist_col = batch
+                .column_by_name("_distance")
+                .and_then(|c| c.as_any().downcast_ref::<Float32Array>());
 
             for i in 0..row_count {
                 let id = id_col.map(|c| c.value(i).to_string()).unwrap_or_default();
-                let document_id = doc_id_col.map(|c| c.value(i).to_string()).unwrap_or_default();
-                let title = title_col.map(|c| c.value(i).to_string()).unwrap_or_default();
-                let authors = authors_col.map(|c| c.value(i).to_string()).unwrap_or_default();
+                let document_id = doc_id_col
+                    .map(|c| c.value(i).to_string())
+                    .unwrap_or_default();
+                let title = title_col
+                    .map(|c| c.value(i).to_string())
+                    .unwrap_or_default();
+                let authors = authors_col
+                    .map(|c| c.value(i).to_string())
+                    .unwrap_or_default();
                 let text = text_col.map(|c| c.value(i).to_string()).unwrap_or_default();
-                let year = year_col.and_then(|c| if c.is_valid(i) { Some(c.value(i)) } else { None });
+                let year = year_col.and_then(|c| {
+                    if c.is_valid(i) {
+                        Some(c.value(i))
+                    } else {
+                        None
+                    }
+                });
                 let distance = dist_col.map(|c| c.value(i)).unwrap_or(0.0);
 
                 matches.push(VectorMatch {
@@ -262,7 +299,10 @@ impl VectorDatabase {
     /// Builds an approximate nearest neighbor (ANN) vector index on the "vector" column.
     pub async fn create_vector_index(&self) -> Result<(), VectorDbError> {
         let table = self.connection.open_table(TABLE_NAME).execute().await?;
-        table.create_index(&["vector"], Index::Auto).execute().await?;
+        table
+            .create_index(&["vector"], Index::Auto)
+            .execute()
+            .await?;
         Ok(())
     }
 
@@ -375,7 +415,9 @@ mod tests {
     #[tokio::test]
     async fn test_lancedb_vector_roundtrip() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let vdb = VectorDatabase::connect(temp_dir.path(), 128).await.expect("connect");
+        let vdb = VectorDatabase::connect(temp_dir.path(), 128)
+            .await
+            .expect("connect");
 
         let doc1 = Document {
             id: "doc1".to_string(),
@@ -409,7 +451,9 @@ mod tests {
         };
 
         let vec1 = compute_pseudo_embedding(&doc1.title, 128);
-        vdb.index_document(&doc1, vec1.clone(), None).await.expect("index doc1");
+        vdb.index_document(&doc1, vec1.clone(), None)
+            .await
+            .expect("index doc1");
 
         let doc2 = Document {
             id: "doc2".to_string(),
@@ -429,7 +473,10 @@ mod tests {
             journal: None,
             volume: None,
             pages: None,
-            abstract_text: Some("We systematically compare crosscorrelation and multidimensional deconvolution.".to_string()),
+            abstract_text: Some(
+                "We systematically compare crosscorrelation and multidimensional deconvolution."
+                    .to_string(),
+            ),
             text_content: None,
             fulltext_content: None,
             fulltext_format: crate::model::FulltextFormat::None,
@@ -443,7 +490,9 @@ mod tests {
         };
 
         let vec2 = compute_pseudo_embedding(&doc2.title, 128);
-        vdb.index_document(&doc2, vec2, None).await.expect("index doc2");
+        vdb.index_document(&doc2, vec2, None)
+            .await
+            .expect("index doc2");
 
         assert_eq!(vdb.count().await.unwrap(), 2);
 
@@ -455,7 +504,14 @@ mod tests {
 
         // Filtered search (e.g. filter by year < 2015 should only return doc2)
         let filtered_results = vdb
-            .search_nearest_with_options(&vec1, 5, Some("year < 2015"), Some(DistanceType::Cosine), None, None)
+            .search_nearest_with_options(
+                &vec1,
+                5,
+                Some("year < 2015"),
+                Some(DistanceType::Cosine),
+                None,
+                None,
+            )
             .await
             .expect("filtered search");
         assert_eq!(filtered_results.len(), 1);
@@ -465,7 +521,9 @@ mod tests {
         vdb.optimize().await.expect("optimize and compact table");
 
         // Scalar index creation on year
-        vdb.create_scalar_index("year").await.expect("create scalar index");
+        vdb.create_scalar_index("year")
+            .await
+            .expect("create scalar index");
 
         // Delete doc1
         vdb.delete_document("doc1").await.expect("delete");

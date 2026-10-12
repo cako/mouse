@@ -132,7 +132,18 @@ impl From<String> for Author {
 fn is_name_particle(s: &str) -> bool {
     matches!(
         s.to_lowercase().as_str(),
-        "da" | "de" | "do" | "das" | "dos" | "del" | "della" | "di" | "du" | "van" | "von" | "der" | "den"
+        "da" | "de"
+            | "do"
+            | "das"
+            | "dos"
+            | "del"
+            | "della"
+            | "di"
+            | "du"
+            | "van"
+            | "von"
+            | "der"
+            | "den"
     )
 }
 
@@ -262,7 +273,11 @@ impl ReferenceNode {
         } else if self.authors.len() == 1 {
             self.authors[0].full_name()
         } else if self.authors.len() == 2 {
-            format!("{} & {}", self.authors[0].full_name(), self.authors[1].full_name())
+            format!(
+                "{} & {}",
+                self.authors[0].full_name(),
+                self.authors[1].full_name()
+            )
         } else {
             format!("{} et al.", self.authors[0].full_name())
         };
@@ -279,7 +294,11 @@ impl ReferenceNode {
     }
 
     pub fn calculate_simhash(&self) -> u64 {
-        let title = self.title.as_deref().or(self.raw_citation.as_deref()).unwrap_or_default();
+        let title = self
+            .title
+            .as_deref()
+            .or(self.raw_citation.as_deref())
+            .unwrap_or_default();
         let first_author = self.authors.first().map(|a| a.last_name.as_str());
         crate::simhash::compute_paper_simhash(title, first_author, self.year)
     }
@@ -401,7 +420,11 @@ impl Document {
         }
 
         if self.authors.len() == 2 {
-            return format!("{} & {}", self.authors[0].full_name(), self.authors[1].full_name());
+            return format!(
+                "{} & {}",
+                self.authors[0].full_name(),
+                self.authors[1].full_name()
+            );
         }
 
         format!("{} et al.", self.authors[0].display_name())
@@ -425,7 +448,10 @@ impl Document {
 
     /// Primary author (first author or single author).
     pub fn primary_author(&self) -> &str {
-        self.authors.first().map(|a| a.display_name()).unwrap_or("Unknown")
+        self.authors
+            .first()
+            .map(|a| a.display_name())
+            .unwrap_or("Unknown")
     }
 
     /// List of author full names as strings
@@ -468,7 +494,11 @@ impl Document {
     pub fn metadata_health(&self) -> MetadataHealth {
         MetadataHealth {
             is_enriched: self.is_enriched(),
-            has_abstract: self.abstract_text.as_ref().map(|a| !a.trim().is_empty()).unwrap_or(false),
+            has_abstract: self
+                .abstract_text
+                .as_ref()
+                .map(|a| !a.trim().is_empty())
+                .unwrap_or(false),
             has_fulltext: self.fulltext_format != FulltextFormat::None,
             fulltext_format: self.fulltext_format,
             references_count: self.references.len(),
@@ -600,7 +630,10 @@ impl Document {
 
     /// Returns supplementary files
     pub fn supplementary_files(&self) -> Vec<&DocumentFile> {
-        self.files.iter().filter(|f| f.role == FileRole::Supplementary).collect()
+        self.files
+            .iter()
+            .filter(|f| f.role == FileRole::Supplementary)
+            .collect()
     }
 
     /// Extracts text from the first pages of the PDF if not already loaded.
@@ -672,12 +705,34 @@ impl Document {
             }
         }
         if let Some(arxiv_id) = &self.arxiv_id {
-            if arxiv_id.to_lowercase().contains(token) {
+            let aid_lower = arxiv_id.to_lowercase();
+            let clean_aid = aid_lower.trim_start_matches("arxiv:").trim();
+            let clean_tok = token
+                .trim_start_matches("arxiv:")
+                .trim_start_matches("https://arxiv.org/abs/")
+                .trim_start_matches("https://arxiv.org/pdf/")
+                .trim();
+            if aid_lower.contains(token)
+                || clean_aid.contains(clean_tok)
+                || (!clean_tok.is_empty() && clean_tok.contains(clean_aid))
+            {
                 return true;
             }
         }
         if let Some(doi) = &self.doi {
-            if doi.to_lowercase().contains(token) {
+            let doi_lower = doi.to_lowercase();
+            let clean_d = doi_lower
+                .trim_start_matches("doi:")
+                .trim_start_matches("https://doi.org/")
+                .trim();
+            let clean_tok = token
+                .trim_start_matches("doi:")
+                .trim_start_matches("https://doi.org/")
+                .trim();
+            if doi_lower.contains(token)
+                || clean_d.contains(clean_tok)
+                || (!clean_tok.is_empty() && clean_tok.contains(clean_d))
+            {
                 return true;
             }
         }
@@ -697,7 +752,12 @@ impl Document {
         if self.file_name.to_lowercase().contains(token) {
             return true;
         }
-        if self.file_path.to_string_lossy().to_lowercase().contains(token) {
+        if self
+            .file_path
+            .to_string_lossy()
+            .to_lowercase()
+            .contains(token)
+        {
             return true;
         }
         if let Some(abs) = &self.abstract_text {
@@ -715,9 +775,139 @@ impl Document {
 
     /// Opens the PDF using the system's default viewer (e.g. xdg-open on Linux).
     pub fn open_in_system_viewer(&self) -> Result<(), std::io::Error> {
-        opener::open(&self.file_path).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-        })
+        Self::open_in_system_viewer_for_path(&self.file_path)
+    }
+
+    /// Opens an arbitrary PDF path using the system's default viewer.
+    pub fn open_in_system_viewer_for_path(path: &std::path::Path) -> Result<(), std::io::Error> {
+        opener::open(path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+    }
+
+    /// Opens the containing folder in the system file manager and reveals the file.
+    pub fn open_file_location(&self) -> Result<(), std::io::Error> {
+        Self::open_file_location_for_path(&self.file_path)
+    }
+
+    /// Opens the containing folder in the system file manager for an arbitrary path.
+    pub fn open_file_location_for_path(path: &std::path::Path) -> Result<(), std::io::Error> {
+        let p_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+        #[cfg(target_os = "linux")]
+        {
+            // 1. Primary: Standard FreeDesktop FileManager1 D-Bus interface.
+            // This is the cleanest cross-DE approach: whichever file manager owns the active session bus
+            // (Dolphin on KDE, Nautilus on GNOME, Nemo on Cinnamon, Thunar on XFCE) receives the ShowItems
+            // call without conflicting even if multiple file managers are installed.
+            // Using standard RFC percent-encoded file URI ensures commas and spaces never break parsing.
+            if let Ok(file_url) = url::Url::from_file_path(&p_canon) {
+                let uri_str = file_url.as_str();
+                if let Ok(status) = std::process::Command::new("dbus-send")
+                    .args([
+                        "--session",
+                        "--dest=org.freedesktop.FileManager1",
+                        "--type=method_call",
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        &format!("array:string:{uri_str}"),
+                        "string:",
+                    ])
+                    .status()
+                {
+                    if status.success() {
+                        return Ok(());
+                    }
+                }
+            }
+
+            // 2. Secondary: If D-Bus call did not succeed, inspect XDG_CURRENT_DESKTOP to target the active DE
+            let current_desktop = std::env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .to_lowercase();
+
+            if current_desktop.contains("kde") {
+                if std::process::Command::new("dolphin")
+                    .arg("--select")
+                    .arg(&p_canon)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            } else if current_desktop.contains("cinnamon") {
+                if std::process::Command::new("nemo")
+                    .arg("--no-desktop")
+                    .arg(&p_canon)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            } else if current_desktop.contains("mate") {
+                if std::process::Command::new("caja")
+                    .arg("--select")
+                    .arg(&p_canon)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            } else if current_desktop.contains("gnome") || current_desktop.contains("ubuntu") {
+                if std::process::Command::new("nautilus")
+                    .arg("--select")
+                    .arg(&p_canon)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+
+            // 3. Tertiary fallback: try any known file manager binary in order
+            for (bin, arg) in [
+                ("nautilus", "--select"),
+                ("dolphin", "--select"),
+                ("nemo", "--no-desktop"),
+                ("caja", "--select"),
+            ] {
+                if std::process::Command::new(bin)
+                    .arg(arg)
+                    .arg(&p_canon)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // macOS Finder reveal
+            if std::process::Command::new("open")
+                .arg("-R")
+                .arg(&p_canon)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            // Windows Explorer select
+            if std::process::Command::new("explorer")
+                .arg(format!("/select,\"{}\"", p_canon.to_string_lossy()))
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        let target = path.parent().unwrap_or(path);
+        opener::open(target).map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     /// Returns a deterministic deduplication fingerprint for the document.

@@ -13,22 +13,26 @@ pub fn create_blocking_http_client(
     let ua = user_agent.map(|s| s.to_string());
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::spawn(move || {
-            let mut builder = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(timeout_secs));
+            let mut builder =
+                reqwest::blocking::Client::builder().timeout(Duration::from_secs(timeout_secs));
             if let Some(ref agent) = ua {
                 builder = builder.user_agent(agent);
             }
-            builder.build().unwrap_or_else(|_| reqwest::blocking::Client::new())
+            builder
+                .build()
+                .unwrap_or_else(|_| reqwest::blocking::Client::new())
         })
         .join()
         .unwrap_or_else(|_| reqwest::blocking::Client::new())
     } else {
-        let mut builder = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs));
+        let mut builder =
+            reqwest::blocking::Client::builder().timeout(Duration::from_secs(timeout_secs));
         if let Some(agent) = user_agent {
             builder = builder.user_agent(agent);
         }
-        builder.build().unwrap_or_else(|_| reqwest::blocking::Client::new())
+        builder
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
     }
 }
 

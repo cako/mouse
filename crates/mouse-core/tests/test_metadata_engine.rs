@@ -20,7 +20,9 @@ fn test_metadata_engine_three_papers() {
     let paper3_path = sample_dir.join("da Costa Filho, Duarte, Tygel - 2013 - Multiple attenuation through independent component analysis a case study.pdf");
 
     println!("\n=== PROCESSING PAPER 1: Vaswani et al. (arXiv & LaTeX source) ===");
-    let doc1 = engine.process_document(&paper1_path).expect("process paper 1");
+    let doc1 = engine
+        .process_document(&paper1_path)
+        .expect("process paper 1");
     assert_eq!(doc1.title, "Attention Is All You Need");
     assert_eq!(doc1.authors[0].first_name, "Ashish");
     assert_eq!(doc1.authors[0].last_name, "Vaswani");
@@ -28,26 +30,44 @@ fn test_metadata_engine_three_papers() {
     assert_eq!(doc1.venue_short.as_deref(), Some("arXiv"));
 
     println!("\n=== PROCESSING PAPER 2: Camacho et al. (CrossRef & DOI) ===");
-    let doc2 = engine.process_document(&paper2_path).expect("process paper 2");
+    let doc2 = engine
+        .process_document(&paper2_path)
+        .expect("process paper 2");
     assert_eq!(doc2.authors.len(), 4);
     assert_eq!(doc2.authors[0].full_name(), "Jorge Camacho");
     assert_eq!(doc2.authors[1].full_name(), "Carlos Fritsch");
     assert_eq!(doc2.authors[2].full_name(), "Jorge Fernandez-Cruza");
     assert_eq!(doc2.authors[3].full_name(), "Montserrat Parrilla");
-    assert_eq!(doc2.venue.as_deref(), Some("Proceedings of Meetings on Acoustics"));
+    assert_eq!(
+        doc2.venue.as_deref(),
+        Some("Proceedings of Meetings on Acoustics")
+    );
     assert_eq!(doc2.venue_short.as_deref(), Some("Proc. Mtgs. Acoust."));
-    assert_eq!(doc2.publisher.as_deref(), Some("AIP / Acoustical Society of America"));
+    assert_eq!(
+        doc2.publisher.as_deref(),
+        Some("AIP / Acoustical Society of America")
+    );
 
-    println!("\n=== PROCESSING PAPER 3: da Costa Filho et al. (SBGf / Text & Embedded Fallback) ===");
-    let doc3 = engine.process_document(&paper3_path).expect("process paper 3");
+    println!(
+        "\n=== PROCESSING PAPER 3: da Costa Filho et al. (SBGf / Text & Embedded Fallback) ==="
+    );
+    let doc3 = engine
+        .process_document(&paper3_path)
+        .expect("process paper 3");
     assert_eq!(doc3.authors.len(), 3);
     assert_eq!(doc3.authors[0].first_name, "Carlos A.");
     assert_eq!(doc3.authors[0].last_name, "da Costa Filho");
     assert_eq!(doc3.authors[1].full_name(), "Leonardo T. Duarte");
     assert_eq!(doc3.authors[2].full_name(), "Martin Tygel");
-    assert_eq!(doc3.venue.as_deref(), Some("International Congress of the Brazilian Geophysical Society"));
+    assert_eq!(
+        doc3.venue.as_deref(),
+        Some("International Congress of the Brazilian Geophysical Society")
+    );
     assert_eq!(doc3.venue_short.as_deref(), Some("Proc. SBGf"));
-    assert_eq!(doc3.publisher.as_deref(), Some("Sociedade Brasileira de Geofísica (SBGf)"));
+    assert_eq!(
+        doc3.publisher.as_deref(),
+        Some("Sociedade Brasileira de Geofísica (SBGf)")
+    );
 
     assert_eq!(db.count_documents().unwrap(), 3);
 }
@@ -90,12 +110,21 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
         assert!(path.exists(), "File must exist: {:?}", path);
 
         let doc = engine.process_document(&path).unwrap_or_else(|e| {
-            panic!("Failed processing paper {}: {} - Error: {:?}", i + 1, fname, e);
+            panic!(
+                "Failed processing paper {}: {} - Error: {:?}",
+                i + 1,
+                fname,
+                e
+            );
         });
 
         println!("\n------------------------------------------------------------------------------------------");
         println!("[Paper {}/10] {}", i + 1, doc.title);
-        println!("  Authors ({}): {}", doc.authors.len(), doc.display_authors());
+        println!(
+            "  Authors ({}): {}",
+            doc.authors.len(),
+            doc.display_authors()
+        );
         println!("  Pub Date: {:?}", doc.publication_date);
         println!("  Venue (Long): {:?}", doc.venue);
         println!("  Venue (Short): {:?}", doc.venue_short);
@@ -106,7 +135,10 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
         println!("  SimHash: {:016x}", doc.simhash.unwrap_or(0));
         println!("  References Extracted: {}", doc.references.len());
         if !doc.references.is_empty() {
-            println!("  Sample Reference: {}", doc.references[0].display_citation());
+            println!(
+                "  Sample Reference: {}",
+                doc.references[0].display_citation()
+            );
         }
 
         processed_docs.push(doc);
@@ -119,13 +151,30 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
                 if i != j {
                     let doi_match = r.doi.is_some() && r.doi == target.doi;
                     let arxiv_match = r.arxiv_id.is_some() && r.arxiv_id == target.arxiv_id;
-                    let target_author = target.authors.first().map(|a| a.last_name.to_lowercase()).unwrap_or_default();
+                    let target_author = target
+                        .authors
+                        .first()
+                        .map(|a| a.last_name.to_lowercase())
+                        .unwrap_or_default();
                     let raw_lower = r.raw_citation.as_deref().unwrap_or("").to_lowercase();
                     let title_lower = r.title.as_deref().unwrap_or("").to_lowercase();
-                    let target_title_words: Vec<&str> = target.title.split_whitespace().filter(|w| w.len() > 3).collect();
-                    let title_overlap = target_title_words.iter().filter(|w| raw_lower.contains(&w.to_lowercase()) || title_lower.contains(&w.to_lowercase())).count();
-                    
-                    if doi_match || arxiv_match || (raw_lower.contains(&target_author) && title_overlap >= 3) {
+                    let target_title_words: Vec<&str> = target
+                        .title
+                        .split_whitespace()
+                        .filter(|w| w.len() > 3)
+                        .collect();
+                    let title_overlap = target_title_words
+                        .iter()
+                        .filter(|w| {
+                            raw_lower.contains(&w.to_lowercase())
+                                || title_lower.contains(&w.to_lowercase())
+                        })
+                        .count();
+
+                    if doi_match
+                        || arxiv_match
+                        || (raw_lower.contains(&target_author) && title_overlap >= 3)
+                    {
                         println!("  [Citation Link Candidate] Paper {} ('{}') -> Paper {} ('{}') | Ref DOI: {:?} vs Target DOI: {:?} | Ref Title: {:?}",
                             i + 1, d.title, j + 1, target.title, r.doi, target.doi, r.title);
                     }
@@ -138,7 +187,10 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
     let resolved_edges = db.resolve_reference_edges().expect("resolve graph edges");
     println!("\n==========================================================================================");
     println!("✓ Successfully processed all 10 papers into SQLite!");
-    println!("✓ Resolved {} cross-document citation graph edges locally!", resolved_edges);
+    println!(
+        "✓ Resolved {} cross-document citation graph edges locally!",
+        resolved_edges
+    );
     println!("==========================================================================================");
 
     // Verify all 10 saved
@@ -154,4 +206,26 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
             assert!(!v_long.trim().is_empty());
         }
     }
+}
+
+#[test]
+fn test_process_arxiv_1805_02632() {
+    let p = PathBuf::from("/home/cdacosta/Articles/1805.02632.pdf");
+    if !p.exists() {
+        return;
+    }
+    let db = Database::open_in_memory().expect("in-memory db");
+    let engine = MetadataEngine::new(db.clone());
+
+    let doc = engine.process_document(&p).expect("process 1805.02632");
+    println!("Processed 1805.02632 title: {}", doc.title);
+    println!("Processed 1805.02632 authors: {}", doc.display_authors());
+    println!("Processed 1805.02632 year: {:?}", doc.year);
+    assert_eq!(
+        doc.title,
+        "Stochastic Quasi-Gradient Methods: Variance Reduction via Jacobian Sketching"
+    );
+    assert_eq!(doc.authors.len(), 3);
+    assert_eq!(doc.year, Some(2018));
+    assert_eq!(doc.arxiv_id, Some("1805.02632".to_string()));
 }

@@ -19,6 +19,7 @@ fn main() {
     let cfg = Config::default().with_window(
         WindowBuilder::new()
             .with_title("Mouse")
+            .with_maximized(true)
             .with_inner_size(LogicalSize::new(1440.0, 920.0)),
     );
 
@@ -84,7 +85,9 @@ fn sync_library_with_db(
         selected_id.set(documents.read().first().map(|d| d.id.clone()));
     }
     rescan_feedback.set(Some(format!("✓ Synced ({count} in DB)")));
-    status_msg.set(format!("Database synced {count} documents in {elapsed:.1} ms"));
+    status_msg.set(format!(
+        "Database synced {count} documents in {elapsed:.1} ms"
+    ));
 }
 
 /// Helper: Deep-parse and enrich document metadata in background thread, write to SQLite DB, then reload UI from DB
@@ -158,7 +161,9 @@ fn enrich_next_unprocessed_document(
             status_msg,
         );
     } else {
-        notification.set(Some("All papers in the database are fully enriched!".into()));
+        notification.set(Some(
+            "All papers in the database are fully enriched!".into(),
+        ));
     }
 }
 
@@ -175,12 +180,21 @@ fn render_context_menu(
     db: Database,
     engine: Arc<MetadataEngine>,
 ) -> Element {
-    let menu_x = if menu.x + 230.0 > 1400.0 { (menu.x - 220.0).max(10.0) } else { menu.x };
-    let menu_y = if menu.y + 320.0 > 880.0 { (menu.y - 280.0).max(10.0) } else { menu.y };
+    let menu_x = if menu.x + 230.0 > 1400.0 {
+        (menu.x - 220.0).max(10.0)
+    } else {
+        menu.x
+    };
+    let menu_y = if menu.y + 320.0 > 880.0 {
+        (menu.y - 280.0).max(10.0)
+    } else {
+        menu.y
+    };
     let doc_key = doc.citation_key();
     let doc_path_str = doc.file_path.to_string_lossy().to_string();
     let doc_id = doc.id.clone();
     let doc_open = doc.clone();
+    let doc_loc = doc.clone();
     let doc_bib = doc.clone();
     let doc_apa = doc.clone();
     let doc_ieee = doc.clone();
@@ -201,6 +215,18 @@ fn render_context_menu(
                     }
                 },
                 "📖 Open PDF"
+            }
+            div {
+                class: "context-menu-item",
+                onclick: move |_| {
+                    context_menu.set(None);
+                    if let Err(e) = doc_loc.open_file_location() {
+                        notification.set(Some(format!("Error opening file location: {e}")));
+                    } else {
+                        notification.set(Some(format!("Revealed folder for {}", doc_loc.file_name)));
+                    }
+                },
+                "📂 Open File Location"
             }
             div {
                 class: "context-menu-item",
@@ -288,24 +314,73 @@ fn render_context_menu(
     }
 }
 
+fn infer_document_type(doc: &Document) -> &'static str {
+    let venue_lower = doc.venue.as_deref().unwrap_or("").to_lowercase();
+    let journal_lower = doc.journal.as_deref().unwrap_or("").to_lowercase();
+    let publisher_lower = doc.publisher.as_deref().unwrap_or("").to_lowercase();
+
+    if venue_lower.contains("proceeding")
+        || venue_lower.contains("conference")
+        || venue_lower.contains("proc.")
+        || venue_lower.contains("symposium")
+        || venue_lower.contains("workshop")
+        || venue_lower.contains("congress")
+        || venue_lower.contains("iclr")
+        || venue_lower.contains("neurips")
+        || venue_lower.contains("icml")
+        || venue_lower.contains("cvpr")
+        || venue_lower.contains("eccv")
+        || venue_lower.contains("iccv")
+        || venue_lower.contains("acl")
+        || venue_lower.contains("emnlp")
+    {
+        "Conference Proceedings"
+    } else if venue_lower.contains("book")
+        || publisher_lower.contains("press")
+        || publisher_lower.contains("springer")
+    {
+        "Book / Chapter"
+    } else if doc.arxiv_id.is_some() && (venue_lower.contains("arxiv") || venue_lower.is_empty()) {
+        "Preprint (arXiv)"
+    } else if !venue_lower.is_empty() || !journal_lower.is_empty() {
+        "Journal Article"
+    } else if doc.arxiv_id.is_some() {
+        "Preprint (arXiv)"
+    } else if doc.doi.is_some() {
+        "Journal Article"
+    } else {
+        "Document"
+    }
+}
+
 fn render_metadata_inspector(
     doc: Document,
     db: Database,
     engine: Arc<MetadataEngine>,
     documents: Signal<Vec<Document>>,
     selected_id: Signal<Option<String>>,
-    notification: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
     status_msg: Signal<String>,
 ) -> Element {
+    let doc_type = infer_document_type(&doc);
     let authors_str = doc.author_names().join(", ");
     let year_str = doc.year.map(|y| y.to_string()).unwrap_or_default();
-    let simhash_str = doc.simhash.map(|s| format!("{s:#018x}")).unwrap_or_default();
-    let tags_str = doc.author_keywords.join(", ");
-    let dup_paths_str = doc.duplicate_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("; ");
-    let size_mb_str = format!("{} ({:.2} MB)", doc.file_size_bytes, doc.file_size_bytes as f64 / 1_048_576.0);
+    let simhash_str = doc
+        .simhash
+        .map(|s| format!("{s:#018x}"))
+        .unwrap_or_default();
+    let author_keywords_str = doc.author_keywords.join(", ");
+    let size_mb_str = format!(
+        "{} ({:.2} MB)",
+        doc.file_size_bytes,
+        doc.file_size_bytes as f64 / 1_048_576.0
+    );
     let path_clone = doc.file_path.clone();
     let is_enriched = doc.is_enriched();
     let file_path_str = doc.file_path.to_string_lossy().to_string();
+    let file_path_for_open = doc.file_path.clone();
+    let file_path_for_loc = doc.file_path.clone();
+    let duplicate_paths = doc.duplicate_paths.clone();
 
     rsx! {
         // Single Enrich Button
@@ -337,6 +412,12 @@ fn render_metadata_inspector(
                         td { class: "meta-value", "{doc.title}" }
                     }
                     tr {
+                        td { class: "meta-label", "type" }
+                        td { class: "meta-value",
+                            span { style: "font-weight: 600; color: var(--accent);", "{doc_type}" }
+                        }
+                    }
+                    tr {
                         td { class: "meta-label", "authors" }
                         td { class: "meta-value",
                             "{authors_str}"
@@ -363,23 +444,45 @@ fn render_metadata_inspector(
                     }
                     tr {
                         td { class: "meta-label", "doi" }
-                        td { class: "meta-value", "{doc.doi.clone().unwrap_or_default()}" }
+                        td { class: "meta-value",
+                            if let Some(ref d) = doc.doi {
+                                span {
+                                    class: "meta-clickable-path",
+                                    onclick: {
+                                        let doi_val = d.clone();
+                                        move |_| {
+                                            let url = if doi_val.starts_with("http") { doi_val.clone() } else { format!("https://doi.org/{doi_val}") };
+                                            let _ = opener::open(&url);
+                                        }
+                                    },
+                                    title: "Click to open DOI in browser",
+                                    "{d}"
+                                }
+                            }
+                        }
                     }
                     tr {
                         td { class: "meta-label", "arxiv_id" }
-                        td { class: "meta-value", "{doc.arxiv_id.clone().unwrap_or_default()}" }
+                        td { class: "meta-value",
+                            if let Some(ref a) = doc.arxiv_id {
+                                span {
+                                    class: "meta-clickable-path",
+                                    onclick: {
+                                        let aid = a.clone();
+                                        move |_| {
+                                            let url = format!("https://arxiv.org/abs/{aid}");
+                                            let _ = opener::open(&url);
+                                        }
+                                    },
+                                    title: "Click to open arXiv abstract in browser",
+                                    "arXiv:{a}"
+                                }
+                            }
+                        }
                     }
                     tr {
-                        td { class: "meta-label", "journal" }
-                        td { class: "meta-value", "{doc.journal.clone().unwrap_or_default()}" }
-                    }
-                    tr {
-                        td { class: "meta-label", "volume" }
-                        td { class: "meta-value", "{doc.volume.clone().unwrap_or_default()}" }
-                    }
-                    tr {
-                        td { class: "meta-label", "pages" }
-                        td { class: "meta-value", "{doc.pages.clone().unwrap_or_default()}" }
+                        td { class: "meta-label", "author keywords" }
+                        td { class: "meta-value", "{author_keywords_str}" }
                     }
                     tr {
                         td { class: "meta-label", "file_name" }
@@ -387,7 +490,42 @@ fn render_metadata_inspector(
                     }
                     tr {
                         td { class: "meta-label", "file_path" }
-                        td { class: "meta-value", style: "font-size: 11px; word-break: break-all;", "{file_path_str}" }
+                        td { class: "meta-value",
+                            div {
+                                class: "meta-clickable-path",
+                                onclick: {
+                                    let p = file_path_for_open.clone();
+                                    move |_| {
+                                        let _ = Document::open_in_system_viewer_for_path(&p);
+                                    }
+                                },
+                                title: "Click to open PDF",
+                                "{file_path_str}"
+                            }
+                            div { class: "path-actions",
+                                button {
+                                    class: "path-btn",
+                                    onclick: {
+                                        let p = file_path_for_loc.clone();
+                                        move |_| {
+                                            let _ = Document::open_file_location_for_path(&p);
+                                        }
+                                    },
+                                    "📂 Reveal in Folder"
+                                }
+                                button {
+                                    class: "path-btn",
+                                    onclick: {
+                                        let p = file_path_str.clone();
+                                        move |_| {
+                                            copy_to_clipboard(&p);
+                                            notification.set(Some("File path copied to clipboard!".into()));
+                                        }
+                                    },
+                                    "📋 Copy Path"
+                                }
+                            }
+                        }
                     }
                     tr {
                         td { class: "meta-label", "file_size_bytes" }
@@ -406,22 +544,59 @@ fn render_metadata_inspector(
                         td { class: "meta-value", "{doc.publication_date.clone().unwrap_or_default()}" }
                     }
                     tr {
-                        td { class: "meta-label", "abstract_text" }
-                        td { class: "meta-value", style: "font-size: 11.5px; max-height: 140px; overflow-y: auto;",
-                            "{doc.abstract_text.clone().unwrap_or_default()}"
-                        }
-                    }
-                    tr {
                         td { class: "meta-label", "fulltext_format" }
                         td { class: "meta-value", "{doc.fulltext_format}" }
                     }
                     tr {
-                        td { class: "meta-label", "tags" }
-                        td { class: "meta-value", "{tags_str}" }
-                    }
-                    tr {
                         td { class: "meta-label", "duplicate_paths" }
-                        td { class: "meta-value", style: "font-size: 11px; word-break: break-all;", "{dup_paths_str}" }
+                        td { class: "meta-value",
+                            if duplicate_paths.is_empty() {
+                                span { style: "color: var(--text-muted); font-size: 11.5px;", "None" }
+                            } else {
+                                div { style: "display: flex; flex-direction: column; gap: 6px;",
+                                    for p in duplicate_paths {
+                                        div {
+                                            key: "{p.to_string_lossy()}",
+                                            style: "padding: 4px 6px; background: var(--bg-hover); border-radius: 4px;",
+                                            div {
+                                                class: "meta-clickable-path",
+                                                onclick: {
+                                                    let p = p.clone();
+                                                    move |_| {
+                                                        let _ = Document::open_in_system_viewer_for_path(&p);
+                                                    }
+                                                },
+                                                title: "Click to open duplicate PDF",
+                                                "{p.to_string_lossy()}"
+                                            }
+                                            div { class: "path-actions",
+                                                button {
+                                                    class: "path-btn",
+                                                    onclick: {
+                                                        let p = p.clone();
+                                                        move |_| {
+                                                            let _ = Document::open_file_location_for_path(&p);
+                                                        }
+                                                    },
+                                                    "📂 Reveal"
+                                                }
+                                                button {
+                                                    class: "path-btn",
+                                                    onclick: {
+                                                        let p_str = p.to_string_lossy().to_string();
+                                                        move |_| {
+                                                            copy_to_clipboard(&p_str);
+                                                            notification.set(Some("Duplicate path copied!".into()));
+                                                        }
+                                                    },
+                                                    "📋 Copy"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -431,19 +606,14 @@ fn render_metadata_inspector(
 
 #[component]
 fn App() -> Element {
-    // Determine initial directory: experiment dataset if exists, else default documents
-    let initial_path = if LibraryScanner::default_experiment_dir().exists() {
-        LibraryScanner::default_experiment_dir()
-    } else {
-        LibraryScanner::default_documents_dir()
-    };
+    // Determine initial directory: default articles directory (~/Articles)
+    let initial_path = LibraryScanner::default_documents_dir();
 
     // Open or initialize SQLite database (~/.mouse/mouse.db)
     // The UI ONLY reads documents from the database.
     let db = use_hook(|| {
-        Database::open_default().unwrap_or_else(|_| {
-            Database::open_in_memory().expect("in-memory database fallback")
-        })
+        Database::open_default()
+            .unwrap_or_else(|_| Database::open_in_memory().expect("in-memory database fallback"))
     });
     let metadata_engine = use_hook(|| Arc::new(MetadataEngine::new(db.clone())));
 
@@ -489,6 +659,14 @@ fn App() -> Element {
     let rescan_feedback = use_signal(|| None::<String>);
     let mut import_feedback = use_signal(|| None::<String>);
     let mut context_menu = use_signal(|| None::<ContextMenuState>);
+
+    // Force surface layout & input hitbox commit on startup
+    use_effect(move || {
+        let win = dioxus::desktop::window();
+        let cur = win.inner_size();
+        win.set_inner_size(LogicalSize::new(cur.width as f64, (cur.height + 1) as f64));
+        win.set_inner_size(LogicalSize::new(cur.width as f64, cur.height as f64));
+    });
 
     // Document counts & aggregations from DB
     let all_docs = documents.read();
@@ -561,7 +739,8 @@ fn App() -> Element {
     // Sidebar facet counts
     let mut year_counts: BTreeMap<i32, usize> = BTreeMap::new();
     let mut author_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut venue_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut venue_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     for d in all_docs.iter() {
         if let Some(yr) = d.year {
@@ -735,35 +914,6 @@ fn App() -> Element {
                                 Theme::Dark => "🌙 Dark",
                             }
                         }
-
-                        // Window Control Buttons (Minimize, Maximize / Restore, Close)
-                        div { class: "window-controls",
-                            button {
-                                class: "win-btn",
-                                title: "Minimize",
-                                onclick: move |_| {
-                                    dioxus::desktop::window().set_minimized(true);
-                                },
-                                "🗕"
-                            }
-                            button {
-                                class: "win-btn",
-                                title: "Maximize / Restore",
-                                onclick: move |_| {
-                                    let win = dioxus::desktop::window();
-                                    win.set_maximized(!win.is_maximized());
-                                },
-                                "🗖"
-                            }
-                            button {
-                                class: "win-btn win-btn-close",
-                                title: "Close Window",
-                                onclick: move |_| {
-                                    dioxus::desktop::window().close();
-                                },
-                                "✕"
-                            }
-                        }
                     }
                 }
 
@@ -774,7 +924,7 @@ fn App() -> Element {
                         input {
                             class: "search-input",
                             r#type: "text",
-                            placeholder: "Search documents by title, authors, year, journal, arXiv, DOI, citation key, or full text...",
+                            placeholder: "Search library by title, authors, year, venue, DOI, arXiv ID (e.g. 1805.02632)...",
                             value: "{search_query.read()}",
                             oninput: move |evt| search_query.set(evt.value()),
                         }
@@ -910,23 +1060,21 @@ fn App() -> Element {
                     div {
                         div { class: "sidebar-section-title", "Top Authors" }
                         for (auth, cnt) in top_authors {
-                            {
-                                let auth_clone = auth.clone();
-                                let is_active = selected_author.read().as_ref() == Some(&auth);
-                                rsx! {
-                                    div {
-                                        class: if is_active { "sidebar-item active" } else { "sidebar-item" },
-                                        onclick: move |_| {
-                                            if selected_author.read().as_ref() == Some(&auth_clone) {
-                                                selected_author.set(None);
-                                            } else {
-                                                selected_author.set(Some(auth_clone.clone()));
-                                            }
-                                        },
-                                        span { style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{auth}" }
-                                        span { class: "sidebar-badge", "{cnt}" }
+                            div {
+                                key: "{auth}",
+                                class: if selected_author.read().as_ref() == Some(&auth) { "sidebar-item active" } else { "sidebar-item" },
+                                onclick: {
+                                    let auth = auth.clone();
+                                    move |_| {
+                                        if selected_author.read().as_ref() == Some(&auth) {
+                                            selected_author.set(None);
+                                        } else {
+                                            selected_author.set(Some(auth.clone()));
+                                        }
                                     }
-                                }
+                                },
+                                span { style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{auth}" }
+                                span { class: "sidebar-badge", "{cnt}" }
                             }
                         }
                     }
@@ -935,27 +1083,25 @@ fn App() -> Element {
                     div {
                         div { class: "sidebar-section-title", "Top Venues" }
                         for (ven, cnt) in top_venues {
-                            {
-                                let ven_clone = ven.clone();
-                                let is_active = selected_venue.read().as_ref() == Some(&ven);
-                                rsx! {
-                                    div {
-                                        class: if is_active { "sidebar-item active" } else { "sidebar-item" },
-                                        onclick: move |_| {
-                                            if selected_venue.read().as_ref() == Some(&ven_clone) {
-                                                selected_venue.set(None);
-                                            } else {
-                                                selected_venue.set(Some(ven_clone.clone()));
-                                            }
-                                        },
-                                        span {
-                                            style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
-                                            title: "{ven}",
-                                            "{ven}"
+                            div {
+                                key: "{ven}",
+                                class: if selected_venue.read().as_ref() == Some(&ven) { "sidebar-item active" } else { "sidebar-item" },
+                                onclick: {
+                                    let ven = ven.clone();
+                                    move |_| {
+                                        if selected_venue.read().as_ref() == Some(&ven) {
+                                            selected_venue.set(None);
+                                        } else {
+                                            selected_venue.set(Some(ven.clone()));
                                         }
-                                        span { class: "sidebar-badge", "{cnt}" }
                                     }
+                                },
+                                span {
+                                    style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                    title: "{ven}",
+                                    "{ven}"
                                 }
+                                span { class: "sidebar-badge", "{cnt}" }
                             }
                         }
                     }
@@ -976,58 +1122,57 @@ fn App() -> Element {
                                 }
                                 tbody {
                                     for doc in filtered_docs.iter() {
-                                        {
-                                            let doc_id = doc.id.clone();
-                                            let is_sel = selected_id.read().as_ref() == Some(&doc_id);
-                                            let doc_open = doc.clone();
-                                            let doc_cm = doc.clone();
-                                            let venue_disp = doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default());
-
-                                            rsx! {
-                                                tr {
-                                                    key: "{doc_id}",
-                                                    class: if is_sel { "selected" } else { "" },
-                                                    onclick: move |_| {
-                                                        selected_id.set(Some(doc_id.clone()));
-                                                    },
-                                                    ondoubleclick: move |_| {
-                                                        if let Err(e) = doc_open.open_in_system_viewer() {
-                                                            notification.set(Some(format!("Error opening PDF: {e}")));
-                                                        } else {
-                                                            notification.set(Some(format!("Opened {}", doc_open.file_name)));
-                                                        }
-                                                    },
-                                                    oncontextmenu: move |e| {
-                                                        e.prevent_default();
-                                                        e.stop_propagation();
-                                                        let coords = e.client_coordinates();
-                                                        selected_id.set(Some(doc_cm.id.clone()));
-                                                        context_menu.set(Some(ContextMenuState {
-                                                            x: coords.x,
-                                                            y: coords.y,
-                                                            doc_id: doc_cm.id.clone(),
-                                                        }));
-                                                    },
-                                                    td { class: "doc-title-cell",
-                                                        span { "{doc.title}" }
-                                                        if doc.has_duplicates() {
-                                                            span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
-                                                                "{doc.duplicate_count()} dupes"
-                                                            }
-                                                        }
+                                        tr {
+                                            key: "{doc.id}",
+                                            class: if selected_id.read().as_ref() == Some(&doc.id) { "selected" } else { "" },
+                                            onclick: {
+                                                let doc_id = doc.id.clone();
+                                                move |_| {
+                                                    selected_id.set(Some(doc_id.clone()));
+                                                }
+                                            },
+                                            ondoubleclick: {
+                                                let doc_open = doc.clone();
+                                                move |_| {
+                                                    if let Err(e) = doc_open.open_in_system_viewer() {
+                                                        notification.set(Some(format!("Error opening PDF: {e}")));
+                                                    } else {
+                                                        notification.set(Some(format!("Opened {}", doc_open.file_name)));
                                                     }
-                                                    td { class: "doc-authors-cell", "{doc.display_authors()}" }
-                                                    td { class: "doc-year-cell",
-                                                        if let Some(yr) = doc.year {
-                                                            span { class: "badge badge-year", "{yr}" }
-                                                        }
+                                                }
+                                            },
+                                            oncontextmenu: {
+                                                let doc_id = doc.id.clone();
+                                                move |e: MouseEvent| {
+                                                    e.prevent_default();
+                                                    e.stop_propagation();
+                                                    let coords = e.client_coordinates();
+                                                    selected_id.set(Some(doc_id.clone()));
+                                                    context_menu.set(Some(ContextMenuState {
+                                                        x: coords.x,
+                                                        y: coords.y,
+                                                        doc_id: doc_id.clone(),
+                                                    }));
+                                                }
+                                            },
+                                            td { class: "doc-title-cell",
+                                                span { "{doc.title}" }
+                                                if doc.has_duplicates() {
+                                                    span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
+                                                        "{doc.duplicate_count()} dupes"
                                                     }
-                                                    td { class: "doc-venue-cell",
-                                                        span {
-                                                            title: "{venue_disp}",
-                                                            "{venue_disp}"
-                                                        }
-                                                    }
+                                                }
+                                            }
+                                            td { class: "doc-authors-cell", "{doc.display_authors()}" }
+                                            td { class: "doc-year-cell",
+                                                if let Some(yr) = doc.year {
+                                                    span { class: "badge badge-year", "{yr}" }
+                                                }
+                                            }
+                                            td { class: "doc-venue-cell",
+                                                span {
+                                                    title: "{doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default())}",
+                                                    "{doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default())}"
                                                 }
                                             }
                                         }
@@ -1039,72 +1184,71 @@ fn App() -> Element {
                         // Stacked Cards View
                         div { class: "stacked-list",
                             for doc in filtered_docs.iter() {
-                                {
-                                    let doc_id = doc.id.clone();
-                                    let is_sel = selected_id.read().as_ref() == Some(&doc_id);
-                                    let doc_open = doc.clone();
-                                    let doc_cm = doc.clone();
-                                    let mb = doc.file_size_bytes as f64 / (1024.0 * 1024.0);
-
-                                    rsx! {
-                                        div {
-                                            key: "{doc_id}",
-                                            class: if is_sel { "stacked-card selected" } else { "stacked-card" },
-                                            onclick: move |_| selected_id.set(Some(doc_id.clone())),
-                                            ondoubleclick: move |_| {
-                                                if let Err(e) = doc_open.open_in_system_viewer() {
-                                                    notification.set(Some(format!("Error opening PDF: {e}")));
-                                                } else {
-                                                    notification.set(Some(format!("Opened {}", doc_open.file_name)));
-                                                }
-                                            },
-                                            oncontextmenu: move |e| {
-                                                e.prevent_default();
-                                                e.stop_propagation();
-                                                let coords = e.client_coordinates();
-                                                selected_id.set(Some(doc_cm.id.clone()));
-                                                context_menu.set(Some(ContextMenuState {
-                                                    x: coords.x,
-                                                    y: coords.y,
-                                                    doc_id: doc_cm.id.clone(),
-                                                }));
-                                            },
-                                            div { class: "card-title",
-                                                span { "{doc.title}" }
-                                                if doc.has_duplicates() {
-                                                    span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
-                                                        "{doc.duplicate_count()} dupes"
-                                                    }
-                                                }
-                                                div { style: "margin-left: auto; display: flex; gap: 4px; align-items: center;",
-                                                    if doc.is_enriched() {
-                                                        span { class: "badge badge-enriched", "⚡ Enriched" }
-                                                    } else {
-                                                        span { class: "badge badge-unprocessed", "📄 Raw PDF" }
-                                                    }
-                                                    if let Some(ref aid) = doc.arxiv_id {
-                                                        span { class: "badge badge-arxiv", "arXiv:{aid}" }
-                                                    } else if doc.doi.is_some() {
-                                                        span { class: "badge badge-doi", "DOI" }
-                                                    }
-                                                    if let Some(yr) = doc.year {
-                                                        span { class: "badge badge-year", "{yr}" }
-                                                    }
-                                                }
+                                div {
+                                    key: "{doc.id}",
+                                    class: if selected_id.read().as_ref() == Some(&doc.id) { "stacked-card selected" } else { "stacked-card" },
+                                    onclick: {
+                                        let doc_id = doc.id.clone();
+                                        move |_| selected_id.set(Some(doc_id.clone()))
+                                    },
+                                    ondoubleclick: {
+                                        let doc_open = doc.clone();
+                                        move |_| {
+                                            if let Err(e) = doc_open.open_in_system_viewer() {
+                                                notification.set(Some(format!("Error opening PDF: {e}")));
+                                            } else {
+                                                notification.set(Some(format!("Opened {}", doc_open.file_name)));
                                             }
-                                            div { class: "card-meta",
-                                                span { style: "font-weight: 500;", "{doc.display_authors()}" }
-                                                span { "•" }
-                                                span { "{doc.file_name} ({mb:.1} MB)" }
-                                                if let Some(ref v) = doc.venue_display() {
-                                                    span { "•" }
-                                                    span { style: "color: var(--text-muted);", "{v}" }
-                                                }
-                                                if !doc.references.is_empty() {
-                                                    span { "•" }
-                                                    span { style: "color: var(--accent); font-weight: 500;", "{doc.references.len()} refs" }
-                                                }
+                                        }
+                                    },
+                                    oncontextmenu: {
+                                        let doc_id = doc.id.clone();
+                                        move |e: MouseEvent| {
+                                            e.prevent_default();
+                                            e.stop_propagation();
+                                            let coords = e.client_coordinates();
+                                            selected_id.set(Some(doc_id.clone()));
+                                            context_menu.set(Some(ContextMenuState {
+                                                x: coords.x,
+                                                y: coords.y,
+                                                doc_id: doc_id.clone(),
+                                            }));
+                                        }
+                                    },
+                                    div { class: "card-title",
+                                        span { "{doc.title}" }
+                                        if doc.has_duplicates() {
+                                            span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
+                                                "{doc.duplicate_count()} dupes"
                                             }
+                                        }
+                                        div { style: "margin-left: auto; display: flex; gap: 4px; align-items: center;",
+                                            if doc.is_enriched() {
+                                                span { class: "badge badge-enriched", "⚡ Enriched" }
+                                            } else {
+                                                span { class: "badge badge-unprocessed", "📄 Raw PDF" }
+                                            }
+                                            if let Some(ref aid) = doc.arxiv_id {
+                                                span { class: "badge badge-arxiv", "arXiv:{aid}" }
+                                            } else if doc.doi.is_some() {
+                                                span { class: "badge badge-doi", "DOI" }
+                                            }
+                                            if let Some(yr) = doc.year {
+                                                span { class: "badge badge-year", "{yr}" }
+                                            }
+                                        }
+                                    }
+                                    div { class: "card-meta",
+                                        span { style: "font-weight: 500;", "{doc.display_authors()}" }
+                                        span { "•" }
+                                        span { "{doc.file_name} ({doc.file_size_bytes as f64 / 1_048_576.0:.1} MB)" }
+                                        if let Some(ref v) = doc.venue_display() {
+                                            span { "•" }
+                                            span { style: "color: var(--text-muted);", "{v}" }
+                                        }
+                                        if !doc.references.is_empty() {
+                                            span { "•" }
+                                            span { style: "color: var(--accent); font-weight: 500;", "{doc.references.len()} refs" }
                                         }
                                     }
                                 }
@@ -1151,11 +1295,10 @@ fn App() -> Element {
             if let Some(cm) = context_menu.read().clone() {
                 if let Some(cm_doc) = all_docs.iter().find(|d| d.id == cm.doc_id).cloned() {
                     {
-                        let is_starred = starred_ids.read().contains(&cm.doc_id);
                         render_context_menu(
                             cm.clone(),
                             cm_doc,
-                            is_starred,
+                            starred_ids.read().contains(&cm.doc_id),
                             starred_ids,
                             documents,
                             selected_id,

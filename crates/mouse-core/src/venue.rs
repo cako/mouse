@@ -53,7 +53,12 @@ static VENUE_INDEX: LazyLock<VenueIndex> = LazyLock::new(|| {
 
 pub fn clean_venue_str(s: &str) -> String {
     s.to_lowercase()
-        .replace(['.', ',', ';', ':', '-', '(', ')', '[', ']', '"', '\'', '&', '/'], " ")
+        .replace(
+            [
+                '.', ',', ';', ':', '-', '(', ')', '[', ']', '"', '\'', '&', '/',
+            ],
+            " ",
+        )
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -69,7 +74,11 @@ pub struct NormalizedVenue {
 }
 
 impl NormalizedVenue {
-    pub fn new(name: impl Into<String>, short_name: Option<String>, publisher: Option<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        short_name: Option<String>,
+        publisher: Option<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             short_name,
@@ -147,7 +156,12 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
         name: "The Leading Edge",
         short_name: "Lead. Edge",
         publisher: "Society of Exploration Geophysicists (SEG)",
-        aliases: &["the leading edge", "leading edge", "lead. edge", "seg the leading edge"],
+        aliases: &[
+            "the leading edge",
+            "leading edge",
+            "lead. edge",
+            "seg the leading edge",
+        ],
     },
     VenueEntry {
         name: "SEG Technical Program Expanded Abstracts",
@@ -170,7 +184,11 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
         name: "Geophysical Journal International",
         short_name: "Geophys. J. Int.",
         publisher: "Oxford University Press",
-        aliases: &["geophysical journal international", "geophys. j. int.", "gji"],
+        aliases: &[
+            "geophysical journal international",
+            "geophys. j. int.",
+            "gji",
+        ],
     },
     VenueEntry {
         name: "Journal of Geophysical Research: Solid Earth",
@@ -217,10 +235,7 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
         name: "International Conference on Machine Learning",
         short_name: "ICML",
         publisher: "PMLR",
-        aliases: &[
-            "icml",
-            "international conference on machine learning",
-        ],
+        aliases: &["icml", "international conference on machine learning"],
     },
     VenueEntry {
         name: "International Conference on Learning Representations",
@@ -346,7 +361,8 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
             lower == alias
                 || lower_clean == alias_clean
                 || without_year == alias_clean
-                || (alias_clean.contains(' ') && (lower_clean.contains(&alias_clean) || without_year.contains(&alias_clean)))
+                || (alias_clean.contains(' ')
+                    && (lower_clean.contains(&alias_clean) || without_year.contains(&alias_clean)))
         }) {
             return NormalizedVenue {
                 name: entry.name.to_string(),
@@ -369,7 +385,10 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
     // 3. Parenthesis heuristic: e.g. "Advances in Neural Information Processing Systems (NeurIPS)"
     if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
         if close > open + 1 {
-            let outside = trimmed[..open].trim().trim_end_matches(['-', ':', ',']).trim();
+            let outside = trimmed[..open]
+                .trim()
+                .trim_end_matches(['-', ':', ','])
+                .trim();
             let inside = trimmed[open + 1..close].trim();
             if !outside.is_empty() && !inside.is_empty() && inside.len() <= 25 {
                 let detected_pub = crate::publisher::detect_publisher_in_text(trimmed);
@@ -422,7 +441,10 @@ mod tests {
         let v1 = normalize_venue("J. Acoust. Soc. Am.");
         assert_eq!(v1.name, "The Journal of the Acoustical Society of America");
         assert_eq!(v1.short_name.as_deref(), Some("J. Acoust. Soc. Am."));
-        assert_eq!(v1.publisher.as_deref(), Some("AIP / Acoustical Society of America"));
+        assert_eq!(
+            v1.publisher.as_deref(),
+            Some("AIP / Acoustical Society of America")
+        );
 
         let v2 = normalize_venue("Proc. Mtgs. Acoust. 38, 055012");
         assert_eq!(v2.name, "Proceedings of Meetings on Acoustics");
@@ -432,15 +454,25 @@ mod tests {
         assert_eq!(v3.name, "Advances in Neural Information Processing Systems");
         assert_eq!(v3.short_name.as_deref(), Some("NeurIPS"));
 
-        let v4 = normalize_venue("13th International Congress of the Brazilian Geophysical Society");
-        assert_eq!(v4.name, "International Congress of the Brazilian Geophysical Society");
+        let v4 =
+            normalize_venue("13th International Congress of the Brazilian Geophysical Society");
+        assert_eq!(
+            v4.name,
+            "International Congress of the Brazilian Geophysical Society"
+        );
         assert_eq!(v4.short_name.as_deref(), Some("Proc. SBGf"));
-        assert_eq!(v4.publisher.as_deref(), Some("Sociedade Brasileira de Geofísica (SBGf)"));
+        assert_eq!(
+            v4.publisher.as_deref(),
+            Some("Sociedade Brasileira de Geofísica (SBGf)")
+        );
 
         let v5 = normalize_venue("Geophysics");
         assert_eq!(v5.name, "Geophysics");
         assert_eq!(v5.short_name.as_deref(), Some("Geophysics"));
-        assert_eq!(v5.publisher.as_deref(), Some("Society of Exploration Geophysicists (SEG)"));
+        assert_eq!(
+            v5.publisher.as_deref(),
+            Some("Society of Exploration Geophysicists (SEG)")
+        );
     }
 
     #[test]
@@ -461,8 +493,14 @@ mod tests {
     fn test_jabref_dataset_resolution() {
         // Full title from JabRef general list
         let v1 = normalize_venue("Canadian Journal of Electrical and Computer Engineering");
-        assert_eq!(v1.name, "Canadian Journal of Electrical and Computer Engineering");
-        assert_eq!(v1.short_name.as_deref(), Some("Canadian J. Elect. Comput. Eng."));
+        assert_eq!(
+            v1.name,
+            "Canadian Journal of Electrical and Computer Engineering"
+        );
+        assert_eq!(
+            v1.short_name.as_deref(),
+            Some("Canadian J. Elect. Comput. Eng.")
+        );
 
         // Abbreviation lookup from JabRef
         let v2 = normalize_venue("China Commun.");

@@ -66,7 +66,10 @@ fn test_document_display_authors() {
 
     // 2 authors
     doc.has_et_al = false;
-    doc.authors = vec![mock_author("Ashish", "Vaswani"), mock_author("Noam", "Shazeer")];
+    doc.authors = vec![
+        mock_author("Ashish", "Vaswani"),
+        mock_author("Noam", "Shazeer"),
+    ];
     assert_eq!(doc.display_authors(), "Ashish Vaswani & Noam Shazeer");
 
     // 3+ authors

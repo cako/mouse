@@ -49,33 +49,33 @@ impl AppTheme {
     pub fn colors(&self) -> ThemeColors {
         match self {
             AppTheme::Light => ThemeColors {
-                bg_app: Color32::from_rgb(248, 250, 252),        // Slate 50
-                bg_panel: Color32::from_rgb(243, 245, 248),      // Crisp panel
-                bg_surface: Color32::from_rgb(255, 255, 255),    // Pure white
-                bg_surface_alt: Color32::from_rgb(248, 250, 252),// Subtle zebra stripe
-                bg_hover: Color32::from_rgb(238, 242, 248),      // Hover row
-                bg_selected: Color32::from_rgb(228, 237, 255),   // Clear blue-tinted selection
-                border: Color32::from_rgb(214, 221, 232),        // High-definition hairline
-                border_subtle: Color32::from_rgb(235, 240, 246), // Subtle hairline
-                text_primary: Color32::from_rgb(10, 15, 26),     // Deep obsidian black (ClearText readability)
-                text_secondary: Color32::from_rgb(30, 41, 59),   // Slate 800
-                text_muted: Color32::from_rgb(71, 85, 105),      // Slate 600
-                accent: Color32::from_rgb(79, 70, 229),          // Linear/Stripe Indigo 600
-                accent_hover: Color32::from_rgb(67, 56, 202),    // Indigo 700
+                bg_app: Color32::from_rgb(248, 250, 252),         // Slate 50
+                bg_panel: Color32::from_rgb(243, 245, 248),       // Crisp panel
+                bg_surface: Color32::from_rgb(255, 255, 255),     // Pure white
+                bg_surface_alt: Color32::from_rgb(248, 250, 252), // Subtle zebra stripe
+                bg_hover: Color32::from_rgb(238, 242, 248),       // Hover row
+                bg_selected: Color32::from_rgb(228, 237, 255),    // Clear blue-tinted selection
+                border: Color32::from_rgb(214, 221, 232),         // High-definition hairline
+                border_subtle: Color32::from_rgb(235, 240, 246),  // Subtle hairline
+                text_primary: Color32::from_rgb(10, 15, 26), // Deep obsidian black (ClearText readability)
+                text_secondary: Color32::from_rgb(30, 41, 59), // Slate 800
+                text_muted: Color32::from_rgb(71, 85, 105),  // Slate 600
+                accent: Color32::from_rgb(79, 70, 229),      // Linear/Stripe Indigo 600
+                accent_hover: Color32::from_rgb(67, 56, 202), // Indigo 700
                 accent_subtle: Color32::from_rgb(224, 231, 255), // Indigo 100
-                success: Color32::from_rgb(16, 185, 129),        // Emerald 500
-                badge_arxiv_bg: Color32::from_rgb(254, 242, 242),// Rose 50
-                badge_arxiv_text: Color32::from_rgb(185, 28, 28),// Rose 700
-                badge_doi_bg: Color32::from_rgb(239, 246, 255),  // Blue 50
-                badge_doi_text: Color32::from_rgb(29, 78, 216),  // Blue 700
+                success: Color32::from_rgb(16, 185, 129),    // Emerald 500
+                badge_arxiv_bg: Color32::from_rgb(254, 242, 242), // Rose 50
+                badge_arxiv_text: Color32::from_rgb(185, 28, 28), // Rose 700
+                badge_doi_bg: Color32::from_rgb(239, 246, 255), // Blue 50
+                badge_doi_text: Color32::from_rgb(29, 78, 216), // Blue 700
                 badge_year_bg: Color32::from_rgb(241, 245, 249), // Slate 100
-                badge_year_text: Color32::from_rgb(51, 65, 85),  // Slate 700
+                badge_year_text: Color32::from_rgb(51, 65, 85), // Slate 700
                 badge_enriched_bg: Color32::from_rgb(236, 253, 245), // Emerald 50
-                badge_enriched_text: Color32::from_rgb(4, 120, 87),   // Emerald 700
+                badge_enriched_text: Color32::from_rgb(4, 120, 87), // Emerald 700
                 badge_unprocessed_bg: Color32::from_rgb(254, 243, 199), // Amber 100
-                badge_unprocessed_text: Color32::from_rgb(180, 83, 9),   // Amber 700
-                bibtex_bg: Color32::from_rgb(248, 250, 252),     // Slate 50
-                bibtex_text: Color32::from_rgb(15, 23, 42),      // Slate 900
+                badge_unprocessed_text: Color32::from_rgb(180, 83, 9), // Amber 700
+                bibtex_bg: Color32::from_rgb(248, 250, 252), // Slate 50
+                bibtex_text: Color32::from_rgb(15, 23, 42),  // Slate 900
             },
             AppTheme::Dark => ThemeColors {
                 bg_app: Color32::from_rgb(15, 17, 23),
@@ -99,9 +99,9 @@ impl AppTheme {
                 badge_doi_text: Color32::from_rgb(147, 197, 253),
                 badge_year_bg: Color32::from_rgb(38, 44, 56),
                 badge_year_text: Color32::from_rgb(203, 213, 225),
-                badge_enriched_bg: Color32::from_rgb(6, 78, 59),     // Emerald 900
-                badge_enriched_text: Color32::from_rgb(110, 231, 183),// Emerald 300
-                badge_unprocessed_bg: Color32::from_rgb(69, 45, 10),   // Amber 900
+                badge_enriched_bg: Color32::from_rgb(6, 78, 59), // Emerald 900
+                badge_enriched_text: Color32::from_rgb(110, 231, 183), // Emerald 300
+                badge_unprocessed_bg: Color32::from_rgb(69, 45, 10), // Amber 900
                 badge_unprocessed_text: Color32::from_rgb(252, 211, 77), // Amber 300
                 bibtex_bg: Color32::from_rgb(12, 14, 18),
                 bibtex_text: Color32::from_rgb(167, 243, 208),
@@ -146,7 +146,10 @@ pub fn configure_fonts(ctx: &eframe::egui::Context) {
     );
 
     // Set proportional font chain: Inter-Medium FIRST to solve the skinny/faint look
-    if let Some(prop) = fonts.families.get_mut(&eframe::egui::FontFamily::Proportional) {
+    if let Some(prop) = fonts
+        .families
+        .get_mut(&eframe::egui::FontFamily::Proportional)
+    {
         prop.insert(0, "Inter-Medium".to_owned());
         prop.push("Inter-Regular".to_owned());
         prop.push("Inter-Bold".to_owned());

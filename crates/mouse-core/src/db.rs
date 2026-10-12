@@ -1,4 +1,6 @@
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode};
+use crate::model::{
+    Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -196,9 +198,18 @@ impl Database {
         // Backward compatibility migrations if existing DB has older schema
         let _ = conn.execute("ALTER TABLE documents ADD COLUMN venue_short TEXT", []);
         let _ = conn.execute("ALTER TABLE documents ADD COLUMN simhash INTEGER", []);
-        let _ = conn.execute("ALTER TABLE references_graph ADD COLUMN venue_short TEXT", []);
-        let _ = conn.execute("ALTER TABLE references_graph ADD COLUMN simhash INTEGER", []);
-        let _ = conn.execute("ALTER TABLE documents ADD COLUMN processing_status TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE references_graph ADD COLUMN venue_short TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE references_graph ADD COLUMN simhash INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE documents ADD COLUMN processing_status TEXT",
+            [],
+        );
 
         Ok(())
     }
@@ -267,7 +278,10 @@ impl Database {
         );
 
         // Update authors
-        tx.execute("DELETE FROM document_authors WHERE document_id = ?1", params![doc.id])?;
+        tx.execute(
+            "DELETE FROM document_authors WHERE document_id = ?1",
+            params![doc.id],
+        )?;
         for (pos, author) in doc.authors.iter().enumerate() {
             tx.execute(
                 "INSERT INTO document_authors (document_id, position, first_name, last_name) VALUES (?1, ?2, ?3, ?4)",
@@ -276,7 +290,10 @@ impl Database {
         }
 
         // Update keywords
-        tx.execute("DELETE FROM document_keywords WHERE document_id = ?1", params![doc.id])?;
+        tx.execute(
+            "DELETE FROM document_keywords WHERE document_id = ?1",
+            params![doc.id],
+        )?;
         for kw in &doc.author_keywords {
             tx.execute(
                 "INSERT INTO document_keywords (document_id, keyword) VALUES (?1, ?2)",
@@ -285,7 +302,10 @@ impl Database {
         }
 
         // Update files
-        tx.execute("DELETE FROM document_files WHERE document_id = ?1", params![doc.id])?;
+        tx.execute(
+            "DELETE FROM document_files WHERE document_id = ?1",
+            params![doc.id],
+        )?;
         for file in &doc.files {
             let role_str = match file.role {
                 FileRole::Canonical => "Canonical",
@@ -301,7 +321,10 @@ impl Database {
         }
 
         // Update references
-        tx.execute("DELETE FROM references_graph WHERE source_document_id = ?1", params![doc.id])?;
+        tx.execute(
+            "DELETE FROM references_graph WHERE source_document_id = ?1",
+            params![doc.id],
+        )?;
         for r in &doc.references {
             let authors_json = serde_json::to_string(&r.authors)?;
             let ref_simhash = r.simhash.unwrap_or_else(|| r.calculate_simhash());
@@ -354,10 +377,17 @@ impl Database {
                 _ => FulltextFormat::None,
             };
 
-            let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let tags: Vec<String> = tags_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let duplicate_paths: Vec<PathBuf> = dup_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             let file_size: i64 = row.get(19)?;
-            let processing_status = proc_status_str.as_deref().map(ProcessingStatus::from).unwrap_or(ProcessingStatus::Unprocessed);
+            let processing_status = proc_status_str
+                .as_deref()
+                .map(ProcessingStatus::from)
+                .unwrap_or(ProcessingStatus::Unprocessed);
 
             Ok(Document {
                 id: row.get(0)?,
@@ -417,55 +447,64 @@ impl Database {
              FROM documents WHERE id = ?1",
         )?;
 
-        let doc_opt = stmt.query_row(params![id], |row| {
-            let fulltext_fmt_str: String = row.get(17)?;
-            let tags_json: Option<String> = row.get(18)?;
-            let dup_json: Option<String> = row.get(20)?;
-            let simhash_raw: Option<i64> = row.get(21)?;
-            let proc_status_str: Option<String> = row.get(22).ok();
+        let doc_opt = stmt
+            .query_row(params![id], |row| {
+                let fulltext_fmt_str: String = row.get(17)?;
+                let tags_json: Option<String> = row.get(18)?;
+                let dup_json: Option<String> = row.get(20)?;
+                let simhash_raw: Option<i64> = row.get(21)?;
+                let proc_status_str: Option<String> = row.get(22).ok();
 
-            let fulltext_format = match fulltext_fmt_str.as_str() {
-                "Tex" => FulltextFormat::Tex,
-                "Txt" => FulltextFormat::Txt,
-                _ => FulltextFormat::None,
-            };
+                let fulltext_format = match fulltext_fmt_str.as_str() {
+                    "Tex" => FulltextFormat::Tex,
+                    "Txt" => FulltextFormat::Txt,
+                    _ => FulltextFormat::None,
+                };
 
-            let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let file_size: i64 = row.get(19)?;
-            let processing_status = proc_status_str.as_deref().map(ProcessingStatus::from).unwrap_or(ProcessingStatus::Unprocessed);
+                let tags: Vec<String> = tags_json
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let duplicate_paths: Vec<PathBuf> = dup_json
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let file_size: i64 = row.get(19)?;
+                let processing_status = proc_status_str
+                    .as_deref()
+                    .map(ProcessingStatus::from)
+                    .unwrap_or(ProcessingStatus::Unprocessed);
 
-            Ok(Document {
-                id: row.get(0)?,
-                file_path: PathBuf::from(row.get::<_, String>(1)?),
-                file_name: row.get(2)?,
-                title: row.get(3)?,
-                has_et_al: row.get::<_, i32>(4)? != 0,
-                publication_date: row.get(5)?,
-                year: row.get(6)?,
-                venue: row.get(7)?,
-                venue_short: row.get(8)?,
-                publisher: row.get(9)?,
-                doi: row.get(10)?,
-                arxiv_id: row.get(11)?,
-                journal: row.get(12)?,
-                volume: row.get(13)?,
-                pages: row.get(14)?,
-                abstract_text: row.get(15)?,
-                text_content: row.get(16)?,
-                fulltext_content: row.get(16)?,
-                fulltext_format,
-                authors: Vec::new(),
-                author_keywords: Vec::new(),
-                references: Vec::new(),
-                files: Vec::new(),
-                tags,
-                file_size_bytes: file_size as u64,
-                duplicate_paths,
-                simhash: simhash_raw.map(|h| h as u64),
-                processing_status,
+                Ok(Document {
+                    id: row.get(0)?,
+                    file_path: PathBuf::from(row.get::<_, String>(1)?),
+                    file_name: row.get(2)?,
+                    title: row.get(3)?,
+                    has_et_al: row.get::<_, i32>(4)? != 0,
+                    publication_date: row.get(5)?,
+                    year: row.get(6)?,
+                    venue: row.get(7)?,
+                    venue_short: row.get(8)?,
+                    publisher: row.get(9)?,
+                    doi: row.get(10)?,
+                    arxiv_id: row.get(11)?,
+                    journal: row.get(12)?,
+                    volume: row.get(13)?,
+                    pages: row.get(14)?,
+                    abstract_text: row.get(15)?,
+                    text_content: row.get(16)?,
+                    fulltext_content: row.get(16)?,
+                    fulltext_format,
+                    authors: Vec::new(),
+                    author_keywords: Vec::new(),
+                    references: Vec::new(),
+                    files: Vec::new(),
+                    tags,
+                    file_size_bytes: file_size as u64,
+                    duplicate_paths,
+                    simhash: simhash_raw.map(|h| h as u64),
+                    processing_status,
+                })
             })
-        }).optional()?;
+            .optional()?;
 
         if let Some(mut doc) = doc_opt {
             doc.authors = self.fetch_authors_for_doc(&conn, &doc.id)?;
@@ -517,20 +556,25 @@ impl Database {
             let mut ref_stmt = tx.prepare(
                 "SELECT id, simhash FROM references_graph WHERE resolved_document_id IS NULL AND simhash IS NOT NULL"
             )?;
-            let unresolved_refs: Vec<(String, u64)> = ref_stmt.query_map([], |row| {
-                let id: String = row.get(0)?;
-                let hash_i64: i64 = row.get(1)?;
-                Ok((id, hash_i64 as u64))
-            })?.filter_map(|r| r.ok()).collect();
+            let unresolved_refs: Vec<(String, u64)> = ref_stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let hash_i64: i64 = row.get(1)?;
+                    Ok((id, hash_i64 as u64))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
 
-            let mut doc_stmt = tx.prepare(
-                "SELECT id, simhash FROM documents WHERE simhash IS NOT NULL"
-            )?;
-            let docs: Vec<(String, u64)> = doc_stmt.query_map([], |row| {
-                let id: String = row.get(0)?;
-                let hash_i64: i64 = row.get(1)?;
-                Ok((id, hash_i64 as u64))
-            })?.filter_map(|r| r.ok()).collect();
+            let mut doc_stmt =
+                tx.prepare("SELECT id, simhash FROM documents WHERE simhash IS NOT NULL")?;
+            let docs: Vec<(String, u64)> = doc_stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let hash_i64: i64 = row.get(1)?;
+                    Ok((id, hash_i64 as u64))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
 
             const MAX_HAMMING_DISTANCE: u32 = 5;
             for (ref_id, ref_hash) in &unresolved_refs {
@@ -561,12 +605,19 @@ impl Database {
         Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash)
     }
 
-    fn fetch_authors_for_doc(&self, conn: &Connection, doc_id: &str) -> Result<Vec<Author>, DbError> {
+    fn fetch_authors_for_doc(
+        &self,
+        conn: &Connection,
+        doc_id: &str,
+    ) -> Result<Vec<Author>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT first_name, last_name FROM document_authors WHERE document_id = ?1 ORDER BY position ASC",
         )?;
         let rows = stmt.query_map(params![doc_id], |row| {
-            Ok(Author::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok(Author::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+            ))
         })?;
         let mut authors = Vec::new();
         for a in rows {
@@ -575,7 +626,11 @@ impl Database {
         Ok(authors)
     }
 
-    fn fetch_keywords_for_doc(&self, conn: &Connection, doc_id: &str) -> Result<Vec<String>, DbError> {
+    fn fetch_keywords_for_doc(
+        &self,
+        conn: &Connection,
+        doc_id: &str,
+    ) -> Result<Vec<String>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT keyword FROM document_keywords WHERE document_id = ?1 ORDER BY id ASC",
         )?;
@@ -587,7 +642,11 @@ impl Database {
         Ok(keywords)
     }
 
-    fn fetch_files_for_doc(&self, conn: &Connection, doc_id: &str) -> Result<Vec<DocumentFile>, DbError> {
+    fn fetch_files_for_doc(
+        &self,
+        conn: &Connection,
+        doc_id: &str,
+    ) -> Result<Vec<DocumentFile>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT file_path, role, file_size_bytes FROM document_files WHERE document_id = ?1",
         )?;
@@ -614,14 +673,20 @@ impl Database {
         Ok(files)
     }
 
-    fn fetch_references_for_doc(&self, conn: &Connection, doc_id: &str) -> Result<Vec<ReferenceNode>, DbError> {
+    fn fetch_references_for_doc(
+        &self,
+        conn: &Connection,
+        doc_id: &str,
+    ) -> Result<Vec<ReferenceNode>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
              FROM references_graph WHERE source_document_id = ?1",
         )?;
         let rows = stmt.query_map(params![doc_id], |row| {
             let authors_json: Option<String> = row.get(3)?;
-            let authors: Vec<Author> = authors_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let authors: Vec<Author> = authors_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             let simhash_raw: Option<i64> = row.get(10)?;
             Ok(ReferenceNode {
                 id: row.get(0)?,
@@ -673,10 +738,17 @@ impl Database {
                 _ => FulltextFormat::None,
             };
 
-            let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let tags: Vec<String> = tags_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let duplicate_paths: Vec<PathBuf> = dup_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             let file_size: i64 = row.get(19)?;
-            let processing_status = proc_status_str.as_deref().map(ProcessingStatus::from).unwrap_or(ProcessingStatus::Unprocessed);
+            let processing_status = proc_status_str
+                .as_deref()
+                .map(ProcessingStatus::from)
+                .unwrap_or(ProcessingStatus::Unprocessed);
 
             Ok(Document {
                 id: row.get(0)?,

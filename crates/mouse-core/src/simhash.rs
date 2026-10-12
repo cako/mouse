@@ -5,7 +5,11 @@
 /// punctuation differences, and varying citation formats.
 
 /// Computes a 64-bit SimHash fingerprint for an academic paper or citation reference.
-pub fn compute_paper_simhash(title: &str, first_author_last: Option<&str>, year: Option<i32>) -> u64 {
+pub fn compute_paper_simhash(
+    title: &str,
+    first_author_last: Option<&str>,
+    year: Option<i32>,
+) -> u64 {
     let mut v = [0i32; 64];
 
     // 1. Process title tokens
@@ -22,7 +26,10 @@ pub fn compute_paper_simhash(title: &str, first_author_last: Option<&str>, year:
     }
 
     // 2. Also hash character 3-grams of the title to catch minor spelling variations
-    let chars: Vec<char> = clean_title.chars().filter(|c| c.is_alphanumeric()).collect();
+    let chars: Vec<char> = clean_title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
     if chars.len() >= 3 {
         for window in chars.windows(3) {
             let s: String = window.iter().collect();
@@ -129,9 +136,32 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 fn is_stopword(w: &str) -> bool {
     matches!(
         w,
-        "a" | "an" | "the" | "and" | "or" | "but" | "of" | "in" | "on" | "at" | "to" | "for"
-            | "with" | "by" | "from" | "as" | "is" | "are" | "was" | "were" | "be" | "been"
-            | "through" | "using" | "based" | "its" | "their"
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "but"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "through"
+            | "using"
+            | "based"
+            | "its"
+            | "their"
     )
 }
 
@@ -156,17 +186,37 @@ mod tests {
 
     #[test]
     fn test_simhash_close_citations() {
-        let h1 = compute_paper_simhash("Phase Coherence Imaging: Principles, applications and current developments", Some("Camacho"), Some(2019));
-        let h2 = compute_paper_simhash("Phase Coherence Imaging Principles, applications and current developments", Some("Camacho"), Some(2020));
+        let h1 = compute_paper_simhash(
+            "Phase Coherence Imaging: Principles, applications and current developments",
+            Some("Camacho"),
+            Some(2019),
+        );
+        let h2 = compute_paper_simhash(
+            "Phase Coherence Imaging Principles, applications and current developments",
+            Some("Camacho"),
+            Some(2020),
+        );
         let dist = hamming_distance(h1, h2);
-        assert!(dist <= 6, "Distance {} should be <= 6 for near-identical citations", dist);
+        assert!(
+            dist <= 6,
+            "Distance {} should be <= 6 for near-identical citations",
+            dist
+        );
     }
 
     #[test]
     fn test_simhash_orthogonal_papers() {
         let h1 = compute_paper_simhash("Attention Is All You Need", Some("Vaswani"), Some(2017));
-        let h2 = compute_paper_simhash("Seismic tomography, adjoint methods, time reversal", Some("Tromp"), Some(2004));
+        let h2 = compute_paper_simhash(
+            "Seismic tomography, adjoint methods, time reversal",
+            Some("Tromp"),
+            Some(2004),
+        );
         let dist = hamming_distance(h1, h2);
-        assert!(dist > 20, "Distinct papers should have high hamming distance: {}", dist);
+        assert!(
+            dist > 20,
+            "Distinct papers should have high hamming distance: {}",
+            dist
+        );
     }
 }

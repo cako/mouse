@@ -39,9 +39,8 @@ impl From<crate::db::DbError> for EngineError {
     }
 }
 
-static DOI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap()
-});
+static DOI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap());
 
 static ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:arxiv[:\s/]*|arxiv[._-])(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
@@ -77,18 +76,28 @@ impl MetadataEngine {
     pub fn process_document(&self, pdf_path: impl AsRef<Path>) -> Result<Document, EngineError> {
         let path = pdf_path.as_ref();
         if !path.exists() {
-            return Err(EngineError::Extractor(format!("File does not exist: {:?}", path)));
+            return Err(EngineError::Extractor(format!(
+                "File does not exist: {:?}",
+                path
+            )));
         }
 
-        let file_name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        let stem = path.file_stem().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let file_name = path
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
         let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
         // Step 1: Detect companion files (supplementary materials, LaTeX source)
         let files = detect_document_files(path, file_size_bytes);
 
         // Step 2: Extract embedded PDF metadata (title, author, keywords, year)
-        let (embedded_title, embedded_authors, embedded_keywords, embedded_year) = extract_pdf_embedded_info(path);
+        let (embedded_title, embedded_authors, embedded_keywords, embedded_year) =
+            extract_pdf_embedded_info(path);
 
         // Step 3: Extract text snippet from PDF header (pages 1-2) and bibliography (last pages)
         let (header_text, total_pages) = extract_pdf_header_text(path);
@@ -104,7 +113,10 @@ impl MetadataEngine {
 
         // Parse Mendeley filename heuristics if available
         let mendeley_parsed = MENDELEY_RE.captures(&stem).map(|caps| {
-            let authors_raw = caps.name("authors").map(|m| m.as_str()).unwrap_or("Unknown");
+            let authors_raw = caps
+                .name("authors")
+                .map(|m| m.as_str())
+                .unwrap_or("Unknown");
             let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
             let title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
             (authors_raw.to_string(), year, clean_title(title))
@@ -119,6 +131,18 @@ impl MetadataEngine {
         let mut enriched_keywords = embedded_keywords;
         let mut enriched_doi = doi.clone();
         let mut enriched_arxiv = arxiv_id.clone();
+
+        // Fallback to identifiers already recorded in DB if text extraction missed them
+        let id_candidate = format!("{:016x}", compute_path_hash(path));
+        if let Ok(Some(existing_doc)) = self.db.get_document(&id_candidate) {
+            if enriched_arxiv.is_none() && existing_doc.arxiv_id.is_some() {
+                enriched_arxiv = existing_doc.arxiv_id;
+            }
+            if enriched_doi.is_none() && existing_doc.doi.is_some() {
+                enriched_doi = existing_doc.doi;
+            }
+        }
+
         let mut fulltext_content = None;
         let mut fulltext_format = FulltextFormat::None;
         let mut references = Vec::new();
@@ -160,10 +184,13 @@ impl MetadataEngine {
                 if enriched_title.is_none() || !resolved_via_api {
                     enriched_title = Some(clean_title(&cr_meta.title));
                 }
-                if !cr_meta.authors.is_empty() && (!resolved_via_api || enriched_authors.is_empty()) {
+                if !cr_meta.authors.is_empty() && (!resolved_via_api || enriched_authors.is_empty())
+                {
                     enriched_authors = cr_meta.authors;
                 }
-                if cr_meta.publication_date.is_some() && (!resolved_via_api || enriched_pub_date.is_none()) {
+                if cr_meta.publication_date.is_some()
+                    && (!resolved_via_api || enriched_pub_date.is_none())
+                {
                     enriched_pub_date = cr_meta.publication_date;
                 }
                 if cr_meta.year.is_some() && (!resolved_via_api || enriched_year.is_none()) {
@@ -192,7 +219,9 @@ impl MetadataEngine {
             if let Some((author_raw, year_opt, title_cand)) = &mendeley_parsed {
                 tracing::info!("Searching CrossRef for bibliographic query: {}", title_cand);
                 let first_author = author_raw.split(',').next().unwrap_or(author_raw).trim();
-                if let Ok(Some(cr_meta)) = self.crossref.search_bibliographic(title_cand, first_author) {
+                if let Ok(Some(cr_meta)) =
+                    self.crossref.search_bibliographic(title_cand, first_author)
+                {
                     enriched_title = Some(cr_meta.title);
                     enriched_authors = cr_meta.authors;
                     enriched_pub_date = cr_meta.publication_date;
@@ -212,7 +241,10 @@ impl MetadataEngine {
         }
 
         // Step 4: Fallback to LLM Agent (Gemini Flash) if API resolution failed or metadata has gaps
-        let needs_llm_fallback = !resolved_via_api || enriched_authors.is_empty() || enriched_venue.is_none() || enriched_publisher.is_none();
+        let needs_llm_fallback = !resolved_via_api
+            || enriched_authors.is_empty()
+            || enriched_venue.is_none()
+            || enriched_publisher.is_none();
 
         if needs_llm_fallback {
             if let Some(ref llm) = self.llm {
@@ -273,7 +305,10 @@ impl MetadataEngine {
 
         // Final fallbacks for title and author if completely missing
         let final_title = enriched_title.unwrap_or_else(|| {
-            mendeley_parsed.as_ref().map(|(_, _, t)| t.clone()).unwrap_or_else(|| clean_title(&stem))
+            mendeley_parsed
+                .as_ref()
+                .map(|(_, _, t)| t.clone())
+                .unwrap_or_else(|| clean_title(&stem))
         });
 
         if enriched_authors.is_empty() {
@@ -284,7 +319,8 @@ impl MetadataEngine {
             }
         }
 
-        let final_year = enriched_year.or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
+        let final_year =
+            enriched_year.or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
 
         // Normalize venue into long title, short title, and publisher
         let mut final_venue = enriched_venue;
@@ -314,7 +350,11 @@ impl MetadataEngine {
         }
 
         let first_author = enriched_authors.first().map(|a| a.last_name.as_str());
-        let simhash = Some(crate::simhash::compute_paper_simhash(&final_title, first_author, final_year));
+        let simhash = Some(crate::simhash::compute_paper_simhash(
+            &final_title,
+            first_author,
+            final_year,
+        ));
 
         let id = format!("{:016x}", compute_path_hash(path));
 
@@ -375,7 +415,10 @@ fn detect_document_files(canonical_path: &Path, file_size_bytes: u64) -> Vec<Doc
         file_size_bytes,
     }];
 
-    if let (Some(parent), Some(stem)) = (canonical_path.parent(), canonical_path.file_stem().and_then(|s| s.to_str())) {
+    if let (Some(parent), Some(stem)) = (
+        canonical_path.parent(),
+        canonical_path.file_stem().and_then(|s| s.to_str()),
+    ) {
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let candidate = entry.path();
@@ -481,7 +524,9 @@ fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
     (None, FulltextFormat::None)
 }
 
-fn extract_pdf_embedded_info(path: &Path) -> (Option<String>, Vec<Author>, Vec<String>, Option<i32>) {
+fn extract_pdf_embedded_info(
+    path: &Path,
+) -> (Option<String>, Vec<Author>, Vec<String>, Option<i32>) {
     let output = std::process::Command::new("pdfinfo")
         .arg(path)
         .output()
@@ -508,7 +553,11 @@ fn extract_pdf_embedded_info(path: &Path) -> (Option<String>, Vec<Author>, Vec<S
                 } else if let Some(val) = line.strip_prefix("Keywords:") {
                     let kw = val.trim();
                     if !kw.is_empty() {
-                        keywords = kw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                        keywords = kw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
                     }
                 } else if let Some(val) = line.strip_prefix("CreationDate:") {
                     let date_str = val.trim();
@@ -550,10 +599,22 @@ fn extract_doi_from_context(file_name: &str, text: &str) -> Option<String> {
 }
 
 fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(".pdf").unwrap_or(file_name);
+    static FILENAME_ARXIV_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:arxiv[._-]?)?(\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap());
+    if let Some(cap) = FILENAME_ARXIV_RE.captures(stem) {
+        return Some(cap[1].to_string());
+    }
     if let Some(cap) = ARXIV_RE.captures(file_name) {
         return Some(cap[1].to_string());
     }
     if let Some(cap) = ARXIV_RE.captures(text) {
+        return Some(cap[1].to_string());
+    }
+    static ARXIV_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
+    });
+    if let Some(cap) = ARXIV_URL_RE.captures(text) {
         return Some(cap[1].to_string());
     }
     None
@@ -571,10 +632,7 @@ fn clean_title(title: &str) -> String {
         .replace("—", "-")
         .replace('_', " ");
 
-    unescaped
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn compute_path_hash(path: &Path) -> u64 {

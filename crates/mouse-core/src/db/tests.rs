@@ -9,7 +9,10 @@ fn test_sqlite_document_roundtrip() {
     let mut doc = mock_document("doc123", "Test Attention Paper");
     doc.file_path = PathBuf::from("/tmp/doc1.pdf");
     doc.file_name = "doc1.pdf".to_string();
-    doc.authors = vec![mock_author("Ashish", "Vaswani"), mock_author("Noam", "Shazeer")];
+    doc.authors = vec![
+        mock_author("Ashish", "Vaswani"),
+        mock_author("Noam", "Shazeer"),
+    ];
     doc.publication_date = Some("2017-06-12".to_string());
     doc.year = Some(2017);
     doc.venue = Some("Advances in Neural Information Processing Systems".to_string());
@@ -56,7 +59,10 @@ fn test_sqlite_document_roundtrip() {
     assert_eq!(retrieved.files.len(), 2);
     assert_eq!(retrieved.references.len(), 1);
     assert_eq!(retrieved.references[0].venue_short.as_deref(), Some("ICLR"));
-    assert_eq!(retrieved.references[0].title.as_deref(), Some("Neural Machine Translation"));
+    assert_eq!(
+        retrieved.references[0].title.as_deref(),
+        Some("Neural Machine Translation")
+    );
 }
 
 #[test]
@@ -84,7 +90,10 @@ fn test_resolve_reference_edges() {
     target_doc_arxiv.arxiv_id = Some("2101.99999".to_string());
 
     // Target Document 3: Matching by SimHash (no DOI, no arXiv)
-    let mut target_doc_simhash = mock_document("target_simhash_doc", "Variational Seismic Inversion Under Uncertainty");
+    let mut target_doc_simhash = mock_document(
+        "target_simhash_doc",
+        "Variational Seismic Inversion Under Uncertainty",
+    );
     target_doc_simhash.file_path = PathBuf::from("/tmp/target3.pdf");
     target_doc_simhash.file_name = "target3.pdf".to_string();
     target_doc_simhash.authors = vec![mock_author("Andrew", "Curtis")];
@@ -159,22 +168,46 @@ fn test_resolve_reference_edges() {
 
     // Resolve edges
     let resolved_count = db.resolve_reference_edges().expect("resolve edges");
-    assert_eq!(resolved_count, 3, "All three references should be resolved to targets");
+    assert_eq!(
+        resolved_count, 3,
+        "All three references should be resolved to targets"
+    );
 
     // Verify in DB
     let retrieved_source = db.get_document("source_doc").unwrap().unwrap();
-    assert_eq!(retrieved_source.references[0].resolved_document_id.as_deref(), Some("target_doi_doc"));
-    assert_eq!(retrieved_source.references[1].resolved_document_id.as_deref(), Some("target_arxiv_doc"));
-    assert_eq!(retrieved_source.references[2].resolved_document_id.as_deref(), Some("target_simhash_doc"));
+    assert_eq!(
+        retrieved_source.references[0]
+            .resolved_document_id
+            .as_deref(),
+        Some("target_doi_doc")
+    );
+    assert_eq!(
+        retrieved_source.references[1]
+            .resolved_document_id
+            .as_deref(),
+        Some("target_arxiv_doc")
+    );
+    assert_eq!(
+        retrieved_source.references[2]
+            .resolved_document_id
+            .as_deref(),
+        Some("target_simhash_doc")
+    );
 }
 
 #[test]
 fn test_sqlite_fulltext_and_cleanup() {
     let db = Database::open_in_memory().expect("open memory db");
-    let mut doc = mock_document("doc_fts_test", "Deep Residual Learning for Image Recognition");
+    let mut doc = mock_document(
+        "doc_fts_test",
+        "Deep Residual Learning for Image Recognition",
+    );
     doc.file_path = PathBuf::from("/tmp/paper.pdf");
     doc.file_name = "paper.pdf".to_string();
-    doc.authors = vec![mock_author("Kaiming", "He"), mock_author("Xiangyu", "Zhang")];
+    doc.authors = vec![
+        mock_author("Kaiming", "He"),
+        mock_author("Xiangyu", "Zhang"),
+    ];
     doc.publication_date = Some("2016".to_string());
     doc.year = Some(2016);
     doc.venue = Some("IEEE Conference on Computer Vision and Pattern Recognition".to_string());
@@ -184,8 +217,10 @@ fn test_sqlite_fulltext_and_cleanup() {
     doc.doi = Some("10.1109/CVPR.2016.90".to_string());
     doc.arxiv_id = Some("1512.03385".to_string());
     doc.abstract_text = Some("Deeper neural networks are more difficult to train. We present a residual learning framework...".to_string());
-    doc.text_content = Some("We evaluate the residual nets on the ImageNet classification dataset.".to_string());
-    doc.fulltext_content = Some("We evaluate the residual nets on the ImageNet classification dataset.".to_string());
+    doc.text_content =
+        Some("We evaluate the residual nets on the ImageNet classification dataset.".to_string());
+    doc.fulltext_content =
+        Some("We evaluate the residual nets on the ImageNet classification dataset.".to_string());
     doc.fulltext_format = FulltextFormat::Txt;
     doc.tags = vec!["vision".to_string()];
     doc.file_size_bytes = 4096;
@@ -202,7 +237,9 @@ fn test_sqlite_fulltext_and_cleanup() {
     assert_eq!(author_matches.len(), 1);
 
     // 3. Search by phrase
-    let phrase_matches = db.search_fulltext("\"ImageNet classification\"", 10).expect("phrase fts query");
+    let phrase_matches = db
+        .search_fulltext("\"ImageNet classification\"", 10)
+        .expect("phrase fts query");
     assert_eq!(phrase_matches.len(), 1);
 
     // 4. Optimize and vacuum
@@ -213,7 +250,9 @@ fn test_sqlite_fulltext_and_cleanup() {
     let deleted = db.delete_document("doc_fts_test").expect("delete");
     assert!(deleted);
     assert_eq!(db.count_documents().unwrap(), 0);
-    let after_delete = db.search_fulltext("residual", 10).expect("fts query after delete");
+    let after_delete = db
+        .search_fulltext("residual", 10)
+        .expect("fts query after delete");
     assert_eq!(after_delete.len(), 0);
 }
 
@@ -245,7 +284,9 @@ fn test_processing_status_roundtrip() {
     enriched_doc.author_keywords = vec!["Transformer".to_string()];
     enriched_doc.publisher = Some("arXiv".to_string());
     enriched_doc.arxiv_id = Some("1706.03762".to_string());
-    enriched_doc.abstract_text = Some("The dominant sequence transduction models are based on complex recurrent...".to_string());
+    enriched_doc.abstract_text = Some(
+        "The dominant sequence transduction models are based on complex recurrent...".to_string(),
+    );
     enriched_doc.text_content = Some("Full text here".to_string());
     enriched_doc.fulltext_content = Some("Full text here".to_string());
     enriched_doc.fulltext_format = FulltextFormat::Tex;
@@ -255,12 +296,18 @@ fn test_processing_status_roundtrip() {
     db.upsert_document(&enriched_doc).unwrap();
 
     let retrieved_raw = db.get_document("doc_raw").unwrap().unwrap();
-    assert_eq!(retrieved_raw.processing_status, ProcessingStatus::Unprocessed);
+    assert_eq!(
+        retrieved_raw.processing_status,
+        ProcessingStatus::Unprocessed
+    );
     assert!(retrieved_raw.is_unprocessed());
     assert!(!retrieved_raw.is_enriched());
 
     let retrieved_enriched = db.get_document("doc_enriched").unwrap().unwrap();
-    assert_eq!(retrieved_enriched.processing_status, ProcessingStatus::Enriched);
+    assert_eq!(
+        retrieved_enriched.processing_status,
+        ProcessingStatus::Enriched
+    );
     assert!(retrieved_enriched.is_enriched());
     assert!(!retrieved_enriched.is_unprocessed());
 

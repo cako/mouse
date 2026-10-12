@@ -64,7 +64,9 @@ pub fn detect_publisher_in_text(text: &str) -> Option<String> {
         Some("Sociedade Brasileira de Geofísica (SBGf)".to_string())
     } else if lower.contains("society of exploration geophysicists") || lower.contains("seg ") {
         Some("Society of Exploration Geophysicists (SEG)".to_string())
-    } else if lower.contains("acoustical society of america") || lower.contains("american institute of physics") {
+    } else if lower.contains("acoustical society of america")
+        || lower.contains("american institute of physics")
+    {
         Some("AIP / Acoustical Society of America".to_string())
     } else if lower.contains("institute of electrical and electronics") || lower.contains("ieee") {
         Some("IEEE".to_string())
@@ -92,7 +94,9 @@ pub fn detect_venue_in_text(text: &str) -> Option<String> {
         }
         let lower = trimmed.to_lowercase();
         if lower.contains("international congress of the brazilian geophysical society") {
-            return Some("13th International Congress of the Brazilian Geophysical Society".to_string());
+            return Some(
+                "13th International Congress of the Brazilian Geophysical Society".to_string(),
+            );
         }
         if lower.contains("international congress on ultrasonics") {
             return Some("2019 International Congress on Ultrasonics".to_string());
@@ -110,7 +114,10 @@ mod tests {
 
     #[test]
     fn test_publisher_normalization() {
-        assert_eq!(normalize_publisher("ASA"), "AIP / Acoustical Society of America");
+        assert_eq!(
+            normalize_publisher("ASA"),
+            "AIP / Acoustical Society of America"
+        );
         assert_eq!(
             normalize_publisher("Acoustical Society of America"),
             "AIP / Acoustical Society of America"

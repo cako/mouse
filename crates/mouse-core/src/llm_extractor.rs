@@ -119,7 +119,8 @@ PAPER TEXT:\n\
 
         let client = self.client.clone();
         let resp = crate::run_blocking_safe(move || {
-            client.post(&url)
+            client
+                .post(&url)
                 .json(&body)
                 .send()
                 .map_err(|e| LlmError::Network(e.to_string()))
@@ -132,20 +133,26 @@ PAPER TEXT:\n\
         }
 
         let resp_json: Value = resp.json().map_err(|e| LlmError::Json(e.to_string()))?;
-        
+
         let text_part = resp_json
             .pointer("/candidates/0/content/parts/0/text")
             .and_then(|t| t.as_str())
-            .ok_or_else(|| LlmError::Json("Missing candidate text in Gemini response".to_string()))?;
+            .ok_or_else(|| {
+                LlmError::Json("Missing candidate text in Gemini response".to_string())
+            })?;
 
-        let parsed: Value = serde_json::from_str(text_part)
-            .map_err(|e| LlmError::Json(format!("Failed to parse LLM JSON: {e} - Raw: {text_part}")))?;
+        let parsed: Value = serde_json::from_str(text_part).map_err(|e| {
+            LlmError::Json(format!("Failed to parse LLM JSON: {e} - Raw: {text_part}"))
+        })?;
 
         parse_llm_json(&parsed)
     }
 
     /// Batch extraction for multiple papers in a single API call to save money and latency.
-    pub fn batch_extract(&self, snippets: &[(&str, &str)]) -> Result<Vec<(String, LlmExtractedMetadata)>, LlmError> {
+    pub fn batch_extract(
+        &self,
+        snippets: &[(&str, &str)],
+    ) -> Result<Vec<(String, LlmExtractedMetadata)>, LlmError> {
         if snippets.is_empty() {
             return Ok(Vec::new());
         }
@@ -211,14 +218,18 @@ PAPERS BATCH:\n\
 
         let client = self.client.clone();
         let resp = crate::run_blocking_safe(move || {
-            client.post(&url)
+            client
+                .post(&url)
                 .json(&body)
                 .send()
                 .map_err(|e| LlmError::Network(e.to_string()))
         })?;
 
         if !resp.status().is_success() {
-            return Err(LlmError::Status(resp.status().as_u16(), resp.text().unwrap_or_default()));
+            return Err(LlmError::Status(
+                resp.status().as_u16(),
+                resp.text().unwrap_or_default(),
+            ));
         }
 
         let resp_json: Value = resp.json().map_err(|e| LlmError::Json(e.to_string()))?;
@@ -233,7 +244,11 @@ PAPERS BATCH:\n\
         let mut results = Vec::new();
         if let Some(arr) = parsed_arr.as_array() {
             for item in arr {
-                let p_id = item.get("paper_id").and_then(|p| p.as_str()).unwrap_or("unknown").to_string();
+                let p_id = item
+                    .get("paper_id")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
                 if let Ok(meta) = parse_llm_json(item) {
                     results.push((p_id, meta));
                 }
@@ -245,8 +260,13 @@ PAPERS BATCH:\n\
 }
 
 fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
-    let title = parsed.get("title").and_then(|t| t.as_str()).unwrap_or("Untitled").trim().to_string();
-    
+    let title = parsed
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("Untitled")
+        .trim()
+        .to_string();
+
     let mut authors = Vec::new();
     if let Some(arr) = parsed.get("authors").and_then(|a| a.as_array()) {
         for a_val in arr {
@@ -272,9 +292,18 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
         }
     }
 
-    let publication_date = parsed.get("publication_date").and_then(|d| d.as_str()).map(|s| s.trim().to_string());
-    let year = parsed.get("year").and_then(|y| y.as_i64()).map(|n| n as i32);
-    let venue = parsed.get("venue").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    let publication_date = parsed
+        .get("publication_date")
+        .and_then(|d| d.as_str())
+        .map(|s| s.trim().to_string());
+    let year = parsed
+        .get("year")
+        .and_then(|y| y.as_i64())
+        .map(|n| n as i32);
+    let venue = parsed
+        .get("venue")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
 
     let mut author_keywords = Vec::new();
     if let Some(kw_arr) = parsed.get("author_keywords").and_then(|k| k.as_array()) {
@@ -285,24 +314,46 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
         }
     }
 
-    let raw_publisher = parsed.get("publisher").and_then(|p| p.as_str()).unwrap_or("").trim();
+    let raw_publisher = parsed
+        .get("publisher")
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .trim();
     let publisher = if !raw_publisher.is_empty() {
         Some(normalize_publisher(raw_publisher))
     } else {
         None
     };
 
-    let doi = parsed.get("doi").and_then(|d| d.as_str()).map(|s| s.trim().to_string());
-    let arxiv_id = parsed.get("arxiv_id").and_then(|a| a.as_str()).map(|s| s.trim().to_string());
+    let doi = parsed
+        .get("doi")
+        .and_then(|d| d.as_str())
+        .map(|s| s.trim().to_string());
+    let arxiv_id = parsed
+        .get("arxiv_id")
+        .and_then(|a| a.as_str())
+        .map(|s| s.trim().to_string());
 
     let mut references = Vec::new();
     if let Some(ref_arr) = parsed.get("references").and_then(|r| r.as_array()) {
         for (i, r_val) in ref_arr.iter().enumerate() {
-            let ref_title = r_val.get("title").and_then(|t| t.as_str()).map(|s| s.trim().to_string());
+            let ref_title = r_val
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(|s| s.trim().to_string());
             let ref_year = r_val.get("year").and_then(|y| y.as_i64()).map(|n| n as i32);
-            let ref_venue = r_val.get("venue").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
-            let ref_doi = r_val.get("doi").and_then(|d| d.as_str()).map(|s| s.trim().to_string());
-            let raw_citation = r_val.get("raw_citation").and_then(|c| c.as_str()).map(|s| s.trim().to_string());
+            let ref_venue = r_val
+                .get("venue")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string());
+            let ref_doi = r_val
+                .get("doi")
+                .and_then(|d| d.as_str())
+                .map(|s| s.trim().to_string());
+            let raw_citation = r_val
+                .get("raw_citation")
+                .and_then(|c| c.as_str())
+                .map(|s| s.trim().to_string());
 
             let mut ref_authors = Vec::new();
             if let Some(a_arr) = r_val.get("authors").and_then(|a| a.as_array()) {
@@ -332,7 +383,11 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
             let id = if let Some(d) = &ref_doi {
                 format!("doi:{}", d.to_lowercase())
             } else if let Some(t) = &ref_title {
-                let norm = t.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                let norm = t
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>();
                 format!("llm_ref:{}:{}", ref_year.unwrap_or(0), norm)
             } else {
                 format!("llm_ref:{i}")

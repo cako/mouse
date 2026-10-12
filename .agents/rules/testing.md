@@ -57,5 +57,7 @@ This rule specifies the required testing structure, organization, and fixture gu
 ## 5. Verification Commands
 
 Before concluding any refactor or feature addition:
-1. `cargo test -p <crate>`: Run both unit and integration tests.
-2. `cargo check --workspace`: Ensure all workspace crates compile without errors or warnings.
+1. `cargo fmt --all`: Ensure all workspace crates are formatted (verify clean with `cargo fmt --all -- --check`).
+2. `cargo check --workspace --all-targets`: Ensure all workspace targets (lib, bin, tests, benches) compile cleanly without errors (ensuring parity with `rust-analyzer`).
+3. `cargo test -p <crate>`: Run both unit and integration tests.
+

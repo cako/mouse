@@ -33,16 +33,21 @@ Specialized rules are defined in `.agents/rules/`:
    - **Large Unit Tests**: When a module's tests exceed ~100 lines or require heavy fixtures, extract them into `src/<module>/tests.rs` with `#[cfg(test)] mod tests;` in the parent module. Do not inflate source files past ~400 lines with test code.
    - **Consolidated Integration Tests**: Every `.rs` file in `tests/` creates a separate binary. Keep integration tests grouped into 1–2 test runners to prevent slow link times.
    - **Centralized Test Fixtures**: Always use `crates/mouse-core/src/test_utils.rs` (`mock_document`, `mock_author`, `mock_file`, `mock_reference`) instead of manually populating 25 struct fields.
-   - Always run `cargo test -p <crate>` and `cargo check --workspace` before concluding changes.
+   - Always run `cargo test -p <crate>`, `cargo fmt --all`, and `cargo check --workspace --all-targets` before concluding changes.
 
-2. **[API Etiquette & ToS](file:///.agents/rules/api-guidelines.md)** (`.agents/rules/api-guidelines.md`):
+2. **[Formatting & IDE Parity](file:///.agents/rules/formatting.md)** (`.agents/rules/formatting.md`):
+   - **Automated Formatting**: Always format code using `cargo fmt --all` (verify clean with `cargo fmt --all -- --check`).
+   - **IDE (rust-analyzer) Parity**: Always use `cargo check --workspace --all-targets` to verify all crates, test targets, and benches so CLI verification matches IDE language server diagnostics.
+   - **Dioxus RSX Safety**: Avoid complex expressions or nested double quotes inside `rsx!` string interpolation; pre-compute strings into variables and wrap helper components in `{ ... }`.
+
+3. **[API Etiquette & ToS](file:///.agents/rules/api-guidelines.md)** (`.agents/rules/api-guidelines.md`):
    - **arXiv**: Maximum 1 request every 3 seconds. Required custom User-Agent. Sequential downloads only. Cache permanently in `~/.mouse/cache/arxiv_sources/`.
    - **CrossRef**: Use the Polite Pool with contact email in User-Agent (`Mouse/0.1 (mailto:...)`). Maximum 5 concurrent requests.
    - **Mathpix**: Check arXiv for free `.tex` sources before using paid OCR. Scale images to 200–300 DPI JPEG.
    - **LLM Context**: Strip TeX comments before packing into Gemini/Claude context windows. Respect user privacy.
    - **Copyright**: Treat `~/Articles` as read-only. Store all caches in `~/.mouse/`. Never redistribute copyrighted papers.
 
-3. **[Architecture & Runtime Safety](file:///.agents/rules/architecture.md)** (`.agents/rules/architecture.md`):
+4. **[Architecture & Runtime Safety](file:///.agents/rules/architecture.md)** (`.agents/rules/architecture.md`):
    - **Async/Blocking Runtime Safety**: Never drop a Tokio runtime or block inside an async context. Use `crate::http_client::run_blocking_safe` or `std::thread::spawn` with channel notifications.
    - **User Library Integrity**: `~/Articles` is never modified or moved by default.
 
