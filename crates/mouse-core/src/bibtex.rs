@@ -1,0 +1,70 @@
+use crate::model::{Article, CitationStyle};
+
+/// Formats an article into BibTeX string.
+pub fn generate_bibtex(article: &Article) -> String {
+    article.to_bibtex()
+}
+
+/// Formats an article into human-readable citation (APA, IEEE, Chicago, MLA).
+pub fn generate_formatted_citation(article: &Article, style: CitationStyle) -> String {
+    article.to_formatted_citation(style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_bibtex_generation() {
+        let article = Article {
+            id: "test1".to_string(),
+            file_path: PathBuf::from("/tmp/paper.pdf"),
+            file_name: "paper.pdf".to_string(),
+            title: "Attention Is All You Need".to_string(),
+            authors: vec!["Vaswani".to_string(), "Shazeer".to_string()],
+            year: Some(2017),
+            doi: Some("10.1234/test".to_string()),
+            arxiv_id: Some("1706.03762".to_string()),
+            journal: Some("NeurIPS".to_string()),
+            volume: Some("30".to_string()),
+            pages: None,
+            abstract_text: None,
+            tags: vec![],
+            file_size_bytes: 1024,
+        };
+
+        let bib = generate_bibtex(&article);
+        assert!(bib.contains("@article{vaswani2017attention,"));
+        assert!(bib.contains("title   = {Attention Is All You Need},"));
+        assert!(bib.contains("author  = {Vaswani and Shazeer},"));
+        assert!(bib.contains("year    = {2017},"));
+        assert!(bib.contains("eprint  = {1706.03762},"));
+    }
+
+    #[test]
+    fn test_citation_styles() {
+        let article = Article {
+            id: "test2".to_string(),
+            file_path: PathBuf::from("/tmp/paper.pdf"),
+            file_name: "paper.pdf".to_string(),
+            title: "Attention Is All You Need".to_string(),
+            authors: vec!["Vaswani".to_string(), "Shazeer".to_string()],
+            year: Some(2017),
+            doi: None,
+            arxiv_id: None,
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            tags: vec![],
+            file_size_bytes: 1024,
+        };
+
+        let apa = generate_formatted_citation(&article, CitationStyle::Apa);
+        assert_eq!(apa, "Vaswani & Shazeer (2017). Attention Is All You Need.");
+
+        let ieee = generate_formatted_citation(&article, CitationStyle::Ieee);
+        assert_eq!(ieee, "Vaswani & Shazeer, \"Attention Is All You Need,\" 2017.");
+    }
+}

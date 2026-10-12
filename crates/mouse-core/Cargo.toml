@@ -1,0 +1,16 @@
+[package]
+name = "mouse-core"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Core library models, scanner, and BibTeX engine for Mouse"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+walkdir.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+opener = "0.7"

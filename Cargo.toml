@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mouse-core",
+    "crates/mouse-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Mouse Contributors"]
+license = "MIT OR Apache-2.0"
+description = "Mouse: AI-first research paper manager and knowledge graph"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+walkdir = "2.5"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

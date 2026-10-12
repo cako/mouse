@@ -1,0 +1,203 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CitationStyle {
+    Apa,
+    Ieee,
+    Chicago,
+    Mla,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Article {
+    pub id: String,
+    pub file_path: PathBuf,
+    pub file_name: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub year: Option<i32>,
+    pub doi: Option<String>,
+    pub arxiv_id: Option<String>,
+    pub journal: Option<String>,
+    pub volume: Option<String>,
+    pub pages: Option<String>,
+    pub abstract_text: Option<String>,
+    pub tags: Vec<String>,
+    pub file_size_bytes: u64,
+}
+
+impl Article {
+    /// Returns a concise display string for the authors, e.g. "Vaswani et al." or "Author 1 & Author 2".
+    pub fn display_authors(&self) -> String {
+        if self.authors.is_empty() {
+            return "Unknown Author".to_string();
+        }
+
+        if self.authors.len() == 1 {
+            return self.authors[0].clone();
+        }
+
+        if self.authors.len() == 2 {
+            return format!("{} & {}", self.authors[0], self.authors[1]);
+        }
+
+        format!("{} et al.", self.authors[0])
+    }
+
+    /// Primary author (first author or single author).
+    pub fn primary_author(&self) -> &str {
+        self.authors.first().map(|s| s.as_str()).unwrap_or("Unknown")
+    }
+
+    /// Deterministic citation key (e.g. `vaswani2017attention`).
+    pub fn citation_key(&self) -> String {
+        let author_token = self
+            .authors
+            .first()
+            .map(|a| {
+                a.split_whitespace()
+                    .last()
+                    .unwrap_or(a)
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let year_str = self
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "nd".to_string());
+
+        let title_word = self
+            .title
+            .split_whitespace()
+            .next()
+            .unwrap_or("paper")
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+
+        format!("{}{}{}", author_token, year_str, title_word)
+    }
+
+    /// Format as clean BibTeX entry.
+    pub fn to_bibtex(&self) -> String {
+        let key = self.citation_key();
+        let author_str = if self.authors.is_empty() {
+            "Unknown".to_string()
+        } else {
+            self.authors.join(" and ")
+        };
+
+        let mut lines = Vec::new();
+        lines.push(format!("@article{{{key},"));
+        lines.push(format!("  title   = {{{}}},", self.title));
+        lines.push(format!("  author  = {{{author_str}}},"));
+
+        if let Some(year) = self.year {
+            lines.push(format!("  year    = {{{year}}},"));
+        }
+
+        if let Some(journal) = &self.journal {
+            lines.push(format!("  journal = {{{journal}}},"));
+        }
+
+        if let Some(doi) = &self.doi {
+            lines.push(format!("  doi     = {{{doi}}},"));
+        }
+
+        if let Some(arxiv_id) = &self.arxiv_id {
+            lines.push(format!("  eprint  = {{{arxiv_id}}},"));
+            lines.push("  archivePrefix = {arXiv},".to_string());
+        }
+
+        if let Some(vol) = &self.volume {
+            lines.push(format!("  volume  = {{{vol}}},"));
+        }
+
+        if let Some(pages) = &self.pages {
+            lines.push(format!("  pages   = {{{pages}}},"));
+        }
+
+        lines.push("}".to_string());
+        lines.join("\n")
+    }
+
+    /// Formatted citation according to standard styles.
+    pub fn to_formatted_citation(&self, style: CitationStyle) -> String {
+        let authors = self.display_authors();
+        let year_str = self
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "n.d.".to_string());
+
+        match style {
+            CitationStyle::Apa => {
+                format!("{authors} ({year_str}). {}.", self.title)
+            }
+            CitationStyle::Ieee => {
+                format!("{authors}, \"{},\" {year_str}.", self.title)
+            }
+            CitationStyle::Chicago => {
+                format!("{authors}. \"{}.\" ({year_str}).", self.title)
+            }
+            CitationStyle::Mla => {
+                format!("{authors}. \"{}.\" {year_str}.", self.title)
+            }
+        }
+    }
+
+    /// Matches a search string against title, authors, year, arxiv_id, doi, or file path.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+
+        if self.title.to_lowercase().contains(&q) {
+            return true;
+        }
+
+        for author in &self.authors {
+            if author.to_lowercase().contains(&q) {
+                return true;
+            }
+        }
+
+        if let Some(year) = self.year {
+            if year.to_string().contains(&q) {
+                return true;
+            }
+        }
+
+        if let Some(arxiv_id) = &self.arxiv_id {
+            if arxiv_id.to_lowercase().contains(&q) {
+                return true;
+            }
+        }
+
+        if let Some(doi) = &self.doi {
+            if doi.to_lowercase().contains(&q) {
+                return true;
+            }
+        }
+
+        if self.file_name.to_lowercase().contains(&q) {
+            return true;
+        }
+
+        false
+    }
+
+    /// Opens the PDF using the system's default viewer (e.g. xdg-open on Linux).
+    pub fn open_in_system_viewer(&self) -> Result<(), std::io::Error> {
+        opener::open(&self.file_path).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+        })
+    }
+}
