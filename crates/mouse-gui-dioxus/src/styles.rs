@@ -157,6 +157,45 @@ body {
   gap: 8px;
 }
 
+/* Window Controls */
+.window-controls {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  border-left: 1px solid var(--border);
+  padding-left: 8px;
+}
+
+.win-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  transition: all 0.1s ease;
+  user-select: none;
+}
+
+.win-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border);
+}
+
+.win-btn-close:hover {
+  background: #EF4444;
+  color: #FFFFFF;
+  border-color: #DC2626;
+}
+
 /* Tactile Buttons */
 .btn {
   display: inline-flex;
@@ -446,11 +485,28 @@ body {
   vertical-align: middle;
 }
 
+.col-title {
+  width: 42%;
+}
+
+.col-authors {
+  width: 28%;
+}
+
+.col-year {
+  width: 80px;
+  text-align: center;
+}
+
+.col-venue {
+  width: 25%;
+}
+
 /* Normal weight titles - no bolding on hover */
 .doc-title-cell {
   font-weight: 400;
   color: var(--text-primary);
-  max-width: 440px;
+  max-width: 460px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -459,7 +515,21 @@ body {
 .doc-authors-cell {
   font-weight: 400;
   color: var(--text-secondary);
-  max-width: 220px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-year-cell {
+  text-align: center;
+  white-space: nowrap;
+}
+
+.doc-venue-cell {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  max-width: 260px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -666,34 +736,59 @@ body {
 .meta-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 12px;
+}
+
+.meta-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-app);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.meta-th-name {
+  width: 125px;
+}
+
+.meta-th-val {
+  /* flexible */
 }
 
 .meta-table tr {
-  border-bottom: 1px solid #F1F5F9;
+  border-bottom: 1px solid var(--border);
 }
 
-[data-theme="dark"] .meta-table tr {
-  border-bottom: 1px solid #1E293B;
+.meta-table tr:hover {
+  background-color: var(--bg-hover);
 }
 
 .meta-table td {
-  padding: 6px 4px;
+  padding: 6px 8px;
   vertical-align: top;
 }
 
 .meta-label {
-  color: var(--text-muted);
-  width: 95px;
-  font-weight: 500;
-  text-transform: uppercase;
+  color: var(--text-secondary);
+  width: 125px;
+  font-weight: 600;
   font-size: 11px;
-  letter-spacing: 0.3px;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  letter-spacing: 0.2px;
+  word-break: break-all;
 }
 
 .meta-value {
   color: var(--text-primary);
   word-break: break-word;
+  user-select: text;
+  line-height: 1.4;
 }
 
 .meta-code-val {
@@ -704,6 +799,45 @@ body {
   border-radius: 4px;
   border: 1px solid var(--border);
   color: var(--text-secondary);
+}
+
+/* Context Menu */
+.context-menu {
+  position: fixed;
+  min-width: 220px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.18), 0 8px 10px -6px rgba(0, 0, 0, 0.12);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  z-index: 1000;
+  backdrop-filter: blur(8px);
+}
+
+.context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.1s ease;
+  user-select: none;
+}
+
+.context-menu-item:hover {
+  background: var(--accent);
+  color: #FFFFFF;
+}
+
+.context-menu-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px;
 }
 
 .text-preview-box {
