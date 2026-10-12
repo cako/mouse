@@ -1,8 +1,10 @@
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus};
+pub use crate::metadata_engine::clean_title;
+use crate::model::{Author, Document};
 use regex::Regex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use walkdir::WalkDir;
 
 /// Scanner for the local academic paper library.
@@ -191,155 +193,9 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Computes a stable hash id for a file path.
-fn compute_path_id(path: &Path) -> String {
-    let mut hasher = DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
-use std::sync::LazyLock;
-
-static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<authors>.+?)\s*-\s*(?P<year>\d{4})\s*-\s*(?P<title>.+)$").unwrap()
-});
-
-static ARXIV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:arxiv[._-]?)?(?P<id>\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap());
-
-static EXTRACT_ARXIV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:arxiv[:\s]*)?(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap());
-
-static EXTRACT_DOI_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap());
-
-/// Parses a `Document` from a PDF path using Mendeley conventions and filename heuristics.
+/// Parses a `Document` from a PDF path using best-guess regex and smart text extraction.
 pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
-    let file_name = path.file_name()?.to_string_lossy().to_string();
-    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let stem = path.file_stem()?.to_string_lossy().to_string();
-
-    let id = compute_path_id(path);
-    let initial_file = DocumentFile {
-        path: path.to_path_buf(),
-        role: FileRole::Canonical,
-        file_size_bytes,
-    };
-
-    if let Some(caps) = MENDELEY_RE.captures(&stem) {
-        let raw_authors = caps
-            .name("authors")
-            .map(|m| m.as_str())
-            .unwrap_or("Unknown");
-        let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
-        let raw_title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
-
-        let has_et_al = raw_authors.to_lowercase().contains("et al");
-        let authors = parse_authors_string(raw_authors);
-        let title = clean_title(raw_title);
-
-        // Check if title or filename has an embedded arXiv id
-        let arxiv_id = extract_arxiv_id(&file_name).or_else(|| extract_arxiv_id(&title));
-        let doi = extract_doi(&file_name).or_else(|| extract_doi(&title));
-
-        Some(Document {
-            id,
-            file_path: path.to_path_buf(),
-            file_name,
-            title,
-            authors,
-            has_et_al,
-            publication_date: year.map(|y| y.to_string()),
-            year,
-            venue: None,
-            venue_short: None,
-            author_keywords: Vec::new(),
-            publisher: None,
-            doi,
-            arxiv_id,
-            journal: None,
-            volume: None,
-            pages: None,
-            abstract_text: None,
-            text_content: None,
-            fulltext_content: None,
-            fulltext_format: FulltextFormat::None,
-            references: Vec::new(),
-            files: vec![initial_file],
-            tags: Vec::new(),
-            file_size_bytes,
-            duplicate_paths: Vec::new(),
-            simhash: None,
-            processing_status: ProcessingStatus::Unprocessed,
-        })
-    } else if let Some(caps) = ARXIV_RE.captures(&stem.to_lowercase()) {
-        let arxiv_id = caps.name("id").map(|m| m.as_str().to_string());
-        let title = format!("arXiv:{}", arxiv_id.as_deref().unwrap_or(&stem));
-
-        Some(Document {
-            id,
-            file_path: path.to_path_buf(),
-            file_name,
-            title,
-            authors: vec![Author::parse("arXiv pre-print")],
-            has_et_al: false,
-            publication_date: None,
-            year: None,
-            venue: Some("arXiv".to_string()),
-            venue_short: Some("arXiv".to_string()),
-            author_keywords: vec!["arXiv".to_string()],
-            publisher: Some("arXiv".to_string()),
-            doi: None,
-            arxiv_id,
-            journal: Some("arXiv".to_string()),
-            volume: None,
-            pages: None,
-            abstract_text: None,
-            text_content: None,
-            fulltext_content: None,
-            fulltext_format: FulltextFormat::None,
-            references: Vec::new(),
-            files: vec![initial_file],
-            tags: vec!["arXiv".to_string()],
-            file_size_bytes,
-            duplicate_paths: Vec::new(),
-            simhash: None,
-            processing_status: ProcessingStatus::Unprocessed,
-        })
-    } else {
-        // Fallback: clean up filename stem as title
-        let title = clean_title(&stem);
-        Some(Document {
-            id,
-            file_path: path.to_path_buf(),
-            file_name,
-            title,
-            authors: vec![Author::parse("Unknown")],
-            has_et_al: false,
-            publication_date: None,
-            year: None,
-            venue: None,
-            venue_short: None,
-            author_keywords: Vec::new(),
-            publisher: None,
-            doi: extract_doi(&stem),
-            arxiv_id: extract_arxiv_id(&stem),
-            journal: None,
-            volume: None,
-            pages: None,
-            abstract_text: None,
-            text_content: None,
-            fulltext_content: None,
-            fulltext_format: FulltextFormat::None,
-            references: Vec::new(),
-            files: vec![initial_file],
-            tags: Vec::new(),
-            file_size_bytes,
-            duplicate_paths: Vec::new(),
-            simhash: None,
-            processing_status: ProcessingStatus::Unprocessed,
-        })
-    }
+    Some(crate::metadata_engine::smart_extract_local(path))
 }
 
 /// Backward compatibility: parses an `Article` (alias for `Document`) from a PDF path.
@@ -489,35 +345,6 @@ pub fn quick_file_fingerprint(path: &Path) -> Option<u64> {
     }
 
     Some(hasher.finish())
-}
-
-fn clean_title(raw: &str) -> String {
-    let replaced = raw
-        .replace('_', " ")
-        .replace("‐", "-") // Unicode hyphen to ascii
-        .replace("—", "-"); // Em-dash to hyphen
-    let mut trimmed = replaced.trim();
-
-    // Strip duplicate counter suffixes like ` (2)`, `(3)`, ` (copy)`
-    while let Some(m) = DUP_COUNTER_RE.find(trimmed) {
-        trimmed = trimmed[..m.start()].trim();
-    }
-
-    trimmed.to_string()
-}
-
-fn extract_arxiv_id(text: &str) -> Option<String> {
-    EXTRACT_ARXIV_RE
-        .captures(text)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-}
-
-fn extract_doi(text: &str) -> Option<String> {
-    EXTRACT_DOI_RE
-        .captures(text)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
 }
 
 #[cfg(test)]

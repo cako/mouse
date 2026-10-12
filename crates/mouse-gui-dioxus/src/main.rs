@@ -75,6 +75,11 @@ fn sync_library_with_db(
     let t0 = Instant::now();
     let scanned = sc.scan();
     for doc in &scanned {
+        if let Ok(Some(existing)) = db.get_document(&doc.id) {
+            if existing.is_enriched() {
+                continue;
+            }
+        }
         let _ = db.upsert_document(doc);
     }
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -167,6 +172,167 @@ fn enrich_next_unprocessed_document(
     }
 }
 
+/// Helper: Resolve & populate metadata from DOI or arXiv APIs in a background thread
+fn populate_from_identifiers_action(
+    db: Database,
+    engine: Arc<MetadataEngine>,
+    doc: Document,
+    mut documents: Signal<Vec<Document>>,
+    mut selected_id: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
+    mut status_msg: Signal<String>,
+) {
+    let title = doc.title.clone();
+    status_msg.set(format!(
+        "Resolving metadata for \"{title}\" via DOI/arXiv..."
+    ));
+    notification.set(Some(format!(
+        "⏳ Fetching official records for \"{title}\"..."
+    )));
+
+    spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let engine_clone = engine.clone();
+
+        std::thread::spawn(move || {
+            let res = engine_clone.populate_from_identifiers(&doc);
+            let _ = tx.send(res);
+        });
+
+        match rx.await {
+            Ok(Ok(enriched)) => {
+                let enriched_title = enriched.title.clone();
+                let enriched_id = enriched.id.clone();
+                let docs = db.get_all_documents().unwrap_or_default();
+                documents.set(docs);
+                selected_id.set(Some(enriched_id));
+                notification.set(Some(format!(
+                    "✓ Populated metadata for \"{enriched_title}\"!"
+                )));
+                status_msg.set(format!(
+                    "Updated and saved \"{enriched_title}\" in database"
+                ));
+            }
+            Ok(Err(e)) => {
+                notification.set(Some(format!("Resolution error: {e}")));
+                status_msg.set(format!("Resolution error: {e}"));
+            }
+            Err(_) => {
+                notification.set(Some("Task interrupted".into()));
+                status_msg.set("Task interrupted".into());
+            }
+        }
+    });
+}
+
+/// Helper: Extract metadata & references using Gemini LLM in a background thread
+fn extract_with_llm_action(
+    db: Database,
+    engine: Arc<MetadataEngine>,
+    doc: Document,
+    mut documents: Signal<Vec<Document>>,
+    mut selected_id: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
+    mut status_msg: Signal<String>,
+) {
+    let title = doc.title.clone();
+    status_msg.set(format!(
+        "Extracting metadata for \"{title}\" via Gemini LLM..."
+    ));
+    notification.set(Some(format!("🤖 Invoking Gemini Flash on \"{title}\"...")));
+
+    spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let engine_clone = engine.clone();
+
+        std::thread::spawn(move || {
+            let res = engine_clone.extract_with_llm(&doc);
+            let _ = tx.send(res);
+        });
+
+        match rx.await {
+            Ok(Ok(enriched)) => {
+                let enriched_title = enriched.title.clone();
+                let enriched_id = enriched.id.clone();
+                let docs = db.get_all_documents().unwrap_or_default();
+                documents.set(docs);
+                selected_id.set(Some(enriched_id));
+                notification.set(Some(format!(
+                    "✓ Extracted metadata via Gemini for \"{enriched_title}\"!"
+                )));
+                status_msg.set(format!("Saved Gemini metadata for \"{enriched_title}\""));
+            }
+            Ok(Err(e)) => {
+                notification.set(Some(format!("Gemini extraction error: {e}")));
+                status_msg.set(format!("Gemini extraction error: {e}"));
+            }
+            Err(_) => {
+                notification.set(Some("Task interrupted".into()));
+                status_msg.set("Task interrupted".into());
+            }
+        }
+    });
+}
+
+/// Helper: Generate 384-d Gemini embeddings and store in LanceDB in a background thread
+fn generate_embeddings_action(
+    db: Database,
+    engine: Arc<MetadataEngine>,
+    doc: Document,
+    mut documents: Signal<Vec<Document>>,
+    mut selected_id: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
+    mut status_msg: Signal<String>,
+) {
+    let title = doc.title.clone();
+    status_msg.set(format!(
+        "Generating 384-d Gemini embeddings for \"{title}\"..."
+    ));
+    notification.set(Some(format!(
+        "🧠 Generating embeddings & indexing into LanceDB..."
+    )));
+
+    spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let engine_clone = engine.clone();
+
+        std::thread::spawn(move || {
+            let res = engine_clone.generate_and_store_embedding(&doc);
+            let _ = tx.send(res);
+        });
+
+        match rx.await {
+            Ok(Ok(enriched)) => {
+                let enriched_title = enriched.title.clone();
+                let enriched_id = enriched.id.clone();
+                let chunk_info = enriched
+                    .tags
+                    .iter()
+                    .find(|t| t.starts_with("vectorized:") && t.ends_with("chunks"))
+                    .map(|t| t.trim_start_matches("vectorized:").to_string())
+                    .unwrap_or_else(|| "multi-chunk".to_string());
+                let docs = db.get_all_documents().unwrap_or_default();
+                documents.set(docs);
+                selected_id.set(Some(enriched_id));
+                notification.set(Some(format!(
+                    "✓ Embeddings indexed in LanceDB ({chunk_info}, 384-dim) for \"{enriched_title}\"!"
+                )));
+                status_msg.set(format!(
+                    "Generated 384-d LanceDB embeddings ({chunk_info}) for \"{enriched_title}\""
+                ));
+            }
+            Ok(Err(e)) => {
+                notification.set(Some(format!("Embedding error: {e}")));
+                status_msg.set(format!("Embedding error: {e}"));
+            }
+            Err(_) => {
+                notification.set(Some("Task interrupted".into()));
+                status_msg.set("Task interrupted".into());
+            }
+        }
+    });
+}
+
 fn render_context_menu(
     menu: ContextMenuState,
     doc: Document,
@@ -231,15 +397,41 @@ fn render_context_menu(
             div {
                 class: "context-menu-item",
                 onclick: {
-                    let path = doc.file_path.clone();
+                    let doc_c = doc.clone();
                     let db = db.clone();
                     let engine = engine.clone();
                     move |_| {
                         context_menu.set(None);
-                        enrich_document_and_sync(db.clone(), engine.clone(), path.clone(), documents, selected_id, notification, status_msg);
+                        populate_from_identifiers_action(db.clone(), engine.clone(), doc_c.clone(), documents, selected_id, notification, status_msg);
                     }
                 },
-                "⚡ Enrich Metadata"
+                "🌐 Populate from DOI/arXiv"
+            }
+            div {
+                class: "context-menu-item",
+                onclick: {
+                    let doc_c = doc.clone();
+                    let db = db.clone();
+                    let engine = engine.clone();
+                    move |_| {
+                        context_menu.set(None);
+                        extract_with_llm_action(db.clone(), engine.clone(), doc_c.clone(), documents, selected_id, notification, status_msg);
+                    }
+                },
+                "🤖 Extract with Gemini LLM"
+            }
+            div {
+                class: "context-menu-item",
+                onclick: {
+                    let doc_c = doc.clone();
+                    let db = db.clone();
+                    let engine = engine.clone();
+                    move |_| {
+                        context_menu.set(None);
+                        generate_embeddings_action(db.clone(), engine.clone(), doc_c.clone(), documents, selected_id, notification, status_msg);
+                    }
+                },
+                "🧠 Generate Embeddings (Gemini)"
             }
             div { class: "context-menu-divider" }
             div {
@@ -375,22 +567,79 @@ fn render_metadata_inspector(
         doc.file_size_bytes,
         doc.file_size_bytes as f64 / 1_048_576.0
     );
-    let path_clone = doc.file_path.clone();
-    let is_enriched = doc.is_enriched();
+    let is_embedded = doc
+        .tags
+        .iter()
+        .any(|t| t == "vectorized" || t == "embedded");
+    let embeddings_info_str = if is_embedded {
+        let chunk_suffix = doc
+            .tags
+            .iter()
+            .find(|t| t.starts_with("vectorized:") && t.ends_with("chunks"))
+            .map(|t| format!(" ({}, 384-dim)", t.trim_start_matches("vectorized:")))
+            .unwrap_or_else(|| " (384-dim)".to_string());
+        format!("✓ Indexed in LanceDB{chunk_suffix}")
+    } else {
+        "Not generated".to_string()
+    };
     let file_path_str = doc.file_path.to_string_lossy().to_string();
     let file_path_for_open = doc.file_path.clone();
     let file_path_for_loc = doc.file_path.clone();
     let duplicate_paths = doc.duplicate_paths.clone();
 
     rsx! {
-        // Single Enrich Button
-        button {
-            class: "btn btn-primary",
-            style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600;",
-            onclick: move |_| {
-                enrich_document_and_sync(db.clone(), engine.clone(), path_clone.clone(), documents, selected_id, notification, status_msg);
-            },
-            if is_enriched { "⚡ Re-enrich Metadata" } else { "⚡ Enrich Metadata" }
+        // Actions Toolbar
+        div {
+            class: "detail-action-toolbar",
+            style: "display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px;",
+
+            // Button 1: Populate from DOI/arXiv
+            button {
+                class: "btn btn-primary",
+                style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px;",
+                title: "Fetch verified metadata, abstract, and references from CrossRef or arXiv APIs using DOI or arXiv ID",
+                onclick: {
+                    let doc_clone = doc.clone();
+                    let db = db.clone();
+                    let engine = engine.clone();
+                    move |_| {
+                        populate_from_identifiers_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+                    }
+                },
+                "🌐 Populate from DOI / arXiv"
+            }
+
+            // Button 2: Extract info from PDF with Gemini LLM
+            button {
+                class: "btn",
+                style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--accent); color: var(--accent);",
+                title: "Use Google Gemini LLM to extract metadata, discover DOI/arXiv, and extract references from PDF text",
+                onclick: {
+                    let doc_clone = doc.clone();
+                    let db = db.clone();
+                    let engine = engine.clone();
+                    move |_| {
+                        extract_with_llm_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+                    }
+                },
+                "🤖 Extract Metadata with Gemini LLM"
+            }
+
+            // Button 3: Extract embeddings (Gemini embedding model)
+            button {
+                class: "btn",
+                style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px;",
+                title: "Generate 384-dimensional text embeddings using Gemini text-embedding-001 and index into LanceDB",
+                onclick: {
+                    let doc_clone = doc.clone();
+                    let db = db.clone();
+                    let engine = engine.clone();
+                    move |_| {
+                        generate_embeddings_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+                    }
+                },
+                if is_embedded { "🧠 Re-generate Embeddings (Gemini)" } else { "🧠 Generate Embeddings (Gemini)" }
+            }
         }
 
         // Simple 2-column metadata table matching SQLite/LanceDB schema
@@ -483,6 +732,16 @@ fn render_metadata_inspector(
                     tr {
                         td { class: "meta-label", "author keywords" }
                         td { class: "meta-value", "{author_keywords_str}" }
+                    }
+                    tr {
+                        td { class: "meta-label", "embeddings" }
+                        td { class: "meta-value",
+                            if is_embedded {
+                                span { style: "color: var(--success); font-weight: 600;", "{embeddings_info_str}" }
+                            } else {
+                                span { style: "color: var(--text-muted); font-style: italic;", "{embeddings_info_str}" }
+                            }
+                        }
                     }
                     tr {
                         td { class: "meta-label", "file_name" }

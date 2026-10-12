@@ -58,6 +58,108 @@ impl GeminiExtractor {
         })
     }
 
+    /// Generates 384-dimensional text embeddings in batch using Gemini's batchEmbedContents API.
+    pub fn generate_embeddings_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, LlmError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents?key={}",
+            self.api_key
+        );
+
+        let mut all_embeddings = Vec::with_capacity(texts.len());
+
+        // Process in sub-batches of up to 30 items
+        for chunk in texts.chunks(30) {
+            let requests: Vec<Value> = chunk
+                .iter()
+                .map(|text| {
+                    let clean = if text.len() > 8000 {
+                        &text[..8000]
+                    } else if text.trim().is_empty() {
+                        "academic research document"
+                    } else {
+                        text
+                    };
+                    json!({
+                        "model": "models/gemini-embedding-001",
+                        "content": {
+                            "parts": [
+                                { "text": clean }
+                            ]
+                        },
+                        "outputDimensionality": 384
+                    })
+                })
+                .collect();
+
+            let body = json!({
+                "requests": requests
+            });
+
+            let client = self.client.clone();
+            let url_clone = url.clone();
+            let resp = crate::run_blocking_safe(move || {
+                client
+                    .post(&url_clone)
+                    .json(&body)
+                    .send()
+                    .map_err(|e| LlmError::Network(e.to_string()))
+            })?;
+
+            if !resp.status().is_success() {
+                let code = resp.status().as_u16();
+                let err_txt = resp.text().unwrap_or_default();
+                return Err(LlmError::Status(code, err_txt));
+            }
+
+            let resp_json: Value = resp.json().map_err(|e| LlmError::Json(e.to_string()))?;
+            let embeddings_arr = resp_json
+                .get("embeddings")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    LlmError::Json("Missing 'embeddings' array in Gemini batch response".into())
+                })?;
+
+            for item in embeddings_arr {
+                let values_val = item
+                    .get("values")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        LlmError::Json("Missing 'values' in embedding item".into())
+                    })?;
+
+                let mut vector = Vec::with_capacity(values_val.len());
+                for val in values_val {
+                    if let Some(f) = val.as_f64() {
+                        vector.push(f as f32);
+                    }
+                }
+
+                if vector.len() != 384 {
+                    return Err(LlmError::Json(format!(
+                        "Expected 384-dim embedding, got {} dimensions",
+                        vector.len()
+                    )));
+                }
+
+                all_embeddings.push(vector);
+            }
+        }
+
+        Ok(all_embeddings)
+    }
+
+    /// Generates a single 384-dimensional text embedding using Gemini's text embedding model.
+    pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>, LlmError> {
+        let mut results = self.generate_embeddings_batch(&[text])?;
+        results
+            .pop()
+            .ok_or_else(|| LlmError::Json("No embedding returned from Gemini".to_string()))
+    }
+
     /// Single-shot comprehensive metadata & references extraction to minimize token cost and API calls.
     pub fn extract(&self, text_snippet: &str) -> Result<LlmExtractedMetadata, LlmError> {
         // Limit snippet to first ~6,000 chars to minimize latency and tokens
@@ -452,4 +554,35 @@ pub fn find_gemini_api_key() -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gemini_embedding_live_if_key_available() {
+        if let Ok(extractor) = GeminiExtractor::new() {
+            let vec = extractor
+                .generate_embedding("Deep learning seismic inversion")
+                .expect("generate embedding");
+            assert_eq!(vec.len(), 384);
+        }
+    }
+
+    #[test]
+    fn test_gemini_embeddings_batch_live_if_key_available() {
+        if let Ok(extractor) = GeminiExtractor::new() {
+            let chunks = vec![
+                "Chunk 1: Seismic interferometry principles and virtual sources.",
+                "Chunk 2: Multidimensional deconvolution with point-spread functions.",
+            ];
+            let vectors = extractor
+                .generate_embeddings_batch(&chunks)
+                .expect("generate batch embeddings");
+            assert_eq!(vectors.len(), 2);
+            assert_eq!(vectors[0].len(), 384);
+            assert_eq!(vectors[1].len(), 384);
+        }
+    }
 }

@@ -16,7 +16,7 @@ pub mod venue;
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
 pub use db::Database;
 pub use http_client::{create_blocking_http_client, run_blocking_safe};
-pub use metadata_engine::MetadataEngine;
+pub use metadata_engine::{smart_extract_local, MetadataEngine};
 
 pub use model::{
     Article, Author, CitationStyle, Document, DocumentFile, FileRole, FulltextFormat,
@@ -28,7 +28,7 @@ pub use scanner::{
 };
 pub use simhash::{compute_paper_simhash, hamming_distance, is_simhash_match};
 pub use vector_db::{
-    compute_pseudo_embedding, DistanceType, Index, OptimizeAction, VectorDatabase, VectorMatch,
-    VectorRecord,
+    compute_pseudo_embedding, DistanceType, DocumentVectorMatch, Index, OptimizeAction,
+    VectorDatabase, VectorMatch, VectorRecord,
 };
 pub use venue::{normalize_venue, NormalizedVenue};

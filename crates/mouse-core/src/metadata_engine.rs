@@ -405,6 +405,378 @@ impl MetadataEngine {
         }
         results
     }
+
+    /// Button 1 Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID.
+    pub fn populate_from_identifiers(&self, doc: &Document) -> Result<Document, EngineError> {
+        let mut updated = doc.clone();
+        let mut resolved = false;
+
+        // 1. Try arXiv if arxiv_id is present
+        if let Some(ref aid) = updated.arxiv_id {
+            tracing::info!("Populating from arXiv API: {}", aid);
+            if let Ok(arxiv_meta) = self.arxiv.fetch(aid) {
+                updated.title = arxiv_meta.title;
+                if !arxiv_meta.authors.is_empty() {
+                    updated.authors = arxiv_meta.authors;
+                }
+                if arxiv_meta.publication_date.is_some() {
+                    updated.publication_date = arxiv_meta.publication_date;
+                }
+                if arxiv_meta.year.is_some() {
+                    updated.year = arxiv_meta.year;
+                }
+                if arxiv_meta.venue.is_some() {
+                    updated.venue = arxiv_meta.venue;
+                }
+                if arxiv_meta.publisher.is_some() {
+                    updated.publisher = arxiv_meta.publisher;
+                }
+                if !arxiv_meta.author_keywords.is_empty() {
+                    updated.author_keywords = arxiv_meta.author_keywords;
+                }
+                if arxiv_meta.abstract_text.is_some() {
+                    updated.abstract_text = arxiv_meta.abstract_text;
+                }
+                if !arxiv_meta.references.is_empty() {
+                    updated.references = arxiv_meta.references;
+                }
+                if let Some(tex) = arxiv_meta.tex_source {
+                    updated.fulltext_content = Some(tex.clone());
+                    updated.text_content = Some(tex);
+                    updated.fulltext_format = FulltextFormat::Tex;
+                }
+                if updated.doi.is_none() && arxiv_meta.doi.is_some() {
+                    updated.doi = arxiv_meta.doi;
+                }
+                resolved = true;
+            }
+        }
+
+        // 2. Try CrossRef if doi is present (or found from arXiv)
+        if let Some(ref d) = updated.doi {
+            tracing::info!("Populating from CrossRef DOI: {}", d);
+            if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
+                if !resolved || updated.title.is_empty() || updated.title == "Untitled" {
+                    updated.title = clean_title(&cr_meta.title);
+                }
+                if !cr_meta.authors.is_empty()
+                    && (!resolved
+                        || updated.authors.is_empty()
+                        || updated.authors[0].last_name == "Unknown")
+                {
+                    updated.authors = cr_meta.authors;
+                }
+                if cr_meta.publication_date.is_some() {
+                    updated.publication_date = cr_meta.publication_date;
+                }
+                if cr_meta.year.is_some() {
+                    updated.year = cr_meta.year;
+                }
+                if cr_meta.venue.is_some() {
+                    updated.venue = cr_meta.venue;
+                }
+                if cr_meta.publisher.is_some() {
+                    updated.publisher = cr_meta.publisher;
+                }
+                if !cr_meta.author_keywords.is_empty() {
+                    updated.author_keywords.extend(cr_meta.author_keywords);
+                    updated.author_keywords.dedup();
+                }
+                if updated.references.is_empty() && !cr_meta.references.is_empty() {
+                    updated.references = cr_meta.references;
+                }
+                resolved = true;
+            }
+        }
+
+        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef bibliographic search
+        if !resolved {
+            let first_author = updated
+                .authors
+                .first()
+                .map(|a| a.last_name.as_str())
+                .unwrap_or("");
+            if !updated.title.is_empty() && updated.title != "Untitled" && first_author != "Unknown"
+            {
+                tracing::info!(
+                    "Searching CrossRef for: {} ({})",
+                    updated.title,
+                    first_author
+                );
+                if let Ok(Some(cr_meta)) = self
+                    .crossref
+                    .search_bibliographic(&updated.title, first_author)
+                {
+                    updated.title = clean_title(&cr_meta.title);
+                    if !cr_meta.authors.is_empty() {
+                        updated.authors = cr_meta.authors;
+                    }
+                    if cr_meta.publication_date.is_some() {
+                        updated.publication_date = cr_meta.publication_date;
+                    }
+                    if cr_meta.year.is_some() {
+                        updated.year = cr_meta.year;
+                    }
+                    if cr_meta.venue.is_some() {
+                        updated.venue = cr_meta.venue;
+                    }
+                    if cr_meta.publisher.is_some() {
+                        updated.publisher = cr_meta.publisher;
+                    }
+                    if cr_meta.doi.is_some() {
+                        updated.doi = cr_meta.doi;
+                    }
+                    if !cr_meta.author_keywords.is_empty() {
+                        updated.author_keywords = cr_meta.author_keywords;
+                    }
+                    if updated.references.is_empty() && !cr_meta.references.is_empty() {
+                        updated.references = cr_meta.references;
+                    }
+                    resolved = true;
+                }
+            }
+        }
+
+        if !resolved {
+            return Err(EngineError::Extractor(
+                "Could not resolve metadata via DOI or arXiv APIs. Please check identifiers or use Gemini LLM extraction.".to_string(),
+            ));
+        }
+
+        // Normalize venue & publisher
+        if let Some(ref v) = updated.venue {
+            let norm_v = crate::venue::normalize_venue(v);
+            updated.venue = Some(norm_v.name);
+            updated.venue_short = norm_v.short_name;
+            if updated.publisher.is_none() {
+                updated.publisher = norm_v.publisher;
+            }
+        }
+        updated.publisher = updated.publisher.map(|p| normalize_publisher(&p));
+
+        // Normalize references simhashes
+        for r in &mut updated.references {
+            if let Some(ref v) = r.venue {
+                let norm_v = crate::venue::normalize_venue(v);
+                r.venue = Some(norm_v.name);
+                r.venue_short = norm_v.short_name;
+            }
+            if r.simhash.is_none() {
+                r.simhash = Some(r.calculate_simhash());
+            }
+        }
+
+        let first_author = updated.authors.first().map(|a| a.last_name.as_str());
+        updated.simhash = Some(crate::simhash::compute_paper_simhash(
+            &updated.title,
+            first_author,
+            updated.year,
+        ));
+        updated.processing_status = ProcessingStatus::Enriched;
+
+        self.db.upsert_document(&updated)?;
+        let _ = self.db.resolve_reference_edges();
+
+        Ok(updated)
+    }
+
+    /// Button 2 Action: Extracts metadata, identifiers (DOI/arXiv), and references from PDF text using Google Gemini LLM.
+    /// If Gemini discovers a DOI or arXiv ID, it also queries CrossRef/arXiv to pull verified authoritative records.
+    pub fn extract_with_llm(&self, doc: &Document) -> Result<Document, EngineError> {
+        let llm = self.llm.as_ref().ok_or_else(|| {
+            EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+        })?;
+
+        let (header_text, total_pages) = extract_pdf_header_text(&doc.file_path);
+        let references_text = if total_pages > 1 {
+            extract_pdf_tail_text(&doc.file_path, total_pages)
+        } else {
+            String::new()
+        };
+
+        let snippet = format!(
+            "FRONT MATTER / HEADER TEXT:\n{}\n\nBIBLIOGRAPHY / REFERENCES SECTION:\n{}",
+            header_text, references_text
+        );
+
+        let llm_meta = llm
+            .extract(&snippet)
+            .map_err(|e| EngineError::Extractor(format!("Gemini extraction failed: {e}")))?;
+
+        let mut updated = doc.clone();
+        if !llm_meta.title.is_empty() && llm_meta.title != "Untitled" {
+            updated.title = clean_title(&llm_meta.title);
+        }
+        if !llm_meta.authors.is_empty() {
+            updated.authors = llm_meta.authors;
+        }
+        if llm_meta.publication_date.is_some() {
+            updated.publication_date = llm_meta.publication_date;
+        }
+        if llm_meta.year.is_some() {
+            updated.year = llm_meta.year;
+        }
+        if llm_meta.venue.is_some() {
+            updated.venue = llm_meta.venue;
+        }
+        if llm_meta.publisher.is_some() {
+            updated.publisher = llm_meta.publisher;
+        }
+        if llm_meta.doi.is_some() {
+            updated.doi = llm_meta.doi;
+        }
+        if llm_meta.arxiv_id.is_some() {
+            updated.arxiv_id = llm_meta.arxiv_id;
+        }
+        if !llm_meta.author_keywords.is_empty() {
+            updated.author_keywords = llm_meta.author_keywords;
+        }
+        if !llm_meta.references.is_empty() {
+            updated.references = llm_meta.references;
+        }
+
+        // If Gemini discovered a DOI or arXiv ID, attempt official resolution to get authoritative metadata
+        if updated.doi.is_some() || updated.arxiv_id.is_some() {
+            if let Ok(enriched_doc) = self.populate_from_identifiers(&updated) {
+                return Ok(enriched_doc);
+            }
+        }
+
+        // Normalize venue & publisher
+        if let Some(ref v) = updated.venue {
+            let norm_v = crate::venue::normalize_venue(v);
+            updated.venue = Some(norm_v.name);
+            updated.venue_short = norm_v.short_name;
+            if updated.publisher.is_none() {
+                updated.publisher = norm_v.publisher;
+            }
+        }
+        updated.publisher = updated.publisher.map(|p| normalize_publisher(&p));
+
+        for r in &mut updated.references {
+            if let Some(ref v) = r.venue {
+                let norm_v = crate::venue::normalize_venue(v);
+                r.venue = Some(norm_v.name);
+                r.venue_short = norm_v.short_name;
+            }
+            if r.simhash.is_none() {
+                r.simhash = Some(r.calculate_simhash());
+            }
+        }
+
+        let first_author = updated.authors.first().map(|a| a.last_name.as_str());
+        updated.simhash = Some(crate::simhash::compute_paper_simhash(
+            &updated.title,
+            first_author,
+            updated.year,
+        ));
+        updated.processing_status = ProcessingStatus::Enriched;
+
+        self.db.upsert_document(&updated)?;
+        let _ = self.db.resolve_reference_edges();
+
+        Ok(updated)
+    }
+
+    /// Button 3 Action: Generates multi-chunk 384-dimensional text embeddings using Gemini
+    /// (via batchEmbedContents) and indexes all chunks into LanceDB for complete paper semantic search.
+    pub fn generate_and_store_embedding(&self, doc: &Document) -> Result<Document, EngineError> {
+        let llm = self.llm.as_ref().ok_or_else(|| {
+            EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+        })?;
+
+        let chunks = prepare_document_chunks(doc);
+        let chunk_strs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
+
+        let vectors = llm
+            .generate_embeddings_batch(&chunk_strs)
+            .map_err(|e| EngineError::Extractor(format!("Gemini batch embedding failed: {e}")))?;
+
+        let chunk_count = vectors.len();
+        let indexed_chunks: Vec<(String, Vec<f32>)> = chunks
+            .into_iter()
+            .zip(vectors.into_iter())
+            .collect();
+
+        crate::vector_db::VectorDatabase::index_document_chunks_sync(doc, indexed_chunks)
+            .map_err(|e| EngineError::Extractor(format!("LanceDB vector indexing error: {e}")))?;
+
+        let mut updated = doc.clone();
+        updated.tags.retain(|t| !t.starts_with("vectorized"));
+        updated.tags.push("vectorized".to_string());
+        updated.tags.push(format!("vectorized:{}chunks", chunk_count));
+
+        self.db.upsert_document(&updated)?;
+
+        Ok(updated)
+    }
+}
+
+/// Chunks a document into semantic passages for multi-vector embedding.
+/// - Chunk 0: High-level overview anchor (Title, Authors, Year, Venue, Abstract).
+/// - Chunks 1..N: Fulltext sections (~3,500 chars per chunk with ~400 char overlap).
+pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
+    let mut chunks = Vec::new();
+
+    // Chunk 0: Overview anchor
+    let mut overview = format!("Title: {}\nAuthors: {}\n", doc.title, doc.display_authors());
+    if let Some(y) = doc.year {
+        overview.push_str(&format!("Year: {}\n", y));
+    }
+    if let Some(ref ven) = doc.venue {
+        overview.push_str(&format!("Venue: {}\n", ven));
+    }
+    if let Some(ref abs) = doc.abstract_text {
+        overview.push_str(&format!("Abstract: {}\n", abs));
+    }
+    chunks.push(overview);
+
+    // Extract body text if available (from fulltext_content, text_content, or PDF file on disk)
+    let body_opt = if let Some(ref ft) = doc.fulltext_content {
+        Some(ft.clone())
+    } else if let Some(ref tc) = doc.text_content {
+        Some(tc.clone())
+    } else if doc.file_path.exists() {
+        extract_fulltext(&doc.file_path).0
+    } else {
+        None
+    };
+
+    if let Some(fulltext) = body_opt {
+        let trimmed = fulltext.trim();
+        // Only generate body chunks if there is substantial text beyond a short snippet
+        if trimmed.len() > 1000 {
+            let chunk_size = 3500;
+            let chunk_overlap = 400;
+            let max_body_chunks = 30;
+
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut start = 0;
+            let mut body_idx = 1;
+
+            while start < chars.len() && body_idx <= max_body_chunks {
+                let end = (start + chunk_size).min(chars.len());
+                let slice: String = chars[start..end].iter().collect();
+                let clean_slice = slice.trim();
+
+                if !clean_slice.is_empty() {
+                    let chunk_text = format!(
+                        "Title: {}\nPassage {} (chars {}-{}):\n{}",
+                        doc.title, body_idx, start, end, clean_slice
+                    );
+                    chunks.push(chunk_text);
+                    body_idx += 1;
+                }
+
+                if end == chars.len() {
+                    break;
+                }
+                start = end.saturating_sub(chunk_overlap);
+            }
+        }
+    }
+
+    chunks
 }
 
 /// Detects canonical file and any supplementary files in the same directory
@@ -451,7 +823,7 @@ fn detect_document_files(canonical_path: &Path, file_size_bytes: u64) -> Vec<Doc
 }
 
 /// Extract text from first 2 pages using pdftotext
-fn extract_pdf_header_text(path: &Path) -> (String, usize) {
+pub fn extract_pdf_header_text(path: &Path) -> (String, usize) {
     let total_pages = get_pdf_page_count(path).unwrap_or(1);
     let output = std::process::Command::new("pdftotext")
         .arg("-f")
@@ -472,7 +844,7 @@ fn extract_pdf_header_text(path: &Path) -> (String, usize) {
 }
 
 /// Extract references section from tail pages
-fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
+pub fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
     let start_page = if total_pages > 4 { total_pages - 3 } else { 1 };
     let output = std::process::Command::new("pdftotext")
         .arg("-f")
@@ -492,7 +864,7 @@ fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
 }
 
 /// Extract fulltext content, trying pure-Rust pdf_oxide first with pdftotext fallback
-fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
+pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
     // Pure Rust pdf_oxide attempt
     if let Ok(doc) = pdf_oxide::PdfDocument::open(path) {
         if let Ok(page_count) = doc.page_count() {
@@ -524,7 +896,7 @@ fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
     (None, FulltextFormat::None)
 }
 
-fn extract_pdf_embedded_info(
+pub fn extract_pdf_embedded_info(
     path: &Path,
 ) -> (Option<String>, Vec<Author>, Vec<String>, Option<i32>) {
     let output = std::process::Command::new("pdfinfo")
@@ -572,7 +944,7 @@ fn extract_pdf_embedded_info(
     (title, authors, keywords, year)
 }
 
-fn get_pdf_page_count(path: &Path) -> Option<usize> {
+pub fn get_pdf_page_count(path: &Path) -> Option<usize> {
     let output = std::process::Command::new("pdfinfo")
         .arg(path)
         .output()
@@ -588,7 +960,7 @@ fn get_pdf_page_count(path: &Path) -> Option<usize> {
     None
 }
 
-fn extract_doi_from_context(file_name: &str, text: &str) -> Option<String> {
+pub fn extract_doi_from_context(file_name: &str, text: &str) -> Option<String> {
     if let Some(cap) = DOI_RE.captures(file_name) {
         return Some(cap[1].to_string());
     }
@@ -598,7 +970,7 @@ fn extract_doi_from_context(file_name: &str, text: &str) -> Option<String> {
     None
 }
 
-fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> {
+pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> {
     let stem = file_name.strip_suffix(".pdf").unwrap_or(file_name);
     static FILENAME_ARXIV_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^(?:arxiv[._-]?)?(\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap());
@@ -620,7 +992,7 @@ fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> 
     None
 }
 
-fn clean_title(title: &str) -> String {
+pub fn clean_title(title: &str) -> String {
     let unescaped = title
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -632,13 +1004,248 @@ fn clean_title(title: &str) -> String {
         .replace("—", "-")
         .replace('_', " ");
 
-    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut result = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    static DUP_COUNTER_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\s*\((?:copy|[1-9]\d{0,2})\)$").unwrap());
+    while let Some(m) = DUP_COUNTER_RE.find(&result) {
+        result = result[..m.start()].trim().to_string();
+    }
+
+    result
 }
 
-fn compute_path_hash(path: &Path) -> u64 {
+pub fn compute_path_hash(path: &Path) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     path.to_string_lossy().hash(&mut hasher);
     hasher.finish()
 }
+
+/// Heuristic extraction of candidate title from the first lines of page text.
+pub fn extract_candidate_title_from_text(text: &str) -> Option<String> {
+    for line in text.lines().take(20) {
+        let trimmed = line.trim();
+        if trimmed.len() < 8 {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("arxiv:")
+            || lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("ieee transactions")
+            || lower.contains("vol.")
+            || lower.contains("volume ")
+            || lower.contains("all rights reserved")
+            || lower.contains("copyright")
+            || lower.contains("proceedings of")
+            || lower.starts_with("doi:")
+            || lower.starts_with("abstract")
+            || lower.starts_with("keywords")
+        {
+            continue;
+        }
+        return Some(clean_title(trimmed));
+    }
+    None
+}
+
+/// Heuristic extraction of candidate authors from page text.
+pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
+    let mut found_title = false;
+    for line in text.lines().take(25) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("abstract")
+            || lower.starts_with("keywords")
+            || lower.starts_with("introduction")
+        {
+            break;
+        }
+        if !found_title {
+            if trimmed.len() >= 8
+                && !lower.starts_with("arxiv:")
+                && !lower.contains("copyright")
+                && !lower.contains("journal")
+            {
+                found_title = true;
+            }
+            continue;
+        }
+        if lower.contains("university")
+            || lower.contains("department")
+            || lower.contains("institute")
+            || lower.contains("@")
+            || lower.contains("laboratory")
+        {
+            continue;
+        }
+        let parsed = crate::scanner::parse_authors_string(trimmed);
+        if !parsed.is_empty()
+            && parsed
+                .iter()
+                .any(|a| !a.last_name.is_empty() && a.last_name != "Unknown")
+        {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
+/// Best-guess regex and smart text extractor that operates 100% locally with zero external network or LLM calls.
+/// Extracts title, authors, DOI, arXiv ID, and companion files.
+pub fn smart_extract_local(path: &Path) -> Document {
+    let file_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    let files = detect_document_files(path, file_size_bytes);
+
+    // 1. Embedded PDF metadata
+    let (embedded_title, embedded_authors, embedded_keywords, embedded_year) =
+        extract_pdf_embedded_info(path);
+
+    // 2. Header text from first 2 pages
+    let (header_text, _pages) = extract_pdf_header_text(path);
+
+    // 3. Scan for explicit identifiers (DOI, arXiv ID)
+    let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
+    let doi = extract_doi_from_context(&file_name, &header_text);
+
+    // 4. Mendeley filename conventions
+    let mendeley_parsed = MENDELEY_RE.captures(&stem).map(|caps| {
+        let authors_raw = caps
+            .name("authors")
+            .map(|m| m.as_str())
+            .unwrap_or("Unknown");
+        let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
+        let title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
+        (authors_raw.to_string(), year, clean_title(title))
+    });
+
+    let mut title = if let Some((_, _, ref t)) = mendeley_parsed {
+        Some(t.clone())
+    } else if let Some(ref et) = embedded_title {
+        if !et.is_empty() && et != "Untitled" && !et.ends_with(".pdf") {
+            Some(clean_title(et))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if title.is_none() && !header_text.trim().is_empty() {
+        title = extract_candidate_title_from_text(&header_text);
+    }
+    let final_title = if let Some(t) = title {
+        t
+    } else if let Some(ref aid) = arxiv_id {
+        if stem.to_lowercase().contains(aid) {
+            format!("arXiv:{aid}")
+        } else {
+            clean_title(&stem)
+        }
+    } else {
+        clean_title(&stem)
+    };
+
+    let has_et_al = mendeley_parsed
+        .as_ref()
+        .map(|(a_raw, _, _)| a_raw.to_lowercase().contains("et al"))
+        .unwrap_or(false);
+
+    let mut authors = if let Some((ref a_raw, _, _)) = mendeley_parsed {
+        crate::scanner::parse_authors_string(a_raw)
+    } else if !embedded_authors.is_empty() {
+        embedded_authors
+    } else if !header_text.trim().is_empty() {
+        extract_candidate_authors_from_text(&header_text)
+    } else {
+        vec![Author::new("", "Unknown")]
+    };
+
+    if authors.is_empty() || (authors.len() == 1 && authors[0].last_name == "Unknown") {
+        if let Some(ref aid) = arxiv_id {
+            if stem.to_lowercase().contains(aid) {
+                authors = vec![Author::parse("arXiv pre-print")];
+            }
+        }
+    }
+
+    if authors.is_empty() {
+        authors = vec![Author::new("", "Unknown")];
+    }
+
+    let year = embedded_year.or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
+    let pub_date = year.map(|y| y.to_string());
+
+    let publisher = crate::publisher::detect_publisher_in_text(&header_text);
+    let venue = crate::publisher::detect_venue_in_text(&header_text);
+
+    let id = format!("{:016x}", compute_path_hash(path));
+    let has_doi = doi.is_some();
+    let has_arxiv = arxiv_id.is_some();
+
+    let processing_status = if has_doi || has_arxiv || !header_text.trim().is_empty() {
+        ProcessingStatus::Parsed
+    } else {
+        ProcessingStatus::Unprocessed
+    };
+
+    let first_author = authors.first().map(|a| a.last_name.as_str());
+    let simhash = Some(crate::simhash::compute_paper_simhash(
+        &final_title,
+        first_author,
+        year,
+    ));
+
+    Document {
+        id,
+        file_path: path.to_path_buf(),
+        file_name,
+        title: final_title,
+        authors,
+        has_et_al,
+        publication_date: pub_date,
+        year,
+        venue,
+        venue_short: None,
+        author_keywords: embedded_keywords,
+        publisher,
+        doi,
+        arxiv_id,
+        journal: None,
+        volume: None,
+        pages: None,
+        abstract_text: None,
+        text_content: if header_text.is_empty() {
+            None
+        } else {
+            Some(header_text)
+        },
+        fulltext_content: None,
+        fulltext_format: FulltextFormat::None,
+        references: Vec::new(),
+        files,
+        tags: Vec::new(),
+        file_size_bytes,
+        duplicate_paths: Vec::new(),
+        simhash,
+        processing_status,
+    }
+}
+
+#[cfg(test)]
+mod tests;
+

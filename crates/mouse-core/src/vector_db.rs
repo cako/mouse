@@ -54,6 +54,23 @@ pub struct VectorMatch {
     pub distance: f32,
 }
 
+/// Aggregated search result representing a matched document across its chunk embeddings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentVectorMatch {
+    pub document_id: String,
+    pub title: String,
+    pub authors: String,
+    pub year: Option<i32>,
+    /// Minimum distance across all matching chunks of this document (lower is more similar for cosine distance)
+    pub best_distance: f32,
+    /// The specific chunk text that had the highest similarity
+    pub best_chunk_text: String,
+    /// Total number of chunks in this document that matched the search query
+    pub matching_chunks_count: usize,
+    /// Distances of each matching chunk
+    pub chunk_distances: Vec<f32>,
+}
+
 /// LanceDB-backed vector database for semantic search, text chunk embeddings, and RAG.
 pub struct VectorDatabase {
     connection: lancedb::Connection,
@@ -101,36 +118,126 @@ impl VectorDatabase {
         })
     }
 
-    /// Indexes a document's abstract or primary content.
+    /// Default location for LanceDB vector storage at `~/.mouse/lancedb` (or `./lancedb`).
+    pub fn default_path() -> std::path::PathBuf {
+        if let Some(home) = std::env::var_os("HOME") {
+            std::path::PathBuf::from(home)
+                .join(".mouse")
+                .join("lancedb")
+        } else {
+            std::path::PathBuf::from("./lancedb")
+        }
+    }
+
+    /// Synchronous helper to index multiple chunks for a document into LanceDB in an isolated thread.
+    pub fn index_document_chunks_sync(
+        doc: &Document,
+        chunks: Vec<(String, Vec<f32>)>,
+    ) -> Result<(), VectorDbError> {
+        let path = Self::default_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::create_dir_all(&path);
+
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        let dim = chunks[0].1.len();
+        let doc_clone = doc.clone();
+
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    VectorDbError::Lance(lancedb::Error::Runtime {
+                        message: e.to_string(),
+                    })
+                })?;
+            rt.block_on(async {
+                let vdb = Self::connect(&path, dim).await?;
+                vdb.index_document_chunks(&doc_clone, &chunks).await?;
+                Ok::<(), VectorDbError>(())
+            })
+        })
+        .join()
+        .map_err(|_| {
+            VectorDbError::Lance(lancedb::Error::Runtime {
+                message: "Vector DB thread panicked".into(),
+            })
+        })?
+    }
+
+    /// Synchronous helper to index a single document vector into LanceDB in an isolated thread.
+    pub fn index_document_sync(
+        doc: &Document,
+        vector: Vec<f32>,
+        chunk_text: Option<&str>,
+    ) -> Result<(), VectorDbError> {
+        let text = chunk_text
+            .or(doc.abstract_text.as_deref())
+            .or(doc.text_content.as_deref())
+            .unwrap_or(&doc.title)
+            .to_string();
+        Self::index_document_chunks_sync(doc, vec![(text, vector)])
+    }
+
+    /// Indexes multiple chunk vectors for a document into LanceDB.
+    /// Deletes prior chunks for this document to guarantee idempotency.
+    pub async fn index_document_chunks(
+        &self,
+        doc: &Document,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<(), VectorDbError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
+        for (_, vec) in chunks {
+            if vec.len() != self.dim {
+                return Err(VectorDbError::DimensionMismatch {
+                    expected: self.dim,
+                    actual: vec.len(),
+                });
+            }
+        }
+
+        // Delete any prior chunks for this document
+        let _ = self.delete_document(&doc.id).await;
+
+        let records: Vec<VectorRecord> = chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, (chunk_text, vec))| VectorRecord {
+                id: format!("doc:{}:chunk:{}", doc.id, idx),
+                document_id: doc.id.clone(),
+                title: doc.title.clone(),
+                authors: doc.display_authors(),
+                text: chunk_text.clone(),
+                year: doc.year,
+                vector: vec.clone(),
+            })
+            .collect();
+
+        self.upsert_records(records).await
+    }
+
+    /// Indexes a single document vector's abstract or primary content.
     pub async fn index_document(
         &self,
         doc: &Document,
         vector: Vec<f32>,
         chunk_text: Option<&str>,
     ) -> Result<(), VectorDbError> {
-        if vector.len() != self.dim {
-            return Err(VectorDbError::DimensionMismatch {
-                expected: self.dim,
-                actual: vector.len(),
-            });
-        }
-
         let text = chunk_text
             .or(doc.abstract_text.as_deref())
             .or(doc.text_content.as_deref())
             .unwrap_or(&doc.title);
 
-        let record = VectorRecord {
-            id: format!("doc:{}", doc.id),
-            document_id: doc.id.clone(),
-            title: doc.title.clone(),
-            authors: doc.display_authors(),
-            text: text.to_string(),
-            year: doc.year,
-            vector,
-        };
-
-        self.upsert_records(vec![record]).await
+        self.index_document_chunks(doc, &[(text.to_string(), vector)])
+            .await
     }
 
     /// Upserts a batch of vector records into LanceDB.
@@ -284,6 +391,269 @@ impl VectorDatabase {
         }
 
         Ok(matches)
+    }
+
+    /// Fetches all vector chunk records associated with a document_id.
+    pub async fn get_document_vectors(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<VectorRecord>, VectorDbError> {
+        let table = self.connection.open_table(TABLE_NAME).execute().await?;
+        let batches = table
+            .query()
+            .only_if(&format!("document_id = '{doc_id}'"))
+            .execute()
+            .await?
+            .try_collect::<Vec<RecordBatch>>()
+            .await?;
+
+        let mut records = Vec::new();
+        for batch in batches {
+            let row_count = batch.num_rows();
+            let id_col = batch
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let doc_id_col = batch
+                .column_by_name("document_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let title_col = batch
+                .column_by_name("title")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let authors_col = batch
+                .column_by_name("authors")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let text_col = batch
+                .column_by_name("text")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let year_col = batch
+                .column_by_name("year")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
+            let vector_col = batch
+                .column_by_name("vector")
+                .and_then(|c| c.as_any().downcast_ref::<FixedSizeListArray>());
+
+            for i in 0..row_count {
+                let id = id_col.map(|c| c.value(i).to_string()).unwrap_or_default();
+                let document_id = doc_id_col
+                    .map(|c| c.value(i).to_string())
+                    .unwrap_or_default();
+                let title = title_col
+                    .map(|c| c.value(i).to_string())
+                    .unwrap_or_default();
+                let authors = authors_col
+                    .map(|c| c.value(i).to_string())
+                    .unwrap_or_default();
+                let text = text_col.map(|c| c.value(i).to_string()).unwrap_or_default();
+                let year = year_col.and_then(|c| {
+                    if c.is_valid(i) {
+                        Some(c.value(i))
+                    } else {
+                        None
+                    }
+                });
+
+                let mut vector = Vec::with_capacity(self.dim);
+                if let Some(v_col) = vector_col {
+                    let item_array = v_col.value(i);
+                    if let Some(float_arr) = item_array.as_any().downcast_ref::<Float32Array>() {
+                        vector.extend_from_slice(float_arr.values());
+                    }
+                }
+
+                records.push(VectorRecord {
+                    id,
+                    document_id,
+                    title,
+                    authors,
+                    text,
+                    year,
+                    vector,
+                });
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Searches across all chunk embeddings in the database and aggregates matches at the document level.
+    /// When multiple chunks of the same document match, the closest chunk distance (minimum distance /
+    /// maximum similarity) is recorded, while aggregating the matching chunk count and best chunk excerpt.
+    pub async fn search_similar_documents(
+        &self,
+        query_vector: &[f32],
+        limit: usize,
+    ) -> Result<Vec<DocumentVectorMatch>, VectorDbError> {
+        let raw_chunk_limit = (limit * 8).max(64);
+        let raw_matches = self.search_nearest(query_vector, raw_chunk_limit).await?;
+
+        let mut doc_map: std::collections::HashMap<String, DocumentVectorMatch> =
+            std::collections::HashMap::new();
+
+        for m in raw_matches {
+            doc_map
+                .entry(m.document_id.clone())
+                .and_modify(|existing| {
+                    existing.matching_chunks_count += 1;
+                    existing.chunk_distances.push(m.distance);
+                    if m.distance < existing.best_distance {
+                        existing.best_distance = m.distance;
+                        existing.best_chunk_text = m.text.clone();
+                    }
+                })
+                .or_insert_with(|| DocumentVectorMatch {
+                    document_id: m.document_id,
+                    title: m.title,
+                    authors: m.authors,
+                    year: m.year,
+                    best_distance: m.distance,
+                    best_chunk_text: m.text,
+                    matching_chunks_count: 1,
+                    chunk_distances: vec![m.distance],
+                });
+        }
+
+        let mut doc_matches: Vec<DocumentVectorMatch> = doc_map.into_values().collect();
+        doc_matches.sort_by(|a, b| {
+            a.best_distance
+                .partial_cmp(&b.best_distance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        if doc_matches.len() > limit {
+            doc_matches.truncate(limit);
+        }
+
+        Ok(doc_matches)
+    }
+
+    /// Synchronous helper to search similar documents in an isolated background thread.
+    pub fn search_similar_documents_sync(
+        query_vector: &[f32],
+        limit: usize,
+    ) -> Result<Vec<DocumentVectorMatch>, VectorDbError> {
+        let path = Self::default_path();
+        let dim = query_vector.len();
+        let q_vec = query_vector.to_vec();
+
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    VectorDbError::Lance(lancedb::Error::Runtime {
+                        message: e.to_string(),
+                    })
+                })?;
+            rt.block_on(async {
+                let vdb = Self::connect(&path, dim).await?;
+                vdb.search_similar_documents(&q_vec, limit).await
+            })
+        })
+        .join()
+        .map_err(|_| {
+            VectorDbError::Lance(lancedb::Error::Runtime {
+                message: "Vector DB thread panicked".into(),
+            })
+        })?
+    }
+
+    /// Finds similar documents to a given document by checking across ALL of the target document's
+    /// chunk embeddings against all chunk embeddings of all other documents in the database.
+    pub async fn find_similar_to_document(
+        &self,
+        target_doc_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DocumentVectorMatch>, VectorDbError> {
+        let target_chunks = self.get_document_vectors(target_doc_id).await?;
+        if target_chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let filter = format!("document_id != '{target_doc_id}'");
+        let raw_chunk_limit = (limit * 5).max(30);
+
+        let mut doc_map: std::collections::HashMap<String, DocumentVectorMatch> =
+            std::collections::HashMap::new();
+
+        for chunk_rec in &target_chunks {
+            let matches = self
+                .search_nearest_with_options(
+                    &chunk_rec.vector,
+                    raw_chunk_limit,
+                    Some(&filter),
+                    Some(DistanceType::Cosine),
+                    None,
+                    None,
+                )
+                .await?;
+
+            for m in matches {
+                doc_map
+                    .entry(m.document_id.clone())
+                    .and_modify(|existing| {
+                        existing.matching_chunks_count += 1;
+                        existing.chunk_distances.push(m.distance);
+                        if m.distance < existing.best_distance {
+                            existing.best_distance = m.distance;
+                            existing.best_chunk_text = m.text.clone();
+                        }
+                    })
+                    .or_insert_with(|| DocumentVectorMatch {
+                        document_id: m.document_id,
+                        title: m.title,
+                        authors: m.authors,
+                        year: m.year,
+                        best_distance: m.distance,
+                        best_chunk_text: m.text,
+                        matching_chunks_count: 1,
+                        chunk_distances: vec![m.distance],
+                    });
+            }
+        }
+
+        let mut doc_matches: Vec<DocumentVectorMatch> = doc_map.into_values().collect();
+        doc_matches.sort_by(|a, b| {
+            a.best_distance
+                .partial_cmp(&b.best_distance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        if doc_matches.len() > limit {
+            doc_matches.truncate(limit);
+        }
+
+        Ok(doc_matches)
+    }
+
+    /// Synchronous helper to find similar documents for a target document across all chunks in an isolated thread.
+    pub fn find_similar_to_document_sync(
+        target_doc_id: &str,
+        dim: usize,
+        limit: usize,
+    ) -> Result<Vec<DocumentVectorMatch>, VectorDbError> {
+        let path = Self::default_path();
+        let doc_id = target_doc_id.to_string();
+
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    VectorDbError::Lance(lancedb::Error::Runtime {
+                        message: e.to_string(),
+                    })
+                })?;
+            rt.block_on(async {
+                let vdb = Self::connect(&path, dim).await?;
+                vdb.find_similar_to_document(&doc_id, limit).await
+            })
+        })
+        .join()
+        .map_err(|_| {
+            VectorDbError::Lance(lancedb::Error::Runtime {
+                message: "Vector DB thread panicked".into(),
+            })
+        })?
     }
 
     /// Performs table compaction and maintenance:
@@ -528,5 +898,159 @@ mod tests {
         // Delete doc1
         vdb.delete_document("doc1").await.expect("delete");
         assert_eq!(vdb.count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_lancedb_multi_chunk_search_and_similarity() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let vdb = VectorDatabase::connect(temp_dir.path(), 64)
+            .await
+            .expect("connect");
+
+        let mut doc1 = crate::test_utils::mock_document("doc1", "Attention Is All You Need");
+        doc1.authors = vec![crate::test_utils::mock_author("Ashish", "Vaswani")];
+        doc1.year = Some(2017);
+
+        let chunks1 = vec![
+            (
+                "Chunk 0: Overview - Attention Is All You Need. We propose the Transformer model."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "Transformer attention sequence transduction neural network",
+                    64,
+                ),
+            ),
+            (
+                "Chunk 1: Multi-head attention mechanisms and self-attention layers in transformer encoder."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "Multi-head self-attention mechanisms transformer encoder",
+                    64,
+                ),
+            ),
+            (
+                "Chunk 2: Positional encodings and sinusoidal frequencies for sequence order."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "Positional encodings sinusoidal frequencies sequence order",
+                    64,
+                ),
+            ),
+        ];
+        vdb.index_document_chunks(&doc1, &chunks1)
+            .await
+            .expect("index doc1 chunks");
+
+        let mut doc2 = crate::test_utils::mock_document(
+            "doc2",
+            "BERT: Pre-training of Deep Bidirectional Transformers",
+        );
+        doc2.authors = vec![crate::test_utils::mock_author("Jacob", "Devlin")];
+        doc2.year = Some(2018);
+
+        let chunks2 = vec![
+            (
+                "Chunk 0: Overview - BERT uses bidirectional transformer representations for language."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "BERT bidirectional transformer representations language models",
+                    64,
+                ),
+            ),
+            (
+                "Chunk 1: Masked language modeling and fine-tuning transformer attention heads."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "Masked language modeling transformer attention heads fine tuning",
+                    64,
+                ),
+            ),
+        ];
+        vdb.index_document_chunks(&doc2, &chunks2)
+            .await
+            .expect("index doc2 chunks");
+
+        let mut doc3 = crate::test_utils::mock_document(
+            "doc3",
+            "Seismic Interferometry by Multidimensional Deconvolution",
+        );
+        doc3.authors = vec![crate::test_utils::mock_author("Kees", "Wapenaar")];
+        doc3.year = Some(2011);
+
+        let chunks3 = vec![
+            (
+                "Chunk 0: Overview - Seismic interferometry redatuming and Green's function retrieval."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "Seismic interferometry redatuming Greens function geophysics acoustic wavefields",
+                    64,
+                ),
+            ),
+            (
+                "Chunk 1: Multidimensional deconvolution with point-spread functions and ill-posed inversions."
+                    .to_string(),
+                compute_pseudo_embedding(
+                    "Multidimensional deconvolution point spread functions seismic inversion",
+                    64,
+                ),
+            ),
+        ];
+        vdb.index_document_chunks(&doc3, &chunks3)
+            .await
+            .expect("index doc3 chunks");
+
+        // Verify total chunk count: 3 + 2 + 2 = 7 chunks in LanceDB
+        assert_eq!(vdb.count().await.unwrap(), 7);
+
+        // Verify get_document_vectors returns all 3 chunks for doc1
+        let doc1_vecs = vdb
+            .get_document_vectors("doc1")
+            .await
+            .expect("get doc1 vectors");
+        assert_eq!(doc1_vecs.len(), 3);
+        assert_eq!(doc1_vecs[0].vector.len(), 64);
+
+        // Search similar documents across all chunk embeddings with a query vector for self-attention
+        let query_vec = compute_pseudo_embedding("self-attention multi-head transformer", 64);
+        let matches = vdb
+            .search_similar_documents(&query_vec, 3)
+            .await
+            .expect("search similar docs");
+
+        // Documents should be aggregated at the document level
+        assert_eq!(matches.len(), 3);
+        // doc1 and doc2 (Transformer/BERT) should have lower distance than doc3 (seismic interferometry)
+        assert!(matches[0].document_id == "doc1" || matches[0].document_id == "doc2");
+        assert!(matches[0].best_distance <= matches[2].best_distance);
+
+        // Find documents similar to doc1 (Attention Is All You Need) across all chunks:
+        // doc2 (BERT) must be more similar than doc3 (geophysics)
+        let similar_to_doc1 = vdb
+            .find_similar_to_document("doc1", 2)
+            .await
+            .expect("find similar to doc1");
+
+        assert_eq!(similar_to_doc1.len(), 2);
+        assert_eq!(similar_to_doc1[0].document_id, "doc2");
+        assert_eq!(similar_to_doc1[1].document_id, "doc3");
+        assert!(similar_to_doc1[0].best_distance < similar_to_doc1[1].best_distance);
+        assert!(similar_to_doc1[0].matching_chunks_count >= 1);
+        assert!(!similar_to_doc1[0].best_chunk_text.is_empty());
+
+        // Test idempotency: re-indexing doc1 with 2 chunks replaces the previous 3 chunks
+        let chunks1_updated = vec![
+            (
+                "Chunk 0: Updated overview of transformers.".to_string(),
+                compute_pseudo_embedding("Transformers neural networks", 64),
+            ),
+            (
+                "Chunk 1: Updated attention layers.".to_string(),
+                compute_pseudo_embedding("Attention layers", 64),
+            ),
+        ];
+        vdb.index_document_chunks(&doc1, &chunks1_updated)
+            .await
+            .expect("reindex doc1");
+        assert_eq!(vdb.count().await.unwrap(), 6); // 2 + 2 + 2 = 6
     }
 }

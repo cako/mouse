@@ -229,3 +229,43 @@ fn test_process_arxiv_1805_02632() {
     assert_eq!(doc.year, Some(2018));
     assert_eq!(doc.arxiv_id, Some("1805.02632".to_string()));
 }
+
+#[test]
+fn test_smart_extract_local_and_populate_identifiers() {
+    let sample_dir = [
+        PathBuf::from("sample_articles"),
+        PathBuf::from("../../sample_articles"),
+        PathBuf::from("/home/cdacosta/Coding/rust/mouse/sample_articles"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .expect("Find sample_articles directory");
+
+    let paper_path = sample_dir.join("Vaswani et al. - 2017 - Attention Is All You Need.pdf");
+
+    // 1. Smart local extraction (best-guess regex/smart text only pipeline)
+    let local_doc = mouse_core::smart_extract_local(&paper_path);
+    assert_eq!(local_doc.title, "Attention Is All You Need");
+    assert!(local_doc
+        .arxiv_id
+        .as_deref()
+        .unwrap()
+        .starts_with("1706.03762"));
+    assert_eq!(
+        local_doc.processing_status,
+        mouse_core::ProcessingStatus::Parsed
+    );
+
+    // 2. Populate from identifiers (button 1 action)
+    let db = Database::open_in_memory().expect("in-memory db");
+    let engine = MetadataEngine::new(db.clone());
+    let populated_doc = engine
+        .populate_from_identifiers(&local_doc)
+        .expect("populate from arxiv id");
+    assert_eq!(populated_doc.title, "Attention Is All You Need");
+    assert_eq!(populated_doc.authors[0].last_name, "Vaswani");
+    assert_eq!(
+        populated_doc.processing_status,
+        mouse_core::ProcessingStatus::Enriched
+    );
+}
