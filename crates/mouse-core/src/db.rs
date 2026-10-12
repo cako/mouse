@@ -125,6 +125,9 @@ impl Database {
                 abstract_text TEXT,
                 fulltext_content TEXT,
                 fulltext_format TEXT NOT NULL DEFAULT 'None',
+                pdftotext_content TEXT,
+                tex_content TEXT,
+                decompiled_content TEXT,
                 tags TEXT,
                 file_size_bytes INTEGER NOT NULL DEFAULT 0,
                 duplicate_paths TEXT,
@@ -210,6 +213,15 @@ impl Database {
             "ALTER TABLE documents ADD COLUMN processing_status TEXT",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE documents ADD COLUMN pdftotext_content TEXT",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN tex_content TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE documents ADD COLUMN decompiled_content TEXT",
+            [],
+        );
 
         // Data sanitization migrations for speaker asterisks and HTML entities
         let _ = conn.execute(
@@ -260,6 +272,7 @@ impl Database {
 
         let fulltext_fmt = match doc.fulltext_format {
             FulltextFormat::Tex => "Tex",
+            FulltextFormat::Decompiled => "Decompiled",
             FulltextFormat::Txt => "Txt",
             FulltextFormat::None => "None",
         };
@@ -267,13 +280,15 @@ impl Database {
         let tags_json = serde_json::to_string(&doc.tags)?;
         let dup_json = serde_json::to_string(&doc.duplicate_paths)?;
         let doc_simhash = doc.simhash.unwrap_or_else(|| doc.calculate_simhash());
+        let effective_ft = doc.effective_fulltext().map(|s| s.to_string());
 
         tx.execute(
             "INSERT OR REPLACE INTO documents (
                 id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                 doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, CURRENT_TIMESTAMP)",
+                fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                pdftotext_content, tex_content, decompiled_content, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, CURRENT_TIMESTAMP)",
             params![
                 doc.id,
                 doc.file_path.to_string_lossy(),
@@ -291,13 +306,16 @@ impl Database {
                 doc.volume,
                 doc.pages,
                 doc.abstract_text,
-                doc.fulltext_content,
+                effective_ft,
                 fulltext_fmt,
                 tags_json,
                 doc.file_size_bytes as i64,
                 dup_json,
                 doc_simhash as i64,
                 doc.status().as_str(),
+                doc.pdftotext_content,
+                doc.tex_content,
+                doc.decompiled_content,
             ],
         )?;
 
@@ -311,7 +329,7 @@ impl Database {
                 doc.title,
                 doc.display_authors(),
                 doc.abstract_text,
-                doc.fulltext_content,
+                effective_ft,
                 tags_json,
             ],
         );
@@ -398,7 +416,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                    pdftotext_content, tex_content, decompiled_content
              FROM documents
              ORDER BY title ASC",
         )?;
@@ -412,6 +431,7 @@ impl Database {
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
+                "Decompiled" => FulltextFormat::Decompiled,
                 "Txt" => FulltextFormat::Txt,
                 _ => FulltextFormat::None,
             };
@@ -448,6 +468,9 @@ impl Database {
                 text_content: row.get(16)?,
                 fulltext_content: row.get(16)?,
                 fulltext_format,
+                pdftotext_content: row.get(23)?,
+                tex_content: row.get(24)?,
+                decompiled_content: row.get(25)?,
                 authors: Vec::new(),
                 author_keywords: Vec::new(),
                 references: Vec::new(),
@@ -482,7 +505,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                    pdftotext_content, tex_content, decompiled_content
              FROM documents WHERE id = ?1",
         )?;
 
@@ -496,6 +520,7 @@ impl Database {
 
                 let fulltext_format = match fulltext_fmt_str.as_str() {
                     "Tex" => FulltextFormat::Tex,
+                    "Decompiled" => FulltextFormat::Decompiled,
                     "Txt" => FulltextFormat::Txt,
                     _ => FulltextFormat::None,
                 };
@@ -532,6 +557,9 @@ impl Database {
                     text_content: row.get(16)?,
                     fulltext_content: row.get(16)?,
                     fulltext_format,
+                    pdftotext_content: row.get(23)?,
+                    tex_content: row.get(24)?,
+                    decompiled_content: row.get(25)?,
                     authors: Vec::new(),
                     author_keywords: Vec::new(),
                     references: Vec::new(),
@@ -756,7 +784,8 @@ impl Database {
             "SELECT d.id, d.file_path, d.file_name, d.title, d.has_et_al, d.publication_date, d.year,
                     d.venue, d.venue_short, d.publisher, d.doi, d.arxiv_id, d.journal, d.volume, d.pages,
                     d.abstract_text, d.fulltext_content, d.fulltext_format, d.tags, d.file_size_bytes,
-                    d.duplicate_paths, d.simhash, d.processing_status
+                    d.duplicate_paths, d.simhash, d.processing_status,
+                    d.pdftotext_content, d.tex_content, d.decompiled_content
              FROM documents_fts fts
              JOIN documents d ON fts.id = d.id
              WHERE documents_fts MATCH ?1
@@ -773,6 +802,7 @@ impl Database {
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
+                "Decompiled" => FulltextFormat::Decompiled,
                 "Txt" => FulltextFormat::Txt,
                 _ => FulltextFormat::None,
             };
@@ -809,6 +839,9 @@ impl Database {
                 text_content: row.get(16)?,
                 fulltext_content: row.get(16)?,
                 fulltext_format,
+                pdftotext_content: row.get(23)?,
+                tex_content: row.get(24)?,
+                decompiled_content: row.get(25)?,
                 authors: Vec::new(),
                 author_keywords: Vec::new(),
                 references: Vec::new(),

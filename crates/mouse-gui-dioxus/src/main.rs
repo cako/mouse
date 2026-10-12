@@ -172,6 +172,57 @@ fn enrich_next_unprocessed_document(
     }
 }
 
+/// Helper: Run Stage 1 extraction (embedded info, headers, DOI/arXiv, and pdftotext) in a background thread
+fn extract_local_action(
+    db: Database,
+    engine: Arc<MetadataEngine>,
+    doc: Document,
+    mut documents: Signal<Vec<Document>>,
+    mut selected_id: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
+    mut status_msg: Signal<String>,
+) {
+    let title = doc.title.clone();
+    status_msg.set(format!(
+        "Stage 1: Extracting local info & pdftotext for \"{title}\"..."
+    ));
+    notification.set(Some(format!(
+        "⏳ Extracting local PDF metadata & fulltext for \"{title}\"..."
+    )));
+
+    spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let engine_clone = engine.clone();
+
+        std::thread::spawn(move || {
+            let res = engine_clone.extract_local_info_and_fulltext(&doc);
+            let _ = tx.send(res);
+        });
+
+        match rx.await {
+            Ok(Ok(updated)) => {
+                let updated_title = updated.title.clone();
+                let updated_id = updated.id.clone();
+                let docs = db.get_all_documents().unwrap_or_default();
+                documents.set(docs);
+                selected_id.set(Some(updated_id));
+                notification.set(Some(format!("✓ Stage 1 complete for \"{updated_title}\"!")));
+                status_msg.set(format!(
+                    "Extracted local metadata & pdftotext for \"{updated_title}\""
+                ));
+            }
+            Ok(Err(e)) => {
+                notification.set(Some(format!("Stage 1 extraction error: {e}")));
+                status_msg.set(format!("Stage 1 extraction error: {e}"));
+            }
+            Err(_) => {
+                notification.set(Some("Stage 1 task interrupted".into()));
+                status_msg.set("Stage 1 task interrupted".into());
+            }
+        }
+    });
+}
+
 /// Helper: Resolve & populate metadata from DOI or arXiv APIs in a background thread
 fn populate_from_identifiers_action(
     db: Database,
@@ -587,49 +638,145 @@ fn render_metadata_inspector(
     let file_path_for_loc = doc.file_path.clone();
     let duplicate_paths = doc.duplicate_paths.clone();
 
+    let pct = doc.stage_progress_percent();
+    let completed_count = doc.completed_stages_count();
+    let pct_str = format!("{pct}%");
+    let progress_bar_style = format!("width: {pct}%;");
+    let stage_1_done = doc.has_stage_1();
+    let stage_2_done = doc.has_stage_2();
+    let stage_3_done = doc.has_stage_3();
+    let stage_4_done = doc.has_stage_4();
+    let stage_2_src_label = doc.stage_2_source_label().unwrap_or("Pending 2a/2b");
+    let active_source_label = doc.active_fulltext_source_label();
+
+    let tex_detail_str = doc
+        .tex_content
+        .as_ref()
+        .map(|t| format!("✓ Available ({:.1} KB)", t.len() as f64 / 1024.0))
+        .unwrap_or_else(|| "— None".to_string());
+
+    let decompiled_detail_str = doc
+        .decompiled_content
+        .as_ref()
+        .map(|t| format!("✓ Available ({:.1} KB)", t.len() as f64 / 1024.0))
+        .unwrap_or_else(|| "— None".to_string());
+
+    let pdftotext_detail_str = doc
+        .pdftotext_content
+        .as_ref()
+        .map(|t| {
+            format!(
+                "✓ Extracted ({:.1} KB, ~{} w)",
+                t.len() as f64 / 1024.0,
+                t.split_whitespace().count()
+            )
+        })
+        .unwrap_or_else(|| "— Not extracted".to_string());
+
     rsx! {
+        // Stage Progress Bar Card
+        div {
+            class: "inspector-stage-card",
+            div {
+                class: "inspector-stage-header",
+                span { class: "stage-header-title", "Pipeline Progress" }
+                span { class: "stage-header-pct", "{completed_count}/4 Stages ({pct_str})" }
+            }
+            div {
+                class: "stage-progress-bar-track",
+                div {
+                    class: "stage-progress-bar-fill",
+                    style: "{progress_bar_style}",
+                }
+            }
+            div {
+                class: "stage-steps-grid",
+                div {
+                    class: if stage_1_done { "stage-step-item completed" } else { "stage-step-item" },
+                    span { class: "stage-step-title", "1. Local PDF" }
+                    span { class: "stage-step-status", if stage_1_done { "✓ Text & IDs extracted" } else { "○ Pending local extract" } }
+                }
+                div {
+                    class: if stage_2_done { "stage-step-item completed" } else { "stage-step-item" },
+                    span { class: "stage-step-title", "2. Metadata & TeX" }
+                    span { class: "stage-step-status", if stage_2_done { "{stage_2_src_label}" } else { "○ Pending 2a/2b" } }
+                }
+                div {
+                    class: if stage_3_done { "stage-step-item completed" } else { "stage-step-item" },
+                    span { class: "stage-step-title", "3. Embeddings" }
+                    span { class: "stage-step-status", if stage_3_done { "✓ LanceDB (384-d)" } else { "○ Not generated" } }
+                }
+                div {
+                    class: if stage_4_done { "stage-step-item completed" } else { "stage-step-item" },
+                    span { class: "stage-step-title", "4. Decompiled" }
+                    span { class: "stage-step-status", if stage_4_done { "✓ LaTeX Decompiled" } else { "○ Planned (LLM)" } }
+                }
+            }
+        }
+
         // Actions Toolbar
         div {
             class: "detail-action-toolbar",
-            style: "display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px;",
+            style: "display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;",
 
-            // Button 1: Populate from DOI/arXiv
+            // Stage 1 Button: Extract Local Info & pdftotext
             button {
-                class: "btn btn-primary",
+                class: if stage_1_done { "btn btn-success" } else { "btn btn-primary" },
                 style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px;",
-                title: "Fetch verified metadata, abstract, and references from CrossRef or arXiv APIs using DOI or arXiv ID",
+                title: "Stage 1: Extract title, authors, DOI, arXiv ID, and fulltext using pdftotext from the local PDF file",
                 onclick: {
                     let doc_clone = doc.clone();
                     let db = db.clone();
                     let engine = engine.clone();
                     move |_| {
-                        populate_from_identifiers_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+                        extract_local_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
                     }
                 },
-                "🌐 Populate from DOI / arXiv"
+                if stage_1_done { "✓ 1. Re-extract Local PDF & pdftotext" } else { "📄 1. Extract Local PDF & pdftotext" }
             }
 
-            // Button 2: Extract info from PDF with Gemini LLM
-            button {
-                class: "btn",
-                style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--accent); color: var(--accent);",
-                title: "Use Google Gemini LLM to extract metadata, discover DOI/arXiv, and extract references from PDF text",
-                onclick: {
-                    let doc_clone = doc.clone();
-                    let db = db.clone();
-                    let engine = engine.clone();
-                    move |_| {
-                        extract_with_llm_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+            // Stage 2 Group: Metadata & TeX Enrichment (2a DOI/arXiv vs 2b Gemini LLM)
+            div {
+                class: "stage-2-box",
+                div { class: "stage-2-title", "Stage 2: Metadata & TeX Enrichment" }
+                div {
+                    class: "stage-2-buttons",
+                    button {
+                        class: "btn btn-primary",
+                        style: "flex: 1; padding: 7px 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 4px;",
+                        title: "Stage 2a: Fetch verified authoritative metadata, abstract, references, and arXiv .tex source from CrossRef or arXiv APIs",
+                        onclick: {
+                            let doc_clone = doc.clone();
+                            let db = db.clone();
+                            let engine = engine.clone();
+                            move |_| {
+                                populate_from_identifiers_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+                            }
+                        },
+                        "🌐 2a. DOI / arXiv & TeX"
                     }
-                },
-                "🤖 Extract Metadata with Gemini LLM"
+                    button {
+                        class: "btn",
+                        style: "flex: 1; padding: 7px 8px; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 4px; border: 1px solid var(--accent); color: var(--accent);",
+                        title: "Stage 2b: Use Google Gemini LLM to extract metadata, discover DOI/arXiv, and parse references when Stage 2a fails",
+                        onclick: {
+                            let doc_clone = doc.clone();
+                            let db = db.clone();
+                            let engine = engine.clone();
+                            move |_| {
+                                extract_with_llm_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
+                            }
+                        },
+                        "🤖 2b. Gemini LLM"
+                    }
+                }
             }
 
-            // Button 3: Extract embeddings (Gemini embedding model)
+            // Stage 3 Button: Generate Embeddings
             button {
                 class: "btn",
                 style: "width: 100%; padding: 8px 12px; font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px;",
-                title: "Generate 384-dimensional text embeddings using Gemini text-embedding-001 and index into LanceDB",
+                title: "Stage 3: Generate 384-dimensional text embeddings using Gemini and index into LanceDB (.tex first priority, then decompiled, then pdftotext)",
                 onclick: {
                     let doc_clone = doc.clone();
                     let db = db.clone();
@@ -638,7 +785,46 @@ fn render_metadata_inspector(
                         generate_embeddings_action(db.clone(), engine.clone(), doc_clone.clone(), documents, selected_id, notification, status_msg);
                     }
                 },
-                if is_embedded { "🧠 Re-generate Embeddings (Gemini)" } else { "🧠 Generate Embeddings (Gemini)" }
+                if is_embedded { "🧠 3. Re-generate Embeddings (Gemini)" } else { "🧠 3. Generate Embeddings (Gemini)" }
+            }
+
+            // Stage 4 Button: Decompile via LLM (Planned)
+            button {
+                class: "btn",
+                style: "width: 100%; padding: 7px 12px; font-size: 12.5px; font-weight: 500; display: flex; align-items: center; justify-content: center; gap: 6px; opacity: 0.75; border: 1px dashed var(--border); background: var(--bg-panel-alt);",
+                title: "Stage 4: Full-paper LaTeX decompilation via LLM OCR (Planned in next release)",
+                onclick: move |_| {
+                    notification.set(Some("Stage 4 (LLM LaTeX Decompilation) is planned for the next release pipeline.".into()));
+                },
+                "⚡ 4. Decompile PDF to LaTeX (LLM - Soon)"
+            }
+        }
+
+        // Fulltext Sources Visualization Card
+        div {
+            class: "fulltext-sources-card",
+            div {
+                class: "fulltext-active-header",
+                span { style: "font-weight: 600;", "Active Source for Embeddings:" }
+                span { class: "active-source-badge", "{active_source_label}" }
+            }
+            div {
+                class: "fulltext-source-pills",
+                div {
+                    class: if doc.tex_content.is_some() { "source-pill available" } else { "source-pill empty" },
+                    span { class: "source-pill-name", "LaTeX (.tex)" }
+                    span { class: "source-pill-detail", "{tex_detail_str}" }
+                }
+                div {
+                    class: if doc.decompiled_content.is_some() { "source-pill available" } else { "source-pill empty" },
+                    span { class: "source-pill-name", "Decompiled" }
+                    span { class: "source-pill-detail", "{decompiled_detail_str}" }
+                }
+                div {
+                    class: if doc.pdftotext_content.is_some() { "source-pill available" } else { "source-pill empty" },
+                    span { class: "source-pill-name", "pdftotext" }
+                    span { class: "source-pill-detail", "{pdftotext_detail_str}" }
+                }
             }
         }
 
@@ -805,6 +991,30 @@ fn render_metadata_inspector(
                     tr {
                         td { class: "meta-label", "fulltext_format" }
                         td { class: "meta-value", "{doc.fulltext_format}" }
+                    }
+                    tr {
+                        td { class: "meta-label", "pipeline_stage" }
+                        td { class: "meta-value",
+                            span { style: "font-weight: 600; color: var(--accent);", "{completed_count}/4 ({pct_str})" }
+                        }
+                    }
+                    tr {
+                        td { class: "meta-label", "active_fulltext" }
+                        td { class: "meta-value",
+                            span { style: "font-weight: 600; color: var(--text-primary);", "{active_source_label}" }
+                        }
+                    }
+                    tr {
+                        td { class: "meta-label", "tex_source" }
+                        td { class: "meta-value", "{tex_detail_str}" }
+                    }
+                    tr {
+                        td { class: "meta-label", "decompiled_source" }
+                        td { class: "meta-value", "{decompiled_detail_str}" }
+                    }
+                    tr {
+                        td { class: "meta-label", "pdftotext_source" }
+                        td { class: "meta-value", "{pdftotext_detail_str}" }
                     }
                     tr {
                         td { class: "meta-label", "duplicate_paths" }
@@ -1034,6 +1244,12 @@ fn App() -> Element {
     top_venues.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let top_venues = top_venues.into_iter().take(10).collect::<Vec<_>>();
 
+    // Pipeline stage counts across entire library
+    let stage_1_count = all_docs.iter().filter(|d| d.has_stage_1()).count();
+    let stage_2_count = all_docs.iter().filter(|d| d.has_stage_2()).count();
+    let stage_3_count = all_docs.iter().filter(|d| d.has_stage_3()).count();
+    let stage_4_count = all_docs.iter().filter(|d| d.has_stage_4()).count();
+
     let selected_doc = selected_id
         .read()
         .as_ref()
@@ -1062,6 +1278,31 @@ fn App() -> Element {
                 div { class: "header-row-1",
                     div { class: "brand-section",
                         span { class: "brand-title", "🐭 Mouse" }
+                        div { class: "header-stage-tracker",
+                            div { class: "stage-pill", title: "Stage 1: Local PDF info & text extracted",
+                                span { class: "stage-pill-num", "1" }
+                                span { class: "stage-pill-label", "Extracted" }
+                                span { class: "stage-pill-count", "{stage_1_count}" }
+                            }
+                            span { class: "stage-pill-arrow", "→" }
+                            div { class: "stage-pill", title: "Stage 2: DOI/arXiv or Gemini LLM enriched",
+                                span { class: "stage-pill-num", "2" }
+                                span { class: "stage-pill-label", "Enriched" }
+                                span { class: "stage-pill-count", "{stage_2_count}" }
+                            }
+                            span { class: "stage-pill-arrow", "→" }
+                            div { class: "stage-pill", title: "Stage 3: Vector embeddings generated",
+                                span { class: "stage-pill-num", "3" }
+                                span { class: "stage-pill-label", "Embedded" }
+                                span { class: "stage-pill-count", "{stage_3_count}" }
+                            }
+                            span { class: "stage-pill-arrow", "→" }
+                            div { class: "stage-pill stage-pill-planned", title: "Stage 4: LaTeX decompiled via LLM (Planned)",
+                                span { class: "stage-pill-num", "4" }
+                                span { class: "stage-pill-label", "Decompiled" }
+                                span { class: "stage-pill-count", "{stage_4_count}" }
+                            }
+                        }
                     }
 
                     div { class: "header-actions",

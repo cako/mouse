@@ -1590,6 +1590,7 @@ impl MouseApp {
                                     .strong()
                                     .color(match doc.fulltext_format {
                                         FulltextFormat::Tex => Color32::from_rgb(16, 185, 129),
+                                        FulltextFormat::Decompiled => Color32::from_rgb(139, 92, 246),
                                         FulltextFormat::Txt => colors.text_secondary,
                                         FulltextFormat::None => colors.text_muted,
                                     }),

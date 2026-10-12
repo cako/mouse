@@ -198,6 +198,7 @@ pub struct DocumentFile {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum FulltextFormat {
     Tex,
+    Decompiled,
     Txt,
     #[default]
     None,
@@ -207,6 +208,7 @@ impl std::fmt::Display for FulltextFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FulltextFormat::Tex => write!(f, "LaTeX (.tex)"),
+            FulltextFormat::Decompiled => write!(f, "Decompiled LaTeX"),
             FulltextFormat::Txt => write!(f, "Plain text (.txt)"),
             FulltextFormat::None => write!(f, "None"),
         }
@@ -395,6 +397,12 @@ pub struct Document {
     #[serde(default)]
     pub fulltext_format: FulltextFormat,
     #[serde(default)]
+    pub pdftotext_content: Option<String>,
+    #[serde(default)]
+    pub tex_content: Option<String>,
+    #[serde(default)]
+    pub decompiled_content: Option<String>,
+    #[serde(default)]
     pub references: Vec<ReferenceNode>,
     #[serde(default)]
     pub files: Vec<DocumentFile>,
@@ -470,6 +478,136 @@ impl Document {
         self.authors.iter().map(|a| a.full_name()).collect()
     }
 
+    /// Returns the active/highest-priority fulltext content according to precedence:
+    /// 1. `.tex` (LaTeX source from arXiv or companion source)
+    /// 2. `decompiled` (Decompiled via LLM)
+    /// 3. `pdftotext` (Extracted plain text)
+    /// Fallback to legacy `fulltext_content` or `text_content`.
+    pub fn effective_fulltext(&self) -> Option<&str> {
+        if let Some(ref tex) = self.tex_content {
+            Some(tex)
+        } else if let Some(ref dec) = self.decompiled_content {
+            Some(dec)
+        } else if let Some(ref pdf) = self.pdftotext_content {
+            Some(pdf)
+        } else if let Some(ref ft) = self.fulltext_content {
+            Some(ft)
+        } else if let Some(ref tc) = self.text_content {
+            Some(tc)
+        } else {
+            None
+        }
+    }
+
+    /// Label describing which source of fulltext is active/prioritized
+    pub fn active_fulltext_source_label(&self) -> &'static str {
+        if self.tex_content.is_some() {
+            "LaTeX (.tex)"
+        } else if self.decompiled_content.is_some() {
+            "Decompiled LLM"
+        } else if self.pdftotext_content.is_some() {
+            "pdftotext"
+        } else if self.fulltext_content.is_some() {
+            match self.fulltext_format {
+                FulltextFormat::Tex => "LaTeX (.tex)",
+                FulltextFormat::Decompiled => "Decompiled LLM",
+                _ => "pdftotext",
+            }
+        } else {
+            "None"
+        }
+    }
+
+    /// Stage 1: Local PDF Extraction (title, authors, DOI/arXiv identifiers, pdftotext fulltext)
+    pub fn has_stage_1(&self) -> bool {
+        let has_text = self.pdftotext_content.is_some()
+            || self.fulltext_content.is_some()
+            || self.text_content.is_some();
+        let has_title = !self.title.is_empty() && self.title != "Untitled";
+        let has_author = !self.authors.is_empty() && self.authors[0].last_name != "Unknown";
+        let has_id = self.doi.is_some() || self.arxiv_id.is_some();
+        let is_tagged = self
+            .tags
+            .iter()
+            .any(|t| t == "stage1:completed" || t == "stage1");
+        is_tagged || (has_text && (has_title || has_author || has_id))
+    }
+
+    /// Stage 2: Metadata & TeX Enrichment (Stage 2a via DOI/arXiv API OR Stage 2b via Gemini LLM)
+    pub fn has_stage_2(&self) -> bool {
+        self.is_enriched()
+            || self.tex_content.is_some()
+            || self
+                .tags
+                .iter()
+                .any(|t| t.starts_with("enriched_by:") || t == "stage2:completed")
+    }
+
+    /// Distinguishes how Stage 2 was populated: 2a (DOI / arXiv API) vs 2b (Gemini LLM)
+    pub fn stage_2_source_label(&self) -> Option<&'static str> {
+        if self
+            .tags
+            .iter()
+            .any(|t| t == "enriched_by:gemini" || t == "stage2:gemini")
+        {
+            Some("Gemini LLM (Stage 2b)")
+        } else if self
+            .tags
+            .iter()
+            .any(|t| t == "enriched_by:api" || t == "stage2:api")
+            || self.tex_content.is_some()
+        {
+            Some("DOI / arXiv API (Stage 2a)")
+        } else if self.arxiv_id.is_some() {
+            Some("arXiv API (Stage 2a)")
+        } else if self.doi.is_some() {
+            Some("CrossRef DOI (Stage 2a)")
+        } else if self.is_enriched() {
+            Some("Enriched (Stage 2)")
+        } else {
+            None
+        }
+    }
+
+    /// Stage 3: LanceDB 384-d semantic embeddings generated
+    pub fn has_stage_3(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|t| t == "vectorized" || t == "embedded")
+    }
+
+    /// Stage 4: Full LaTeX Decompilation via LLM
+    pub fn has_stage_4(&self) -> bool {
+        self.decompiled_content.is_some()
+            || self
+                .tags
+                .iter()
+                .any(|t| t == "decompiled" || t == "stage4:completed")
+    }
+
+    /// Count of completed stages (0 to 4)
+    pub fn completed_stages_count(&self) -> usize {
+        let mut count = 0;
+        if self.has_stage_1() {
+            count += 1;
+        }
+        if self.has_stage_2() {
+            count += 1;
+        }
+        if self.has_stage_3() {
+            count += 1;
+        }
+        if self.has_stage_4() {
+            count += 1;
+        }
+        count
+    }
+
+    /// Percentage of pipeline completion (0% to 100%)
+    pub fn stage_progress_percent(&self) -> u32 {
+        (self.completed_stages_count() as u32) * 25
+    }
+
     /// Determines the effective processing status, falling back to heuristic inference
     /// if the document was loaded without an explicit processing_status set.
     pub fn status(&self) -> ProcessingStatus {
@@ -479,12 +617,17 @@ impl Document {
         // Inference fallback: if abstract or references or fulltext or normalized venue/publisher exist
         if self.abstract_text.is_some()
             || !self.references.is_empty()
+            || self.tex_content.is_some()
+            || self.decompiled_content.is_some()
             || self.fulltext_format != FulltextFormat::None
             || (self.venue.is_some() && self.venue_short.is_some())
             || (self.venue.is_some() && self.publisher.is_some())
         {
             ProcessingStatus::Enriched
-        } else if self.text_content.is_some() || self.fulltext_content.is_some() {
+        } else if self.text_content.is_some()
+            || self.fulltext_content.is_some()
+            || self.pdftotext_content.is_some()
+        {
             ProcessingStatus::Parsed
         } else {
             ProcessingStatus::Unprocessed
@@ -510,8 +653,11 @@ impl Document {
                 .as_ref()
                 .map(|a| !a.trim().is_empty())
                 .unwrap_or(false),
-            has_fulltext: self.fulltext_format != FulltextFormat::None,
+            has_fulltext: self.effective_fulltext().is_some(),
             fulltext_format: self.fulltext_format,
+            has_pdftotext: self.pdftotext_content.is_some(),
+            has_tex: self.tex_content.is_some(),
+            has_decompiled: self.decompiled_content.is_some(),
             references_count: self.references.len(),
             has_venue: self.venue.is_some(),
             has_venue_short: self.venue_short.is_some(),
@@ -520,6 +666,10 @@ impl Document {
             has_arxiv: self.arxiv_id.is_some(),
             has_simhash: self.simhash.is_some(),
             author_count: self.authors.len(),
+            stage_1: self.has_stage_1(),
+            stage_2: self.has_stage_2(),
+            stage_3: self.has_stage_3(),
+            stage_4: self.has_stage_4(),
         }
     }
 
@@ -776,7 +926,7 @@ impl Document {
                 return true;
             }
         }
-        if let Some(txt) = &self.fulltext_content {
+        if let Some(txt) = self.effective_fulltext() {
             if txt.to_lowercase().contains(token) {
                 return true;
             }
@@ -1039,6 +1189,9 @@ pub struct MetadataHealth {
     pub has_abstract: bool,
     pub has_fulltext: bool,
     pub fulltext_format: FulltextFormat,
+    pub has_pdftotext: bool,
+    pub has_tex: bool,
+    pub has_decompiled: bool,
     pub references_count: usize,
     pub has_venue: bool,
     pub has_venue_short: bool,
@@ -1047,6 +1200,10 @@ pub struct MetadataHealth {
     pub has_arxiv: bool,
     pub has_simhash: bool,
     pub author_count: usize,
+    pub stage_1: bool,
+    pub stage_2: bool,
+    pub stage_3: bool,
+    pub stage_4: bool,
 }
 
 #[cfg(test)]

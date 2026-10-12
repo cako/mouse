@@ -869,4 +869,236 @@ body {
   color: var(--success);
   font-weight: 500;
 }
+
+/* Header Stage Pipeline Tracker */
+.header-stage-tracker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 3px 8px;
+}
+
+.stage-pill {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 12px;
+  user-select: none;
+}
+
+.stage-pill-num {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #FFFFFF;
+  font-size: 10px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stage-pill-label {
+  color: var(--text-secondary);
+}
+
+.stage-pill-count {
+  font-weight: 700;
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  padding: 1px 5px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.stage-pill-arrow {
+  color: var(--text-muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.stage-pill-planned {
+  opacity: 0.65;
+}
+
+.stage-pill-planned .stage-pill-num {
+  background: var(--text-muted);
+}
+
+/* Inspector Stage Progress Card */
+.inspector-stage-card {
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.inspector-stage-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.stage-header-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.stage-header-pct {
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--accent-subtle);
+  padding: 2px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+}
+
+.stage-progress-bar-track {
+  width: 100%;
+  height: 6px;
+  background: var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+
+.stage-progress-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #10B981);
+  border-radius: 3px;
+  transition: width 0.3s ease;
+}
+
+.stage-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.stage-step-item {
+  padding: 6px 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stage-step-item.completed {
+  border-color: var(--success);
+  background: var(--success-bg);
+}
+
+.stage-step-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.stage-step-status {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Stage 2 Grouped Actions */
+.stage-2-box {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--bg-panel-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stage-2-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.stage-2-buttons {
+  display: flex;
+  gap: 6px;
+}
+
+/* Fulltext Sources Visualization Card */
+.fulltext-sources-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--bg-panel);
+  margin-bottom: 12px;
+}
+
+.fulltext-active-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.active-source-badge {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.fulltext-source-pills {
+  display: flex;
+  gap: 6px;
+}
+
+.source-pill {
+  flex: 1;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.source-pill.available {
+  border-color: var(--success);
+  background: var(--success-bg);
+  color: var(--text-primary);
+}
+
+.source-pill.empty {
+  background: var(--bg-panel-alt);
+  color: var(--text-muted);
+}
+
+.source-pill-name {
+  font-weight: 600;
+  font-size: 10.5px;
+}
+
+.source-pill-detail {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
 "#;

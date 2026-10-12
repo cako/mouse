@@ -41,6 +41,9 @@ mod tests {
             text_content: None,
             fulltext_content: None,
             fulltext_format: FulltextFormat::None,
+            pdftotext_content: None,
+            tex_content: None,
+            decompiled_content: None,
             references: vec![],
             files: vec![DocumentFile {
                 path: p,
@@ -87,6 +90,9 @@ mod tests {
             text_content: None,
             fulltext_content: None,
             fulltext_format: FulltextFormat::None,
+            pdftotext_content: None,
+            tex_content: None,
+            decompiled_content: None,
             references: vec![],
             files: vec![DocumentFile {
                 path: p,

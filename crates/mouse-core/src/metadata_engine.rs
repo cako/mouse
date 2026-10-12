@@ -380,8 +380,19 @@ impl MetadataEngine {
             pages: None,
             abstract_text,
             text_content: fulltext_content.clone(),
-            fulltext_content,
+            fulltext_content: fulltext_content.clone(),
             fulltext_format,
+            pdftotext_content: if fulltext_format == FulltextFormat::Txt {
+                fulltext_content.clone()
+            } else {
+                None
+            },
+            tex_content: if fulltext_format == FulltextFormat::Tex {
+                fulltext_content.clone()
+            } else {
+                None
+            },
+            decompiled_content: None,
             references,
             files,
             tags: Vec::new(),
@@ -408,7 +419,91 @@ impl MetadataEngine {
         results
     }
 
-    /// Button 1 Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID.
+    /// Stage 1 Action: Extracts title, authors, DOI, arXiv ID, and fulltext via pdftotext
+    /// from the local PDF file.
+    pub fn extract_local_info_and_fulltext(&self, doc: &Document) -> Result<Document, EngineError> {
+        let path = &doc.file_path;
+        if !path.exists() {
+            return Err(EngineError::Extractor(format!(
+                "File does not exist: {:?}",
+                path
+            )));
+        }
+
+        let mut updated = doc.clone();
+
+        // 1. Embedded PDF metadata
+        let (embedded_title, embedded_authors, embedded_keywords, embedded_year) =
+            extract_pdf_embedded_info(path);
+
+        // 2. Header text from first 2 pages
+        let (header_text, _pages) = extract_pdf_header_text(path);
+
+        // 3. Scan for explicit identifiers (DOI, arXiv ID)
+        let arxiv_id = extract_arxiv_id_from_context(&updated.file_name, &header_text);
+        let doi = extract_doi_from_context(&updated.file_name, &header_text);
+
+        if updated.doi.is_none() && doi.is_some() {
+            updated.doi = doi;
+        }
+        if updated.arxiv_id.is_none() && arxiv_id.is_some() {
+            updated.arxiv_id = arxiv_id;
+        }
+
+        if (updated.title.is_empty() || updated.title == "Untitled") && embedded_title.is_some() {
+            if let Some(ref t) = embedded_title {
+                if !t.ends_with(".pdf") {
+                    updated.title = clean_title(t);
+                }
+            }
+        }
+
+        if (updated.authors.is_empty() || updated.authors[0].last_name == "Unknown")
+            && !embedded_authors.is_empty()
+        {
+            updated.authors = embedded_authors;
+        }
+
+        if updated.year.is_none() && embedded_year.is_some() {
+            updated.year = embedded_year;
+            updated.publication_date = embedded_year.map(|y| y.to_string());
+        }
+
+        if !embedded_keywords.is_empty() {
+            updated.author_keywords.extend(embedded_keywords);
+            updated.author_keywords.dedup();
+        }
+
+        // 4. Full text extraction via pdftotext
+        let (fulltext, fmt) = extract_fulltext(path);
+        if let Some(text) = fulltext {
+            updated.pdftotext_content = Some(text.clone());
+            if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
+                updated.fulltext_content = Some(text.clone());
+                updated.fulltext_format = fmt;
+            }
+            if updated.text_content.is_none() {
+                updated.text_content = Some(text);
+            }
+        }
+
+        if !updated.tags.iter().any(|t| t == "stage1:completed") {
+            updated.tags.push("stage1:completed".to_string());
+        }
+
+        if updated.processing_status == ProcessingStatus::Unprocessed {
+            updated.processing_status = ProcessingStatus::Parsed;
+        }
+
+        updated.simhash = Some(updated.calculate_simhash());
+
+        self.db.upsert_document(&updated)?;
+
+        Ok(updated)
+    }
+
+    /// Stage 2a Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID,
+    /// including downloading arXiv LaTeX (.tex) fulltext if available.
     pub fn populate_from_identifiers(&self, doc: &Document) -> Result<Document, EngineError> {
         let mut updated = doc.clone();
         let mut resolved = false;
@@ -443,6 +538,7 @@ impl MetadataEngine {
                     updated.references = arxiv_meta.references;
                 }
                 if let Some(tex) = arxiv_meta.tex_source {
+                    updated.tex_content = Some(tex.clone());
                     updated.fulltext_content = Some(tex.clone());
                     updated.text_content = Some(tex);
                     updated.fulltext_format = FulltextFormat::Tex;
@@ -576,6 +672,13 @@ impl MetadataEngine {
         ));
         updated.processing_status = ProcessingStatus::Enriched;
 
+        if !updated.tags.iter().any(|t| t == "enriched_by:api") {
+            updated.tags.push("enriched_by:api".to_string());
+        }
+        if !updated.tags.iter().any(|t| t == "stage2:api") {
+            updated.tags.push("stage2:api".to_string());
+        }
+
         self.db.upsert_document(&updated)?;
         let _ = self.db.resolve_reference_edges();
 
@@ -674,6 +777,13 @@ impl MetadataEngine {
         ));
         updated.processing_status = ProcessingStatus::Enriched;
 
+        if !updated.tags.iter().any(|t| t == "enriched_by:gemini") {
+            updated.tags.push("enriched_by:gemini".to_string());
+        }
+        if !updated.tags.iter().any(|t| t == "stage2:gemini") {
+            updated.tags.push("stage2:gemini".to_string());
+        }
+
         self.db.upsert_document(&updated)?;
         let _ = self.db.resolve_reference_edges();
 
@@ -717,6 +827,7 @@ impl MetadataEngine {
 /// Chunks a document into semantic passages for multi-vector embedding.
 /// - Chunk 0: High-level overview anchor (Title, Authors, Year, Venue, Abstract).
 /// - Chunks 1..N: Fulltext sections (~3,500 chars per chunk with ~400 char overlap).
+/// Precedence for body text: 1. .tex, 2. decompiled, 3. pdftotext, 4. fallback
 pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
     let mut chunks = Vec::new();
 
@@ -733,8 +844,14 @@ pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
     }
     chunks.push(overview);
 
-    // Extract body text if available (from fulltext_content, text_content, or PDF file on disk)
-    let body_opt = if let Some(ref ft) = doc.fulltext_content {
+    // Extract body text according to priority: 1. .tex, 2. decompiled, 3. pdftotext, then fallback
+    let body_opt = if let Some(ref tex) = doc.tex_content {
+        Some(tex.clone())
+    } else if let Some(ref dec) = doc.decompiled_content {
+        Some(dec.clone())
+    } else if let Some(ref pdf) = doc.pdftotext_content {
+        Some(pdf.clone())
+    } else if let Some(ref ft) = doc.fulltext_content {
         Some(ft.clone())
     } else if let Some(ref tc) = doc.text_content {
         Some(tc.clone())
@@ -1232,6 +1349,9 @@ pub fn smart_extract_local(path: &Path) -> Document {
         },
         fulltext_content: None,
         fulltext_format: FulltextFormat::None,
+        pdftotext_content: None,
+        tex_content: None,
+        decompiled_content: None,
         references: Vec::new(),
         files,
         tags: Vec::new(),
