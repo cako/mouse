@@ -490,11 +490,13 @@ fn App() -> Element {
                 // Inspector Panel (Right)
                 aside { class: "app-inspector",
                     if let Some(doc) = selected_doc {
-                        div {
+                        div { class: "inspector-header-section",
                             div { class: "inspector-title", "{doc.title}" }
-                            div { class: "inspector-authors", "{doc.authors.join(\", \")}" }
-                            if let Some(yr) = doc.year {
-                                div { style: "font-size: 12.5px; color: var(--text-muted); margin-top: 4px;", "Published: {yr}" }
+                            div { class: "inspector-authors",
+                                span { "{doc.display_authors()}" }
+                                if doc.has_et_al {
+                                    span { class: "badge badge-year", style: "margin-left: 6px;", "et al." }
+                                }
                             }
                         }
 
@@ -504,7 +506,7 @@ fn App() -> Element {
                             rsx! {
                                 button {
                                     class: "btn btn-primary",
-                                    style: "width: 100%; padding: 9px; font-size: 13.5px;",
+                                    style: "width: 100%; padding: 8px 12px; font-size: 13px;",
                                     onclick: move |_| {
                                         if let Err(e) = doc_open.open_in_system_viewer() {
                                             notification.set(Some(format!("Failed to open PDF: {e}")));
@@ -528,7 +530,7 @@ fn App() -> Element {
                                             copy_to_clipboard(&bib);
                                             notification.set(Some("BibTeX copied to clipboard!".into()));
                                         },
-                                        "📋 BibTeX"
+                                        "📋 Copy BibTeX"
                                     }
                                 }
                             }
@@ -541,7 +543,7 @@ fn App() -> Element {
                                             copy_to_clipboard(&apa);
                                             notification.set(Some("APA citation copied!".into()));
                                         },
-                                        "📋 APA"
+                                        "📋 Copy APA"
                                     }
                                 }
                             }
@@ -554,65 +556,175 @@ fn App() -> Element {
                                             copy_to_clipboard(&ieee);
                                             notification.set(Some("IEEE citation copied!".into()));
                                         },
-                                        "📋 IEEE"
+                                        "📋 Copy IEEE"
                                     }
                                 }
                             }
-                            if let Some(ref aid) = doc.arxiv_id {
-                                {
-                                    let url = format!("https://arxiv.org/abs/{aid}");
-                                    rsx! {
-                                        button {
-                                            class: "btn",
-                                            onclick: move |_| {
-                                                let _ = opener::open(&url);
-                                            },
-                                            "🌐 arXiv"
+                        }
+
+                        // Full Metadata Section
+                        div {
+                            div { class: "sidebar-section-title", "Document Metadata" }
+                            table { class: "meta-table",
+                                tbody {
+                                    tr {
+                                        td { class: "meta-label", "Key" }
+                                        td { class: "meta-value",
+                                            span { class: "meta-code-val", "{doc.citation_key()}" }
+                                            {
+                                                let key_str = doc.citation_key();
+                                                rsx! {
+                                                    button {
+                                                        class: "search-clear-btn",
+                                                        style: "margin-left: 6px;",
+                                                        onclick: move |_| {
+                                                            copy_to_clipboard(&key_str);
+                                                            notification.set(Some("Citation key copied!".into()));
+                                                        },
+                                                        "📋"
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                            }
-                            if let Some(ref doi) = doc.doi {
-                                {
-                                    let url = format!("https://doi.org/{doi}");
-                                    rsx! {
-                                        button {
-                                            class: "btn",
-                                            onclick: move |_| {
-                                                let _ = opener::open(&url);
-                                            },
-                                            "🌐 DOI"
+                                    tr {
+                                        td { class: "meta-label", "Authors" }
+                                        td { class: "meta-value",
+                                            "{doc.authors.join(\", \")}"
+                                            if doc.has_et_al {
+                                                span { style: "color: var(--text-muted); font-style: italic; margin-left: 4px;", "and others" }
+                                            }
+                                        }
+                                    }
+                                    if let Some(yr) = doc.year {
+                                        tr {
+                                            td { class: "meta-label", "Year" }
+                                            td { class: "meta-value", "{yr}" }
+                                        }
+                                    }
+                                    if let Some(ref j) = doc.journal {
+                                        tr {
+                                            td { class: "meta-label", "Journal" }
+                                            td { class: "meta-value", "{j}" }
+                                        }
+                                    }
+                                    if let Some(ref v) = doc.volume {
+                                        tr {
+                                            td { class: "meta-label", "Volume" }
+                                            td { class: "meta-value", "{v}" }
+                                        }
+                                    }
+                                    if let Some(ref p) = doc.pages {
+                                        tr {
+                                            td { class: "meta-label", "Pages" }
+                                            td { class: "meta-value", "{p}" }
+                                        }
+                                    }
+                                    if let Some(ref aid) = doc.arxiv_id {
+                                        {
+                                            let aid_clone = aid.clone();
+                                            rsx! {
+                                                tr {
+                                                    td { class: "meta-label", "arXiv" }
+                                                    td { class: "meta-value",
+                                                        button {
+                                                            class: "btn",
+                                                            style: "padding: 2px 7px; font-size: 11px;",
+                                                            onclick: move |_| {
+                                                                let _ = opener::open(&format!("https://arxiv.org/abs/{aid_clone}"));
+                                                            },
+                                                            "arXiv:{aid} ↗"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref doi) = doc.doi {
+                                        {
+                                            let doi_clone = doi.clone();
+                                            rsx! {
+                                                tr {
+                                                    td { class: "meta-label", "DOI" }
+                                                    td { class: "meta-value",
+                                                        button {
+                                                            class: "btn",
+                                                            style: "padding: 2px 7px; font-size: 11px;",
+                                                            onclick: move |_| {
+                                                                let _ = opener::open(&format!("https://doi.org/{doi_clone}"));
+                                                            },
+                                                            "{doi} ↗"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tr {
+                                        td { class: "meta-label", "File" }
+                                        td { class: "meta-value", "{doc.file_name}" }
+                                    }
+                                    tr {
+                                        td { class: "meta-label", "Size" }
+                                        td { class: "meta-value",
+                                            "{doc.file_size_bytes as f64 / (1024.0 * 1024.0):.2} MB ({doc.file_size_bytes} bytes)"
+                                        }
+                                    }
+                                    tr {
+                                        td { class: "meta-label", "Location" }
+                                        td { class: "meta-value",
+                                            div { style: "display: flex; align-items: center; justify-content: space-between;",
+                                                span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; font-size: 11.5px; color: var(--text-muted);",
+                                                    "{doc.file_path.to_string_lossy()}"
+                                                }
+                                                {
+                                                    let p = doc.file_path.to_string_lossy().to_string();
+                                                    rsx! {
+                                                        button {
+                                                            class: "search-clear-btn",
+                                                            onclick: move |_| {
+                                                                copy_to_clipboard(&p);
+                                                                notification.set(Some("Path copied to clipboard!".into()));
+                                                            },
+                                                            "📋"
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
 
-                        // File Path with Copy
+                        // Text Content / Abstract Snippet
                         div {
-                            div { style: "font-size: 11.5px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;", "File Location" }
-                            div { style: "display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-secondary); background: var(--bg-panel-alt); padding: 6px 8px; border-radius: 4px; border: 1px solid var(--border);",
-                                span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px;", "{doc.file_path.to_string_lossy()}" }
+                            div { class: "sidebar-section-title", "Document Text Snippet" }
+                            if let Some(ref txt) = doc.text_content {
+                                div { class: "text-preview-box", "{txt}" }
+                            } else {
                                 {
-                                    let path_str = doc.file_path.to_string_lossy().to_string();
+                                    let mut doc_mut = doc.clone();
                                     rsx! {
                                         button {
-                                            class: "search-clear-btn",
+                                            class: "btn",
+                                            style: "width: 100%; font-size: 12px;",
                                             onclick: move |_| {
-                                                copy_to_clipboard(&path_str);
-                                                notification.set(Some("Path copied to clipboard!".into()));
+                                                let target_id = doc_mut.id.clone();
+                                                if let Some(snippet) = doc_mut.extract_text_snippet() {
+                                                    let snippet_str = snippet.to_string();
+                                                    notification.set(Some("Extracted first page text snippet!".into()));
+                                                    let mut docs = documents.write();
+                                                    if let Some(target) = docs.iter_mut().find(|d| d.id == target_id) {
+                                                        target.text_content = Some(snippet_str);
+                                                    }
+                                                }
                                             },
-                                            "📋"
+                                            "⚡ Extract First Pages Text"
                                         }
                                     }
                                 }
                             }
-                        }
-
-                        // BibTeX Code Block
-                        div {
-                            div { style: "font-size: 11.5px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;", "BibTeX Entry" }
-                            pre { class: "bibtex-preview", "{generate_bibtex(&doc)}" }
                         }
                     } else {
                         div { style: "margin: auto; text-align: center; color: var(--text-muted); font-size: 14px;",

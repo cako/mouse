@@ -16,6 +16,8 @@ pub struct Document {
     pub file_name: String,
     pub title: String,
     pub authors: Vec<String>,
+    #[serde(default)]
+    pub has_et_al: bool,
     pub year: Option<i32>,
     pub doi: Option<String>,
     pub arxiv_id: Option<String>,
@@ -36,6 +38,10 @@ impl Document {
     pub fn display_authors(&self) -> String {
         if self.authors.is_empty() {
             return "Unknown Author".to_string();
+        }
+
+        if self.has_et_al {
+            return format!("{} et al.", self.authors[0]);
         }
 
         if self.authors.len() == 1 {
@@ -94,6 +100,8 @@ impl Document {
         let key = self.citation_key();
         let author_str = if self.authors.is_empty() {
             "Unknown".to_string()
+        } else if self.has_et_al {
+            format!("{} and others", self.authors.join(" and "))
         } else {
             self.authors.join(" and ")
         };

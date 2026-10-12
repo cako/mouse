@@ -178,6 +178,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
         let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
         let raw_title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
 
+        let has_et_al = raw_authors.to_lowercase().contains("et al");
         let authors = parse_authors_string(raw_authors);
         let title = clean_title(raw_title);
 
@@ -191,6 +192,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_name,
             title,
             authors,
+            has_et_al,
             year,
             doi,
             arxiv_id,
@@ -212,6 +214,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_name,
             title,
             authors: vec!["arXiv pre-print".to_string()],
+            has_et_al: false,
             year: None,
             doi: None,
             arxiv_id,
@@ -232,6 +235,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_name,
             title,
             authors: vec!["Unknown".to_string()],
+            has_et_al: false,
             year: None,
             doi: extract_doi(&stem),
             arxiv_id: extract_arxiv_id(&stem),
@@ -253,11 +257,16 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Document> {
 
 /// Splits author strings like "Vaswani et al.", "Sanders, Kandrot", "Grimbergen, Dessing, Wapenaar"
 pub fn parse_authors_string(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
 
-    if trimmed.ends_with("et al.") || trimmed.ends_with("et al") {
-        return vec![trimmed.to_string()];
+    // Strip "et al." or "et al" suffix so the person's actual name is preserved
+    if let Some(rest) = trimmed.strip_suffix("et al.") {
+        trimmed = rest.trim();
+    } else if let Some(rest) = trimmed.strip_suffix("et al") {
+        trimmed = rest.trim();
     }
+    // Also remove trailing comma/semicolon/dots if any (e.g. "Caron, et al.")
+    trimmed = trimmed.trim_end_matches([',', ';', '.']).trim();
 
     if trimmed.contains(';') {
         return trimmed
@@ -284,7 +293,11 @@ pub fn parse_authors_string(raw: &str) -> Vec<String> {
             .collect();
     }
 
-    vec![trimmed.to_string()]
+    if trimmed.is_empty() {
+        vec!["Unknown".to_string()]
+    } else {
+        vec![trimmed.to_string()]
+    }
 }
 
 fn clean_title(raw: &str) -> String {
@@ -313,9 +326,10 @@ mod tests {
         let article = parse_article_from_pdf_path(p).expect("Should parse");
         assert_eq!(article.year, Some(2017));
         assert_eq!(article.title, "Attention Is All You Need");
-        assert_eq!(article.authors, vec!["Vaswani et al."]);
+        assert_eq!(article.authors, vec!["Vaswani"]);
+        assert!(article.has_et_al);
         assert_eq!(article.display_authors(), "Vaswani et al.");
-        assert_eq!(article.citation_key(), "al2017attention");
+        assert_eq!(article.citation_key(), "vaswani2017attention");
     }
 
     #[test]
