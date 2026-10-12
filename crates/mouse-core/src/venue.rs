@@ -1,4 +1,63 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+static JABREF_TSV: &str = include_str!("../assets/venues_jabref.tsv");
+
+#[derive(Debug, Clone)]
+pub struct VenueRecord {
+    pub name: String,
+    pub short_name: String,
+    pub publisher: Option<String>,
+    pub simhash: u64,
+}
+
+struct VenueIndex {
+    records: Vec<VenueRecord>,
+    exact_map: HashMap<String, usize>,
+}
+
+static VENUE_INDEX: LazyLock<VenueIndex> = LazyLock::new(|| {
+    let mut records = Vec::new();
+    let mut exact_map = HashMap::new();
+
+    for line in JABREF_TSV.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 2 {
+            let name = parts[0].trim().to_string();
+            let short_name = parts[1].trim().to_string();
+            if !name.is_empty() && !short_name.is_empty() {
+                let publisher = crate::publisher::detect_publisher_in_text(&name);
+                let simhash = crate::simhash::compute_venue_simhash(&name);
+                let idx = records.len();
+                records.push(VenueRecord {
+                    name: name.clone(),
+                    short_name: short_name.clone(),
+                    publisher,
+                    simhash,
+                });
+
+                let norm_full = clean_venue_str(&name);
+                exact_map.insert(norm_full, idx);
+
+                let norm_abbr = clean_venue_str(&short_name);
+                if !norm_abbr.is_empty() {
+                    exact_map.entry(norm_abbr).or_insert(idx);
+                }
+            }
+        }
+    }
+
+    VenueIndex { records, exact_map }
+});
+
+pub fn clean_venue_str(s: &str) -> String {
+    s.to_lowercase()
+        .replace(['.', ',', ';', ':', '-', '(', ')', '[', ']', '"', '\'', '&', '/'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Normalized academic venue containing canonical full (long) title,
 /// optional standard abbreviation (short) title, and publisher.
@@ -265,16 +324,29 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
     }
 
     let lower = trimmed.to_lowercase();
-    let lower_clean = lower
-        .replace(['.', ',', ';', ':', '-', '(', ')', '[', ']', '"'], " ")
+    let lower_clean = clean_venue_str(trimmed);
+    if lower_clean.starts_with("arxiv") {
+        return NormalizedVenue {
+            name: "arXiv".to_string(),
+            short_name: Some("arXiv".to_string()),
+            publisher: Some("arXiv".to_string()),
+        };
+    }
+
+    let without_year = lower_clean
         .split_whitespace()
+        .filter(|w| !w.chars().all(|c| c.is_ascii_digit()) && !w.starts_with('\''))
         .collect::<Vec<_>>()
         .join(" ");
 
     // 1. Direct registry lookup via canonical names or aliases
     for entry in VENUE_REGISTRY {
         if entry.aliases.iter().any(|&alias| {
-            lower == alias || lower_clean == alias || lower.contains(alias)
+            let alias_clean = clean_venue_str(alias);
+            lower == alias
+                || lower_clean == alias_clean
+                || without_year == alias_clean
+                || (alias_clean.contains(' ') && (lower_clean.contains(&alias_clean) || without_year.contains(&alias_clean)))
         }) {
             return NormalizedVenue {
                 name: entry.name.to_string(),
@@ -284,7 +356,17 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
         }
     }
 
-    // 2. Parenthesis heuristic: e.g. "Advances in Neural Information Processing Systems (NeurIPS)"
+    // 2. Direct lookup in comprehensive JabRef dataset (exact title or ISO abbreviation)
+    if let Some(&idx) = VENUE_INDEX.exact_map.get(&lower_clean) {
+        let rec = &VENUE_INDEX.records[idx];
+        return NormalizedVenue {
+            name: rec.name.clone(),
+            short_name: Some(rec.short_name.clone()),
+            publisher: rec.publisher.clone(),
+        };
+    }
+
+    // 3. Parenthesis heuristic: e.g. "Advances in Neural Information Processing Systems (NeurIPS)"
     if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
         if close > open + 1 {
             let outside = trimmed[..open].trim().trim_end_matches(['-', ':', ',']).trim();
@@ -300,7 +382,29 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
         }
     }
 
-    // 3. Fallback: single string without paired short title
+    // 4. Fuzzy SimHash Hamming distance lookup over the canonical venues
+    let raw_simhash = crate::simhash::compute_venue_simhash(&lower_clean);
+    let mut best_match: Option<&VenueRecord> = None;
+    let mut min_dist = 4; // Max 3 differing bits
+    for rec in &VENUE_INDEX.records {
+        let dist = crate::simhash::hamming_distance(raw_simhash, rec.simhash);
+        if dist < min_dist {
+            let len_diff = (rec.name.len() as isize - trimmed.len() as isize).abs();
+            if len_diff < 15 {
+                min_dist = dist;
+                best_match = Some(rec);
+            }
+        }
+    }
+    if let Some(rec) = best_match {
+        return NormalizedVenue {
+            name: rec.name.clone(),
+            short_name: Some(rec.short_name.clone()),
+            publisher: rec.publisher.clone(),
+        };
+    }
+
+    // 5. Fallback: single string without paired short title
     let detected_pub = crate::publisher::detect_publisher_in_text(trimmed);
     NormalizedVenue {
         name: trimmed.to_string(),
@@ -351,5 +455,23 @@ mod tests {
         let v = normalize_venue("Some Obscure Workshop on Deep Learning");
         assert_eq!(v.name, "Some Obscure Workshop on Deep Learning");
         assert_eq!(v.short_name, None);
+    }
+
+    #[test]
+    fn test_jabref_dataset_resolution() {
+        // Full title from JabRef general list
+        let v1 = normalize_venue("Canadian Journal of Electrical and Computer Engineering");
+        assert_eq!(v1.name, "Canadian Journal of Electrical and Computer Engineering");
+        assert_eq!(v1.short_name.as_deref(), Some("Canadian J. Elect. Comput. Eng."));
+
+        // Abbreviation lookup from JabRef
+        let v2 = normalize_venue("China Commun.");
+        assert_eq!(v2.name, "China Communications");
+        assert_eq!(v2.short_name.as_deref(), Some("China Commun."));
+
+        // Trigram / SimHash match
+        let v3 = normalize_venue("Journal of Applied Geophysics");
+        assert_eq!(v3.name, "Journal of Applied Geophysics");
+        assert_eq!(v3.short_name.as_deref(), Some("J. Appl. Geophys."));
     }
 }

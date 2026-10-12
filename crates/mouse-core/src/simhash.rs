@@ -59,6 +59,39 @@ pub fn compute_paper_simhash(title: &str, first_author_last: Option<&str>, year:
     fingerprint
 }
 
+/// Computes a 64-bit SimHash fingerprint for an academic venue title or abbreviation.
+pub fn compute_venue_simhash(name: &str) -> u64 {
+    let mut v = [0i32; 64];
+    let clean = name.to_lowercase();
+    let words: Vec<&str> = clean
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !is_stopword(w))
+        .collect();
+
+    for word in &words {
+        let h = fnv1a_64(word.as_bytes());
+        let weight = if word.len() > 5 { 2 } else { 1 };
+        update_simhash_vector(&mut v, h, weight);
+    }
+
+    let chars: Vec<char> = clean.chars().filter(|c| c.is_alphanumeric()).collect();
+    if chars.len() >= 3 {
+        for window in chars.windows(3) {
+            let s: String = window.iter().collect();
+            let h = fnv1a_64(s.as_bytes());
+            update_simhash_vector(&mut v, h, 1);
+        }
+    }
+
+    let mut fingerprint = 0u64;
+    for i in 0..64 {
+        if v[i] > 0 {
+            fingerprint |= 1u64 << i;
+        }
+    }
+    fingerprint
+}
+
 /// Computes the Hamming distance (number of differing bits) between two 64-bit SimHashes.
 #[inline]
 pub fn hamming_distance(a: u64, b: u64) -> u32 {
