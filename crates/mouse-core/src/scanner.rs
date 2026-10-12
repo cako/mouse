@@ -1,4 +1,4 @@
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat};
+use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus};
 use regex::Regex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -258,6 +258,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_size_bytes,
             duplicate_paths: Vec::new(),
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         })
     } else if let Some(caps) = ARXIV_RE.captures(&stem.to_lowercase()) {
         let arxiv_id = caps.name("id").map(|m| m.as_str().to_string());
@@ -291,6 +292,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_size_bytes,
             duplicate_paths: Vec::new(),
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         })
     } else {
         // Fallback: clean up filename stem as title
@@ -323,6 +325,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_size_bytes,
             duplicate_paths: Vec::new(),
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         })
     }
 }

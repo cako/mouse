@@ -37,6 +37,10 @@ pub struct ThemeColors {
     pub badge_doi_text: Color32,
     pub badge_year_bg: Color32,
     pub badge_year_text: Color32,
+    pub badge_enriched_bg: Color32,
+    pub badge_enriched_text: Color32,
+    pub badge_unprocessed_bg: Color32,
+    pub badge_unprocessed_text: Color32,
     pub bibtex_bg: Color32,
     pub bibtex_text: Color32,
 }
@@ -66,6 +70,10 @@ impl AppTheme {
                 badge_doi_text: Color32::from_rgb(29, 78, 216),  // Blue 700
                 badge_year_bg: Color32::from_rgb(241, 245, 249), // Slate 100
                 badge_year_text: Color32::from_rgb(51, 65, 85),  // Slate 700
+                badge_enriched_bg: Color32::from_rgb(236, 253, 245), // Emerald 50
+                badge_enriched_text: Color32::from_rgb(4, 120, 87),   // Emerald 700
+                badge_unprocessed_bg: Color32::from_rgb(254, 243, 199), // Amber 100
+                badge_unprocessed_text: Color32::from_rgb(180, 83, 9),   // Amber 700
                 bibtex_bg: Color32::from_rgb(248, 250, 252),     // Slate 50
                 bibtex_text: Color32::from_rgb(15, 23, 42),      // Slate 900
             },
@@ -91,6 +99,10 @@ impl AppTheme {
                 badge_doi_text: Color32::from_rgb(147, 197, 253),
                 badge_year_bg: Color32::from_rgb(38, 44, 56),
                 badge_year_text: Color32::from_rgb(203, 213, 225),
+                badge_enriched_bg: Color32::from_rgb(6, 78, 59),     // Emerald 900
+                badge_enriched_text: Color32::from_rgb(110, 231, 183),// Emerald 300
+                badge_unprocessed_bg: Color32::from_rgb(69, 45, 10),   // Amber 900
+                badge_unprocessed_text: Color32::from_rgb(252, 211, 77), // Amber 300
                 bibtex_bg: Color32::from_rgb(12, 14, 18),
                 bibtex_text: Color32::from_rgb(167, 243, 208),
             },

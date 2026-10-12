@@ -10,6 +10,10 @@ use lancedb::query::{ExecutableQuery, QueryBase};
 
 use crate::model::Document;
 
+pub use lancedb::DistanceType;
+pub use lancedb::index::Index;
+pub use lancedb::table::OptimizeAction;
+
 pub const DEFAULT_VECTOR_DIM: usize = 384;
 pub const TABLE_NAME: &str = "paper_embeddings";
 
@@ -148,17 +152,38 @@ impl VectorDatabase {
         let delete_predicate = id_conditions.join(" OR ");
         let _ = table.delete(&delete_predicate).await;
 
-        let batch = Self::create_record_batch(&self.schema, &records, self.dim)?;
-        table.add(vec![batch]).execute().await?;
+        // Ingest in chunks of up to 2,000 records for optimal arrow batching
+        for chunk in records.chunks(2000) {
+            let batch = Self::create_record_batch(&self.schema, chunk, self.dim)?;
+            table.add(vec![batch]).execute().await?;
+        }
 
         Ok(())
     }
 
-    /// Searches for the top-k nearest vector records.
+    /// Searches for the top-k nearest vector records using Cosine distance.
     pub async fn search_nearest(
         &self,
         query_vector: &[f32],
         limit: usize,
+    ) -> Result<Vec<VectorMatch>, VectorDbError> {
+        self.search_nearest_with_options(query_vector, limit, None, Some(DistanceType::Cosine), None, None)
+            .await
+    }
+
+    /// Searches for nearest vector records with advanced options:
+    /// - `filter`: SQL filter expression applied during vector scan (e.g. "year >= 2020")
+    /// - `distance_type`: metric to calculate distance (Cosine, L2, Dot)
+    /// - `refine_factor`: optional refinement factor for ANN index
+    /// - `nprobes`: number of partitions to scan for IVF index
+    pub async fn search_nearest_with_options(
+        &self,
+        query_vector: &[f32],
+        limit: usize,
+        filter: Option<&str>,
+        distance_type: Option<DistanceType>,
+        refine_factor: Option<u32>,
+        nprobes: Option<usize>,
     ) -> Result<Vec<VectorMatch>, VectorDbError> {
         if query_vector.len() != self.dim {
             return Err(VectorDbError::DimensionMismatch {
@@ -168,9 +193,21 @@ impl VectorDatabase {
         }
 
         let table = self.connection.open_table(TABLE_NAME).execute().await?;
-        let results = table
-            .query()
-            .nearest_to(query_vector)?
+        let mut query = table.query().nearest_to(query_vector)?;
+        if let Some(dt) = distance_type {
+            query = query.distance_type(dt);
+        }
+        if let Some(rf) = refine_factor {
+            query = query.refine_factor(rf);
+        }
+        if let Some(np) = nprobes {
+            query = query.nprobes(np);
+        }
+        if let Some(f) = filter {
+            query = query.only_if(f);
+        }
+
+        let results = query
             .limit(limit)
             .execute()
             .await?
@@ -210,6 +247,30 @@ impl VectorDatabase {
         }
 
         Ok(matches)
+    }
+
+    /// Performs table compaction and maintenance:
+    /// - Merges small fragment files into optimal sized parquet files
+    /// - Prunes stale historical versions
+    /// - Incrementally updates vector and scalar indices
+    pub async fn optimize(&self) -> Result<(), VectorDbError> {
+        let table = self.connection.open_table(TABLE_NAME).execute().await?;
+        let _ = table.optimize(OptimizeAction::All).await?;
+        Ok(())
+    }
+
+    /// Builds an approximate nearest neighbor (ANN) vector index on the "vector" column.
+    pub async fn create_vector_index(&self) -> Result<(), VectorDbError> {
+        let table = self.connection.open_table(TABLE_NAME).execute().await?;
+        table.create_index(&["vector"], Index::Auto).execute().await?;
+        Ok(())
+    }
+
+    /// Builds a scalar index (BTree / Bitmap) on a metadata column (e.g. "document_id", "year").
+    pub async fn create_scalar_index(&self, column: &str) -> Result<(), VectorDbError> {
+        let table = self.connection.open_table(TABLE_NAME).execute().await?;
+        table.create_index(&[column], Index::Auto).execute().await?;
+        Ok(())
     }
 
     /// Deletes all vectors associated with a document_id.
@@ -389,6 +450,20 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].document_id, "doc1");
         assert_eq!(results[0].title, "Attention Is All You Need");
+
+        // Filtered search (e.g. filter by year < 2015 should only return doc2)
+        let filtered_results = vdb
+            .search_nearest_with_options(&vec1, 5, Some("year < 2015"), Some(DistanceType::Cosine), None, None)
+            .await
+            .expect("filtered search");
+        assert_eq!(filtered_results.len(), 1);
+        assert_eq!(filtered_results[0].document_id, "doc2");
+
+        // Table maintenance: optimization and compaction
+        vdb.optimize().await.expect("optimize and compact table");
+
+        // Scalar index creation on year
+        vdb.create_scalar_index("year").await.expect("create scalar index");
 
         // Delete doc1
         vdb.delete_document("doc1").await.expect("delete");

@@ -1,4 +1,4 @@
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ReferenceNode};
+use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -97,7 +97,12 @@ impl Database {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA cache_size = -64000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA mmap_size = 268435456;
 
             CREATE TABLE IF NOT EXISTS documents (
                 id TEXT PRIMARY KEY,
@@ -122,6 +127,7 @@ impl Database {
                 file_size_bytes INTEGER NOT NULL DEFAULT 0,
                 duplicate_paths TEXT,
                 simhash INTEGER,
+                processing_status TEXT NOT NULL DEFAULT 'Unprocessed',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
@@ -174,6 +180,16 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_ref_resolved ON references_graph(resolved_document_id);
             CREATE INDEX IF NOT EXISTS idx_ref_simhash ON references_graph(simhash);
             CREATE INDEX IF NOT EXISTS idx_files_doc ON document_files(document_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+                id UNINDEXED,
+                title,
+                authors,
+                abstract_text,
+                fulltext_content,
+                tags,
+                tokenize = 'porter unicode61'
+            );
             ",
         )?;
 
@@ -182,6 +198,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE documents ADD COLUMN simhash INTEGER", []);
         let _ = conn.execute("ALTER TABLE references_graph ADD COLUMN venue_short TEXT", []);
         let _ = conn.execute("ALTER TABLE references_graph ADD COLUMN simhash INTEGER", []);
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN processing_status TEXT", []);
 
         Ok(())
     }
@@ -189,7 +206,7 @@ impl Database {
     /// Upserts a Document, its authors, files, keywords, and reference graph nodes into SQLite.
     pub fn upsert_document(&self, doc: &Document) -> Result<(), DbError> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let fulltext_fmt = match doc.fulltext_format {
             FulltextFormat::Tex => "Tex",
@@ -205,8 +222,8 @@ impl Database {
             "INSERT OR REPLACE INTO documents (
                 id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                 doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, CURRENT_TIMESTAMP)",
+                fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, CURRENT_TIMESTAMP)",
             params![
                 doc.id,
                 doc.file_path.to_string_lossy(),
@@ -230,8 +247,24 @@ impl Database {
                 doc.file_size_bytes as i64,
                 dup_json,
                 doc_simhash as i64,
+                doc.status().as_str(),
             ],
         )?;
+
+        // Keep SQLite FTS5 index in sync
+        let _ = tx.execute("DELETE FROM documents_fts WHERE id = ?1", params![doc.id]);
+        let _ = tx.execute(
+            "INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                doc.id,
+                doc.title,
+                doc.display_authors(),
+                doc.abstract_text,
+                doc.fulltext_content,
+                tags_json,
+            ],
+        );
 
         // Update authors
         tx.execute("DELETE FROM document_authors WHERE document_id = ?1", params![doc.id])?;
@@ -303,7 +336,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status
              FROM documents
              ORDER BY title ASC",
         )?;
@@ -313,6 +346,7 @@ impl Database {
             let tags_json: Option<String> = row.get(18)?;
             let dup_json: Option<String> = row.get(20)?;
             let simhash_raw: Option<i64> = row.get(21)?;
+            let proc_status_str: Option<String> = row.get(22).ok();
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
@@ -323,6 +357,7 @@ impl Database {
             let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let file_size: i64 = row.get(19)?;
+            let processing_status = proc_status_str.as_deref().map(ProcessingStatus::from).unwrap_or(ProcessingStatus::Unprocessed);
 
             Ok(Document {
                 id: row.get(0)?,
@@ -352,6 +387,7 @@ impl Database {
                 file_size_bytes: file_size as u64,
                 duplicate_paths,
                 simhash: simhash_raw.map(|h| h as u64),
+                processing_status,
             })
         })?;
 
@@ -377,7 +413,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
-                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status
              FROM documents WHERE id = ?1",
         )?;
 
@@ -386,6 +422,7 @@ impl Database {
             let tags_json: Option<String> = row.get(18)?;
             let dup_json: Option<String> = row.get(20)?;
             let simhash_raw: Option<i64> = row.get(21)?;
+            let proc_status_str: Option<String> = row.get(22).ok();
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
@@ -396,6 +433,7 @@ impl Database {
             let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let file_size: i64 = row.get(19)?;
+            let processing_status = proc_status_str.as_deref().map(ProcessingStatus::from).unwrap_or(ProcessingStatus::Unprocessed);
 
             Ok(Document {
                 id: row.get(0)?,
@@ -425,6 +463,7 @@ impl Database {
                 file_size_bytes: file_size as u64,
                 duplicate_paths,
                 simhash: simhash_raw.map(|h| h as u64),
+                processing_status,
             })
         }).optional()?;
 
@@ -450,7 +489,7 @@ impl Database {
     /// using matching DOI, arXiv ID, and 64-bit SimHash Hamming distance.
     pub fn resolve_reference_edges(&self) -> Result<usize, DbError> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         // 1. Link references by matching DOI
         let resolved_by_doi = tx.execute(
@@ -603,6 +642,111 @@ impl Database {
             refs.push(r?);
         }
         Ok(refs)
+    }
+
+    /// Full-text keyword/phrase search using SQLite FTS5 with BM25 relevance ranking.
+    /// Matches against paper title, author names, abstract, full text, and tags.
+    pub fn search_fulltext(&self, query: &str, limit: usize) -> Result<Vec<Document>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.file_path, d.file_name, d.title, d.has_et_al, d.publication_date, d.year,
+                    d.venue, d.venue_short, d.publisher, d.doi, d.arxiv_id, d.journal, d.volume, d.pages,
+                    d.abstract_text, d.fulltext_content, d.fulltext_format, d.tags, d.file_size_bytes,
+                    d.duplicate_paths, d.simhash, d.processing_status
+             FROM documents_fts fts
+             JOIN documents d ON fts.id = d.id
+             WHERE documents_fts MATCH ?1
+             ORDER BY bm25(documents_fts)
+             LIMIT ?2",
+        )?;
+
+        let rows = stmt.query_map(params![query, limit as i64], |row| {
+            let fulltext_fmt_str: String = row.get(17)?;
+            let tags_json: Option<String> = row.get(18)?;
+            let dup_json: Option<String> = row.get(20)?;
+            let simhash_raw: Option<i64> = row.get(21)?;
+            let proc_status_str: Option<String> = row.get(22).ok();
+
+            let fulltext_format = match fulltext_fmt_str.as_str() {
+                "Tex" => FulltextFormat::Tex,
+                "Txt" => FulltextFormat::Txt,
+                _ => FulltextFormat::None,
+            };
+
+            let tags: Vec<String> = tags_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let duplicate_paths: Vec<PathBuf> = dup_json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let file_size: i64 = row.get(19)?;
+            let processing_status = proc_status_str.as_deref().map(ProcessingStatus::from).unwrap_or(ProcessingStatus::Unprocessed);
+
+            Ok(Document {
+                id: row.get(0)?,
+                file_path: PathBuf::from(row.get::<_, String>(1)?),
+                file_name: row.get(2)?,
+                title: row.get(3)?,
+                has_et_al: row.get::<_, i32>(4)? != 0,
+                publication_date: row.get(5)?,
+                year: row.get(6)?,
+                venue: row.get(7)?,
+                venue_short: row.get(8)?,
+                publisher: row.get(9)?,
+                doi: row.get(10)?,
+                arxiv_id: row.get(11)?,
+                journal: row.get(12)?,
+                volume: row.get(13)?,
+                pages: row.get(14)?,
+                abstract_text: row.get(15)?,
+                text_content: row.get(16)?,
+                fulltext_content: row.get(16)?,
+                fulltext_format,
+                authors: Vec::new(),
+                author_keywords: Vec::new(),
+                references: Vec::new(),
+                files: Vec::new(),
+                tags,
+                file_size_bytes: file_size as u64,
+                duplicate_paths,
+                simhash: simhash_raw.map(|h| h as u64),
+                processing_status,
+            })
+        })?;
+
+        let mut docs = Vec::new();
+        for r in rows {
+            docs.push(r?);
+        }
+
+        for doc in &mut docs {
+            doc.authors = self.fetch_authors_for_doc(&conn, &doc.id)?;
+            doc.author_keywords = self.fetch_keywords_for_doc(&conn, &doc.id)?;
+            doc.files = self.fetch_files_for_doc(&conn, &doc.id)?;
+            doc.references = self.fetch_references_for_doc(&conn, &doc.id)?;
+        }
+
+        Ok(docs)
+    }
+
+    /// Deletes a document by ID and removes its entry from the FTS5 fulltext index.
+    pub fn delete_document(&self, id: &str) -> Result<bool, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let _ = tx.execute("DELETE FROM documents_fts WHERE id = ?1", params![id]);
+        let rows = tx.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(rows > 0)
+    }
+
+    /// Runs `PRAGMA optimize;` to refresh SQLite query planner statistics.
+    pub fn optimize(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    /// Vacuums the database to reclaim free pages and defragment disk storage.
+    pub fn vacuum(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("VACUUM;")?;
+        Ok(())
     }
 }
 
@@ -865,5 +1009,149 @@ mod tests {
         assert_eq!(retrieved_source.references[0].resolved_document_id.as_deref(), Some("target_doi_doc"));
         assert_eq!(retrieved_source.references[1].resolved_document_id.as_deref(), Some("target_arxiv_doc"));
         assert_eq!(retrieved_source.references[2].resolved_document_id.as_deref(), Some("target_simhash_doc"));
+    }
+
+    #[test]
+    fn test_sqlite_fulltext_and_cleanup() {
+        let db = Database::open_in_memory().expect("open memory db");
+        let doc = Document {
+            id: "doc_fts_test".to_string(),
+            file_path: PathBuf::from("/tmp/paper.pdf"),
+            file_name: "paper.pdf".to_string(),
+            title: "Deep Residual Learning for Image Recognition".to_string(),
+            authors: vec![Author::new("Kaiming", "He"), Author::new("Xiangyu", "Zhang")],
+            has_et_al: false,
+            publication_date: Some("2016".to_string()),
+            year: Some(2016),
+            venue: Some("IEEE Conference on Computer Vision and Pattern Recognition".to_string()),
+            venue_short: Some("CVPR".to_string()),
+            author_keywords: vec!["Residual Networks".to_string(), "Deep Learning".to_string()],
+            publisher: Some("IEEE".to_string()),
+            doi: Some("10.1109/CVPR.2016.90".to_string()),
+            arxiv_id: Some("1512.03385".to_string()),
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: Some("Deeper neural networks are more difficult to train. We present a residual learning framework...".to_string()),
+            text_content: Some("We evaluate the residual nets on the ImageNet classification dataset.".to_string()),
+            fulltext_content: Some("We evaluate the residual nets on the ImageNet classification dataset.".to_string()),
+            fulltext_format: FulltextFormat::Txt,
+            references: vec![],
+            files: vec![],
+            tags: vec!["vision".to_string()],
+            file_size_bytes: 4096,
+            duplicate_paths: vec![],
+            simhash: None,
+        };
+
+        db.upsert_document(&doc).unwrap();
+
+        // 1. Search by title keyword (stemmed)
+        let matches = db.search_fulltext("residual", 10).expect("fts query");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "doc_fts_test");
+
+        // 2. Search by author surname
+        let author_matches = db.search_fulltext("Kaiming", 10).expect("author fts query");
+        assert_eq!(author_matches.len(), 1);
+
+        // 3. Search by phrase
+        let phrase_matches = db.search_fulltext("\"ImageNet classification\"", 10).expect("phrase fts query");
+        assert_eq!(phrase_matches.len(), 1);
+
+        // 4. Optimize and vacuum
+        db.optimize().expect("optimize");
+        db.vacuum().expect("vacuum");
+
+        // 5. Delete document and ensure removed from FTS
+        let deleted = db.delete_document("doc_fts_test").expect("delete");
+        assert!(deleted);
+        assert_eq!(db.count_documents().unwrap(), 0);
+        let after_delete = db.search_fulltext("residual", 10).expect("fts query after delete");
+        assert_eq!(after_delete.len(), 0);
+    }
+
+    #[test]
+    fn test_processing_status_roundtrip() {
+        let db = Database::open_in_memory().expect("open memory db");
+
+        // 1. Unprocessed simple PDF
+        let raw_doc = Document {
+            id: "doc_raw".to_string(),
+            file_path: PathBuf::from("/tmp/simple.pdf"),
+            file_name: "simple.pdf".to_string(),
+            title: "simple".to_string(),
+            authors: vec![Author::parse("Unknown")],
+            has_et_al: false,
+            publication_date: None,
+            year: None,
+            venue: None,
+            venue_short: None,
+            author_keywords: vec![],
+            publisher: None,
+            doi: None,
+            arxiv_id: None,
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![],
+            files: vec![],
+            tags: vec![],
+            file_size_bytes: 1024,
+            duplicate_paths: vec![],
+            simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
+        };
+        db.upsert_document(&raw_doc).unwrap();
+
+        // 2. Enriched document
+        let enriched_doc = Document {
+            id: "doc_enriched".to_string(),
+            file_path: PathBuf::from("/tmp/enriched.pdf"),
+            file_name: "enriched.pdf".to_string(),
+            title: "Attention Is All You Need".to_string(),
+            authors: vec![Author::new("Ashish", "Vaswani")],
+            has_et_al: false,
+            publication_date: Some("2017".to_string()),
+            year: Some(2017),
+            venue: Some("arXiv".to_string()),
+            venue_short: Some("arXiv".to_string()),
+            author_keywords: vec!["Transformer".to_string()],
+            publisher: Some("arXiv".to_string()),
+            doi: None,
+            arxiv_id: Some("1706.03762".to_string()),
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: Some("The dominant sequence transduction models are based on complex recurrent...".to_string()),
+            text_content: Some("Full text here".to_string()),
+            fulltext_content: Some("Full text here".to_string()),
+            fulltext_format: FulltextFormat::Tex,
+            references: vec![],
+            files: vec![],
+            tags: vec![],
+            file_size_bytes: 2048,
+            duplicate_paths: vec![],
+            simhash: Some(123456),
+            processing_status: ProcessingStatus::Enriched,
+        };
+        db.upsert_document(&enriched_doc).unwrap();
+
+        let retrieved_raw = db.get_document("doc_raw").unwrap().unwrap();
+        assert_eq!(retrieved_raw.processing_status, ProcessingStatus::Unprocessed);
+        assert!(retrieved_raw.is_unprocessed());
+        assert!(!retrieved_raw.is_enriched());
+
+        let retrieved_enriched = db.get_document("doc_enriched").unwrap().unwrap();
+        assert_eq!(retrieved_enriched.processing_status, ProcessingStatus::Enriched);
+        assert!(retrieved_enriched.is_enriched());
+        assert!(!retrieved_enriched.is_unprocessed());
+
+        let all = db.get_all_documents().unwrap();
+        assert_eq!(all.len(), 2);
     }
 }

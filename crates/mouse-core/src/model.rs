@@ -285,6 +285,61 @@ impl ReferenceNode {
     }
 }
 
+/// Distinguishes between documents that are simple raw PDFs with little/no processing
+/// vs. those that have been deeply parsed and metadata-enhanced.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ProcessingStatus {
+    /// Raw PDF scanned from filesystem with only filename heuristics; little to no processing.
+    #[default]
+    Unprocessed,
+    /// Extracted embedded PDF text or structure locally.
+    Parsed,
+    /// Deeply enriched with verified metadata (CrossRef, arXiv, LLM, normalized venue, publisher, abstract, references graph).
+    Enriched,
+}
+
+impl ProcessingStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProcessingStatus::Unprocessed => "Unprocessed",
+            ProcessingStatus::Parsed => "Parsed",
+            ProcessingStatus::Enriched => "Enriched",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            ProcessingStatus::Unprocessed => "Simple PDF",
+            ProcessingStatus::Parsed => "Parsed PDF",
+            ProcessingStatus::Enriched => "Enriched Metadata",
+        }
+    }
+
+    pub fn badge_text(&self) -> &'static str {
+        match self {
+            ProcessingStatus::Unprocessed => "📄 Raw PDF",
+            ProcessingStatus::Parsed => "📑 Parsed",
+            ProcessingStatus::Enriched => "⚡ Enriched",
+        }
+    }
+}
+
+impl std::fmt::Display for ProcessingStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl From<&str> for ProcessingStatus {
+    fn from(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "enriched" => ProcessingStatus::Enriched,
+            "parsed" => ProcessingStatus::Parsed,
+            _ => ProcessingStatus::Unprocessed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub id: String,
@@ -323,6 +378,8 @@ pub struct Document {
     pub duplicate_paths: Vec<PathBuf>,
     #[serde(default)]
     pub simhash: Option<u64>,
+    #[serde(default)]
+    pub processing_status: ProcessingStatus,
 }
 
 /// Backward-compatibility alias for Document
@@ -374,6 +431,55 @@ impl Document {
     /// List of author full names as strings
     pub fn author_names(&self) -> Vec<String> {
         self.authors.iter().map(|a| a.full_name()).collect()
+    }
+
+    /// Determines the effective processing status, falling back to heuristic inference
+    /// if the document was loaded without an explicit processing_status set.
+    pub fn status(&self) -> ProcessingStatus {
+        if self.processing_status != ProcessingStatus::Unprocessed {
+            return self.processing_status;
+        }
+        // Inference fallback: if abstract or references or fulltext or normalized venue/publisher exist
+        if self.abstract_text.is_some()
+            || !self.references.is_empty()
+            || self.fulltext_format != FulltextFormat::None
+            || (self.venue.is_some() && self.venue_short.is_some())
+            || (self.venue.is_some() && self.publisher.is_some())
+        {
+            ProcessingStatus::Enriched
+        } else if self.text_content.is_some() || self.fulltext_content.is_some() {
+            ProcessingStatus::Parsed
+        } else {
+            ProcessingStatus::Unprocessed
+        }
+    }
+
+    /// Whether this document has been deeply parsed and enhanced with metadata.
+    pub fn is_enriched(&self) -> bool {
+        self.status() == ProcessingStatus::Enriched
+    }
+
+    /// Whether this is a simple raw PDF with little to no processing.
+    pub fn is_unprocessed(&self) -> bool {
+        self.status() == ProcessingStatus::Unprocessed
+    }
+
+    /// Returns a detailed summary of what metadata components are present vs missing.
+    pub fn metadata_health(&self) -> MetadataHealth {
+        MetadataHealth {
+            is_enriched: self.is_enriched(),
+            has_abstract: self.abstract_text.as_ref().map(|a| !a.trim().is_empty()).unwrap_or(false),
+            has_fulltext: self.fulltext_format != FulltextFormat::None,
+            fulltext_format: self.fulltext_format,
+            references_count: self.references.len(),
+            has_venue: self.venue.is_some(),
+            has_venue_short: self.venue_short.is_some(),
+            has_publisher: self.publisher.is_some(),
+            has_doi: self.doi.is_some(),
+            has_arxiv: self.arxiv_id.is_some(),
+            has_simhash: self.simhash.is_some(),
+            author_count: self.authors.len(),
+        }
     }
 
     /// Deterministic citation key (e.g. `vaswani2017attention`).
@@ -723,4 +829,21 @@ impl Document {
             Ok((count, bytes_freed))
         }
     }
+}
+
+/// Metadata health breakdown assessing deep parsing and extraction coverage.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetadataHealth {
+    pub is_enriched: bool,
+    pub has_abstract: bool,
+    pub has_fulltext: bool,
+    pub fulltext_format: FulltextFormat,
+    pub references_count: usize,
+    pub has_venue: bool,
+    pub has_venue_short: bool,
+    pub has_publisher: bool,
+    pub has_doi: bool,
+    pub has_arxiv: bool,
+    pub has_simhash: bool,
+    pub author_count: usize,
 }

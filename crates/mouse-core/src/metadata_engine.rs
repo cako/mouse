@@ -2,7 +2,7 @@ use crate::arxiv::ArxivClient;
 use crate::crossref::CrossRefClient;
 use crate::db::Database;
 use crate::llm_extractor::GeminiExtractor;
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat};
+use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus};
 use crate::publisher::normalize_publisher;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -346,6 +346,7 @@ impl MetadataEngine {
             file_size_bytes,
             duplicate_paths: Vec::new(),
             simhash,
+            processing_status: ProcessingStatus::Enriched,
         };
 
         // Save into SQLite

@@ -25,3 +25,18 @@ rusqlite = { version = "0.33", features = ["bundled"] }
 reqwest = { version = "0.12", features = ["json", "blocking"] }
 flate2 = "1.0"
 tar = "0.4"
+
+[profile.dev]
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.test.package."*"]
+debug = 0
+

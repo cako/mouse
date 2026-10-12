@@ -22,6 +22,8 @@ pub enum ViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryTab {
     All,
+    Enriched,
+    Unprocessed,
     Starred,
 }
 
@@ -189,8 +191,23 @@ impl MouseApp {
             .enumerate()
             .filter(|(_, doc)| {
                 // Library tab filter
-                if tab == LibraryTab::Starred && !self.starred_ids.contains(&doc.id) {
-                    return false;
+                match tab {
+                    LibraryTab::All => {}
+                    LibraryTab::Enriched => {
+                        if !doc.is_enriched() {
+                            return false;
+                        }
+                    }
+                    LibraryTab::Unprocessed => {
+                        if !doc.is_unprocessed() {
+                            return false;
+                        }
+                    }
+                    LibraryTab::Starred => {
+                        if !self.starred_ids.contains(&doc.id) {
+                            return false;
+                        }
+                    }
                 }
 
                 // Author filter
@@ -699,6 +716,44 @@ impl MouseApp {
                     self.update_filter();
                 }
 
+                let enriched_count = self.documents.iter().filter(|d| d.is_enriched()).count();
+                let is_enriched = self.library_tab == LibraryTab::Enriched;
+                if ui
+                    .selectable_label(
+                        is_enriched,
+                        format!("⚡ Enriched & Parsed ({enriched_count})"),
+                    )
+                    .clicked()
+                {
+                    self.library_tab = if is_enriched {
+                        LibraryTab::All
+                    } else {
+                        LibraryTab::Enriched
+                    };
+                    self.selected_author = None;
+                    self.selected_year = None;
+                    self.update_filter();
+                }
+
+                let unprocessed_count = self.documents.iter().filter(|d| d.is_unprocessed()).count();
+                let is_unprocessed = self.library_tab == LibraryTab::Unprocessed;
+                if ui
+                    .selectable_label(
+                        is_unprocessed,
+                        format!("📄 Simple / Raw PDFs ({unprocessed_count})"),
+                    )
+                    .clicked()
+                {
+                    self.library_tab = if is_unprocessed {
+                        LibraryTab::All
+                    } else {
+                        LibraryTab::Unprocessed
+                    };
+                    self.selected_author = None;
+                    self.selected_year = None;
+                    self.update_filter();
+                }
+
                 let starred_count = self.starred_ids.len();
                 let is_starred = self.library_tab == LibraryTab::Starred;
                 if ui
@@ -834,11 +889,11 @@ impl MouseApp {
             .resizable(true)
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(32.0)) // Star
-            .column(Column::initial(190.0).at_least(110.0).resizable(true)) // Authors
-            .column(Column::remainder().at_least(220.0).resizable(true)) // Title
-            .column(Column::exact(70.0)) // Year
-            .column(Column::exact(110.0)) // Source / ID
-            .column(Column::exact(75.0)) // Size
+            .column(Column::initial(180.0).at_least(110.0).resizable(true)) // Authors
+            .column(Column::remainder().at_least(200.0).resizable(true)) // Title
+            .column(Column::exact(65.0)) // Year
+            .column(Column::initial(180.0).at_least(130.0).resizable(true)) // Status / Source
+            .column(Column::exact(70.0)) // Size
             .header(32.0, |mut header| {
                 header.col(|ui| {
                     ui.label(RichText::new("★").size(13.0).color(colors.text_muted));
@@ -869,7 +924,7 @@ impl MouseApp {
                 });
                 header.col(|ui| {
                     ui.label(
-                        RichText::new("Source / ID")
+                        RichText::new("Status / Source")
                             .size(13.0)
                             .strong()
                             .color(colors.text_primary),
@@ -973,7 +1028,7 @@ impl MouseApp {
                         );
                     });
 
-                    // 5. Source / ID Col
+                    // 5. Status / Source Col
                     row.col(|col_ui| {
                         let interact = col_ui.interact(col_ui.max_rect(), row_id.with(5), egui::Sense::click());
                         if interact.clicked() {
@@ -982,28 +1037,40 @@ impl MouseApp {
                         if interact.double_clicked() {
                             double_clicked_doc = Some(doc.clone());
                         }
-                        if let Some(arxiv_id) = &doc.arxiv_id {
-                            render_badge(
-                                col_ui,
-                                &format!("arXiv:{arxiv_id}"),
-                                colors.badge_arxiv_bg,
-                                colors.badge_arxiv_text,
-                            );
-                        } else if doc.doi.is_some() {
-                            render_badge(
-                                col_ui,
-                                "DOI",
-                                colors.badge_doi_bg,
-                                colors.badge_doi_text,
-                            );
-                        } else {
-                            render_badge(
-                                col_ui,
-                                "PDF",
-                                colors.badge_year_bg,
-                                colors.badge_year_text,
-                            );
-                        }
+                        col_ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if doc.is_enriched() {
+                                render_badge(
+                                    ui,
+                                    "⚡ Enriched",
+                                    colors.badge_enriched_bg,
+                                    colors.badge_enriched_text,
+                                );
+                            } else {
+                                render_badge(
+                                    ui,
+                                    "📄 Raw PDF",
+                                    colors.badge_unprocessed_bg,
+                                    colors.badge_unprocessed_text,
+                                );
+                            }
+
+                            if let Some(arxiv_id) = &doc.arxiv_id {
+                                render_badge(
+                                    ui,
+                                    &format!("arXiv:{arxiv_id}"),
+                                    colors.badge_arxiv_bg,
+                                    colors.badge_arxiv_text,
+                                );
+                            } else if doc.doi.is_some() {
+                                render_badge(
+                                    ui,
+                                    "DOI",
+                                    colors.badge_doi_bg,
+                                    colors.badge_doi_text,
+                                );
+                            }
+                        });
                     });
 
                     // 6. Size Col
@@ -1130,6 +1197,21 @@ impl MouseApp {
                                         colors.badge_doi_text,
                                     );
                                 }
+                                if doc.is_enriched() {
+                                    render_badge(
+                                        ui,
+                                        "⚡ Enriched",
+                                        colors.badge_enriched_bg,
+                                        colors.badge_enriched_text,
+                                    );
+                                } else {
+                                    render_badge(
+                                        ui,
+                                        "📄 Raw PDF",
+                                        colors.badge_unprocessed_bg,
+                                        colors.badge_unprocessed_text,
+                                    );
+                                }
                             });
                         });
 
@@ -1151,6 +1233,24 @@ impl MouseApp {
                                     .size(12.0)
                                     .color(colors.text_muted),
                             );
+
+                            if let Some(venue) = &doc.venue {
+                                ui.label(RichText::new("•").size(10.0).color(colors.text_muted));
+                                ui.label(
+                                    RichText::new(venue)
+                                        .size(12.0)
+                                        .color(colors.text_muted),
+                                );
+                            }
+
+                            if !doc.references.is_empty() {
+                                ui.label(RichText::new("•").size(10.0).color(colors.text_muted));
+                                ui.label(
+                                    RichText::new(format!("{} refs", doc.references.len()))
+                                        .size(11.5)
+                                        .color(colors.accent),
+                                );
+                            }
                         });
                     });
 
