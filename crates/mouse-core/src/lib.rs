@@ -9,6 +9,7 @@ pub mod model;
 pub mod publisher;
 pub mod scanner;
 pub mod simhash;
+pub mod test_utils;
 pub mod venue;
 pub mod vector_db;
 
