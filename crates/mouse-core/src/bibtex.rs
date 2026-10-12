@@ -1,13 +1,13 @@
-use crate::model::{Article, CitationStyle};
+use crate::model::{CitationStyle, Document};
 
-/// Formats an article into BibTeX string.
-pub fn generate_bibtex(article: &Article) -> String {
-    article.to_bibtex()
+/// Formats a document into BibTeX string.
+pub fn generate_bibtex(doc: &Document) -> String {
+    doc.to_bibtex()
 }
 
-/// Formats an article into human-readable citation (APA, IEEE, Chicago, MLA).
-pub fn generate_formatted_citation(article: &Article, style: CitationStyle) -> String {
-    article.to_formatted_citation(style)
+/// Formats a document into human-readable citation (APA, IEEE, Chicago, MLA).
+pub fn generate_formatted_citation(doc: &Document, style: CitationStyle) -> String {
+    doc.to_formatted_citation(style)
 }
 
 #[cfg(test)]
@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn test_bibtex_generation() {
-        let article = Article {
+        let doc = Document {
             id: "test1".to_string(),
             file_path: PathBuf::from("/tmp/paper.pdf"),
             file_name: "paper.pdf".to_string(),
@@ -30,11 +30,12 @@ mod tests {
             volume: Some("30".to_string()),
             pages: None,
             abstract_text: None,
+            text_content: None,
             tags: vec![],
             file_size_bytes: 1024,
         };
 
-        let bib = generate_bibtex(&article);
+        let bib = generate_bibtex(&doc);
         assert!(bib.contains("@article{vaswani2017attention,"));
         assert!(bib.contains("title   = {Attention Is All You Need},"));
         assert!(bib.contains("author  = {Vaswani and Shazeer},"));
@@ -44,7 +45,7 @@ mod tests {
 
     #[test]
     fn test_citation_styles() {
-        let article = Article {
+        let doc = Document {
             id: "test2".to_string(),
             file_path: PathBuf::from("/tmp/paper.pdf"),
             file_name: "paper.pdf".to_string(),
@@ -57,14 +58,15 @@ mod tests {
             volume: None,
             pages: None,
             abstract_text: None,
+            text_content: None,
             tags: vec![],
             file_size_bytes: 1024,
         };
 
-        let apa = generate_formatted_citation(&article, CitationStyle::Apa);
+        let apa = generate_formatted_citation(&doc, CitationStyle::Apa);
         assert_eq!(apa, "Vaswani & Shazeer (2017). Attention Is All You Need.");
 
-        let ieee = generate_formatted_citation(&article, CitationStyle::Ieee);
+        let ieee = generate_formatted_citation(&doc, CitationStyle::Ieee);
         assert_eq!(ieee, "Vaswani & Shazeer, \"Attention Is All You Need,\" 2017.");
     }
 }

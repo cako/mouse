@@ -1,4 +1,4 @@
-use crate::model::Article;
+use crate::model::Document;
 use regex::Regex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -19,13 +19,18 @@ impl LibraryScanner {
         Self { root_path: expanded }
     }
 
-    /// Default to `~/Articles`
-    pub fn default_articles_dir() -> PathBuf {
+    /// Default documents directory
+    pub fn default_documents_dir() -> PathBuf {
         if let Some(home) = std::env::var_os("HOME") {
             PathBuf::from(home).join("Articles")
         } else {
             PathBuf::from("./Articles")
         }
+    }
+
+    /// Alias for default_documents_dir
+    pub fn default_articles_dir() -> PathBuf {
+        Self::default_documents_dir()
     }
 
     /// Experiment dataset directory (`sample_articles/`)
@@ -40,7 +45,7 @@ impl LibraryScanner {
         if sample.exists() {
             sample
         } else {
-            Self::default_articles_dir()
+            Self::default_documents_dir()
         }
     }
 
@@ -49,36 +54,36 @@ impl LibraryScanner {
     }
 
     /// Scan a single arbitrary PDF file anywhere on the system.
-    pub fn scan_single_file(path: impl AsRef<Path>) -> Option<Article> {
+    pub fn scan_single_file(path: impl AsRef<Path>) -> Option<Document> {
         let p = path.as_ref();
         let expanded = expand_tilde(p);
         if expanded.is_file() {
-            parse_article_from_pdf_path(&expanded)
+            parse_document_from_pdf_path(&expanded)
         } else {
             None
         }
     }
 
     /// Recursively scan the root path for `.pdf` files, supporting single files or folders.
-    pub fn scan(&self) -> Vec<Article> {
+    pub fn scan(&self) -> Vec<Document> {
         self.scan_with_limit(None)
     }
 
     /// Scan with an optional count limit.
-    pub fn scan_with_limit(&self, limit: Option<usize>) -> Vec<Article> {
-        let mut articles = Vec::new();
+    pub fn scan_with_limit(&self, limit: Option<usize>) -> Vec<Document> {
+        let mut documents = Vec::new();
 
         if !self.root_path.exists() {
             tracing::warn!("Target path {:?} does not exist", self.root_path);
-            return articles;
+            return documents;
         }
 
         // Handle single file input
         if self.root_path.is_file() {
-            if let Some(article) = parse_article_from_pdf_path(&self.root_path) {
-                articles.push(article);
+            if let Some(doc) = parse_document_from_pdf_path(&self.root_path) {
+                documents.push(doc);
             }
-            return articles;
+            return documents;
         }
 
         // Exclude system/hidden directories like .paperly, .git, etc.
@@ -95,10 +100,10 @@ impl LibraryScanner {
             if path.is_file() {
                 if let Some(ext) = path.extension() {
                     if ext.eq_ignore_ascii_case("pdf") {
-                        if let Some(article) = parse_article_from_pdf_path(path) {
-                            articles.push(article);
+                        if let Some(doc) = parse_document_from_pdf_path(path) {
+                            documents.push(doc);
                             if let Some(max) = limit {
-                                if articles.len() >= max {
+                                if documents.len() >= max {
                                     break;
                                 }
                             }
@@ -109,14 +114,14 @@ impl LibraryScanner {
         }
 
         // Sort by primary author, then year descending, then title
-        articles.sort_by(|a, b| {
+        documents.sort_by(|a, b| {
             a.primary_author()
                 .cmp(b.primary_author())
                 .then_with(|| b.year.cmp(&a.year))
                 .then_with(|| a.title.cmp(&b.title))
         });
 
-        articles
+        documents
     }
 }
 
@@ -160,8 +165,8 @@ static EXTRACT_DOI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap()
 });
 
-/// Parses an `Article` from a PDF path using Mendeley conventions and filename heuristics.
-pub fn parse_article_from_pdf_path(path: &Path) -> Option<Article> {
+/// Parses a `Document` from a PDF path using Mendeley conventions and filename heuristics.
+pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
     let file_name = path.file_name()?.to_string_lossy().to_string();
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let stem = path.file_stem()?.to_string_lossy().to_string();
@@ -180,7 +185,7 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Article> {
         let arxiv_id = extract_arxiv_id(&file_name).or_else(|| extract_arxiv_id(&title));
         let doi = extract_doi(&file_name).or_else(|| extract_doi(&title));
 
-        Some(Article {
+        Some(Document {
             id,
             file_path: path.to_path_buf(),
             file_name,
@@ -193,6 +198,7 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Article> {
             volume: None,
             pages: None,
             abstract_text: None,
+            text_content: None,
             tags: Vec::new(),
             file_size_bytes,
         })
@@ -200,7 +206,7 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Article> {
         let arxiv_id = caps.name("id").map(|m| m.as_str().to_string());
         let title = format!("arXiv:{}", arxiv_id.as_deref().unwrap_or(&stem));
 
-        Some(Article {
+        Some(Document {
             id,
             file_path: path.to_path_buf(),
             file_name,
@@ -213,13 +219,14 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Article> {
             volume: None,
             pages: None,
             abstract_text: None,
+            text_content: None,
             tags: vec!["arXiv".to_string()],
             file_size_bytes,
         })
     } else {
         // Fallback: clean up filename stem as title
         let title = clean_title(&stem);
-        Some(Article {
+        Some(Document {
             id,
             file_path: path.to_path_buf(),
             file_name,
@@ -232,10 +239,16 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Article> {
             volume: None,
             pages: None,
             abstract_text: None,
+            text_content: None,
             tags: Vec::new(),
             file_size_bytes,
         })
     }
+}
+
+/// Backward compatibility: parses an `Article` (alias for `Document`) from a PDF path.
+pub fn parse_article_from_pdf_path(path: &Path) -> Option<Document> {
+    parse_document_from_pdf_path(path)
 }
 
 /// Splits author strings like "Vaswani et al.", "Sanders, Kandrot", "Grimbergen, Dessing, Wapenaar"

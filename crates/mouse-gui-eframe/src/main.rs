@@ -30,7 +30,8 @@ fn main() -> eframe::Result<()> {
         "Mouse — Alexandria Mouseion",
         native_options,
         Box::new(|cc| {
-            theme::configure_visuals(&cc.egui_ctx);
+            theme::configure_fonts(&cc.egui_ctx);
+            theme::configure_visuals(&cc.egui_ctx, theme::AppTheme::Light);
             Ok(Box::new(MouseApp::new(cc)))
         }),
     )

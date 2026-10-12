@@ -1,0 +1,16 @@
+[package]
+name = "mouse-gui-dioxus"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Desktop GUI application for Mouse paper manager (Dioxus Desktop / WebKit)"
+
+[dependencies]
+mouse-core = { path = "../mouse-core" }
+dioxus = { version = "0.6", features = ["desktop"] }
+opener = "0.7"
+rfd = "0.15"
+arboard = "3.4"
+tracing.workspace = true
+tracing-subscriber.workspace = true

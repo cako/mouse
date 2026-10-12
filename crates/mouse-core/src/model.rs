@@ -10,7 +10,7 @@ pub enum CitationStyle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Article {
+pub struct Document {
     pub id: String,
     pub file_path: PathBuf,
     pub file_name: String,
@@ -23,11 +23,15 @@ pub struct Article {
     pub volume: Option<String>,
     pub pages: Option<String>,
     pub abstract_text: Option<String>,
+    pub text_content: Option<String>,
     pub tags: Vec<String>,
     pub file_size_bytes: u64,
 }
 
-impl Article {
+/// Backward-compatibility alias for Document
+pub type Article = Document;
+
+impl Document {
     /// Returns a concise display string for the authors, e.g. "Vaswani et al." or "Author 1 & Author 2".
     pub fn display_authors(&self) -> String {
         if self.authors.is_empty() {
@@ -152,45 +156,106 @@ impl Article {
         }
     }
 
-    /// Matches a search string against title, authors, year, arxiv_id, doi, or file path.
+    /// Extracts text from the first pages of the PDF if not already loaded.
+    pub fn extract_text_snippet(&mut self) -> Option<&str> {
+        if self.text_content.is_none() && self.file_path.exists() {
+            if let Ok(output) = std::process::Command::new("pdftotext")
+                .arg("-f")
+                .arg("1")
+                .arg("-l")
+                .arg("2")
+                .arg(&self.file_path)
+                .arg("-")
+                .output()
+            {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout).to_string();
+                    self.text_content = Some(text);
+                }
+            }
+        }
+        self.text_content.as_deref()
+    }
+
+    /// Matches a search string across all metadata fields AND text content.
+    /// Supports multi-term queries where all words must match somewhere in the document.
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return true;
         }
 
-        if self.title.to_lowercase().contains(&q) {
+        let words: Vec<&str> = q.split_whitespace().collect();
+        if words.is_empty() {
             return true;
         }
 
+        words.iter().all(|&w| self.matches_token(w))
+    }
+
+    fn matches_token(&self, token: &str) -> bool {
+        if self.title.to_lowercase().contains(token) {
+            return true;
+        }
         for author in &self.authors {
-            if author.to_lowercase().contains(&q) {
+            if author.to_lowercase().contains(token) {
                 return true;
             }
         }
-
         if let Some(year) = self.year {
-            if year.to_string().contains(&q) {
+            if year.to_string().contains(token) {
                 return true;
             }
         }
-
         if let Some(arxiv_id) = &self.arxiv_id {
-            if arxiv_id.to_lowercase().contains(&q) {
+            if arxiv_id.to_lowercase().contains(token) {
                 return true;
             }
         }
-
         if let Some(doi) = &self.doi {
-            if doi.to_lowercase().contains(&q) {
+            if doi.to_lowercase().contains(token) {
                 return true;
             }
         }
-
-        if self.file_name.to_lowercase().contains(&q) {
+        if let Some(journal) = &self.journal {
+            if journal.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        if let Some(volume) = &self.volume {
+            if volume.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        if let Some(pages) = &self.pages {
+            if pages.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        if self.citation_key().to_lowercase().contains(token) {
             return true;
         }
-
+        for tag in &self.tags {
+            if tag.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        if self.file_name.to_lowercase().contains(token) {
+            return true;
+        }
+        if self.file_path.to_string_lossy().to_lowercase().contains(token) {
+            return true;
+        }
+        if let Some(abs) = &self.abstract_text {
+            if abs.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        if let Some(txt) = &self.text_content {
+            if txt.to_lowercase().contains(token) {
+                return true;
+            }
+        }
         false
     }
 

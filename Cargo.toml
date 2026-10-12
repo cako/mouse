@@ -2,7 +2,8 @@
 resolver = "2"
 members = [
     "crates/mouse-core",
-    "crates/mouse-gui",
+    "crates/mouse-gui-eframe",
+    "crates/mouse-gui-dioxus",
 ]
 
 [workspace.package]

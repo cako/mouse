@@ -1,10 +1,10 @@
 [package]
-name = "mouse-gui"
+name = "mouse-gui-eframe"
 version = "0.1.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Desktop GUI application for Mouse paper manager"
+description = "Desktop GUI application for Mouse paper manager (eframe/egui)"
 
 [dependencies]
 mouse-core = { path = "../mouse-core" }
@@ -13,3 +13,5 @@ arboard = "3.4"
 opener = "0.7"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+egui_extras = "0.36"
+rfd = "0.15"
