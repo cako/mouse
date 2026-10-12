@@ -339,32 +339,52 @@ pub fn parse_authors_string(raw: &str) -> Vec<Author> {
     // Also remove trailing comma/semicolon/dots if any (e.g. "Caron, et al.")
     trimmed = trimmed.trim_end_matches([',', ';', '.']).trim();
 
-    let raw_parts: Vec<&str> = if trimmed.contains(';') {
-        trimmed
+    // Normalize Oxford comma and ampersands
+    let normalized = trimmed
+        .replace(", and ", ", ")
+        .replace(", & ", ", ");
+
+    let raw_parts: Vec<String> = if normalized.contains(';') {
+        normalized
             .split(';')
-            .map(|s| s.trim())
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
-    } else if trimmed.contains(" and ") {
-        trimmed
-            .split(" and ")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else if trimmed.contains(',') {
-        // Mendeley separates author surnames by commas: e.g. "Sanders, Kandrot" or "Grimbergen, Dessing, Wapenaar"
-        trimmed
+    } else if normalized.contains(',') {
+        // Handles "Carlos A. da Costa Filho, Leonardo T. Duarte, and Martin Tygel"
+        // and Mendeley filenames "Sanders, Kandrot", "da Costa Filho, Duarte, Tygel"
+        normalized
             .split(',')
-            .map(|s| s.trim())
+            .flat_map(|chunk| {
+                if chunk.contains(" and ") {
+                    chunk.split(" and ").map(|s| s.trim().to_string()).collect::<Vec<_>>()
+                } else if chunk.contains(" & ") {
+                    chunk.split(" & ").map(|s| s.trim().to_string()).collect::<Vec<_>>()
+                } else {
+                    vec![chunk.trim().to_string()]
+                }
+            })
             .filter(|s| !s.is_empty())
             .collect()
-    } else if trimmed.is_empty() {
-        vec!["Unknown"]
+    } else if normalized.contains(" and ") {
+        normalized
+            .split(" and ")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if normalized.contains(" & ") {
+        normalized
+            .split(" & ")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if normalized.is_empty() {
+        vec!["Unknown".to_string()]
     } else {
-        vec![trimmed]
+        vec![normalized.to_string()]
     };
 
-    raw_parts.into_iter().map(Author::parse).collect()
+    raw_parts.into_iter().map(|s| Author::parse(&s)).collect()
 }
 
 static DUP_COUNTER_RE: LazyLock<Regex> = LazyLock::new(|| {

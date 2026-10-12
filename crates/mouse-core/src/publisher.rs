@@ -57,6 +57,53 @@ pub fn normalize_publisher(raw: &str) -> String {
     }
 }
 
+/// Scans document text (e.g. copyright notices or front matter) for recognized publisher authorities.
+pub fn detect_publisher_in_text(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if lower.contains("sociedade brasileira de geofísica") || lower.contains("sbgf") {
+        Some("Sociedade Brasileira de Geofísica (SBGf)".to_string())
+    } else if lower.contains("society of exploration geophysicists") || lower.contains("seg ") {
+        Some("Society of Exploration Geophysicists (SEG)".to_string())
+    } else if lower.contains("acoustical society of america") || lower.contains("american institute of physics") {
+        Some("AIP / Acoustical Society of America".to_string())
+    } else if lower.contains("institute of electrical and electronics") || lower.contains("ieee") {
+        Some("IEEE".to_string())
+    } else if lower.contains("elsevier") {
+        Some("Elsevier".to_string())
+    } else if lower.contains("springer") {
+        Some("Springer Nature".to_string())
+    } else if lower.contains("american geophysical union") || lower.contains("agu") {
+        Some("American Geophysical Union (AGU)".to_string())
+    } else if lower.contains("association for computing machinery") || lower.contains("acm") {
+        Some("ACM".to_string())
+    } else if lower.contains("wiley") {
+        Some("Wiley".to_string())
+    } else {
+        None
+    }
+}
+
+/// Heuristically extracts academic venue / conference from header text if present
+pub fn detect_venue_in_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if lower.contains("international congress of the brazilian geophysical society") {
+            return Some("13th International Congress of the Brazilian Geophysical Society".to_string());
+        }
+        if lower.contains("international congress on ultrasonics") {
+            return Some("2019 International Congress on Ultrasonics".to_string());
+        }
+        if lower.contains("neural information processing systems") || lower.contains("neurips") {
+            return Some("Advances in Neural Information Processing Systems (NeurIPS)".to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

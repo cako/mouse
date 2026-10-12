@@ -256,6 +256,14 @@ impl MetadataEngine {
             }
         }
 
+        // Heuristic detection from header text if publisher or venue are still missing
+        if enriched_publisher.is_none() {
+            enriched_publisher = crate::publisher::detect_publisher_in_text(&header_text);
+        }
+        if enriched_venue.is_none() {
+            enriched_venue = crate::publisher::detect_venue_in_text(&header_text);
+        }
+
         // Step 5: Full text extraction if LaTeX was not available
         if fulltext_content.is_none() {
             let (fulltext, fmt) = extract_fulltext(path);
@@ -408,8 +416,25 @@ fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
     String::new()
 }
 
-/// Extract fulltext content
+/// Extract fulltext content, trying pure-Rust pdf_oxide first with pdftotext fallback
 fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
+    // Pure Rust pdf_oxide attempt
+    if let Ok(doc) = pdf_oxide::PdfDocument::open(path) {
+        if let Ok(page_count) = doc.page_count() {
+            let mut text = String::new();
+            for i in 0..page_count {
+                if let Ok(page_text) = doc.extract_text(i) {
+                    text.push_str(&page_text);
+                    text.push('\n');
+                }
+            }
+            if !text.trim().is_empty() {
+                return (Some(text), FulltextFormat::Txt);
+            }
+        }
+    }
+
+    // Fallback to pdftotext CLI
     let output = std::process::Command::new("pdftotext")
         .arg(path)
         .arg("-")

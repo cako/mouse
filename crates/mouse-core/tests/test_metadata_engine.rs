@@ -55,11 +55,15 @@ fn test_metadata_engine_three_papers() {
     println!("Paper 2 References Count: {}", doc2.references.len());
 
     assert!(doc2.title.contains("Phase Coherence Imaging"));
-    assert_eq!(doc2.authors[0].last_name, "Camacho");
+    assert_eq!(doc2.authors.len(), 4);
+    assert_eq!(doc2.authors[0].full_name(), "Jorge Camacho");
+    assert_eq!(doc2.authors[1].full_name(), "Carlos Fritsch");
+    assert_eq!(doc2.authors[2].full_name(), "Jorge Fernandez-Cruza");
+    assert_eq!(doc2.authors[3].full_name(), "Montserrat Parrilla");
     assert_eq!(doc2.doi.as_deref(), Some("10.1121/2.0001201"));
     assert_eq!(doc2.publisher.as_deref(), Some("AIP / Acoustical Society of America"));
 
-    println!("\n=== PROCESSING PAPER 3: da Costa Filho et al. (SBGf / Gemini Flash agent fallback) ===");
+    println!("\n=== PROCESSING PAPER 3: da Costa Filho et al. (SBGf / Text & Embedded Fallback) ===");
     let doc3 = engine.process_document(&paper3_path).expect("process paper 3");
     println!("Paper 3 Title: {}", doc3.title);
     println!("Paper 3 Authors: {:?}", doc3.author_names());
@@ -74,7 +78,12 @@ fn test_metadata_engine_three_papers() {
     }
 
     assert!(doc3.title.contains("Multiple attenuation"));
-    assert!(doc3.authors.iter().any(|a| a.last_name.contains("Costa")));
+    assert_eq!(doc3.authors.len(), 3);
+    assert_eq!(doc3.authors[0].first_name, "Carlos A.");
+    assert_eq!(doc3.authors[0].last_name, "da Costa Filho");
+    assert_eq!(doc3.authors[1].full_name(), "Leonardo T. Duarte");
+    assert_eq!(doc3.authors[2].full_name(), "Martin Tygel");
+    assert_eq!(doc3.publisher.as_deref(), Some("Sociedade Brasileira de Geofísica (SBGf)"));
 
     // Verify all 3 saved into database
     assert_eq!(db.count_documents().unwrap(), 3);

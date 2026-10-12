@@ -57,6 +57,8 @@ impl Author {
     }
 
     /// Parses an author string such as "Vaswani, Ashish" or "Ashish Vaswani"
+    /// and handles compound surnames with particles (da, de, do, van, von)
+    /// and generational suffixes (Filho, Neto, Junior, Jr., etc.).
     pub fn parse(s: &str) -> Self {
         let s = s.trim();
         if s.is_empty() {
@@ -69,9 +71,22 @@ impl Author {
             if parts.len() == 1 {
                 Self::new("", parts[0])
             } else {
-                let last = parts.last().unwrap_or(&"");
-                let first = parts[..parts.len() - 1].join(" ");
-                Self::new(first, *last)
+                let last_token = *parts.last().unwrap();
+                let is_suffix = is_generational_suffix(last_token);
+
+                let mut surname_start_idx = if is_suffix && parts.len() >= 3 {
+                    parts.len() - 2
+                } else {
+                    parts.len() - 1
+                };
+
+                while surname_start_idx > 0 && is_name_particle(parts[surname_start_idx - 1]) {
+                    surname_start_idx -= 1;
+                }
+
+                let first = parts[..surname_start_idx].join(" ");
+                let last = parts[surname_start_idx..].join(" ");
+                Self::new(first, last)
             }
         }
     }
@@ -112,6 +127,20 @@ impl From<String> for Author {
     fn from(s: String) -> Self {
         Author::parse(&s)
     }
+}
+
+fn is_name_particle(s: &str) -> bool {
+    matches!(
+        s.to_lowercase().as_str(),
+        "da" | "de" | "do" | "das" | "dos" | "del" | "della" | "di" | "du" | "van" | "von" | "der" | "den"
+    )
+}
+
+fn is_generational_suffix(s: &str) -> bool {
+    matches!(
+        s.to_lowercase().trim_end_matches('.'),
+        "filho" | "neto" | "sobrinho" | "junior" | "júnior" | "jr" | "sr" | "ii" | "iii" | "iv"
+    )
 }
 
 impl PartialEq<&str> for Author {

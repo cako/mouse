@@ -18,3 +18,4 @@ rusqlite.workspace = true
 reqwest.workspace = true
 flate2.workspace = true
 tar.workspace = true
+pdf_oxide = "0.3.78"
