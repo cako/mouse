@@ -440,4 +440,28 @@ mod tests {
         let expanded = expand_tilde(p);
         assert!(!expanded.to_string_lossy().starts_with('~'));
     }
+
+    #[test]
+    fn test_parse_authors_string_speaker_marker_and_html() {
+        let authors = parse_authors_string("Ping Wang*, Suryadeep Ray, Kawin Nimsaila");
+        assert_eq!(authors.len(), 3);
+        assert_eq!(authors[0].full_name(), "Ping Wang");
+        assert_eq!(authors[0].last_name, "Wang");
+        assert_eq!(authors[1].full_name(), "Suryadeep Ray");
+        assert_eq!(authors[1].last_name, "Ray");
+        assert_eq!(authors[2].full_name(), "Kawin Nimsaila");
+        assert_eq!(authors[2].last_name, "Nimsaila");
+
+        let mendeley_authors = parse_authors_string("Wang*, Ray, Nimsaila");
+        assert_eq!(mendeley_authors.len(), 3);
+        assert_eq!(mendeley_authors[0].display_name(), "Wang");
+        assert_eq!(mendeley_authors[1].display_name(), "Ray");
+        assert_eq!(mendeley_authors[2].display_name(), "Nimsaila");
+
+        let html_authors = parse_authors_string("Ping Wang*, Suryadeep Ray &amp; Kawin Nimsaila");
+        assert_eq!(html_authors.len(), 3);
+        assert_eq!(html_authors[0].full_name(), "Ping Wang");
+        assert_eq!(html_authors[1].full_name(), "Suryadeep Ray");
+        assert_eq!(html_authors[2].full_name(), "Kawin Nimsaila");
+    }
 }
