@@ -847,3 +847,6 @@ pub struct MetadataHealth {
     pub has_simhash: bool,
     pub author_count: usize,
 }
+
+#[cfg(test)]
+mod tests;

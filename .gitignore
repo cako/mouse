@@ -6,6 +6,10 @@
 !/Cargo.lock
 !/LICENSE
 !/README.md
+!/AGENTS.md
+!/GEMINI.md
+!/.agents/
+!/.agents/**
 !/.gitignore
 !/.env.example
 

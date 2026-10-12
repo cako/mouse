@@ -1,0 +1,113 @@
+use super::*;
+use crate::test_utils::{mock_author, mock_document};
+
+#[test]
+fn test_author_parsing_standard() {
+    let a1 = Author::parse("Ashish Vaswani");
+    assert_eq!(a1.first_name, "Ashish");
+    assert_eq!(a1.last_name, "Vaswani");
+    assert_eq!(a1.full_name(), "Ashish Vaswani");
+    assert_eq!(a1.display_name(), "Vaswani");
+    assert_eq!(a1.to_bibtex_author(), "Vaswani, Ashish");
+
+    let a2 = Author::parse("Vaswani, Ashish");
+    assert_eq!(a2.first_name, "Ashish");
+    assert_eq!(a2.last_name, "Vaswani");
+    assert_eq!(a2.full_name(), "Ashish Vaswani");
+}
+
+#[test]
+fn test_author_parsing_particles_and_suffixes() {
+    // Brazilian Portuguese compound surname with particle and suffix
+    let a = Author::parse("Carlos da Costa Filho");
+    assert_eq!(a.first_name, "Carlos");
+    assert_eq!(a.last_name, "da Costa Filho");
+    assert_eq!(a.display_name(), "da Costa Filho");
+
+    // Middle initial and surname
+    let a2 = Author::parse("Leonardo T. Duarte");
+    assert_eq!(a2.first_name, "Leonardo T.");
+    assert_eq!(a2.last_name, "Duarte");
+
+    // Generational suffix Jr.
+    let a3 = Author::parse("Martin Luther King Jr.");
+    assert_eq!(a3.first_name, "Martin Luther");
+    assert_eq!(a3.last_name, "King Jr.");
+}
+
+#[test]
+fn test_author_parsing_edge_cases() {
+    let empty = Author::parse("");
+    assert_eq!(empty.first_name, "");
+    assert_eq!(empty.last_name, "");
+    assert_eq!(empty.display_name(), "Unknown");
+
+    let single = Author::parse("Plato");
+    assert_eq!(single.first_name, "");
+    assert_eq!(single.last_name, "Plato");
+    assert_eq!(single.display_name(), "Plato");
+}
+
+#[test]
+fn test_document_display_authors() {
+    let mut doc = mock_document("1", "Title");
+
+    // 0 authors
+    doc.authors = vec![];
+    assert_eq!(doc.display_authors(), "Unknown Author");
+
+    // 1 author
+    doc.authors = vec![mock_author("Ashish", "Vaswani")];
+    assert_eq!(doc.display_authors(), "Ashish Vaswani");
+
+    // 1 author with et al. flag
+    doc.has_et_al = true;
+    assert_eq!(doc.display_authors(), "Vaswani et al.");
+
+    // 2 authors
+    doc.has_et_al = false;
+    doc.authors = vec![mock_author("Ashish", "Vaswani"), mock_author("Noam", "Shazeer")];
+    assert_eq!(doc.display_authors(), "Ashish Vaswani & Noam Shazeer");
+
+    // 3+ authors
+    doc.authors.push(mock_author("Niki", "Parmar"));
+    assert_eq!(doc.display_authors(), "Vaswani et al.");
+}
+
+#[test]
+fn test_venue_display_formatting() {
+    let mut doc = mock_document("1", "Title");
+    doc.venue = Some("Advances in Neural Information Processing Systems".to_string());
+    doc.venue_short = Some("NeurIPS".to_string());
+    assert_eq!(
+        doc.venue_display(),
+        Some("Advances in Neural Information Processing Systems (NeurIPS)".to_string())
+    );
+
+    // Matching short and full venue does not duplicate
+    doc.venue = Some("Geophysics".to_string());
+    doc.venue_short = Some("Geophysics".to_string());
+    assert_eq!(doc.venue_display(), Some("Geophysics".to_string()));
+
+    // No venue
+    doc.venue = None;
+    doc.venue_short = None;
+    assert_eq!(doc.venue_display(), None);
+}
+
+#[test]
+fn test_metadata_health_inspection() {
+    let mut doc = mock_document("doc1", "Test Health");
+    doc.doi = Some("10.1234/test".into());
+    doc.arxiv_id = Some("2401.00000".into());
+    doc.abstract_text = Some("Abstract text here".into());
+    doc.processing_status = ProcessingStatus::Enriched;
+
+    let health = doc.metadata_health();
+    assert!(health.is_enriched);
+    assert!(health.has_doi);
+    assert!(health.has_arxiv);
+    assert!(health.has_abstract);
+    assert_eq!(health.author_count, 1);
+    assert_eq!(health.references_count, 0);
+}
