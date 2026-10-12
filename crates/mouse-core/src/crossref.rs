@@ -41,11 +41,10 @@ impl Default for CrossRefClient {
 
 impl CrossRefClient {
     pub fn new() -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)")
-            .timeout(std::time::Duration::from_secs(12))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let client = crate::create_blocking_http_client(
+            12,
+            Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
+        );
         Self { client }
     }
 
@@ -53,49 +52,58 @@ impl CrossRefClient {
     pub fn fetch_by_doi(&self, doi: &str) -> Result<CrossRefMetadata, CrossRefError> {
         let clean_doi = doi.trim().trim_start_matches("https://doi.org/").trim_start_matches("http://doi.org/");
         let url = format!("https://api.crossref.org/works/{clean_doi}");
+        let client = self.client.clone();
 
-        let resp = self.client.get(&url).send()?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
-            return Err(CrossRefError::Status(status.as_u16(), body));
-        }
+        crate::run_blocking_safe(move || {
+            let resp = client.get(&url).send()?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(CrossRefError::Status(status.as_u16(), body));
+            }
 
-        let body_val: Value = resp.json().map_err(|e| CrossRefError::Json(e.to_string()))?;
-        let message = body_val.get("message").ok_or(CrossRefError::NotFound)?;
-        parse_crossref_message(message)
+            let body_val: Value = resp.json().map_err(|e| CrossRefError::Json(e.to_string()))?;
+            let message = body_val.get("message").ok_or(CrossRefError::NotFound)?;
+            parse_crossref_message(message)
+        })
     }
 
     /// Searches CrossRef by bibliographic query (title and author)
     pub fn search_bibliographic(&self, title: &str, author: &str) -> Result<Option<CrossRefMetadata>, CrossRefError> {
-        let url = "https://api.crossref.org/works";
-        let resp = self.client.get(url)
-            .query(&[
-                ("query.bibliographic", title),
-                ("query.author", author),
-                ("rows", "1"),
-            ])
-            .send()?;
+        let client = self.client.clone();
+        let title_s = title.to_string();
+        let author_s = author.to_string();
 
-        if !resp.status().is_success() {
-            return Ok(None);
-        }
+        crate::run_blocking_safe(move || {
+            let url = "https://api.crossref.org/works";
+            let resp = client.get(url)
+                .query(&[
+                    ("query.bibliographic", title_s.as_str()),
+                    ("query.author", author_s.as_str()),
+                    ("rows", "1"),
+                ])
+                .send()?;
 
-        let body_val: Value = resp.json().map_err(|e| CrossRefError::Json(e.to_string()))?;
-        if let Some(items) = body_val.pointer("/message/items").and_then(|v| v.as_array()) {
-            if let Some(top_item) = items.first() {
-                // Verify candidate title similarity
-                if let Some(top_title) = top_item.get("title").and_then(|t| t.as_array()).and_then(|a| a.first()).and_then(|s| s.as_str()) {
-                    let score = top_item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
-                    let norm_top = top_title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                    let norm_orig = title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                    if score > 40.0 && (norm_top.contains(&norm_orig) || norm_orig.contains(&norm_top) || norm_top == norm_orig) {
-                        return parse_crossref_message(top_item).map(Some);
+            if !resp.status().is_success() {
+                return Ok(None);
+            }
+
+            let body_val: Value = resp.json().map_err(|e| CrossRefError::Json(e.to_string()))?;
+            if let Some(items) = body_val.pointer("/message/items").and_then(|v| v.as_array()) {
+                if let Some(top_item) = items.first() {
+                    // Verify candidate title similarity
+                    if let Some(top_title) = top_item.get("title").and_then(|t| t.as_array()).and_then(|a| a.first()).and_then(|s| s.as_str()) {
+                        let score = top_item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+                        let norm_top = top_title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                        let norm_orig = title_s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                        if score > 40.0 && (norm_top.contains(&norm_orig) || norm_orig.contains(&norm_top) || norm_top == norm_orig) {
+                            return parse_crossref_message(top_item).map(Some);
+                        }
                     }
                 }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 }
 
@@ -252,3 +260,8 @@ impl std::fmt::Display for CrossRefError {
 }
 
 impl std::error::Error for CrossRefError {}
+
+
+
+
+

@@ -6678,6 +6678,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "dioxus",
+ "futures-channel",
  "mouse-core",
  "opener",
  "rfd 0.15.4",

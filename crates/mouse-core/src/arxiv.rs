@@ -66,135 +66,137 @@ static JOURNAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<arxiv:journa
 
 impl ArxivClient {
     pub fn new() -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)")
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let client = crate::create_blocking_http_client(
+            15,
+            Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
+        );
         Self { client }
     }
 
     /// Fetches arXiv metadata and attempts to download the LaTeX source (.tex)
     pub fn fetch(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
-        let clean_id = arxiv_id.trim();
-        let api_url = format!("https://export.arxiv.org/api/query?id_list={clean_id}");
+        let clean_id = arxiv_id.trim().to_string();
+        let (tex_source, references) = self.download_latex_source(&clean_id);
+        let client = self.client.clone();
 
-        let resp = self.client.get(&api_url).send()?;
-        if !resp.status().is_success() {
-            return Err(ArxivError::Status(resp.status().as_u16(), resp.text().unwrap_or_default()));
-        }
+        crate::run_blocking_safe(move || {
+            let api_url = format!("https://export.arxiv.org/api/query?id_list={clean_id}");
 
-        let xml = resp.text().map_err(|e| ArxivError::Parse(e.to_string()))?;
-        
-        // Extract <entry> section
-        let entry = xml.split("<entry>").nth(1).unwrap_or(&xml);
+            let resp = client.get(&api_url).send()?;
+            if !resp.status().is_success() {
+                return Err(ArxivError::Status(resp.status().as_u16(), resp.text().unwrap_or_default()));
+            }
 
-        let raw_title = TITLE_RE
-            .captures(entry)
-            .and_then(|c| c.get(1))
-            .map(|m| {
-                m.as_str()
-                    .replace("&amp;", "&")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"")
-                    .replace("&#39;", "'")
-                    .replace("&apos;", "'")
-                    .replace('\n', " ")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            let xml = resp.text().map_err(|e| ArxivError::Parse(e.to_string()))?;
+
+            // Extract <entry> section
+            let entry = xml.split("<entry>").nth(1).unwrap_or(&xml);
+
+            let raw_title = TITLE_RE
+                .captures(entry)
+                .and_then(|c| c.get(1))
+                .map(|m| {
+                    m.as_str()
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&#39;", "'")
+                        .replace("&apos;", "'")
+                        .replace('\n', " ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_else(|| format!("arXiv:{clean_id}"));
+
+            let mut authors = Vec::new();
+            for cap in AUTHOR_RE.captures_iter(entry) {
+                if let Some(m) = cap.get(1) {
+                    let name = m.as_str().trim();
+                    if !name.is_empty() {
+                        authors.push(Author::parse(name));
+                    }
+                }
+            }
+
+            let mut publication_date = None;
+            let mut year = None;
+            if let Some(cap) = PUBLISHED_RE.captures(entry) {
+                let y = cap[1].parse::<i32>().ok();
+                year = y;
+                publication_date = Some(format!("{}-{}-{}", &cap[1], &cap[2], &cap[3]));
+            }
+
+            let mut author_keywords = Vec::new();
+            for cap in CATEGORY_RE.captures_iter(entry) {
+                if let Some(m) = cap.get(1) {
+                    let cat = m.as_str().trim();
+                    if !cat.is_empty() && !author_keywords.contains(&cat.to_string()) {
+                        author_keywords.push(cat.to_string());
+                    }
+                }
+            }
+
+            let abstract_text = SUMMARY_RE
+                .captures(entry)
+                .and_then(|c| c.get(1))
+                .map(|m| {
+                    m.as_str()
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&#39;", "'")
+                        .replace("&apos;", "'")
+                        .replace('\n', " ")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+
+            let doi = DOI_RE.captures(entry).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
+            let venue = JOURNAL_RE
+                .captures(entry)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+                .or_else(|| author_keywords.first().map(|k| format!("arXiv [{k}]")))
+                .or_else(|| Some("arXiv".to_string()));
+
+            Ok(ArxivMetadata {
+                title: raw_title,
+                authors,
+                publication_date,
+                year,
+                venue,
+                author_keywords,
+                publisher: Some("arXiv".to_string()),
+                doi,
+                arxiv_id: clean_id,
+                abstract_text,
+                tex_source,
+                references,
             })
-            .unwrap_or_else(|| format!("arXiv:{clean_id}"));
-
-        let mut authors = Vec::new();
-        for cap in AUTHOR_RE.captures_iter(entry) {
-            if let Some(m) = cap.get(1) {
-                let name = m.as_str().trim();
-                if !name.is_empty() {
-                    authors.push(Author::parse(name));
-                }
-            }
-        }
-
-        let mut publication_date = None;
-        let mut year = None;
-        if let Some(cap) = PUBLISHED_RE.captures(entry) {
-            let y = cap[1].parse::<i32>().ok();
-            year = y;
-            publication_date = Some(format!("{}-{}-{}", &cap[1], &cap[2], &cap[3]));
-        }
-
-        let mut author_keywords = Vec::new();
-        for cap in CATEGORY_RE.captures_iter(entry) {
-            if let Some(m) = cap.get(1) {
-                let cat = m.as_str().trim();
-                if !cat.is_empty() && !author_keywords.contains(&cat.to_string()) {
-                    author_keywords.push(cat.to_string());
-                }
-            }
-        }
-
-        let abstract_text = SUMMARY_RE
-            .captures(entry)
-            .and_then(|c| c.get(1))
-            .map(|m| {
-                m.as_str()
-                    .replace("&amp;", "&")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"")
-                    .replace("&#39;", "'")
-                    .replace("&apos;", "'")
-                    .replace('\n', " ")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
-
-        let doi = DOI_RE.captures(entry).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
-        let venue = JOURNAL_RE
-            .captures(entry)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
-            .or_else(|| author_keywords.first().map(|k| format!("arXiv [{k}]")))
-            .or_else(|| Some("arXiv".to_string()));
-
-        // Try downloading .tex source tarball
-        let (tex_source, references) = self.download_latex_source(clean_id);
-
-        Ok(ArxivMetadata {
-            title: raw_title,
-            authors,
-            publication_date,
-            year,
-            venue,
-            author_keywords,
-            publisher: Some("arXiv".to_string()),
-            doi,
-            arxiv_id: clean_id.to_string(),
-            abstract_text,
-            tex_source,
-            references,
         })
     }
 
     /// Downloads and decompresses the arXiv LaTeX source archive, extracting the main .tex content and .bbl references
     pub fn download_latex_source(&self, arxiv_id: &str) -> (Option<String>, Vec<ReferenceNode>) {
         let src_url = format!("https://arxiv.org/src/{arxiv_id}");
-        let resp = match self.client.get(&src_url).send() {
-            Ok(r) => r,
-            Err(_) => return (None, Vec::new()),
+        let client = self.client.clone();
+        let bytes_opt = crate::run_blocking_safe(move || {
+            let resp = client.get(&src_url).send().ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.bytes().ok()
+        });
+
+        let bytes = match bytes_opt {
+            Some(b) => b,
+            None => return (None, Vec::new()),
         };
 
-        if !resp.status().is_success() {
-            return (None, Vec::new());
-        }
-
-        let bytes = match resp.bytes() {
-            Ok(b) => b,
-            Err(_) => return (None, Vec::new()),
-        };
 
         // Decompress Gzip
         let gz = GzDecoder::new(&bytes[..]);

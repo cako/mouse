@@ -2,6 +2,7 @@ pub mod arxiv;
 pub mod bibtex;
 pub mod crossref;
 pub mod db;
+pub mod http_client;
 pub mod llm_extractor;
 pub mod metadata_engine;
 pub mod model;
@@ -13,7 +14,9 @@ pub mod vector_db;
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
 pub use db::Database;
+pub use http_client::{create_blocking_http_client, run_blocking_safe};
 pub use metadata_engine::MetadataEngine;
+
 pub use model::{
     Article, Author, CitationStyle, Document, DocumentFile, FileRole, FulltextFormat, MetadataHealth, ProcessingStatus,
     ReferenceNode, Venue,

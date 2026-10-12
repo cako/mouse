@@ -49,10 +49,7 @@ impl GeminiExtractor {
     /// Initializes GeminiExtractor with key from environment or `.env`
     pub fn new() -> Result<Self, LlmError> {
         let api_key = find_gemini_api_key().ok_or(LlmError::NoApiKey)?;
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let client = crate::create_blocking_http_client(20, None);
 
         Ok(Self {
             api_key,
@@ -120,10 +117,13 @@ PAPER TEXT:\n\
             }
         });
 
-        let resp = self.client.post(&url)
-            .json(&body)
-            .send()
-            .map_err(|e| LlmError::Network(e.to_string()))?;
+        let client = self.client.clone();
+        let resp = crate::run_blocking_safe(move || {
+            client.post(&url)
+                .json(&body)
+                .send()
+                .map_err(|e| LlmError::Network(e.to_string()))
+        })?;
 
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
@@ -209,10 +209,13 @@ PAPERS BATCH:\n\
             }
         });
 
-        let resp = self.client.post(&url)
-            .json(&body)
-            .send()
-            .map_err(|e| LlmError::Network(e.to_string()))?;
+        let client = self.client.clone();
+        let resp = crate::run_blocking_safe(move || {
+            client.post(&url)
+                .json(&body)
+                .send()
+                .map_err(|e| LlmError::Network(e.to_string()))
+        })?;
 
         if !resp.status().is_success() {
             return Err(LlmError::Status(resp.status().as_u16(), resp.text().unwrap_or_default()));

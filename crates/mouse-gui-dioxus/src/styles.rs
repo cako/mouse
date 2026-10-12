@@ -23,6 +23,12 @@ pub const APP_CSS: &str = r#"
   --badge-doi-text: #059669; /* Emerald-600 */
   --badge-year-bg: #F1F5F9; /* Slate-100 */
   --badge-year-text: #475569; /* Slate-600 */
+  --badge-enriched-bg: #ECFDF5; /* Emerald-50 */
+  --badge-enriched-text: #059669; /* Emerald-600 */
+  --badge-enriched-border: #A7F3D0; /* Emerald-200 */
+  --badge-unprocessed-bg: #FFFBEB; /* Amber-50 */
+  --badge-unprocessed-text: #D97706; /* Amber-600 */
+  --badge-unprocessed-border: #FDE68A; /* Amber-200 */
   --code-bg: #0F172A;       /* Slate-900 */
   --code-text: #E2E8F0;     /* Slate-200 */
 }
@@ -51,6 +57,12 @@ pub const APP_CSS: &str = r#"
   --badge-doi-text: #34D399;
   --badge-year-bg: #1E293B;
   --badge-year-text: #94A3B8;
+  --badge-enriched-bg: #064E3B40;
+  --badge-enriched-text: #34D399;
+  --badge-enriched-border: #059669;
+  --badge-unprocessed-bg: #78350F33;
+  --badge-unprocessed-text: #FBBF24;
+  --badge-unprocessed-border: #B45309;
   --code-bg: #020617;
   --code-text: #93C5FD;
 }
@@ -488,6 +500,77 @@ body {
   background: var(--badge-year-bg);
   color: var(--badge-year-text);
   border-color: var(--border);
+}
+
+.badge-enriched {
+  background: var(--badge-enriched-bg);
+  color: var(--badge-enriched-text);
+  border-color: var(--badge-enriched-border);
+  font-weight: 600;
+}
+
+.badge-unprocessed {
+  background: var(--badge-unprocessed-bg);
+  color: var(--badge-unprocessed-text);
+  border-color: var(--badge-unprocessed-border);
+  font-weight: 500;
+}
+
+/* Status Cards in Detail Inspector */
+.status-card-enriched {
+  background: var(--badge-enriched-bg);
+  border: 1px solid var(--badge-enriched-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.status-card-unprocessed {
+  background: var(--badge-unprocessed-bg);
+  border: 1px solid var(--badge-unprocessed-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.status-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.status-card-enriched .status-card-title {
+  color: var(--badge-enriched-text);
+}
+
+.status-card-unprocessed .status-card-title {
+  color: var(--badge-unprocessed-text);
+}
+
+.status-card-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 5px;
+  line-height: 1.45;
+}
+
+.status-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.status-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  font-weight: 500;
 }
 
 /* Stacked List View */

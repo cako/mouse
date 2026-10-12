@@ -808,6 +808,7 @@ mod tests {
             file_size_bytes: 5000,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         db.upsert_document(&doc).expect("upsert doc");
@@ -859,6 +860,7 @@ mod tests {
             file_size_bytes: 100,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         // Target Document 2: Matching by arXiv ID
@@ -890,6 +892,7 @@ mod tests {
             file_size_bytes: 100,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         // Target Document 3: Matching by SimHash (no DOI, no arXiv)
@@ -921,6 +924,7 @@ mod tests {
             file_size_bytes: 100,
             duplicate_paths: vec![],
             simhash: Some(crate::simhash::compute_paper_simhash("Variational Seismic Inversion Under Uncertainty", Some("Curtis"), Some(2018))),
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         db.upsert_document(&target_doc_doi).unwrap();
@@ -996,6 +1000,7 @@ mod tests {
             file_size_bytes: 100,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         db.upsert_document(&source_doc).unwrap();
@@ -1042,6 +1047,7 @@ mod tests {
             file_size_bytes: 4096,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         db.upsert_document(&doc).unwrap();

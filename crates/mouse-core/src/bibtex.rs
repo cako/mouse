@@ -13,7 +13,7 @@ pub fn generate_formatted_citation(doc: &Document, style: CitationStyle) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Author, DocumentFile, FileRole, FulltextFormat};
+    use crate::model::{Author, DocumentFile, FileRole, FulltextFormat, ProcessingStatus};
     use std::path::PathBuf;
 
     #[test]
@@ -51,6 +51,7 @@ mod tests {
             file_size_bytes: 1024,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         let bib = generate_bibtex(&doc);
@@ -96,6 +97,7 @@ mod tests {
             file_size_bytes: 1024,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         let apa = generate_formatted_citation(&doc, CitationStyle::Apa);

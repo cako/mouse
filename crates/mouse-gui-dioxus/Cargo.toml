@@ -12,5 +12,11 @@ dioxus = { version = "0.6", features = ["desktop"] }
 opener = "0.7"
 rfd = "0.15"
 arboard = "3.4"
+futures-channel = "0.3"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[[bin]]
+name = "mouse-gui-dioxus"
+path = "src/main.rs"
+test = false

@@ -370,7 +370,7 @@ pub fn compute_pseudo_embedding(text: &str, dim: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Author;
+    use crate::model::{Author, ProcessingStatus};
 
     #[tokio::test]
     async fn test_lancedb_vector_roundtrip() {
@@ -405,6 +405,7 @@ mod tests {
             file_size_bytes: 100,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         let vec1 = compute_pseudo_embedding(&doc1.title, 128);
@@ -438,6 +439,7 @@ mod tests {
             file_size_bytes: 100,
             duplicate_paths: vec![],
             simhash: None,
+            processing_status: ProcessingStatus::Unprocessed,
         };
 
         let vec2 = compute_pseudo_embedding(&doc2.title, 128);
