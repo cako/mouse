@@ -487,6 +487,9 @@ impl MetadataEngine {
             }
         }
 
+        if !updated.tags.iter().any(|t| t == "extracted:local") {
+            updated.tags.push("extracted:local".to_string());
+        }
         if !updated.tags.iter().any(|t| t == "stage1:completed") {
             updated.tags.push("stage1:completed".to_string());
         }

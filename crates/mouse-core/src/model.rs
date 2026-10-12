@@ -529,12 +529,9 @@ impl Document {
                 .unwrap_or(false)
     }
 
-    /// Checks if essential metadata (Title, Authors, and DOI/arXiv identifiers) is populated
+    /// Checks if bibliographic metadata has been extracted or enriched
     pub fn has_metadata(&self) -> bool {
-        let has_title = !self.title.is_empty() && self.title != "Untitled";
-        let has_author = !self.authors.is_empty() && self.authors[0].last_name != "Unknown";
-        let has_id = self.doi.is_some() || self.arxiv_id.is_some();
-        let is_tagged = self.tags.iter().any(|t| {
+        self.tags.iter().any(|t| {
             t == "extracted:local"
                 || t == "stage1:completed"
                 || t == "stage1"
@@ -542,8 +539,8 @@ impl Document {
                 || t == "stage2:completed"
                 || t == "stage2:api"
                 || t == "stage2:gemini"
-        });
-        is_tagged || (has_title && (has_author || has_id))
+        }) || self.is_enriched()
+            || self.pdftotext_content.is_some()
     }
 
     /// Label describing the origin and status of bibliographic metadata
@@ -570,7 +567,7 @@ impl Document {
         } else if self.has_metadata() {
             "✓ Local Extracted"
         } else {
-            "○ Incomplete"
+            "○ Pending"
         }
     }
 

@@ -478,7 +478,7 @@ fn extract_pdftotext_action(
     });
 }
 
-/// Helper: Run Batch Extraction (Stage 1) on all documents missing Stage 1
+/// Helper: Run Batch Metadata Extraction on all documents missing metadata
 fn run_batch_extract_local_action(
     db: Database,
     engine: Arc<MetadataEngine>,
@@ -499,7 +499,7 @@ fn run_batch_extract_local_action(
 
     is_batch_running.set(true);
     status_msg.set(format!(
-        "Batch: Starting local metadata extraction for {total} documents..."
+        "Batch: Starting metadata extraction for {total} documents..."
     ));
     notification.set(Some(format!("⏳ Extracting metadata for {total} files...")));
 
@@ -525,7 +525,7 @@ fn run_batch_extract_local_action(
                     "✓ Batch complete: extracted metadata for {count}/{total} documents!"
                 )));
                 status_msg.set(format!(
-                    "Local extraction completed ({count}/{total} files)"
+                    "Metadata extraction completed ({count}/{total} files)"
                 ));
             }
             Err(_) => {
@@ -560,9 +560,11 @@ fn run_batch_enrich_metadata_action(
 
     is_batch_running.set(true);
     status_msg.set(format!(
-        "Batch: Enriching metadata via DOI/arXiv for {total} documents..."
+        "Batch: Querying DOI / arXiv for {total} documents..."
     ));
-    notification.set(Some(format!("⏳ Enriching {total} files via DOI/arXiv...")));
+    notification.set(Some(format!(
+        "⏳ Querying DOI / arXiv for {total} files..."
+    )));
 
     spawn(async move {
         let (tx, rx) = futures_channel::oneshot::channel();
@@ -583,15 +585,79 @@ fn run_batch_enrich_metadata_action(
                 documents.set(db.get_all_documents().unwrap_or_default());
                 is_batch_running.set(false);
                 notification.set(Some(format!(
-                    "✓ Batch complete: enriched metadata for {count}/{total} documents!"
+                    "✓ Batch complete: enriched {count}/{total} documents via DOI / arXiv!"
                 )));
                 status_msg.set(format!(
-                    "Metadata enrichment completed ({count}/{total} files)"
+                    "DOI / arXiv enrichment completed ({count}/{total} files)"
                 ));
             }
             Err(_) => {
                 is_batch_running.set(false);
-                notification.set(Some("Batch enrichment task interrupted".into()));
+                notification.set(Some("Batch DOI / arXiv enrichment interrupted".into()));
+            }
+        }
+    });
+}
+
+/// Helper: Run Batch Fulltext extraction (pdftotext or arXiv .tex) on all documents missing fulltext
+fn run_batch_fulltext_action(
+    db: Database,
+    engine: Arc<MetadataEngine>,
+    mut documents: Signal<Vec<Document>>,
+    mut is_batch_running: Signal<bool>,
+    mut notification: Signal<Option<String>>,
+    mut status_msg: Signal<String>,
+) {
+    let all = db.get_all_documents().unwrap_or_default();
+    let targets: Vec<Document> = all.into_iter().filter(|d| !d.has_fulltext()).collect();
+    let total = targets.len();
+    if total == 0 {
+        notification.set(Some(
+            "All documents already have fulltext extracted!".into(),
+        ));
+        return;
+    }
+
+    is_batch_running.set(true);
+    status_msg.set(format!(
+        "Batch: Extracting fulltext for {total} documents..."
+    ));
+    notification.set(Some(format!("⏳ Extracting fulltext for {total} files...")));
+
+    spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let engine_clone = engine.clone();
+
+        std::thread::spawn(move || {
+            let mut count = 0;
+            for doc in targets {
+                if doc.is_arxiv() {
+                    if engine_clone.fetch_arxiv_source_tex(&doc).is_ok() {
+                        count += 1;
+                        continue;
+                    }
+                }
+                if engine_clone.extract_pdftotext_only(&doc).is_ok() {
+                    count += 1;
+                }
+            }
+            let _ = tx.send(count);
+        });
+
+        match rx.await {
+            Ok(count) => {
+                documents.set(db.get_all_documents().unwrap_or_default());
+                is_batch_running.set(false);
+                notification.set(Some(format!(
+                    "✓ Batch complete: extracted fulltext for {count}/{total} documents!"
+                )));
+                status_msg.set(format!(
+                    "Fulltext extraction completed ({count}/{total} files)"
+                ));
+            }
+            Err(_) => {
+                is_batch_running.set(false);
+                notification.set(Some("Batch fulltext extraction task interrupted".into()));
             }
         }
     });
@@ -691,21 +757,34 @@ fn run_batch_all_action(
 
             for doc in docs {
                 let mut current = doc;
-                // Metadata
+                // 1. Metadata & local extraction
                 if !current.has_metadata() {
                     if let Ok(u) = engine_clone.extract_local_info_and_fulltext(&current) {
                         current = u;
                         s1_count += 1;
                     }
                 }
-                // Enrichment
+                // 2. Online enrichment via DOI / arXiv
                 if !current.is_enriched() && (current.arxiv_id.is_some() || current.doi.is_some()) {
                     if let Ok(u) = engine_clone.populate_from_identifiers(&current) {
                         current = u;
                         s2_count += 1;
                     }
                 }
-                // Embeddings
+                // 3. Fallback Fulltext extraction if still missing
+                if !current.has_fulltext() {
+                    if current.is_arxiv() {
+                        if let Ok(u) = engine_clone.fetch_arxiv_source_tex(&current) {
+                            current = u;
+                        }
+                    }
+                    if !current.has_fulltext() {
+                        if let Ok(u) = engine_clone.extract_pdftotext_only(&current) {
+                            current = u;
+                        }
+                    }
+                }
+                // 4. Vector embeddings in LanceDB
                 if !current.has_embeddings() && current.has_fulltext() {
                     if engine_clone.generate_and_store_embedding(&current).is_ok() {
                         s3_count += 1;
@@ -720,10 +799,10 @@ fn run_batch_all_action(
                 documents.set(db.get_all_documents().unwrap_or_default());
                 is_batch_running.set(false);
                 notification.set(Some(format!(
-                    "✓ Full batch complete: Metadata +{s1}, Enriched +{s2}, Embeddings +{s3}!"
+                    "✓ Full batch complete: Metadata +{s1}, DOI/arXiv +{s2}, Embeddings +{s3}!"
                 )));
                 status_msg.set(format!(
-                    "Full pipeline completed (Metadata: +{s1}, Enriched: +{s2}, Embeddings: +{s3})"
+                    "Full pipeline completed (Metadata: +{s1}, DOI/arXiv: +{s2}, Embeddings: +{s3})"
                 ));
             }
             Err(_) => {
@@ -1031,8 +1110,8 @@ fn render_metadata_inspector(
             class: "inspector-stage-card",
             div {
                 class: "inspector-stage-header",
-                span { class: "stage-header-title", "Pipeline Stages" }
-                span { class: "stage-header-pct", "{completed_count}/3 Stages ({pct_str})" }
+                span { class: "stage-header-title", "Pipeline Progress" }
+                span { class: "stage-header-pct", "{completed_count}/3 Completed ({pct_str})" }
             }
             div {
                 class: "stage-progress-bar-track",
@@ -1625,19 +1704,16 @@ fn App() -> Element {
                         span { class: "brand-title", "🐭 Mouse" }
                         div { class: "header-stage-tracker",
                             div { class: "stage-pill", title: "Metadata (Title, Authors, DOI/arXiv)",
-                                span { class: "stage-pill-num", "1" }
                                 span { class: "stage-pill-label", "Metadata" }
                                 span { class: "stage-pill-count", "{metadata_ready_count}" }
                             }
                             span { class: "stage-pill-arrow", "→" }
                             div { class: "stage-pill", title: "Fulltext (.tex / pdftotext / Decompiled)",
-                                span { class: "stage-pill-num", "2" }
                                 span { class: "stage-pill-label", "Fulltext" }
                                 span { class: "stage-pill-count", "{fulltext_ready_count}" }
                             }
                             span { class: "stage-pill-arrow", "→" }
                             div { class: "stage-pill", title: "Vector Embeddings (LanceDB)",
-                                span { class: "stage-pill-num", "3" }
                                 span { class: "stage-pill-label", "Embeddings" }
                                 span { class: "stage-pill-count", "{embeddings_ready_count}" }
                             }
@@ -1648,7 +1724,7 @@ fn App() -> Element {
                             button {
                                 class: "btn-batch btn-batch-all",
                                 disabled: *is_batch_running.read(),
-                                title: "Run full pipeline (Extract Metadata -> Enrich APIs -> Embeddings) on all unprocessed files across library",
+                                title: "Run full pipeline (Metadata -> DOI/arXiv -> Fulltext -> Embeddings) across all library documents",
                                 onclick: {
                                     let db = db.clone();
                                     let engine = metadata_engine.clone();
@@ -1661,7 +1737,7 @@ fn App() -> Element {
                             button {
                                 class: "btn-batch",
                                 disabled: *is_batch_running.read(),
-                                title: "Extract local metadata & text for all files missing metadata",
+                                title: "Extract local metadata (embedded PDF tags, header, identifiers) for all files missing metadata",
                                 onclick: {
                                     let db = db.clone();
                                     let engine = metadata_engine.clone();
@@ -1669,12 +1745,12 @@ fn App() -> Element {
                                         run_batch_extract_local_action(db.clone(), engine.clone(), documents, is_batch_running, notification, status_msg);
                                     }
                                 },
-                                "Extract Local"
+                                "Metadata"
                             }
                             button {
                                 class: "btn-batch",
                                 disabled: *is_batch_running.read(),
-                                title: "Query DOI/arXiv APIs for all eligible files missing enrichment",
+                                title: "Query CrossRef and arXiv APIs for authoritative metadata for all eligible papers",
                                 onclick: {
                                     let db = db.clone();
                                     let engine = metadata_engine.clone();
@@ -1682,12 +1758,25 @@ fn App() -> Element {
                                         run_batch_enrich_metadata_action(db.clone(), engine.clone(), documents, is_batch_running, notification, status_msg);
                                     }
                                 },
-                                "Enrich Metadata"
+                                "DOI / arXiv"
                             }
                             button {
                                 class: "btn-batch",
                                 disabled: *is_batch_running.read(),
-                                title: "Generate LanceDB vector embeddings for all files having fulltext",
+                                title: "Extract fulltext (pdftotext / arXiv LaTeX source) for all files missing fulltext",
+                                onclick: {
+                                    let db = db.clone();
+                                    let engine = metadata_engine.clone();
+                                    move |_| {
+                                        run_batch_fulltext_action(db.clone(), engine.clone(), documents, is_batch_running, notification, status_msg);
+                                    }
+                                },
+                                "Fulltext"
+                            }
+                            button {
+                                class: "btn-batch",
+                                disabled: *is_batch_running.read(),
+                                title: "Generate vector embeddings and index in LanceDB for all files having fulltext",
                                 onclick: {
                                     let db = db.clone();
                                     let engine = metadata_engine.clone();
@@ -1695,7 +1784,7 @@ fn App() -> Element {
                                         run_batch_embed_action(db.clone(), engine.clone(), documents, is_batch_running, notification, status_msg);
                                     }
                                 },
-                                "Generate Embeddings"
+                                "Embeddings"
                             }
                         }
                     }
