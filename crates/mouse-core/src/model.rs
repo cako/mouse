@@ -28,6 +28,8 @@ pub struct Document {
     pub text_content: Option<String>,
     pub tags: Vec<String>,
     pub file_size_bytes: u64,
+    #[serde(default)]
+    pub duplicate_paths: Vec<PathBuf>,
 }
 
 /// Backward-compatibility alias for Document
@@ -273,4 +275,137 @@ impl Document {
             std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
         })
     }
+
+    /// Returns a deterministic deduplication fingerprint for the document.
+    /// Documents with the same fingerprint are considered duplicates or different download revisions of the same work.
+    pub fn fingerprint(&self) -> String {
+        if let Some(arxiv) = &self.arxiv_id {
+            let clean_arxiv = arxiv.trim().to_lowercase();
+            // Strip arXiv version suffix like v1, v2 so revisions match
+            let base_arxiv = if let Some((base, ver)) = clean_arxiv.split_once('v') {
+                if ver.chars().all(|c| c.is_ascii_digit()) {
+                    base
+                } else {
+                    &clean_arxiv
+                }
+            } else {
+                &clean_arxiv
+            };
+            return format!("arxiv:{}", base_arxiv);
+        }
+
+        if let Some(doi) = &self.doi {
+            return format!("doi:{}", doi.trim().to_lowercase());
+        }
+
+        let norm_author = self
+            .authors
+            .first()
+            .map(|a| {
+                a.split_whitespace()
+                    .last()
+                    .unwrap_or(a)
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+                    .to_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let year_str = self
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "none".to_string());
+
+        let norm_title: String = self
+            .title
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+
+        format!("meta:{}:{}:{}", norm_author, year_str, norm_title)
+    }
+
+    /// Check if this document has duplicate files detected on disk.
+    pub fn has_duplicates(&self) -> bool {
+        !self.duplicate_paths.is_empty()
+    }
+
+    /// Number of duplicate files detected.
+    pub fn duplicate_count(&self) -> usize {
+        self.duplicate_paths.len()
+    }
+
+    /// Total bytes taken up by duplicate files.
+    pub fn duplicate_size_bytes(&self) -> u64 {
+        self.duplicate_paths
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum()
+    }
+
+    /// Deletes duplicate files from disk and clears the `duplicate_paths` list.
+    /// Safely ensures the canonical file is never deleted.
+    /// Returns the number of files deleted and total bytes freed.
+    pub fn remove_duplicate_files_from_disk(&mut self) -> Result<(usize, u64), std::io::Error> {
+        let mut count = 0;
+        let mut bytes_freed = 0;
+        let mut errors = Vec::new();
+
+        let canonical_self = std::fs::canonicalize(&self.file_path).ok();
+        let paths_to_remove: Vec<PathBuf> = self.duplicate_paths.drain(..).collect();
+
+        for path in paths_to_remove {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+            // Check if it's a symlink pointing to another file
+            if let Ok(target) = std::fs::canonicalize(&path) {
+                if Some(&target) != canonical_self.as_ref()
+                    && target != self.file_path
+                    && target.exists()
+                {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+
+            if Some(&path) != canonical_self.as_ref()
+                && path != self.file_path
+                && (path.exists() || path.is_symlink())
+            {
+                match std::fs::remove_file(&path) {
+                    Ok(_) => {
+                        count += 1;
+                        bytes_freed += size;
+                    }
+                    Err(e) => {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = errors.into_iter().next() {
+            Err(e)
+        } else {
+            Ok((count, bytes_freed))
+        }
+    }
+}
+
+/// Helper function to remove duplicate files across a collection of documents.
+pub fn remove_all_duplicate_files(
+    documents: &mut [Document],
+) -> Result<(usize, u64), std::io::Error> {
+    let mut total_count = 0;
+    let mut total_bytes = 0;
+    for doc in documents.iter_mut() {
+        if doc.has_duplicates() {
+            let (count, bytes) = doc.remove_duplicate_files_from_disk()?;
+            total_count += count;
+            total_bytes += bytes;
+        }
+    }
+    Ok((total_count, total_bytes))
 }

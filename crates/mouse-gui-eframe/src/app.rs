@@ -1202,6 +1202,74 @@ impl MouseApp {
                     );
                 }
 
+                if doc.has_duplicates() {
+                    ui.add_space(8.0);
+                    let dup_count = doc.duplicate_count();
+                    let dup_mb = doc.duplicate_size_bytes() as f64 / (1024.0 * 1024.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(254, 242, 242))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("⚠️ {dup_count} Duplicate File(s) Detected"))
+                                        .strong()
+                                        .color(Color32::from_rgb(185, 28, 28)),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    render_badge(
+                                        ui,
+                                        &format!("{dup_mb:.1} MB"),
+                                        Color32::from_rgb(254, 226, 226),
+                                        Color32::from_rgb(185, 28, 28),
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Merged with canonical document. Redundant files on disk:")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(127, 29, 29)),
+                            );
+                            for p in &doc.duplicate_paths {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "📄 {}",
+                                        p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                                    ))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(colors.text_muted),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            if ui
+                                .button(
+                                    RichText::new(format!("🗑 Delete {dup_count} Duplicates from Disk"))
+                                        .color(Color32::WHITE),
+                                )
+                                .clicked()
+                            {
+                                if let Some(target) = self.documents.iter_mut().find(|d| d.id == doc.id) {
+                                    match target.remove_duplicate_files_from_disk() {
+                                        Ok((cnt, freed)) => {
+                                            let freed_mb = freed as f64 / (1024.0 * 1024.0);
+                                            self.set_notification(format!(
+                                                "✓ Deleted {cnt} duplicate files (freed {freed_mb:.1} MB)!"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.set_notification(format!("Error deleting duplicates: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+
                 ui.add_space(10.0);
 
                 // Primary Action Button: Open PDF (with tactile reactive feedback)

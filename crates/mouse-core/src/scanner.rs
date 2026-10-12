@@ -64,14 +64,16 @@ impl LibraryScanner {
         }
     }
 
-    /// Recursively scan the root path for `.pdf` files, supporting single files or folders.
+    /// Recursively scan the root path for `.pdf` files, deduplicating copies by metadata fingerprint and content hash.
     pub fn scan(&self) -> Vec<Document> {
         self.scan_with_limit(None)
     }
 
-    /// Scan with an optional count limit.
+    /// Scan with an optional count limit and automatic deduplication.
     pub fn scan_with_limit(&self, limit: Option<usize>) -> Vec<Document> {
-        let mut documents = Vec::new();
+        let mut documents: Vec<Document> = Vec::new();
+        let mut meta_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut content_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
 
         if !self.root_path.exists() {
             tracing::warn!("Target path {:?} does not exist", self.root_path);
@@ -101,10 +103,47 @@ impl LibraryScanner {
                 if let Some(ext) = path.extension() {
                     if ext.eq_ignore_ascii_case("pdf") {
                         if let Some(doc) = parse_document_from_pdf_path(path) {
-                            documents.push(doc);
-                            if let Some(max) = limit {
-                                if documents.len() >= max {
-                                    break;
+                            let fp = doc.fingerprint();
+                            let content_fp = quick_file_fingerprint(path);
+
+                            // Check if this document already exists by metadata fingerprint or content hash
+                            let existing_idx = meta_map.get(&fp).copied().or_else(|| {
+                                content_fp.and_then(|h| content_map.get(&h).copied())
+                            });
+
+                            if let Some(idx) = existing_idx {
+                                let existing = &mut documents[idx];
+                                if is_better_canonical(&doc, existing) {
+                                    let mut new_canonical = doc;
+                                    new_canonical.duplicate_paths.push(existing.file_path.clone());
+                                    new_canonical.duplicate_paths.append(&mut existing.duplicate_paths);
+                                    new_canonical.duplicate_paths.retain(|p| p != &new_canonical.file_path);
+                                    let new_fp = new_canonical.fingerprint();
+                                    let new_content_fp = quick_file_fingerprint(&new_canonical.file_path);
+                                    documents[idx] = new_canonical;
+                                    meta_map.insert(new_fp, idx);
+                                    if let Some(h) = new_content_fp {
+                                        content_map.insert(h, idx);
+                                    }
+                                } else {
+                                    if !existing.duplicate_paths.contains(&doc.file_path)
+                                        && existing.file_path != doc.file_path
+                                    {
+                                        existing.duplicate_paths.push(doc.file_path);
+                                    }
+                                }
+                            } else {
+                                let idx = documents.len();
+                                meta_map.insert(fp, idx);
+                                if let Some(h) = content_fp {
+                                    content_map.insert(h, idx);
+                                }
+                                documents.push(doc);
+
+                                if let Some(max) = limit {
+                                    if documents.len() >= max {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -203,6 +242,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             text_content: None,
             tags: Vec::new(),
             file_size_bytes,
+            duplicate_paths: Vec::new(),
         })
     } else if let Some(caps) = ARXIV_RE.captures(&stem.to_lowercase()) {
         let arxiv_id = caps.name("id").map(|m| m.as_str().to_string());
@@ -225,6 +265,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             text_content: None,
             tags: vec!["arXiv".to_string()],
             file_size_bytes,
+            duplicate_paths: Vec::new(),
         })
     } else {
         // Fallback: clean up filename stem as title
@@ -246,6 +287,7 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             text_content: None,
             tags: Vec::new(),
             file_size_bytes,
+            duplicate_paths: Vec::new(),
         })
     }
 }
@@ -300,12 +342,99 @@ pub fn parse_authors_string(raw: &str) -> Vec<String> {
     }
 }
 
+static DUP_COUNTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*\((?:copy|[1-9]\d{0,2})\)$").unwrap()
+});
+
+/// Check whether a file's name stem indicates it is a browser/system duplicate copy (e.g. `(2)`, `(3)`, `(copy)`).
+pub fn is_duplicate_filename(path: &Path) -> bool {
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        DUP_COUNTER_RE.is_match(stem)
+    } else {
+        false
+    }
+}
+
+/// Determines which document should be chosen as the primary canonical document when duplicates are merged.
+fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
+    let candidate_has_dup_name = is_duplicate_filename(&candidate.file_path);
+    let existing_has_dup_name = is_duplicate_filename(&existing.file_path);
+
+    // Prefer a filename without duplicate markers like (2), (3)
+    if existing_has_dup_name && !candidate_has_dup_name {
+        return true;
+    }
+    if candidate_has_dup_name && !existing_has_dup_name {
+        return false;
+    }
+
+    // Prefer regular files over symlinks
+    let candidate_is_symlink = candidate.file_path.is_symlink();
+    let existing_is_symlink = existing.file_path.is_symlink();
+    if existing_is_symlink && !candidate_is_symlink {
+        return true;
+    }
+    if candidate_is_symlink && !existing_is_symlink {
+        return false;
+    }
+
+    // If both have or don't have dup markers, prefer larger file size
+    // (aborted/truncated downloads like 5.5MB vs 30.9MB are smaller)
+    if candidate.file_size_bytes != existing.file_size_bytes {
+        return candidate.file_size_bytes > existing.file_size_bytes;
+    }
+
+    // Tie-breaker: shorter path length
+    candidate.file_path.to_string_lossy().len() < existing.file_path.to_string_lossy().len()
+}
+
+/// Computes a fast content fingerprint of a file (file size + first 8KB + last 8KB hash).
+/// Runs in microseconds per file, guaranteeing identical files produce the exact same fingerprint.
+pub fn quick_file_fingerprint(path: &Path) -> Option<u64> {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len == 0 {
+        return Some(0);
+    }
+
+    let mut file = File::open(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    len.hash(&mut hasher);
+
+    // Read up to 8KB from beginning
+    let mut head_buf = [0u8; 8192];
+    let head_read = file.read(&mut head_buf).ok()?;
+    head_buf[..head_read].hash(&mut hasher);
+
+    // If file is larger than 16KB, also hash up to 8KB from end
+    if len > 16384 {
+        if file.seek(SeekFrom::End(-8192)).is_ok() {
+            let mut tail_buf = [0u8; 8192];
+            if let Ok(tail_read) = file.read(&mut tail_buf) {
+                tail_buf[..tail_read].hash(&mut hasher);
+            }
+        }
+    }
+
+    Some(hasher.finish())
+}
+
 fn clean_title(raw: &str) -> String {
-    raw.replace('_', " ")
+    let replaced = raw
+        .replace('_', " ")
         .replace("‐", "-") // Unicode hyphen to ascii
-        .replace("—", "-") // Em-dash to hyphen
-        .trim()
-        .to_string()
+        .replace("—", "-"); // Em-dash to hyphen
+    let mut trimmed = replaced.trim();
+
+    // Strip duplicate counter suffixes like ` (2)`, `(3)`, ` (copy)`
+    while let Some(m) = DUP_COUNTER_RE.find(trimmed) {
+        trimmed = trimmed[..m.start()].trim();
+    }
+
+    trimmed.to_string()
 }
 
 fn extract_arxiv_id(text: &str) -> Option<String> {
@@ -330,6 +459,49 @@ mod tests {
         assert!(article.has_et_al);
         assert_eq!(article.display_authors(), "Vaswani et al.");
         assert_eq!(article.citation_key(), "vaswani2017attention");
+    }
+
+    #[test]
+    fn test_clean_title_strips_duplicate_counters() {
+        assert_eq!(
+            clean_title("Emerging Properties in Self-Supervised Vision Transformers(2)"),
+            "Emerging Properties in Self-Supervised Vision Transformers"
+        );
+        assert_eq!(
+            clean_title("Emerging Properties in Self-Supervised Vision Transformers(3)"),
+            "Emerging Properties in Self-Supervised Vision Transformers"
+        );
+        assert_eq!(
+            clean_title("DINOv2 Learning Robust Visual Features without Supervision(3)"),
+            "DINOv2 Learning Robust Visual Features without Supervision"
+        );
+        assert_eq!(
+            clean_title("DINOv2 Learning Robust Visual Features without Supervision (copy)"),
+            "DINOv2 Learning Robust Visual Features without Supervision"
+        );
+        // Preserves 4-digit years in parentheses
+        assert_eq!(
+            clean_title("Multiple attenuation Recent advances and the road ahead (2011)"),
+            "Multiple attenuation Recent advances and the road ahead (2011)"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_fingerprint_matching() {
+        let p1 = Path::new("/home/user/Articles/Caron et al/2021/Caron et al. - 2021 - Emerging Properties in Self-Supervised Vision Transformers.pdf");
+        let p2 = Path::new("/home/user/Articles/Caron et al/2021/Caron et al. - 2021 - Emerging Properties in Self-Supervised Vision Transformers(2).pdf");
+        let p3 = Path::new("/home/user/Articles/Caron et al/2021/Caron et al. - 2021 - Emerging Properties in Self-Supervised Vision Transformers(3).pdf");
+
+        let doc1 = parse_document_from_pdf_path(p1).unwrap();
+        let doc2 = parse_document_from_pdf_path(p2).unwrap();
+        let doc3 = parse_document_from_pdf_path(p3).unwrap();
+
+        assert_eq!(doc1.title, "Emerging Properties in Self-Supervised Vision Transformers");
+        assert_eq!(doc2.title, "Emerging Properties in Self-Supervised Vision Transformers");
+        assert_eq!(doc3.title, "Emerging Properties in Self-Supervised Vision Transformers");
+
+        assert_eq!(doc1.fingerprint(), doc2.fingerprint());
+        assert_eq!(doc1.fingerprint(), doc3.fingerprint());
     }
 
     #[test]

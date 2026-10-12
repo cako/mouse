@@ -34,6 +34,7 @@ mod tests {
             text_content: None,
             tags: vec![],
             file_size_bytes: 1024,
+            duplicate_paths: vec![],
         };
 
         let bib = generate_bibtex(&doc);
@@ -63,6 +64,7 @@ mod tests {
             text_content: None,
             tags: vec![],
             file_size_bytes: 1024,
+            duplicate_paths: vec![],
         };
 
         let apa = generate_formatted_citation(&doc, CitationStyle::Apa);

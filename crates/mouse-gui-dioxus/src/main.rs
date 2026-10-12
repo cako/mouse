@@ -69,6 +69,7 @@ fn App() -> Element {
     let mut selected_year = use_signal(|| None::<i32>);
     let mut starred_ids = use_signal(HashSet::<String>::new);
     let mut only_starred = use_signal(|| false);
+    let mut only_duplicates = use_signal(|| false);
     let mut view_mode = use_signal(|| ViewMode::Table);
     let mut theme = use_signal(|| Theme::Light);
     let mut library_path = use_signal(|| initial_path);
@@ -106,12 +107,16 @@ fn App() -> Element {
     let sel_auth = selected_author.read().clone();
     let sel_yr = *selected_year.read();
     let is_starred_filter = *only_starred.read();
+    let is_dup_filter = *only_duplicates.read();
     let starred_set = starred_ids.read().clone();
 
     let filtered_docs: Vec<Document> = all_docs
         .iter()
         .filter(|d| {
             if is_starred_filter && !starred_set.contains(&d.id) {
+                return false;
+            }
+            if is_dup_filter && !d.has_duplicates() {
                 return false;
             }
             if let Some(yr) = sel_yr {
@@ -131,6 +136,10 @@ fn App() -> Element {
         })
         .cloned()
         .collect();
+
+    let total_duplicates: usize = all_docs.iter().map(|d| d.duplicate_count()).sum();
+    let total_duplicate_bytes: u64 = all_docs.iter().map(|d| d.duplicate_size_bytes()).sum();
+    let docs_with_duplicates: usize = all_docs.iter().filter(|d| d.has_duplicates()).count();
 
     // Aggregations for Sidebar
     let mut year_counts: BTreeMap<i32, usize> = BTreeMap::new();
@@ -295,6 +304,22 @@ fn App() -> Element {
                     span { class: "results-count",
                         "Showing {filtered_docs.len()} / {all_docs.len()} documents"
                     }
+                    if total_duplicates > 0 {
+                        button {
+                            class: if *only_duplicates.read() { "btn btn-danger" } else { "btn" },
+                            style: "padding: 3px 9px; font-size: 11.5px; border-radius: 12px; display: flex; align-items: center; gap: 4px;",
+                            onclick: move |_| {
+                                let cur = *only_duplicates.read();
+                                only_duplicates.set(!cur);
+                                if !cur {
+                                    only_starred.set(false);
+                                    selected_author.set(None);
+                                    selected_year.set(None);
+                                }
+                            },
+                            "⚠️ {total_duplicates} Duplicates ({total_duplicate_bytes as f64 / (1024.0 * 1024.0):.1} MB)"
+                        }
+                    }
                 }
             }
 
@@ -305,9 +330,10 @@ fn App() -> Element {
                     div {
                         div { class: "sidebar-section-title", "Library" }
                         div {
-                            class: if !*only_starred.read() && selected_author.read().is_none() && selected_year.read().is_none() { "sidebar-item active" } else { "sidebar-item" },
+                            class: if !*only_starred.read() && !*only_duplicates.read() && selected_author.read().is_none() && selected_year.read().is_none() { "sidebar-item active" } else { "sidebar-item" },
                             onclick: move |_| {
                                 only_starred.set(false);
+                                only_duplicates.set(false);
                                 selected_author.set(None);
                                 selected_year.set(None);
                             },
@@ -318,11 +344,25 @@ fn App() -> Element {
                             class: if *only_starred.read() { "sidebar-item active" } else { "sidebar-item" },
                             onclick: move |_| {
                                 only_starred.set(true);
+                                only_duplicates.set(false);
                                 selected_author.set(None);
                                 selected_year.set(None);
                             },
                             span { "⭐ Starred Documents" }
                             span { class: "sidebar-badge", "{starred_ids.read().len()}" }
+                        }
+                        if docs_with_duplicates > 0 {
+                            div {
+                                class: if *only_duplicates.read() { "sidebar-item active" } else { "sidebar-item" },
+                                onclick: move |_| {
+                                    only_duplicates.set(true);
+                                    only_starred.set(false);
+                                    selected_author.set(None);
+                                    selected_year.set(None);
+                                },
+                                span { "⚠️ With Duplicates" }
+                                span { class: "sidebar-badge", "{docs_with_duplicates}" }
+                            }
                         }
                     }
 
@@ -422,7 +462,14 @@ fn App() -> Element {
                                                         },
                                                         if is_star { "⭐" } else { "☆" }
                                                     }
-                                                    td { class: "doc-title-cell", "{doc.title}" }
+                                                    td { class: "doc-title-cell",
+                                                        span { "{doc.title}" }
+                                                        if doc.has_duplicates() {
+                                                            span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
+                                                                "{doc.duplicate_count()} dupes"
+                                                            }
+                                                        }
+                                                    }
                                                     td { class: "doc-authors-cell", "{doc.display_authors()}" }
                                                     td {
                                                         if let Some(yr) = doc.year {
@@ -468,7 +515,14 @@ fn App() -> Element {
                                                     notification.set(Some(format!("Opened {}", doc_open.file_name)));
                                                 }
                                             },
-                                            div { class: "card-title", "{doc.title}" }
+                                            div { class: "card-title",
+                                                span { "{doc.title}" }
+                                                if doc.has_duplicates() {
+                                                    span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
+                                                        "{doc.duplicate_count()} dupes"
+                                                    }
+                                                }
+                                            }
                                             div { class: "card-meta",
                                                 span { style: "font-weight: 500;", "{doc.display_authors()}" }
                                                 if let Some(yr) = doc.year {
@@ -497,6 +551,60 @@ fn App() -> Element {
                                 if doc.has_et_al {
                                     span { class: "badge badge-year", style: "margin-left: 6px;", "et al." }
                                 }
+                            }
+                        }
+
+                        // Duplicate alert card if duplicate files exist on disk
+                        {
+                            if doc.has_duplicates() {
+                                let doc_id = doc.id.clone();
+                                let dup_count = doc.duplicate_count();
+                                let dup_size_mb = doc.duplicate_size_bytes() as f64 / (1024.0 * 1024.0);
+                                let dup_paths = doc.duplicate_paths.clone();
+                                rsx! {
+                                    div { class: "duplicate-alert-box",
+                                        div { style: "display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;",
+                                            div { style: "font-weight: 600; color: #DC2626; font-size: 12.5px; display: flex; align-items: center; gap: 5px;",
+                                                span { "⚠️" }
+                                                span { "{dup_count} Duplicate File(s) on Disk" }
+                                            }
+                                            span { class: "badge badge-duplicate", "{dup_size_mb:.1} MB" }
+                                        }
+                                        div { style: "font-size: 11.5px; color: var(--text-secondary); margin-bottom: 8px;",
+                                            "Duplicate download copies were merged into this document by fingerprint. You can permanently delete them from disk to free space:"
+                                        }
+                                        div { style: "display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px;",
+                                            for p in dup_paths {
+                                                div {
+                                                    style: "font-size: 11px; padding: 4px 6px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted);",
+                                                    title: "{p.to_string_lossy()}",
+                                                    "📄 {p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string())}"
+                                                }
+                                            }
+                                        }
+                                        button {
+                                            class: "btn btn-danger",
+                                            style: "width: 100%; padding: 7px 10px; font-size: 12px; cursor: pointer;",
+                                            onclick: move |_| {
+                                                let mut docs = documents.write();
+                                                if let Some(target) = docs.iter_mut().find(|d| d.id == doc_id) {
+                                                    match target.remove_duplicate_files_from_disk() {
+                                                        Ok((cnt, freed)) => {
+                                                            let freed_mb = freed as f64 / (1024.0 * 1024.0);
+                                                            notification.set(Some(format!("✓ Deleted {cnt} duplicate files (freed {freed_mb:.1} MB)!")));
+                                                        }
+                                                        Err(e) => {
+                                                            notification.set(Some(format!("Error deleting duplicates: {e}")));
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "🗑 Delete {dup_count} Duplicate File(s) from Disk"
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
                             }
                         }
 

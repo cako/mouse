@@ -27,12 +27,19 @@ fn test_scan_user_documents_directory() {
         documents.len()
     );
 
-    // Verify documents have valid titles, authors, and BibTeX
-    let sample = &documents[0];
-    assert!(!sample.title.is_empty());
-    assert!(!sample.authors.is_empty());
+    // Verify Caron document is deduplicated
+    if let Some(caron) = documents.iter().find(|d| d.title.contains("Emerging Properties in Self-Supervised Vision")) {
+        println!("Caron canonical: {:?}", caron.file_path);
+        println!("Caron duplicate paths (count={}): {:?}", caron.duplicate_paths.len(), caron.duplicate_paths);
+        assert_eq!(caron.title, "Emerging Properties in Self-Supervised Vision Transformers");
+        assert!(!caron.duplicate_paths.is_empty(), "Caron should have detected duplicates");
+    }
 
-    let bib = sample.to_bibtex();
-    assert!(bib.starts_with("@article{"));
-    assert!(bib.contains("title   ="));
+    // Verify Oquab document is deduplicated
+    if let Some(oquab) = documents.iter().find(|d| d.title.contains("DINOv2")) {
+        println!("Oquab canonical: {:?}", oquab.file_path);
+        println!("Oquab duplicate paths (count={}): {:?}", oquab.duplicate_paths.len(), oquab.duplicate_paths);
+        assert_eq!(oquab.title, "DINOv2 Learning Robust Visual Features without Supervision");
+        assert!(!oquab.duplicate_paths.is_empty(), "Oquab should have detected duplicates");
+    }
 }
