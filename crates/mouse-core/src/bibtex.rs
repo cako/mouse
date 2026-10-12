@@ -13,18 +13,24 @@ pub fn generate_formatted_citation(doc: &Document, style: CitationStyle) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Author, DocumentFile, FileRole, FulltextFormat};
     use std::path::PathBuf;
 
     #[test]
     fn test_bibtex_generation() {
+        let p = PathBuf::from("/tmp/paper.pdf");
         let doc = Document {
             id: "test1".to_string(),
-            file_path: PathBuf::from("/tmp/paper.pdf"),
+            file_path: p.clone(),
             file_name: "paper.pdf".to_string(),
             title: "Attention Is All You Need".to_string(),
-            authors: vec!["Vaswani".to_string(), "Shazeer".to_string()],
+            authors: vec![Author::parse("Vaswani"), Author::parse("Shazeer")],
             has_et_al: false,
+            publication_date: Some("2017".to_string()),
             year: Some(2017),
+            venue: Some("NeurIPS".to_string()),
+            author_keywords: vec![],
+            publisher: None,
             doi: Some("10.1234/test".to_string()),
             arxiv_id: Some("1706.03762".to_string()),
             journal: Some("NeurIPS".to_string()),
@@ -32,6 +38,14 @@ mod tests {
             pages: None,
             abstract_text: None,
             text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![],
+            files: vec![DocumentFile {
+                path: p,
+                role: FileRole::Canonical,
+                file_size_bytes: 1024,
+            }],
             tags: vec![],
             file_size_bytes: 1024,
             duplicate_paths: vec![],
@@ -47,14 +61,19 @@ mod tests {
 
     #[test]
     fn test_citation_styles() {
+        let p = PathBuf::from("/tmp/paper.pdf");
         let doc = Document {
             id: "test2".to_string(),
-            file_path: PathBuf::from("/tmp/paper.pdf"),
+            file_path: p.clone(),
             file_name: "paper.pdf".to_string(),
             title: "Attention Is All You Need".to_string(),
-            authors: vec!["Vaswani".to_string(), "Shazeer".to_string()],
+            authors: vec![Author::parse("Vaswani"), Author::parse("Shazeer")],
             has_et_al: false,
+            publication_date: Some("2017".to_string()),
             year: Some(2017),
+            venue: None,
+            author_keywords: vec![],
+            publisher: None,
             doi: None,
             arxiv_id: None,
             journal: None,
@@ -62,6 +81,14 @@ mod tests {
             pages: None,
             abstract_text: None,
             text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: vec![],
+            files: vec![DocumentFile {
+                path: p,
+                role: FileRole::Canonical,
+                file_size_bytes: 1024,
+            }],
             tags: vec![],
             file_size_bytes: 1024,
             duplicate_paths: vec![],

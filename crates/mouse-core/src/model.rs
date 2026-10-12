@@ -9,16 +9,230 @@ pub enum CitationStyle {
     Mla,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Author {
+    pub first_name: String,
+    pub last_name: String,
+}
+
+impl Author {
+    pub fn new(first_name: impl Into<String>, last_name: impl Into<String>) -> Self {
+        Self {
+            first_name: first_name.into().trim().to_string(),
+            last_name: last_name.into().trim().to_string(),
+        }
+    }
+
+    /// Full display name: "First Last" or just "Last" / "First" if one is empty
+    pub fn full_name(&self) -> String {
+        if self.first_name.is_empty() {
+            self.last_name.clone()
+        } else if self.last_name.is_empty() {
+            self.first_name.clone()
+        } else {
+            format!("{} {}", self.first_name, self.last_name)
+        }
+    }
+
+    /// Short display name (e.g. for concise citations "Vaswani")
+    pub fn display_name(&self) -> &str {
+        if !self.last_name.is_empty() {
+            &self.last_name
+        } else if !self.first_name.is_empty() {
+            &self.first_name
+        } else {
+            "Unknown"
+        }
+    }
+
+    /// Formats as BibTeX standard "Last, First"
+    pub fn to_bibtex_author(&self) -> String {
+        if self.first_name.is_empty() {
+            self.last_name.clone()
+        } else if self.last_name.is_empty() {
+            self.first_name.clone()
+        } else {
+            format!("{}, {}", self.last_name, self.first_name)
+        }
+    }
+
+    /// Parses an author string such as "Vaswani, Ashish" or "Ashish Vaswani"
+    pub fn parse(s: &str) -> Self {
+        let s = s.trim();
+        if s.is_empty() {
+            return Self::new("", "");
+        }
+        if let Some((last, first)) = s.split_once(',') {
+            Self::new(first, last)
+        } else {
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            if parts.len() == 1 {
+                Self::new("", parts[0])
+            } else {
+                let last = parts.last().unwrap_or(&"");
+                let first = parts[..parts.len() - 1].join(" ");
+                Self::new(first, *last)
+            }
+        }
+    }
+
+    pub fn contains(&self, pat: &str) -> bool {
+        let p = pat.to_lowercase();
+        self.full_name().to_lowercase().contains(&p)
+    }
+
+    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
+        self.full_name().eq_ignore_ascii_case(other)
+            || self.last_name.eq_ignore_ascii_case(other)
+            || self.first_name.eq_ignore_ascii_case(other)
+    }
+
+    pub fn trim(&self) -> &str {
+        self.display_name()
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.display_name()
+    }
+}
+
+impl std::fmt::Display for Author {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.full_name())
+    }
+}
+
+impl From<&str> for Author {
+    fn from(s: &str) -> Self {
+        Author::parse(s)
+    }
+}
+
+impl From<String> for Author {
+    fn from(s: String) -> Self {
+        Author::parse(&s)
+    }
+}
+
+impl PartialEq<&str> for Author {
+    fn eq(&self, other: &&str) -> bool {
+        self.last_name == *other || self.full_name() == *other
+    }
+}
+
+impl PartialEq<String> for Author {
+    fn eq(&self, other: &String) -> bool {
+        self.last_name == other.as_str() || self.full_name() == other.as_str()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileRole {
+    Canonical,
+    Supplementary,
+    DecompiledTex,
+    ExtractedTxt,
+    Duplicate,
+}
+
+impl std::fmt::Display for FileRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileRole::Canonical => write!(f, "Canonical"),
+            FileRole::Supplementary => write!(f, "Supplementary"),
+            FileRole::DecompiledTex => write!(f, "LaTeX Source"),
+            FileRole::ExtractedTxt => write!(f, "Extracted Text"),
+            FileRole::Duplicate => write!(f, "Duplicate"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocumentFile {
+    pub path: PathBuf,
+    pub role: FileRole,
+    pub file_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum FulltextFormat {
+    Tex,
+    Txt,
+    #[default]
+    None,
+}
+
+impl std::fmt::Display for FulltextFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FulltextFormat::Tex => write!(f, "LaTeX (.tex)"),
+            FulltextFormat::Txt => write!(f, "Plain text (.txt)"),
+            FulltextFormat::None => write!(f, "None"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ReferenceNode {
+    pub id: String,
+    #[serde(default)]
+    pub raw_citation: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub authors: Vec<Author>,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub venue: Option<String>,
+    #[serde(default)]
+    pub doi: Option<String>,
+    #[serde(default)]
+    pub arxiv_id: Option<String>,
+    #[serde(default)]
+    pub resolved_document_id: Option<String>,
+}
+
+impl ReferenceNode {
+    pub fn display_citation(&self) -> String {
+        if let Some(raw) = &self.raw_citation {
+            if !raw.trim().is_empty() {
+                return raw.clone();
+            }
+        }
+        let author_str = if self.authors.is_empty() {
+            "Unknown".to_string()
+        } else if self.authors.len() == 1 {
+            self.authors[0].full_name()
+        } else if self.authors.len() == 2 {
+            format!("{} & {}", self.authors[0].full_name(), self.authors[1].full_name())
+        } else {
+            format!("{} et al.", self.authors[0].full_name())
+        };
+
+        let year_str = self.year.map(|y| format!(" ({y})")).unwrap_or_default();
+        let title_str = self.title.as_deref().unwrap_or("Untitled");
+        let venue_str = self.venue.as_deref().map(|v| format!(". {v}")).unwrap_or_default();
+        format!("{author_str}{year_str}. {title_str}{venue_str}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub id: String,
     pub file_path: PathBuf,
     pub file_name: String,
     pub title: String,
-    pub authors: Vec<String>,
+    pub authors: Vec<Author>,
     #[serde(default)]
     pub has_et_al: bool,
+    #[serde(default)]
+    pub publication_date: Option<String>,
     pub year: Option<i32>,
+    pub venue: Option<String>,
+    #[serde(default)]
+    pub author_keywords: Vec<String>,
+    pub publisher: Option<String>,
     pub doi: Option<String>,
     pub arxiv_id: Option<String>,
     pub journal: Option<String>,
@@ -26,6 +240,13 @@ pub struct Document {
     pub pages: Option<String>,
     pub abstract_text: Option<String>,
     pub text_content: Option<String>,
+    pub fulltext_content: Option<String>,
+    #[serde(default)]
+    pub fulltext_format: FulltextFormat,
+    #[serde(default)]
+    pub references: Vec<ReferenceNode>,
+    #[serde(default)]
+    pub files: Vec<DocumentFile>,
     pub tags: Vec<String>,
     pub file_size_bytes: u64,
     #[serde(default)]
@@ -43,23 +264,28 @@ impl Document {
         }
 
         if self.has_et_al {
-            return format!("{} et al.", self.authors[0]);
+            return format!("{} et al.", self.authors[0].display_name());
         }
 
         if self.authors.len() == 1 {
-            return self.authors[0].clone();
+            return self.authors[0].full_name();
         }
 
         if self.authors.len() == 2 {
-            return format!("{} & {}", self.authors[0], self.authors[1]);
+            return format!("{} & {}", self.authors[0].full_name(), self.authors[1].full_name());
         }
 
-        format!("{} et al.", self.authors[0])
+        format!("{} et al.", self.authors[0].display_name())
     }
 
     /// Primary author (first author or single author).
     pub fn primary_author(&self) -> &str {
-        self.authors.first().map(|s| s.as_str()).unwrap_or("Unknown")
+        self.authors.first().map(|a| a.display_name()).unwrap_or("Unknown")
+    }
+
+    /// List of author full names as strings
+    pub fn author_names(&self) -> Vec<String> {
+        self.authors.iter().map(|a| a.full_name()).collect()
     }
 
     /// Deterministic citation key (e.g. `vaswani2017attention`).
@@ -68,9 +294,7 @@ impl Document {
             .authors
             .first()
             .map(|a| {
-                a.split_whitespace()
-                    .last()
-                    .unwrap_or(a)
+                a.last_name
                     .chars()
                     .filter(|c| c.is_alphanumeric())
                     .collect::<String>()
@@ -102,10 +326,13 @@ impl Document {
         let key = self.citation_key();
         let author_str = if self.authors.is_empty() {
             "Unknown".to_string()
-        } else if self.has_et_al {
-            format!("{} and others", self.authors.join(" and "))
         } else {
-            self.authors.join(" and ")
+            let names: Vec<String> = self.authors.iter().map(|a| a.to_bibtex_author()).collect();
+            if self.has_et_al {
+                format!("{} and others", names.join(" and "))
+            } else {
+                names.join(" and ")
+            }
         };
 
         let mut lines = Vec::new();
@@ -117,8 +344,14 @@ impl Document {
             lines.push(format!("  year    = {{{year}}},"));
         }
 
-        if let Some(journal) = &self.journal {
+        if let Some(venue) = &self.venue {
+            lines.push(format!("  journal = {{{venue}}},"));
+        } else if let Some(journal) = &self.journal {
             lines.push(format!("  journal = {{{journal}}},"));
+        }
+
+        if let Some(publisher) = &self.publisher {
+            lines.push(format!("  publisher = {{{publisher}}},"));
         }
 
         if let Some(doi) = &self.doi {
@@ -166,9 +399,19 @@ impl Document {
         }
     }
 
+    /// Returns canonical file
+    pub fn canonical_file(&self) -> Option<&DocumentFile> {
+        self.files.iter().find(|f| f.role == FileRole::Canonical)
+    }
+
+    /// Returns supplementary files
+    pub fn supplementary_files(&self) -> Vec<&DocumentFile> {
+        self.files.iter().filter(|f| f.role == FileRole::Supplementary).collect()
+    }
+
     /// Extracts text from the first pages of the PDF if not already loaded.
     pub fn extract_text_snippet(&mut self) -> Option<&str> {
-        if self.text_content.is_none() && self.file_path.exists() {
+        if self.fulltext_content.is_none() && self.file_path.exists() {
             if let Ok(output) = std::process::Command::new("pdftotext")
                 .arg("-f")
                 .arg("1")
@@ -180,11 +423,13 @@ impl Document {
             {
                 if output.status.success() {
                     let text = String::from_utf8_lossy(&output.stdout).to_string();
-                    self.text_content = Some(text);
+                    self.text_content = Some(text.clone());
+                    self.fulltext_content = Some(text);
+                    self.fulltext_format = FulltextFormat::Txt;
                 }
             }
         }
-        self.text_content.as_deref()
+        self.fulltext_content.as_deref()
     }
 
     /// Matches a search string across all metadata fields AND text content.
@@ -208,12 +453,27 @@ impl Document {
             return true;
         }
         for author in &self.authors {
-            if author.to_lowercase().contains(token) {
+            if author.full_name().to_lowercase().contains(token) {
                 return true;
             }
         }
         if let Some(year) = self.year {
             if year.to_string().contains(token) {
+                return true;
+            }
+        }
+        if let Some(venue) = &self.venue {
+            if venue.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        if let Some(publisher) = &self.publisher {
+            if publisher.to_lowercase().contains(token) {
+                return true;
+            }
+        }
+        for kw in &self.author_keywords {
+            if kw.to_lowercase().contains(token) {
                 return true;
             }
         }
@@ -229,16 +489,6 @@ impl Document {
         }
         if let Some(journal) = &self.journal {
             if journal.to_lowercase().contains(token) {
-                return true;
-            }
-        }
-        if let Some(volume) = &self.volume {
-            if volume.to_lowercase().contains(token) {
-                return true;
-            }
-        }
-        if let Some(pages) = &self.pages {
-            if pages.to_lowercase().contains(token) {
                 return true;
             }
         }
@@ -261,7 +511,7 @@ impl Document {
                 return true;
             }
         }
-        if let Some(txt) = &self.text_content {
+        if let Some(txt) = &self.fulltext_content {
             if txt.to_lowercase().contains(token) {
                 return true;
             }
@@ -277,11 +527,9 @@ impl Document {
     }
 
     /// Returns a deterministic deduplication fingerprint for the document.
-    /// Documents with the same fingerprint are considered duplicates or different download revisions of the same work.
     pub fn fingerprint(&self) -> String {
         if let Some(arxiv) = &self.arxiv_id {
             let clean_arxiv = arxiv.trim().to_lowercase();
-            // Strip arXiv version suffix like v1, v2 so revisions match
             let base_arxiv = if let Some((base, ver)) = clean_arxiv.split_once('v') {
                 if ver.chars().all(|c| c.is_ascii_digit()) {
                     base
@@ -302,9 +550,7 @@ impl Document {
             .authors
             .first()
             .map(|a| {
-                a.split_whitespace()
-                    .last()
-                    .unwrap_or(a)
+                a.last_name
                     .chars()
                     .filter(|c| c.is_alphanumeric())
                     .collect::<String>()
@@ -347,8 +593,6 @@ impl Document {
     }
 
     /// Deletes duplicate files from disk and clears the `duplicate_paths` list.
-    /// Safely ensures the canonical file is never deleted.
-    /// Returns the number of files deleted and total bytes freed.
     pub fn remove_duplicate_files_from_disk(&mut self) -> Result<(usize, u64), std::io::Error> {
         let mut count = 0;
         let mut bytes_freed = 0;
@@ -360,7 +604,6 @@ impl Document {
         for path in paths_to_remove {
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
-            // Check if it's a symlink pointing to another file
             if let Ok(target) = std::fs::canonicalize(&path) {
                 if Some(&target) != canonical_self.as_ref()
                     && target != self.file_path
@@ -392,20 +635,4 @@ impl Document {
             Ok((count, bytes_freed))
         }
     }
-}
-
-/// Helper function to remove duplicate files across a collection of documents.
-pub fn remove_all_duplicate_files(
-    documents: &mut [Document],
-) -> Result<(usize, u64), std::io::Error> {
-    let mut total_count = 0;
-    let mut total_bytes = 0;
-    for doc in documents.iter_mut() {
-        if doc.has_duplicates() {
-            let (count, bytes) = doc.remove_duplicate_files_from_disk()?;
-            total_count += count;
-            total_bytes += bytes;
-        }
-    }
-    Ok((total_count, total_bytes))
 }

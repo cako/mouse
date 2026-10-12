@@ -1,4 +1,4 @@
-use crate::model::Document;
+use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat};
 use regex::Regex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -211,6 +211,11 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
     let stem = path.file_stem()?.to_string_lossy().to_string();
 
     let id = compute_path_id(path);
+    let initial_file = DocumentFile {
+        path: path.to_path_buf(),
+        role: FileRole::Canonical,
+        file_size_bytes,
+    };
 
     if let Some(caps) = MENDELEY_RE.captures(&stem) {
         let raw_authors = caps.name("authors").map(|m| m.as_str()).unwrap_or("Unknown");
@@ -232,7 +237,11 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             title,
             authors,
             has_et_al,
+            publication_date: year.map(|y| y.to_string()),
             year,
+            venue: None,
+            author_keywords: Vec::new(),
+            publisher: None,
             doi,
             arxiv_id,
             journal: None,
@@ -240,6 +249,10 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             pages: None,
             abstract_text: None,
             text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: Vec::new(),
+            files: vec![initial_file],
             tags: Vec::new(),
             file_size_bytes,
             duplicate_paths: Vec::new(),
@@ -253,9 +266,13 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_path: path.to_path_buf(),
             file_name,
             title,
-            authors: vec!["arXiv pre-print".to_string()],
+            authors: vec![Author::parse("arXiv pre-print")],
             has_et_al: false,
+            publication_date: None,
             year: None,
+            venue: Some("arXiv".to_string()),
+            author_keywords: vec!["arXiv".to_string()],
+            publisher: Some("arXiv".to_string()),
             doi: None,
             arxiv_id,
             journal: Some("arXiv".to_string()),
@@ -263,6 +280,10 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             pages: None,
             abstract_text: None,
             text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: Vec::new(),
+            files: vec![initial_file],
             tags: vec!["arXiv".to_string()],
             file_size_bytes,
             duplicate_paths: Vec::new(),
@@ -275,9 +296,13 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             file_path: path.to_path_buf(),
             file_name,
             title,
-            authors: vec!["Unknown".to_string()],
+            authors: vec![Author::parse("Unknown")],
             has_et_al: false,
+            publication_date: None,
             year: None,
+            venue: None,
+            author_keywords: Vec::new(),
+            publisher: None,
             doi: extract_doi(&stem),
             arxiv_id: extract_arxiv_id(&stem),
             journal: None,
@@ -285,6 +310,10 @@ pub fn parse_document_from_pdf_path(path: &Path) -> Option<Document> {
             pages: None,
             abstract_text: None,
             text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::None,
+            references: Vec::new(),
+            files: vec![initial_file],
             tags: Vec::new(),
             file_size_bytes,
             duplicate_paths: Vec::new(),
@@ -298,7 +327,7 @@ pub fn parse_article_from_pdf_path(path: &Path) -> Option<Document> {
 }
 
 /// Splits author strings like "Vaswani et al.", "Sanders, Kandrot", "Grimbergen, Dessing, Wapenaar"
-pub fn parse_authors_string(raw: &str) -> Vec<String> {
+pub fn parse_authors_string(raw: &str) -> Vec<Author> {
     let mut trimmed = raw.trim();
 
     // Strip "et al." or "et al" suffix so the person's actual name is preserved
@@ -310,36 +339,32 @@ pub fn parse_authors_string(raw: &str) -> Vec<String> {
     // Also remove trailing comma/semicolon/dots if any (e.g. "Caron, et al.")
     trimmed = trimmed.trim_end_matches([',', ';', '.']).trim();
 
-    if trimmed.contains(';') {
-        return trimmed
+    let raw_parts: Vec<&str> = if trimmed.contains(';') {
+        trimmed
             .split(';')
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .collect();
-    }
-
-    if trimmed.contains(" and ") {
-        return trimmed
+            .collect()
+    } else if trimmed.contains(" and ") {
+        trimmed
             .split(" and ")
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .collect();
-    }
-
-    // Mendeley separates author surnames by commas: e.g. "Sanders, Kandrot" or "Grimbergen, Dessing, Wapenaar"
-    if trimmed.contains(',') {
-        return trimmed
+            .collect()
+    } else if trimmed.contains(',') {
+        // Mendeley separates author surnames by commas: e.g. "Sanders, Kandrot" or "Grimbergen, Dessing, Wapenaar"
+        trimmed
             .split(',')
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .collect();
-    }
-
-    if trimmed.is_empty() {
-        vec!["Unknown".to_string()]
+            .collect()
+    } else if trimmed.is_empty() {
+        vec!["Unknown"]
     } else {
-        vec![trimmed.to_string()]
-    }
+        vec![trimmed]
+    };
+
+    raw_parts.into_iter().map(Author::parse).collect()
 }
 
 static DUP_COUNTER_RE: LazyLock<Regex> = LazyLock::new(|| {

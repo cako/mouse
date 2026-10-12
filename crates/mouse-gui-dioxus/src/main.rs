@@ -149,7 +149,7 @@ fn App() -> Element {
             *year_counts.entry(yr).or_insert(0) += 1;
         }
         for a in &d.authors {
-            *author_counts.entry(a.clone()).or_insert(0) += 1;
+            *author_counts.entry(a.to_string()).or_insert(0) += 1;
         }
     }
 
@@ -698,7 +698,7 @@ fn App() -> Element {
                                     tr {
                                         td { class: "meta-label", "Authors" }
                                         td { class: "meta-value",
-                                            "{doc.authors.join(\", \")}"
+                                            "{doc.author_names().join(\", \")}"
                                             if doc.has_et_al {
                                                 span { style: "color: var(--text-muted); font-style: italic; margin-left: 4px;", "and others" }
                                             }

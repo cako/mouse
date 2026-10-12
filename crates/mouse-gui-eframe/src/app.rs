@@ -5,7 +5,10 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 use egui_extras::{Column, TableBuilder};
-use mouse_core::{generate_bibtex, generate_formatted_citation, CitationStyle, Document, LibraryScanner};
+use mouse_core::{
+    generate_bibtex, generate_formatted_citation, CitationStyle, Database, Document, FileRole,
+    FulltextFormat, LibraryScanner, MetadataEngine,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -44,6 +47,8 @@ pub struct MouseApp {
     mathpix_key_detected: bool,
     clipboard: Option<Clipboard>,
     starred_ids: Vec<String>,
+    db: Database,
+    metadata_engine: MetadataEngine,
 }
 
 impl MouseApp {
@@ -51,6 +56,11 @@ impl MouseApp {
         // Light theme by default
         crate::theme::configure_fonts(&cc.egui_ctx);
         crate::theme::configure_visuals(&cc.egui_ctx, AppTheme::Light);
+
+        // Connect directly to SQLite Database
+        let db = Database::open_default()
+            .unwrap_or_else(|_| Database::open("./mouse.db").expect("create local db"));
+        let metadata_engine = MetadataEngine::new(db.clone());
 
         // Start in experiment mode if sample_articles exists, else full articles dir
         let experiment_dir = LibraryScanner::default_experiment_dir();
@@ -62,9 +72,16 @@ impl MouseApp {
             LibraryScanner::default_documents_dir()
         };
 
-        let scanner = LibraryScanner::new(&library_path);
+        // Load documents from SQLite if available, else scan directory and cache into DB
         let start = Instant::now();
-        let documents = scanner.scan();
+        let mut documents = db.get_all_documents().unwrap_or_default();
+        if documents.is_empty() {
+            let scanner = LibraryScanner::new(&library_path);
+            documents = scanner.scan();
+            for d in &documents {
+                let _ = db.upsert_document(d);
+            }
+        }
         let duration = start.elapsed();
         let count = documents.len();
 
@@ -106,6 +123,8 @@ impl MouseApp {
             mathpix_key_detected,
             clipboard,
             starred_ids: Vec::new(),
+            db,
+            metadata_engine,
         }
     }
 
@@ -122,7 +141,11 @@ impl MouseApp {
     fn rescan(&mut self) {
         let scanner = LibraryScanner::new(&self.library_path);
         let start = Instant::now();
-        self.documents = scanner.scan();
+        let scanned = scanner.scan();
+        for doc in &scanned {
+            let _ = self.db.upsert_document(doc);
+        }
+        self.documents = self.db.get_all_documents().unwrap_or(scanned);
         let duration = start.elapsed();
         self.update_filter();
         self.last_rescan_time = Some(Instant::now());
@@ -1189,7 +1212,7 @@ impl MouseApp {
 
                 // Authors
                 ui.label(
-                    RichText::new(doc.authors.join(", "))
+                    RichText::new(doc.author_names().join(", "))
                         .size(13.5)
                         .color(colors.text_secondary),
                 );
@@ -1340,6 +1363,25 @@ impl MouseApp {
                             let _ = opener::open(&url);
                         }
                     }
+
+                    if ui
+                        .button(RichText::new("⚡ Enrich Metadata").strong().color(colors.accent))
+                        .on_hover_text("Run Metadata Engine: resolve CrossRef/arXiv or invoke Gemini agent fallback")
+                        .clicked()
+                    {
+                        let path = doc.file_path.clone();
+                        match self.metadata_engine.process_document(&path) {
+                            Ok(enriched) => {
+                                if let Some(pos) = self.documents.iter().position(|d| d.id == enriched.id || d.file_path == enriched.file_path) {
+                                    self.documents[pos] = enriched;
+                                    self.set_notification("✓ Enriched metadata, fulltext, and references via Metadata Engine!".to_string());
+                                }
+                            }
+                            Err(e) => {
+                                self.set_notification(format!("Metadata extraction error: {e}"));
+                            }
+                        }
+                    }
                 });
 
                 ui.add_space(12.0);
@@ -1373,6 +1415,60 @@ impl MouseApp {
                             });
                             ui.end_row();
 
+                            if !doc.authors.is_empty() {
+                                ui.label(RichText::new("Authors (First & Last):").color(colors.text_muted));
+                                ui.vertical(|ui| {
+                                    for a in &doc.authors {
+                                        ui.label(RichText::new(format!("• {} ({}, {})", a.full_name(), a.last_name, a.first_name)).size(12.0).color(colors.text_secondary));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+
+                            if let Some(pub_date) = &doc.publication_date {
+                                ui.label(RichText::new("Publication Date:").color(colors.text_muted));
+                                ui.label(RichText::new(pub_date).strong().color(colors.text_primary));
+                                ui.end_row();
+                            }
+
+                            if let Some(venue) = &doc.venue {
+                                ui.label(RichText::new("Venue / Journal:").color(colors.text_muted));
+                                ui.label(RichText::new(venue).color(colors.text_secondary));
+                                ui.end_row();
+                            } else if let Some(journal) = &doc.journal {
+                                ui.label(RichText::new("Journal:").color(colors.text_muted));
+                                ui.label(RichText::new(journal).color(colors.text_secondary));
+                                ui.end_row();
+                            }
+
+                            if let Some(publisher) = &doc.publisher {
+                                ui.label(RichText::new("Publisher (Norm):").color(colors.text_muted));
+                                ui.label(RichText::new(publisher).strong().color(colors.accent));
+                                ui.end_row();
+                            }
+
+                            if !doc.author_keywords.is_empty() {
+                                ui.label(RichText::new("Keywords:").color(colors.text_muted));
+                                ui.horizontal_wrapped(|ui| {
+                                    for kw in &doc.author_keywords {
+                                        render_badge(ui, kw, Color32::from_rgb(241, 245, 249), Color32::from_rgb(71, 85, 105));
+                                    }
+                                });
+                                ui.end_row();
+                            }
+
+                            ui.label(RichText::new("Fulltext Format:").color(colors.text_muted));
+                            ui.label(
+                                RichText::new(format!("{}", doc.fulltext_format))
+                                    .strong()
+                                    .color(match doc.fulltext_format {
+                                        FulltextFormat::Tex => Color32::from_rgb(16, 185, 129),
+                                        FulltextFormat::Txt => colors.text_secondary,
+                                        FulltextFormat::None => colors.text_muted,
+                                    }),
+                            );
+                            ui.end_row();
+
                             if let Some(arxiv_id) = &doc.arxiv_id {
                                 ui.label(RichText::new("arXiv ID:").color(colors.text_muted));
                                 ui.label(
@@ -1390,12 +1486,6 @@ impl MouseApp {
                                         .strong()
                                         .color(colors.badge_doi_text),
                                 );
-                                ui.end_row();
-                            }
-
-                            if let Some(journal) = &doc.journal {
-                                ui.label(RichText::new("Journal:").color(colors.text_muted));
-                                ui.label(RichText::new(journal).color(colors.text_secondary));
                                 ui.end_row();
                             }
 
@@ -1432,6 +1522,71 @@ impl MouseApp {
                             });
                             ui.end_row();
                         });
+                });
+
+                // Section: Associated Files (Canonical + Supplementary)
+                if !doc.files.is_empty() {
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("📁 Associated Files ({})", doc.files.len()))
+                            .size(13.5)
+                            .strong()
+                            .color(colors.text_primary),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for f in &doc.files {
+                            ui.horizontal(|ui| {
+                                let badge_text = match f.role {
+                                    FileRole::Canonical => "Main PDF",
+                                    FileRole::Supplementary => "Supplementary",
+                                    FileRole::DecompiledTex => "LaTeX Source",
+                                    FileRole::ExtractedTxt => "Text",
+                                    FileRole::Duplicate => "Duplicate",
+                                };
+                                render_badge(ui, badge_text, colors.badge_arxiv_bg, colors.badge_arxiv_text);
+                                let name = f.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                                ui.label(RichText::new(name).size(12.0).color(colors.text_primary));
+                                let sz_kb = f.file_size_bytes as f64 / 1024.0;
+                                ui.label(RichText::new(format!("({sz_kb:.0} KB)")).size(11.0).color(colors.text_muted));
+                            });
+                        }
+                    });
+                }
+
+                // Section: Reference Graph Nodes
+                ui.add_space(8.0);
+                let ref_count = doc.references.len();
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("🔗 Reference Graph ({ref_count} citations)"))
+                        .size(13.5)
+                        .strong()
+                        .color(colors.text_primary),
+                )
+                .default_open(ref_count > 0 && ref_count <= 15)
+                .show(ui, |ui| {
+                    if doc.references.is_empty() {
+                        ui.label(RichText::new("No references extracted yet. Click '⚡ Enrich Metadata' to extract citations.").size(12.0).color(colors.text_muted));
+                    } else {
+                        ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for (idx, r) in doc.references.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{}.", idx + 1)).size(11.0).color(colors.text_muted));
+                                        if let Some(target_id) = &r.resolved_document_id {
+                                            render_badge(ui, "Library Match", Color32::from_rgb(220, 252, 231), Color32::from_rgb(22, 101, 52));
+                                            if ui.link(r.display_citation()).clicked() {
+                                                self.selected_document_id = Some(target_id.clone());
+                                            }
+                                        } else {
+                                            ui.label(RichText::new(r.display_citation()).size(11.5).color(colors.text_secondary));
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                            });
+                    }
                 });
 
                 ui.add_space(10.0);

@@ -1,0 +1,289 @@
+use crate::model::{Author, ReferenceNode};
+use flate2::read::GzDecoder;
+use regex::Regex;
+use std::io::Read;
+use std::sync::LazyLock;
+use tar::Archive;
+
+#[derive(Debug, Clone)]
+pub struct ArxivMetadata {
+    pub title: String,
+    pub authors: Vec<Author>,
+    pub publication_date: Option<String>,
+    pub year: Option<i32>,
+    pub venue: Option<String>,
+    pub author_keywords: Vec<String>,
+    pub publisher: Option<String>,
+    pub doi: Option<String>,
+    pub arxiv_id: String,
+    pub abstract_text: Option<String>,
+    pub tex_source: Option<String>,
+    pub references: Vec<ReferenceNode>,
+}
+
+#[derive(Debug)]
+pub enum ArxivError {
+    Network(String),
+    Status(u16, String),
+    Parse(String),
+}
+
+impl std::fmt::Display for ArxivError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArxivError::Network(s) => write!(f, "Network error: {s}"),
+            ArxivError::Status(c, s) => write!(f, "Status {c}: {s}"),
+            ArxivError::Parse(s) => write!(f, "Parse error: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ArxivError {}
+
+impl From<reqwest::Error> for ArxivError {
+    fn from(e: reqwest::Error) -> Self {
+        ArxivError::Network(e.to_string())
+    }
+}
+
+pub struct ArxivClient {
+    client: reqwest::blocking::Client,
+}
+
+impl Default for ArxivClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static TITLE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
+static AUTHOR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap());
+static PUBLISHED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<published>(\d{4})-(\d{2})-(\d{2})").unwrap());
+static SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap());
+static CATEGORY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<category term="([^"]+)""#).unwrap());
+static DOI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<arxiv:doi>([^<]+)</arxiv:doi>").unwrap());
+static JOURNAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<arxiv:journal_ref>([^<]+)</arxiv:journal_ref>").unwrap());
+
+impl ArxivClient {
+    pub fn new() -> Self {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)")
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        Self { client }
+    }
+
+    /// Fetches arXiv metadata and attempts to download the LaTeX source (.tex)
+    pub fn fetch(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
+        let clean_id = arxiv_id.trim();
+        let api_url = format!("https://export.arxiv.org/api/query?id_list={clean_id}");
+
+        let resp = self.client.get(&api_url).send()?;
+        if !resp.status().is_success() {
+            return Err(ArxivError::Status(resp.status().as_u16(), resp.text().unwrap_or_default()));
+        }
+
+        let xml = resp.text().map_err(|e| ArxivError::Parse(e.to_string()))?;
+        
+        // Extract <entry> section
+        let entry = xml.split("<entry>").nth(1).unwrap_or(&xml);
+
+        let raw_title = TITLE_RE
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| format!("arXiv:{clean_id}"));
+
+        let mut authors = Vec::new();
+        for cap in AUTHOR_RE.captures_iter(entry) {
+            if let Some(m) = cap.get(1) {
+                let name = m.as_str().trim();
+                if !name.is_empty() {
+                    authors.push(Author::parse(name));
+                }
+            }
+        }
+
+        let mut publication_date = None;
+        let mut year = None;
+        if let Some(cap) = PUBLISHED_RE.captures(entry) {
+            let y = cap[1].parse::<i32>().ok();
+            year = y;
+            publication_date = Some(format!("{}-{}-{}", &cap[1], &cap[2], &cap[3]));
+        }
+
+        let mut author_keywords = Vec::new();
+        for cap in CATEGORY_RE.captures_iter(entry) {
+            if let Some(m) = cap.get(1) {
+                let cat = m.as_str().trim();
+                if !cat.is_empty() && !author_keywords.contains(&cat.to_string()) {
+                    author_keywords.push(cat.to_string());
+                }
+            }
+        }
+
+        let abstract_text = SUMMARY_RE
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" "));
+
+        let doi = DOI_RE.captures(entry).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string());
+        let venue = JOURNAL_RE
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .or_else(|| author_keywords.first().map(|k| format!("arXiv [{k}]")))
+            .or_else(|| Some("arXiv".to_string()));
+
+        // Try downloading .tex source tarball
+        let (tex_source, references) = self.download_latex_source(clean_id);
+
+        Ok(ArxivMetadata {
+            title: raw_title,
+            authors,
+            publication_date,
+            year,
+            venue,
+            author_keywords,
+            publisher: Some("arXiv".to_string()),
+            doi,
+            arxiv_id: clean_id.to_string(),
+            abstract_text,
+            tex_source,
+            references,
+        })
+    }
+
+    /// Downloads and decompresses the arXiv LaTeX source archive, extracting the main .tex content and .bbl references
+    pub fn download_latex_source(&self, arxiv_id: &str) -> (Option<String>, Vec<ReferenceNode>) {
+        let src_url = format!("https://arxiv.org/src/{arxiv_id}");
+        let resp = match self.client.get(&src_url).send() {
+            Ok(r) => r,
+            Err(_) => return (None, Vec::new()),
+        };
+
+        if !resp.status().is_success() {
+            return (None, Vec::new());
+        }
+
+        let bytes = match resp.bytes() {
+            Ok(b) => b,
+            Err(_) => return (None, Vec::new()),
+        };
+
+        // Decompress Gzip
+        let gz = GzDecoder::new(&bytes[..]);
+        let mut archive = Archive::new(gz);
+
+        let mut tex_files: Vec<(String, String)> = Vec::new();
+        let mut bbl_content: Option<String> = None;
+
+        if let Ok(entries) = archive.entries() {
+            for entry in entries.flatten() {
+                if let Ok(path) = entry.path() {
+                    let path_str = path.to_string_lossy().to_string();
+                    if path_str.ends_with(".tex") {
+                        let mut content = String::new();
+                        let mut reader = entry;
+                        if reader.read_to_string(&mut content).is_ok() {
+                            tex_files.push((path_str, content));
+                        }
+                    } else if path_str.ends_with(".bbl") {
+                        let mut content = String::new();
+                        let mut reader = entry;
+                        if reader.read_to_string(&mut content).is_ok() {
+                            bbl_content = Some(content);
+                        }
+                    }
+                }
+            }
+        }
+
+        // If no files were unarchived as tar (sometimes arXiv returns a raw gzipped .tex file instead of tar)
+        if tex_files.is_empty() {
+            let mut decompressed = String::new();
+            let mut single_gz = GzDecoder::new(&bytes[..]);
+            if single_gz.read_to_string(&mut decompressed).is_ok() && decompressed.contains("\\documentclass") {
+                let refs = parse_tex_bibitem_references(&decompressed);
+                return (Some(decompressed), refs);
+            }
+        }
+
+        // Pick the primary .tex file
+        let main_tex = tex_files
+            .iter()
+            .find(|(name, content)| {
+                name.contains("main.tex") || (content.contains("\\documentclass") && content.contains("\\begin{document}"))
+            })
+            .or_else(|| tex_files.iter().max_by_key(|(_, content)| content.len()))
+            .map(|(_, content)| content.clone());
+
+        let references = if let Some(bbl) = bbl_content {
+            parse_tex_bibitem_references(&bbl)
+        } else if let Some(ref tex) = main_tex {
+            parse_tex_bibitem_references(tex)
+        } else {
+            Vec::new()
+        };
+
+        (main_tex, references)
+    }
+}
+
+/// Parses `\bibitem` entries from LaTeX/BBL into ReferenceNodes without regex lookaround
+fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
+    let mut refs = Vec::new();
+    let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap();
+
+    for part in tex.split("\\bibitem").skip(1) {
+        let clean_part = if let Some((before, _)) = part.split_once("\\end{thebibliography}") {
+            before
+        } else {
+            part
+        };
+
+        let mut key = "ref";
+        let mut rest = clean_part;
+
+        // Skip optional [label]
+        if let Some((_, after_bracket)) = rest.split_once(']') {
+            rest = after_bracket;
+        }
+
+        if let Some(open) = rest.find('{') {
+            if let Some(close) = rest[open..].find('}') {
+                key = &rest[open + 1..open + close];
+                rest = &rest[open + close + 1..];
+            }
+        }
+
+        let raw = rest.trim().replace('\n', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        if raw.is_empty() {
+            continue;
+        }
+
+        let clean_raw = raw
+            .replace("\\newblock", " ")
+            .replace("\\emph", "")
+            .replace("\\textbf", "")
+            .replace('{', "")
+            .replace('}', "")
+            .replace('~', " ");
+
+        let year = year_re.captures(&clean_raw).and_then(|c| c[1].parse::<i32>().ok());
+
+        refs.push(ReferenceNode {
+            id: format!("bibitem:{}", key.trim()),
+            raw_citation: Some(clean_raw.clone()),
+            title: Some(clean_raw),
+            authors: Vec::new(),
+            year,
+            venue: None,
+            doi: None,
+            arxiv_id: None,
+            resolved_document_id: None,
+        });
+    }
+    refs
+}

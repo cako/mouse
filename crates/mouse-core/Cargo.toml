@@ -14,3 +14,7 @@ walkdir.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 opener = "0.7"
+rusqlite.workspace = true
+reqwest.workspace = true
+flate2.workspace = true
+tar.workspace = true
