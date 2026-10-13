@@ -821,6 +821,7 @@ mod tests {
             duplicate_paths: vec![],
             simhash: None,
             processing_status: ProcessingStatus::Unprocessed,
+            document_type: crate::model::DocumentType::Document,
         };
 
         let vec1 = compute_pseudo_embedding(&doc1.title, 128);
@@ -863,6 +864,7 @@ mod tests {
             duplicate_paths: vec![],
             simhash: None,
             processing_status: ProcessingStatus::Unprocessed,
+            document_type: crate::model::DocumentType::Document,
         };
 
         let vec2 = compute_pseudo_embedding(&doc2.title, 128);

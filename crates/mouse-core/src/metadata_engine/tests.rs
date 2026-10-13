@@ -42,3 +42,230 @@ fn test_prepare_document_chunks_long_paper() {
     assert!(chunks[1].contains("Title: Comprehensive Treatise on Acoustic Wavefields"));
     assert!(chunks[2].contains("Passage 2"));
 }
+
+#[test]
+fn test_extract_old_and_new_arxiv_ids() {
+    let header_old = "Robust Uncertainty Principles\narXiv:math/0409186v1 [math.NA] 10 Sep 2004\nEmmanuel Candes";
+    assert_eq!(
+        extract_arxiv_id_from_context("Candes.pdf", header_old),
+        Some("math/0409186v1".to_string())
+    );
+
+    let header_new =
+        "Published as ICLR paper\narXiv:2010.11929v2 [cs.CV] 3 Jun 2021\nAlexey Dosovitskiy";
+    assert_eq!(
+        extract_arxiv_id_from_context("Dosovitskiy.pdf", header_new),
+        Some("2010.11929v2".to_string())
+    );
+
+    let header_hep = "D-Branes and Monopoles\narXiv:hep-th/9711200\nAuthor Name";
+    assert_eq!(
+        extract_arxiv_id_from_context("paper.pdf", header_hep),
+        Some("hep-th/9711200".to_string())
+    );
+}
+
+#[test]
+fn test_extract_doi_and_pii_conversion() {
+    // Normal DOI with trailing dot
+    let text = "Published at https://doi.org/10.1190/1.1444455. Copyright 2002.";
+    assert_eq!(
+        extract_doi_from_context("file.pdf", text, None),
+        Some("10.1190/1.1444455".to_string())
+    );
+
+    // Elsevier PII in raw pdfinfo metadata
+    let pdfinfo_raw = "Title: PII: 0165-1684(91)90079-X\nCreator: Acrobat";
+    assert_eq!(
+        extract_doi_from_context("jutten.pdf", "Some text", Some(pdfinfo_raw)),
+        Some("10.1016/0165-1684(91)90079-X".to_string())
+    );
+
+    // Elsevier PII in body text
+    let body_text = "Signal Processing\nPII: S0898-1221(00)00101-2\nPergamon";
+    assert_eq!(
+        extract_doi_from_context("paper.pdf", body_text, None),
+        Some("10.1016/S0898-1221(00)00101-2".to_string())
+    );
+}
+
+#[test]
+fn test_is_valid_embedded_title_rejects_junk() {
+    assert!(!is_valid_embedded_title("TLE 3008 August.indb"));
+    assert!(!is_valid_embedded_title("my thesis.dvi"));
+    assert!(!is_valid_embedded_title("PII: 0165-1684(91)90079-X"));
+    assert!(!is_valid_embedded_title("PII: S0898-1221(00)00101-2"));
+    assert!(!is_valid_embedded_title(
+        "This is the title of an example SEG abstract using Microsoft Word 11-point bold type"
+    ));
+    assert!(!is_valid_embedded_title("Microsoft Word - Tu P9 13"));
+    assert!(!is_valid_embedded_title("untitled"));
+
+    assert!(is_valid_embedded_title("Attention Is All You Need"));
+    assert!(is_valid_embedded_title(
+        "Variational full-waveform inversion"
+    ));
+}
+
+#[test]
+fn test_extract_candidate_title_multiline_heuristics() {
+    // Conference banner skipping + spaced letter collapsing + multiline joining
+    let dosovitskiy_text = "\
+Published as a conference paper at ICLR 2021
+
+A N I MAGE IS W ORTH 16 X 16 W ORDS :
+T RANSFORMERS FOR I MAGE R ECOGNITION AT S CALE
+
+arXiv:2010.11929v2 [cs.CV] 3 Jun 2021
+
+Alexey Dosovitskiy∗,† , Lucas Beyer∗
+";
+    let title = extract_candidate_title_from_text(dosovitskiy_text);
+    assert_eq!(
+        title,
+        Some(
+            "AN IMAGE IS WORTH 16 X 16 WORDS : TRANSFORMERS FOR IMAGE RECOGNITION AT SCALE"
+                .to_string()
+        )
+    );
+
+    // Multiline subtitle joining with colon
+    let candes_text = "\
+Robust Uncertainty Principles:
+Exact Signal Reconstruction from Highly Incomplete
+Frequency Information
+
+arXiv:math/0409186v1 [math.NA] 10 Sep 2004
+
+Emmanuel Candes† , Justin Romberg†
+";
+    let candes_title = extract_candidate_title_from_text(candes_text);
+    assert_eq!(
+        candes_title,
+        Some("Robust Uncertainty Principles: Exact Signal Reconstruction from Highly Incomplete Frequency Information".to_string())
+    );
+
+    // Skip publisher name and session code
+    let jutten_text = "\
+Signal Processing 24 (1991) 1-10
+Elsevier
+1
+Blind separation of sources, Part I\" An adaptive algorithm
+based on neuromimetic architecture
+Christian Jutten and Jeanny Herault
+";
+    let jutten_title = extract_candidate_title_from_text(jutten_text);
+    assert_eq!(
+        jutten_title,
+        Some("Blind separation of sources, Part I\" An adaptive algorithm based on neuromimetic architecture".to_string())
+    );
+}
+
+#[test]
+fn test_author_line_detection_stops_title_absorption() {
+    // 1. Initial authors with affiliation digits
+    let zhou_text = "\
+86th EAGE Annual Conference & Exhibition
+Least-squares Kirchhoff Imaging with a Simplified PSF Formula
+C. Zhou1, N. Chemingui1, Y. He1, J. Brittan1
+1 TGS
+Summary
+";
+    assert_eq!(
+        extract_candidate_title_from_text(zhou_text),
+        Some("Least-squares Kirchhoff Imaging with a Simplified PSF Formula".to_string())
+    );
+
+    // 2. "by <Author>" line
+    let kaplan_text = "\
+Principal and Independent Component Analysis for Seismic Data
+by
+Sam T. Kaplan
+B. Sc., The University of British Columbia, 2000
+";
+    assert_eq!(
+        extract_candidate_title_from_text(kaplan_text),
+        Some("Principal and Independent Component Analysis for Seismic Data".to_string())
+    );
+
+    // 3. Short title followed by single author with middle initial
+    let donoho_text = "\
+Compressed Sensing
+David L. Donoho
+Department of Statistics, Stanford University
+";
+    assert_eq!(
+        extract_candidate_title_from_text(donoho_text),
+        Some("Compressed Sensing".to_string())
+    );
+
+    // 4. Unicode accented authors separated by and
+    let candes_text = "\
+Curvelets – A Surprisingly Effective Nonadaptive Representation of Objects with Edges
+Emmanuel J. Candès and David L. Donoho
+Department of Statistics, Stanford University
+";
+    assert_eq!(
+        extract_candidate_title_from_text(candes_text),
+        Some(
+            "Curvelets – A Surprisingly Effective Nonadaptive Representation of Objects with Edges"
+                .to_string()
+        )
+    );
+
+    // 5. Letter-spaced running header + journal header + special section banner
+    let weglein_text = "\
+M u l t i p l e a t t e n u a t i o n
+864      The Leading Edge      August 2011
+SPECIAL SECTION: M u l t i p l e a t t e n u a t i o n
+Multiple attenuation: Recent advances and the road ahead (2011)
+Abstract
+";
+    assert_eq!(
+        extract_candidate_title_from_text(weglein_text),
+        Some("Multiple attenuation: Recent advances and the road ahead (2011)".to_string())
+    );
+
+    // 6. Multi-line title where line 3 is author line
+    let segformer_text = "\
+SegFormer: Simple and Efficient Design for Semantic
+Segmentation with Transformers
+Enze Xie1, Wenhai Wang2, Zhiding Yu3, Anima Anandkumar3,4, Jose M. Alvarez3, Ping Luo1
+1The University of Hong Kong
+";
+    assert_eq!(
+        extract_candidate_title_from_text(segformer_text),
+        Some(
+            "SegFormer: Simple and Efficient Design for Semantic Segmentation with Transformers"
+                .to_string()
+        )
+    );
+
+    // 7. Column banner fragments from pdftotext
+    let weglein_pdftotext = "\
+SPECIAL
+M u
+l t i p l
+SECTION:
+e a tMt ue lntui ap tl ie o an t t e n u a t i o n
+
+Multiple attenuation: Recent advances and the road ahead (2011)
+ARTHUR B. WEGLEIN, SHIH-YING HSU, PAOLO TERENGHI, and XU LI, University of Houston
+";
+    assert_eq!(
+        extract_candidate_title_from_text(weglein_pdftotext),
+        Some("Multiple attenuation: Recent advances and the road ahead (2011)".to_string())
+    );
+}
+
+#[test]
+fn test_clean_spaced_letters_full_words() {
+    assert_eq!(
+        clean_spaced_letters("A N I MAGE IS W ORTH 16 X 16 W ORDS :"),
+        "AN IMAGE IS WORTH 16 X 16 WORDS :"
+    );
+    assert_eq!(
+        clean_spaced_letters("Normal Unspaced Title"),
+        "Normal Unspaced Title"
+    );
+}

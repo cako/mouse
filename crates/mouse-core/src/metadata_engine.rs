@@ -2,7 +2,9 @@ use crate::arxiv::ArxivClient;
 use crate::crossref::CrossRefClient;
 use crate::db::Database;
 use crate::llm_extractor::GeminiExtractor;
-use crate::model::{Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus};
+use crate::model::{
+    Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
+};
 use crate::publisher::normalize_publisher;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -43,8 +45,11 @@ static DOI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap());
 
 static ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:arxiv[:\s/]*|arxiv[._-])(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
+    Regex::new(r"(?i)(?:arxiv[:\s/]+|arxiv[._-])([a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?|\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
 });
+
+static PII_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bPII:?\s*([S0-9][0-9A-Za-z\(\)\-]{10,25})").unwrap());
 
 static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?P<authors>.+?)\s*-\s*(?P<year>\d{4})\s*-\s*(?P<title>.+)$").unwrap()
@@ -96,7 +101,7 @@ impl MetadataEngine {
         let files = detect_document_files(path, file_size_bytes);
 
         // Step 2: Extract embedded PDF metadata (title, author, keywords, year)
-        let (embedded_title, embedded_authors, embedded_keywords, embedded_year) =
+        let (embedded_title, embedded_authors, embedded_keywords, embedded_year, raw_pdf_info) =
             extract_pdf_embedded_info(path);
 
         // Step 3: Extract text snippet from PDF header (pages 1-2) and bibliography (last pages)
@@ -109,7 +114,7 @@ impl MetadataEngine {
 
         // Step 4: Scan for explicit identifiers (DOI, arXiv ID)
         let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
-        let doi = extract_doi_from_context(&file_name, &header_text);
+        let doi = extract_doi_from_context(&file_name, &header_text, Some(&raw_pdf_info));
 
         // Parse Mendeley filename heuristics if available
         let mendeley_parsed = MENDELEY_RE.captures(&stem).map(|caps| {
@@ -400,6 +405,7 @@ impl MetadataEngine {
             duplicate_paths: Vec::new(),
             simhash,
             processing_status: ProcessingStatus::Enriched,
+            document_type: DocumentType::Document,
         };
 
         // Save into SQLite
@@ -433,7 +439,7 @@ impl MetadataEngine {
         let mut updated = doc.clone();
 
         // 1. Embedded PDF metadata
-        let (embedded_title, embedded_authors, embedded_keywords, embedded_year) =
+        let (embedded_title, embedded_authors, embedded_keywords, embedded_year, raw_pdf_info) =
             extract_pdf_embedded_info(path);
 
         // 2. Header text from first 2 pages
@@ -441,7 +447,7 @@ impl MetadataEngine {
 
         // 3. Scan for explicit identifiers (DOI, arXiv ID)
         let arxiv_id = extract_arxiv_id_from_context(&updated.file_name, &header_text);
-        let doi = extract_doi_from_context(&updated.file_name, &header_text);
+        let doi = extract_doi_from_context(&updated.file_name, &header_text, Some(&raw_pdf_info));
 
         if updated.doi.is_none() && doi.is_some() {
             updated.doi = doi;
@@ -452,7 +458,7 @@ impl MetadataEngine {
 
         if (updated.title.is_empty() || updated.title == "Untitled") && embedded_title.is_some() {
             if let Some(ref t) = embedded_title {
-                if !t.ends_with(".pdf") {
+                if is_valid_embedded_title(t) {
                     updated.title = clean_title(t);
                 }
             }
@@ -1066,7 +1072,13 @@ pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
 
 pub fn extract_pdf_embedded_info(
     path: &Path,
-) -> (Option<String>, Vec<Author>, Vec<String>, Option<i32>) {
+) -> (
+    Option<String>,
+    Vec<Author>,
+    Vec<String>,
+    Option<i32>,
+    String,
+) {
     let output = std::process::Command::new("pdfinfo")
         .arg(path)
         .output()
@@ -1075,15 +1087,21 @@ pub fn extract_pdf_embedded_info(
     let mut authors = Vec::new();
     let mut keywords = Vec::new();
     let mut year = None;
+    let mut raw_info = String::new();
 
     if let Some(out) = output {
         if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
+            raw_info = String::from_utf8_lossy(&out.stdout).to_string();
+            for line in raw_info.lines() {
                 if let Some(val) = line.strip_prefix("Title:") {
                     let t = val.trim();
-                    if !t.is_empty() && !t.ends_with(".pdf") {
-                        title = Some(t.to_string());
+                    let cleaned = if t.contains('|') {
+                        t.split('|').next().unwrap_or(t).trim()
+                    } else {
+                        t
+                    };
+                    if is_valid_embedded_title(cleaned) {
+                        title = Some(clean_title(cleaned));
                     }
                 } else if let Some(val) = line.strip_prefix("Author:") {
                     let a = val.trim();
@@ -1101,15 +1119,16 @@ pub fn extract_pdf_embedded_info(
                     }
                 } else if let Some(val) = line.strip_prefix("CreationDate:") {
                     let date_str = val.trim();
-                    let yr_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap();
-                    if let Some(c) = yr_re.captures(date_str) {
+                    static YR_RE: LazyLock<Regex> =
+                        LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+                    if let Some(c) = YR_RE.captures(date_str) {
                         year = c[1].parse().ok();
                     }
                 }
             }
         }
     }
-    (title, authors, keywords, year)
+    (title, authors, keywords, year, raw_info)
 }
 
 pub fn get_pdf_page_count(path: &Path) -> Option<usize> {
@@ -1128,20 +1147,56 @@ pub fn get_pdf_page_count(path: &Path) -> Option<usize> {
     None
 }
 
-pub fn extract_doi_from_context(file_name: &str, text: &str) -> Option<String> {
+pub fn clean_doi(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(last) = s.chars().last() {
+        if last == '.' || last == ',' || last == ';' || last == '>' || last == '"' || last == '\'' {
+            s = &s[..s.len() - last.len_utf8()];
+        } else if last == ')' && s.matches('(').count() < s.matches(')').count() {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+pub fn extract_doi_from_context(
+    file_name: &str,
+    text: &str,
+    extra_info: Option<&str>,
+) -> Option<String> {
     if let Some(cap) = DOI_RE.captures(file_name) {
-        return Some(cap[1].to_string());
+        return Some(clean_doi(&cap[1]));
+    }
+    if let Some(info) = extra_info {
+        if let Some(cap) = DOI_RE.captures(info) {
+            return Some(clean_doi(&cap[1]));
+        }
     }
     if let Some(cap) = DOI_RE.captures(text) {
-        return Some(cap[1].to_string());
+        return Some(clean_doi(&cap[1]));
+    }
+    // Check for Elsevier PII in extra_info, file_name, or text
+    if let Some(info) = extra_info {
+        if let Some(cap) = PII_RE.captures(info) {
+            return Some(format!("10.1016/{}", cap[1].trim()));
+        }
+    }
+    if let Some(cap) = PII_RE.captures(file_name) {
+        return Some(format!("10.1016/{}", cap[1].trim()));
+    }
+    if let Some(cap) = PII_RE.captures(text) {
+        return Some(format!("10.1016/{}", cap[1].trim()));
     }
     None
 }
 
 pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> {
     let stem = file_name.strip_suffix(".pdf").unwrap_or(file_name);
-    static FILENAME_ARXIV_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^(?:arxiv[._-]?)?(\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap());
+    static FILENAME_ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:arxiv[._-]?)?([a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?|\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap()
+    });
     if let Some(cap) = FILENAME_ARXIV_RE.captures(stem) {
         return Some(cap[1].to_string());
     }
@@ -1152,7 +1207,7 @@ pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<Stri
         return Some(cap[1].to_string());
     }
     static ARXIV_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)arxiv\.org/(?:abs|pdf)/(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
+        Regex::new(r"(?i)arxiv\.org/(?:abs|pdf)/([a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?|\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
     });
     if let Some(cap) = ARXIV_URL_RE.captures(text) {
         return Some(cap[1].to_string());
@@ -1162,8 +1217,8 @@ pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<Stri
 
 pub fn clean_title(title: &str) -> String {
     let unescaped = crate::text_utils::unescape_html(title)
-        .replace("‐", "-")
-        .replace("—", "-")
+        .replace('‐', "-")
+        .replace('—', "-")
         .replace('_', " ");
 
     let mut result = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1185,68 +1240,492 @@ pub fn compute_path_hash(path: &Path) -> u64 {
     hasher.finish()
 }
 
-/// Heuristic extraction of candidate title from the first lines of page text.
+pub fn is_valid_embedded_title(t: &str) -> bool {
+    let trimmed = t.trim();
+    if trimmed.len() < 4 || trimmed.len() > 300 {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower == "untitled" {
+        return false;
+    }
+    let bad_prefixes = [
+        "microsoft word",
+        "powerpoint",
+        "latex template",
+        "pii:",
+        "pii :",
+        "paper title",
+        "insert title",
+        "click here",
+        "type your title",
+        "your title here",
+    ];
+    if bad_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    let bad_substrings = [
+        "example seg abstract",
+        "terms of use",
+        "all rights reserved",
+        "siam journal",
+        "sciencedirect",
+        "wiley online",
+        "springerlink",
+        "ieee xplore",
+        "session ",
+    ];
+    if bad_substrings.iter().any(|s| lower.contains(s)) {
+        return false;
+    }
+    let bad_exts = [
+        ".pdf", ".dvi", ".tex", ".indb", ".indd", ".doc", ".docx", ".ps", ".eps",
+    ];
+    if bad_exts.iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
+    true
+}
+
+pub fn clean_spaced_letters(s: &str) -> String {
+    static SINGLE_BEFORE_WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b([A-Z])\s+([A-Z]{2,})\b").unwrap());
+    static SINGLE_AND_SINGLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b([A-Z])\s+([A-Z])\b").unwrap());
+    let s1 = SINGLE_BEFORE_WORD.replace_all(s, "$1$2");
+    SINGLE_AND_SINGLE.replace_all(&s1, "$1$2").to_string()
+}
+
+fn is_header_or_skip_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 4 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if trimmed.chars().all(|c| c.is_ascii_digit()) || lower.starts_with("page ") {
+        return true;
+    }
+
+    // Check for letter-spaced running headers or OCR character fragments (e.g. "M u", "l t i p l", "e a tMt ue...")
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 2 && words.iter().filter(|w| w.len() == 1).count() * 10 >= words.len() * 6 {
+        return true;
+    }
+
+    // Standalone common section headings and genre banners that appear at the top of a page
+    let standalone_skips = [
+        "method",
+        "methods",
+        "data",
+        "results",
+        "discussion",
+        "conclusions",
+        "references",
+        "acknowledgment",
+        "acknowledgements",
+        "contents",
+        "special",
+        "section:",
+        "special section",
+        "special issue",
+        "editorial",
+        "erratum",
+        "invited paper",
+        "review article",
+        "technical paper",
+    ];
+    if standalone_skips.contains(&lower.as_str()) {
+        return true;
+    }
+
+    static DATE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:\d{1,2}\s+[a-z]+\s+\d{4})|(?:[a-z]+\s+\d{1,2},?\s+\d{4})|\d{4})$")
+            .unwrap()
+    });
+    if DATE_LINE_RE.is_match(trimmed) {
+        return true;
+    }
+    static CONF_BANNER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\d{1,3}(?:th|st|nd|rd)\s+.*(?:conference|meeting|workshop|exhibition|symposium|convention)").unwrap()
+    });
+    if CONF_BANNER_RE.is_match(trimmed) {
+        return true;
+    }
+    let publishers = [
+        "elsevier",
+        "springer",
+        "pergamon",
+        "wiley",
+        "nature",
+        "ieee",
+        "acm",
+        "oup",
+        "cup",
+        "academic press",
+        "society for industrial and applied mathematics",
+    ];
+    if publishers.contains(&lower.as_str()) {
+        return true;
+    }
+    let bad_substrings = [
+        "downloaded ",
+        "redistribution subject",
+        "terms of use",
+        "all rights reserved",
+        "library.seg.org",
+        "siam.org",
+        "ieeexplore",
+        "sciencedirect",
+        "springerlink",
+        "proper attribution",
+        "grants permission",
+        "solely for use in",
+        "scholarly works",
+        "reproduce the tables",
+        "date of current version",
+        "this article has been accepted",
+        "index terms",
+        "the leading edge",
+        "special section",
+        "first break",
+        "annual conference",
+        "annual meeting",
+        "conference & exhibition",
+        "table ",
+        "figure ",
+    ];
+    if bad_substrings.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    let bad_prefixes = [
+        "geophysics,",
+        "geophys.",
+        "pageoph,",
+        "siam review",
+        "siam j.",
+        "signal processing",
+        "physical review",
+        "prl ",
+        "proceedings",
+        "prctceedings",
+        "letters to the editor",
+        "advance access",
+        "express letter",
+        "special section",
+        "workshop on",
+        "treitel section",
+        "gji ",
+        "gji",
+        "an international joumal",
+        "computers & mathematics",
+        "arxiv:",
+        "doi:",
+        "pii:",
+        "issn:",
+        "isbn:",
+        "http://",
+        "https://",
+        "published as",
+        "published in",
+        "presented at",
+        "accepted to",
+        "accepted for",
+        "week ending",
+        "(received",
+        "(accepted",
+        "received ",
+        "revised ",
+        "abstract",
+        "keywords",
+        "summary",
+        "introduction",
+        "table ",
+        "figure ",
+        "10.",
+        "inverse problems",
+        "geophysical journal",
+        "geophysical prospecting",
+        "journal of geophysics",
+        "author(s):",
+        "vol.",
+        "volume ",
+    ];
+    if bad_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    static SESSION_CODE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:[a-z]{1,3}\s+[a-z0-9]{1,4}\s+\d{1,3}|[a-z]\d{3}|\d{4}-\d{2})$")
+            .unwrap()
+    });
+    if SESSION_CODE_RE.is_match(trimmed) {
+        return true;
+    }
+    false
+}
+
+fn is_author_or_stop_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_lowercase();
+
+    if lower == "by" || lower.starts_with("by ") {
+        return true;
+    }
+
+    let stop_prefixes = [
+        "abstract",
+        "keywords",
+        "summary",
+        "introduction",
+        "arxiv:",
+        "doi:",
+        "received ",
+        "revised ",
+        "accepted ",
+        "published ",
+        "thesis",
+        "faculty of",
+        "department of",
+    ];
+    if stop_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    let affil_keywords = [
+        "@",
+        "university",
+        "department",
+        "institute",
+        "laboratory",
+        "school of",
+        "cgg in",
+        "statoil",
+        "google brain",
+        "google research",
+        "caltech",
+        "ucla",
+        "college",
+        ", tgs",
+        "nvidia",
+        "ph.d",
+        "master of science",
+        "b.sc",
+        "m.sc",
+    ];
+    if affil_keywords.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    if line.contains(['*', '∗', '†', '‡', '♯', '§', '¶']) {
+        return true;
+    }
+
+    // Trailing question mark from corrupt footnote symbol: e.g. "Carion? , Massa?"
+    static CORRUPT_FOOTNOTE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b\p{L}+\?").unwrap());
+    if CORRUPT_FOOTNOTE_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // Affiliation superscript numbers on words: e.g. "Zhou1", "Caron1,2", "Darcet1,2", "Xie1"
+    static AFFIL_NUM_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b\p{L}+[1-9](?:,[1-9])*\b").unwrap());
+    if AFFIL_NUM_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // Author name with initials: e.g. "C. Zhou", "J. Brittan"
+    static INITIAL_AUTHOR_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\p{Lu}\.\s+\p{Lu}[\p{L}\p{M}]+").unwrap());
+    if INITIAL_AUTHOR_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // Single author with middle initial: e.g. "David L. Donoho", "Sam T. Kaplan"
+    static MIDDLE_INITIAL_AUTHOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\p{Lu}[\p{L}\p{M}]+\s+\p{Lu}\.\s+\p{Lu}[\p{L}\p{M}]+$").unwrap()
+    });
+    if MIDDLE_INITIAL_AUTHOR_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // Multiple authors separated by "and" or "&": e.g. "Emmanuel J. Candès and David L. Donoho"
+    static MULTI_AUTHOR_AND_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\p{Lu}[\p{L}\p{M}]+(?:\s+\p{Lu}\.?)*\s+\p{Lu}[\p{L}\p{M}]+\s+(?:and|&)\s+\p{Lu}[\p{L}\p{M}]+").unwrap()
+    });
+    if MULTI_AUTHOR_AND_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // Comma-separated author list: e.g. "Nicolas Carion, Francisco Massa, Gabriel Synnaeve"
+    static COMMA_AUTHORS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\p{Lu}[\p{L}\p{M}'-]+\s+\p{Lu}[\p{L}\p{M}'-]+,\s+\p{Lu}[\p{L}\p{M}'-]+")
+            .unwrap()
+    });
+    if COMMA_AUTHORS_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // Consecutive full names without connectors: e.g. "Alexey Dosovitskiy Thomas Brox"
+    static CONSECUTIVE_NAMES_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:\p{Lu}\p{Ll}[\p{L}\p{M}'-]*\s+(?:\p{Lu}\.?\s+)?\p{Lu}\p{Ll}[\p{L}\p{M}'-]*(?:\s+|$)){2,}$",
+        )
+        .unwrap()
+    });
+    if CONSECUTIVE_NAMES_RE.is_match(trimmed) {
+        return true;
+    }
+
+    false
+}
+
 pub fn extract_candidate_title_from_text(text: &str) -> Option<String> {
-    for line in text.lines().take(20) {
-        let trimmed = line.trim();
-        if trimmed.len() < 8 {
-            continue;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| clean_spaced_letters(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    // If an Abstract / Summary is found within the first 120 lines,
+    // check if there are References or Conclusions preceding it (indicating
+    // a multi-paper digest page where the new article begins mid-page).
+    let mut start_idx = 0;
+    if let Some(abs_pos) = lines.iter().take(120).position(|l| {
+        let low = l.to_lowercase();
+        low.starts_with("abstract") || low.starts_with("summary")
+    }) {
+        for i in (0..abs_pos).rev() {
+            let low = lines[i].to_lowercase();
+            if low == "references" || low == "conclusions" || low == "acknowledgment" {
+                start_idx = i + 1;
+                break;
+            }
         }
-        let lower = trimmed.to_lowercase();
-        if lower.starts_with("arxiv:")
-            || lower.contains("http://")
-            || lower.contains("https://")
-            || lower.contains("ieee transactions")
-            || lower.contains("vol.")
-            || lower.contains("volume ")
-            || lower.contains("all rights reserved")
-            || lower.contains("copyright")
-            || lower.contains("proceedings of")
-            || lower.starts_with("doi:")
-            || lower.starts_with("abstract")
-            || lower.starts_with("keywords")
-        {
-            continue;
+    }
+
+    let mut cand_lines: Vec<String> = Vec::new();
+    let mut started = false;
+
+    let scan_slice = if start_idx < lines.len() {
+        &lines[start_idx..]
+    } else {
+        &lines[..]
+    };
+
+    for l in scan_slice.iter().take(35) {
+        if !started {
+            if is_header_or_skip_line(l) {
+                continue;
+            }
+            started = true;
+            cand_lines.push(l.clone());
+        } else {
+            if is_author_or_stop_line(l) {
+                break;
+            }
+            let prev = cand_lines.last().unwrap();
+            let prev_lower = prev.to_lowercase();
+            let ends_with_punct = prev.ends_with(':')
+                || prev.ends_with('-')
+                || prev.ends_with('–')
+                || prev.ends_with('—')
+                || prev.ends_with(',')
+                || prev.ends_with('"')
+                || prev.ends_with('\'');
+            let connectors = [
+                " in", " on", " of", " for", " with", " by", " to", " at", " from", " and", " or",
+                " a", " an", " the", " using", " through", " via",
+            ];
+            let ends_with_connector =
+                ends_with_punct || connectors.iter().any(|c| prev_lower.ends_with(c));
+
+            let starts_connectors = [
+                "and ", "& ", "of ", "for ", "with ", "by ", "to ", "at ", "from ", "in ", "on ",
+                "the ", "a ", "an ", "based on", "having ",
+            ];
+            let starts_with_connector = starts_connectors
+                .iter()
+                .any(|c| l.to_lowercase().starts_with(c));
+
+            let starts_with_lowercase = l.chars().next().map_or(false, |c| c.is_lowercase());
+
+            let is_continuation = (ends_with_connector
+                || starts_with_connector
+                || starts_with_lowercase
+                || (cand_lines.len() < 3 && prev.len() < 65 && !prev.ends_with('.')))
+                && !is_header_or_skip_line(l);
+
+            if is_continuation && cand_lines.len() < 3 {
+                cand_lines.push(l.clone());
+            } else {
+                break;
+            }
         }
-        return Some(clean_title(trimmed));
+    }
+
+    if !cand_lines.is_empty() {
+        let mut res = cand_lines.join(" ");
+        if res.ends_with(':') {
+            res = res[..res.len() - 1].trim().to_string();
+        }
+        let cleaned = clean_title(&res);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
     }
     None
 }
 
-/// Heuristic extraction of candidate authors from page text.
 pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
-    let mut found_title = false;
-    for line in text.lines().take(25) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_lowercase();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let mut past_title = false;
+    let mut title_lines_seen = 0;
+
+    for line in lines.iter().take(30) {
+        let lower = line.to_lowercase();
         if lower.starts_with("abstract")
             || lower.starts_with("keywords")
             || lower.starts_with("introduction")
         {
             break;
         }
-        if !found_title {
-            if trimmed.len() >= 8
-                && !lower.starts_with("arxiv:")
-                && !lower.contains("copyright")
-                && !lower.contains("journal")
-            {
-                found_title = true;
+
+        if !past_title {
+            if is_header_or_skip_line(line) {
+                continue;
+            }
+            title_lines_seen += 1;
+            if title_lines_seen >= 1 && (is_author_or_stop_line(line) || title_lines_seen >= 3) {
+                past_title = true;
             }
             continue;
         }
-        if lower.contains("university")
-            || lower.contains("department")
-            || lower.contains("institute")
-            || lower.contains("@")
-            || lower.contains("laboratory")
-        {
-            continue;
+
+        if is_author_or_stop_line(line) {
+            let affil_keywords = [
+                "@",
+                "university",
+                "department",
+                "institute",
+                "laboratory",
+                "school of",
+                "cgg in",
+                "statoil",
+                "google brain",
+                "google research",
+                "caltech",
+                "ucla",
+                "college",
+            ];
+            if affil_keywords.iter().any(|k| lower.contains(k)) {
+                continue;
+            }
         }
-        let parsed = crate::scanner::parse_authors_string(trimmed);
+
+        let parsed = crate::scanner::parse_authors_string(line);
         if !parsed.is_empty()
             && parsed
                 .iter()
@@ -1258,8 +1737,39 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
     Vec::new()
 }
 
+/// Heuristic extraction of candidate publication year from PDF header text snippet.
+pub fn extract_year_from_header_text(text: &str) -> Option<i32> {
+    static YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:©|copyright|\b(?:published|accepted|received|in)\b[^\d\n]{0,20}|\b(?:19|20)\d{2}\b)\s*(\d{4})").unwrap()
+    });
+    static SIMPLE_YEAR_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+    let snippet = if text.len() > 1500 {
+        &text[..1500]
+    } else {
+        text
+    };
+    if let Some(cap) = YEAR_RE.captures(snippet) {
+        if let Some(m) = cap.get(1) {
+            if let Ok(y) = m.as_str().parse::<i32>() {
+                if (1900..=2030).contains(&y) {
+                    return Some(y);
+                }
+            }
+        }
+    }
+    for cap in SIMPLE_YEAR_RE.captures_iter(snippet) {
+        if let Ok(y) = cap[1].parse::<i32>() {
+            if (1950..=2026).contains(&y) {
+                return Some(y);
+            }
+        }
+    }
+    None
+}
+
 /// Best-guess regex and smart text extractor that operates 100% locally with zero external network or LLM calls.
-/// Extracts title, authors, DOI, arXiv ID, and companion files.
+/// Extracts title, authors, DOI, arXiv ID, and companion files directly from PDF metadata and contents.
 pub fn smart_extract_local(path: &Path) -> Document {
     let file_name = path
         .file_name()
@@ -1274,7 +1784,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
     let files = detect_document_files(path, file_size_bytes);
 
     // 1. Embedded PDF metadata
-    let (embedded_title, embedded_authors, embedded_keywords, embedded_year) =
+    let (embedded_title, embedded_authors, embedded_keywords, embedded_year, raw_pdf_info) =
         extract_pdf_embedded_info(path);
 
     // 2. Header text from first 2 pages
@@ -1282,9 +1792,9 @@ pub fn smart_extract_local(path: &Path) -> Document {
 
     // 3. Scan for explicit identifiers (DOI, arXiv ID)
     let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
-    let doi = extract_doi_from_context(&file_name, &header_text);
+    let doi = extract_doi_from_context(&file_name, &header_text, Some(&raw_pdf_info));
 
-    // 4. Mendeley filename conventions
+    // 4. Mendeley filename conventions (kept as pure fallback if PDF metadata/text are empty)
     let mendeley_parsed = MENDELEY_RE.captures(&stem).map(|caps| {
         let authors_raw = caps
             .name("authors")
@@ -1295,23 +1805,17 @@ pub fn smart_extract_local(path: &Path) -> Document {
         (authors_raw.to_string(), year, clean_title(title))
     });
 
-    let mut title = if let Some((_, _, ref t)) = mendeley_parsed {
-        Some(t.clone())
-    } else if let Some(ref et) = embedded_title {
-        if !et.is_empty() && et != "Untitled" && !et.ends_with(".pdf") {
-            Some(clean_title(et))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // Title: Priority 1 embedded PDF title, Priority 2 PDF header text candidate, Priority 3 fallback
+    let mut title = embedded_title;
 
     if title.is_none() && !header_text.trim().is_empty() {
         title = extract_candidate_title_from_text(&header_text);
     }
+
     let final_title = if let Some(t) = title {
         t
+    } else if let Some((_, _, ref t)) = mendeley_parsed {
+        t.clone()
     } else if let Some(ref aid) = arxiv_id {
         if stem.to_lowercase().contains(aid) {
             format!("arXiv:{aid}")
@@ -1322,20 +1826,44 @@ pub fn smart_extract_local(path: &Path) -> Document {
         clean_title(&stem)
     };
 
-    let has_et_al = mendeley_parsed
-        .as_ref()
-        .map(|(a_raw, _, _)| a_raw.to_lowercase().contains("et al"))
-        .unwrap_or(false);
-
-    let mut authors = if let Some((ref a_raw, _, _)) = mendeley_parsed {
-        crate::scanner::parse_authors_string(a_raw)
-    } else if !embedded_authors.is_empty() {
-        embedded_authors
-    } else if !header_text.trim().is_empty() {
-        extract_candidate_authors_from_text(&header_text)
-    } else {
-        vec![Author::new("", "Unknown")]
+    let is_valid_author = |a: &Author| -> bool {
+        let last = a.last_name.trim().to_lowercase();
+        let first = a.first_name.trim().to_lowercase();
+        !last.is_empty()
+            && last != "unknown"
+            && last != "admin"
+            && last != "administrator"
+            && last != "user"
+            && last != "root"
+            && last != "tex"
+            && last != "latex"
+            && last != "dvips"
+            && last != "dvipdfm"
+            && last != "ghostscript"
+            && last != "microsoft"
+            && first != "microsoft"
     };
+
+    // Authors: Priority 1 embedded PDF authors, Priority 2 PDF header text candidates, Priority 3 fallback
+    let mut authors: Vec<Author> = embedded_authors
+        .into_iter()
+        .filter(is_valid_author)
+        .collect();
+
+    if authors.is_empty() && !header_text.trim().is_empty() {
+        authors = extract_candidate_authors_from_text(&header_text)
+            .into_iter()
+            .filter(is_valid_author)
+            .collect();
+    }
+
+    let mut has_et_al = false;
+    if authors.is_empty() {
+        if let Some((ref a_raw, _, _)) = mendeley_parsed {
+            authors = crate::scanner::parse_authors_string(a_raw);
+            has_et_al = a_raw.to_lowercase().contains("et al");
+        }
+    }
 
     if authors.is_empty() || (authors.len() == 1 && authors[0].last_name == "Unknown") {
         if let Some(ref aid) = arxiv_id {
@@ -1349,7 +1877,10 @@ pub fn smart_extract_local(path: &Path) -> Document {
         authors = vec![Author::new("", "Unknown")];
     }
 
-    let year = embedded_year.or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
+    // Year: Priority 1 embedded PDF year, Priority 2 text regex, Priority 3 filename fallback
+    let year = embedded_year
+        .or_else(|| extract_year_from_header_text(&header_text))
+        .or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
     let pub_date = year.map(|y| y.to_string());
 
     let publisher = crate::publisher::detect_publisher_in_text(&header_text);
@@ -1408,6 +1939,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
         duplicate_paths: Vec::new(),
         simhash,
         processing_status,
+        document_type: DocumentType::Document,
     }
 }
 

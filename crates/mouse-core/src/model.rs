@@ -368,6 +368,110 @@ impl From<&str> for ProcessingStatus {
     }
 }
 
+/// Standard publication document types.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
+pub enum DocumentType {
+    /// Generic or unidentified document.
+    #[default]
+    Document,
+    /// Peer-reviewed journal article.
+    JournalArticle,
+    /// Conference proceeding / workshop paper.
+    ConferenceProceedings,
+    /// Preprint (arXiv, bioRxiv, ChemRxiv, etc.).
+    Preprint,
+    /// Standalone book or monograph.
+    Book,
+    /// Book chapter or section in an edited collection.
+    BookChapter,
+    /// Doctoral dissertation or Master's thesis.
+    Thesis,
+    /// Technical report, white paper, or working paper.
+    Report,
+    /// Presentation slides, talk, or poster.
+    Presentation,
+}
+
+impl DocumentType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DocumentType::JournalArticle => "Journal Article",
+            DocumentType::ConferenceProceedings => "Conference Proceedings",
+            DocumentType::Preprint => "Preprint (arXiv)",
+            DocumentType::Book => "Book",
+            DocumentType::BookChapter => "Book Chapter",
+            DocumentType::Thesis => "Thesis",
+            DocumentType::Report => "Report",
+            DocumentType::Presentation => "Presentation",
+            DocumentType::Document => "Document",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        self.as_str()
+    }
+
+    pub fn db_str(&self) -> &'static str {
+        match self {
+            DocumentType::JournalArticle => "journal_article",
+            DocumentType::ConferenceProceedings => "conference_proceedings",
+            DocumentType::Preprint => "preprint",
+            DocumentType::Book => "book",
+            DocumentType::BookChapter => "book_chapter",
+            DocumentType::Thesis => "thesis",
+            DocumentType::Report => "report",
+            DocumentType::Presentation => "presentation",
+            DocumentType::Document => "document",
+        }
+    }
+
+    pub fn bibtex_entry_type(&self) -> &'static str {
+        match self {
+            DocumentType::JournalArticle => "article",
+            DocumentType::ConferenceProceedings => "inproceedings",
+            DocumentType::Preprint => "misc",
+            DocumentType::Book => "book",
+            DocumentType::BookChapter => "incollection",
+            DocumentType::Thesis => "phdthesis",
+            DocumentType::Report => "techreport",
+            DocumentType::Presentation => "misc",
+            DocumentType::Document => "misc",
+        }
+    }
+}
+
+impl std::fmt::Display for DocumentType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl From<&str> for DocumentType {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "journal_article" | "journal article" | "journal" | "article" => {
+                DocumentType::JournalArticle
+            }
+            "conference_proceedings"
+            | "conference proceedings"
+            | "conference"
+            | "proceedings"
+            | "inproceedings" => DocumentType::ConferenceProceedings,
+            "preprint" | "preprint (arxiv)" | "arxiv" => DocumentType::Preprint,
+            "book" => DocumentType::Book,
+            "book_chapter" | "book chapter" | "chapter" | "incollection" | "inbook" => {
+                DocumentType::BookChapter
+            }
+            "thesis" | "phdthesis" | "mastersthesis" | "dissertation" => DocumentType::Thesis,
+            "report" | "techreport" | "technical report" | "white paper" | "working paper" => {
+                DocumentType::Report
+            }
+            "presentation" | "slides" | "poster" | "talk" => DocumentType::Presentation,
+            _ => DocumentType::Document,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub id: String,
@@ -414,6 +518,8 @@ pub struct Document {
     pub simhash: Option<u64>,
     #[serde(default)]
     pub processing_status: ProcessingStatus,
+    #[serde(default)]
+    pub document_type: DocumentType,
 }
 
 /// Backward-compatibility alias for Document
@@ -727,6 +833,163 @@ impl Document {
         }
     }
 
+    /// Infers document type based on metadata fields, venue, journal, and title.
+    pub fn infer_document_type(&self) -> DocumentType {
+        fn contains_word(text: &str, target: &str) -> bool {
+            text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '\'')
+                .any(|w| w.eq_ignore_ascii_case(target))
+        }
+
+        let venue_lower = self.venue.as_deref().unwrap_or("").to_lowercase();
+        let journal_lower = self.journal.as_deref().unwrap_or("").to_lowercase();
+        let publisher_lower = self.publisher.as_deref().unwrap_or("").to_lowercase();
+        let title_lower = self.title.to_lowercase();
+        let file_name_lower = self.file_name.to_lowercase();
+
+        // 1. Presentation slides / talk / poster
+        let is_presentation = |s: &str| {
+            contains_word(s, "presentation")
+                || contains_word(s, "slides")
+                || contains_word(s, "poster")
+                || contains_word(s, "keynote")
+                || s.contains("slide deck")
+                || contains_word(s, "talk")
+        };
+        if is_presentation(&title_lower)
+            || is_presentation(&file_name_lower)
+            || is_presentation(&venue_lower)
+            || self.tags.iter().any(|t| is_presentation(&t.to_lowercase()))
+        {
+            return DocumentType::Presentation;
+        }
+
+        // 2. Thesis / Dissertation detection
+        let is_thesis = |s: &str| {
+            contains_word(s, "thesis")
+                || contains_word(s, "dissertation")
+                || contains_word(s, "phd")
+                || contains_word(s, "doctoral")
+                || s.contains("ph.d.")
+                || s.contains("master's thesis")
+                || s.contains("masters thesis")
+                || s.contains("master thesis")
+        };
+        if is_thesis(&venue_lower)
+            || is_thesis(&journal_lower)
+            || is_thesis(&publisher_lower)
+            || is_thesis(&title_lower)
+            || self.tags.iter().any(|t| is_thesis(&t.to_lowercase()))
+        {
+            return DocumentType::Thesis;
+        }
+
+        // 3. Technical Report / White paper / Working paper
+        let is_report = |s: &str| {
+            s.contains("technical report")
+                || s.contains("tech report")
+                || s.contains("tech. rep.")
+                || s.contains("research report")
+                || s.contains("open-file report")
+                || s.contains("annual report")
+                || s.contains("white paper")
+                || s.contains("working paper")
+                || s.contains("technical note")
+                || s.contains("sep report")
+                || s.contains("cwp report")
+        };
+        if is_report(&venue_lower)
+            || is_report(&journal_lower)
+            || is_report(&publisher_lower)
+            || is_report(&title_lower)
+            || self.tags.iter().any(|t| is_report(&t.to_lowercase()))
+        {
+            return DocumentType::Report;
+        }
+
+        // 4. Conference Proceedings
+        if venue_lower.contains("proceeding")
+            || venue_lower.contains("conference")
+            || venue_lower.contains("proc.")
+            || venue_lower.contains("symposium")
+            || venue_lower.contains("workshop")
+            || venue_lower.contains("congress")
+            || venue_lower.contains("iclr")
+            || venue_lower.contains("neurips")
+            || venue_lower.contains("icml")
+            || venue_lower.contains("cvpr")
+            || venue_lower.contains("eccv")
+            || venue_lower.contains("iccv")
+            || venue_lower.contains("acl")
+            || venue_lower.contains("emnlp")
+            || venue_lower.contains("extended abstract")
+            || venue_lower.contains("expanded abstract")
+        {
+            return DocumentType::ConferenceProceedings;
+        }
+
+        // 5. Book or Book Chapter
+        let is_book_related = venue_lower.contains("book")
+            || publisher_lower.contains("press")
+            || publisher_lower.contains("springer")
+            || venue_lower.contains("in:")
+            || venue_lower.contains("in ")
+            || venue_lower.contains("chapter")
+            || venue_lower.contains("handbook")
+            || venue_lower.contains("advances in");
+
+        if is_book_related {
+            // Classify as Book Chapter if page numbers or chapter indicators are present, otherwise Book
+            let has_chapter_indicators = self.pages.is_some()
+                || venue_lower.contains("chapter")
+                || venue_lower.contains("in:")
+                || venue_lower.contains("in ")
+                || venue_lower.contains("handbook")
+                || title_lower.contains("chapter");
+
+            if has_chapter_indicators {
+                return DocumentType::BookChapter;
+            } else {
+                return DocumentType::Book;
+            }
+        }
+
+        // 6. Preprint (arXiv / bioRxiv / etc.)
+        if self.arxiv_id.is_some() && (venue_lower.contains("arxiv") || venue_lower.is_empty()) {
+            return DocumentType::Preprint;
+        }
+        if venue_lower.contains("arxiv")
+            || venue_lower.contains("biorxiv")
+            || venue_lower.contains("medrxiv")
+            || venue_lower.contains("chemrxiv")
+            || venue_lower.contains("ssrn")
+            || venue_lower.contains("preprint")
+        {
+            return DocumentType::Preprint;
+        }
+
+        // 7. Journal Article
+        if !venue_lower.is_empty() || !journal_lower.is_empty() || self.doi.is_some() {
+            return DocumentType::JournalArticle;
+        }
+
+        // 8. Fallbacks
+        if self.arxiv_id.is_some() {
+            DocumentType::Preprint
+        } else {
+            DocumentType::Document
+        }
+    }
+
+    /// Returns the effective document type, using the explicit type if set,
+    /// or falling back to heuristic inference.
+    pub fn doc_type(&self) -> DocumentType {
+        if self.document_type != DocumentType::Document {
+            self.document_type
+        } else {
+            self.infer_document_type()
+        }
+    }
+
     /// Whether this document has been deeply parsed and enhanced with metadata.
     pub fn is_enriched(&self) -> bool {
         self.status() == ProcessingStatus::Enriched
@@ -813,8 +1076,29 @@ impl Document {
             }
         };
 
+        let effective_type = self.doc_type();
+        let entry_type = match effective_type {
+            DocumentType::Thesis => {
+                let s = self.title.to_lowercase();
+                let v = self.venue.as_deref().unwrap_or("").to_lowercase();
+                if s.contains("master") || v.contains("master") {
+                    "mastersthesis"
+                } else {
+                    "phdthesis"
+                }
+            }
+            DocumentType::Preprint => {
+                if self.venue.is_some() || self.journal.is_some() {
+                    "article"
+                } else {
+                    "misc"
+                }
+            }
+            other => other.bibtex_entry_type(),
+        };
+
         let mut lines = Vec::new();
-        lines.push(format!("@article{{{key},"));
+        lines.push(format!("@{entry_type}{{{key},"));
         lines.push(format!("  title   = {{{}}},", self.title));
         lines.push(format!("  author  = {{{author_str}}},"));
 
@@ -822,14 +1106,38 @@ impl Document {
             lines.push(format!("  year    = {{{year}}},"));
         }
 
-        if let Some(venue) = &self.venue {
-            lines.push(format!("  journal = {{{venue}}},"));
-        } else if let Some(journal) = &self.journal {
-            lines.push(format!("  journal = {{{journal}}},"));
+        if effective_type == DocumentType::ConferenceProceedings
+            || effective_type == DocumentType::BookChapter
+        {
+            if let Some(venue) = &self.venue {
+                lines.push(format!("  booktitle = {{{venue}}},"));
+            } else if let Some(journal) = &self.journal {
+                lines.push(format!("  booktitle = {{{journal}}},"));
+            }
+        } else if effective_type == DocumentType::Thesis {
+            if let Some(publisher) = &self.publisher {
+                lines.push(format!("  school  = {{{publisher}}},"));
+            } else if let Some(venue) = &self.venue {
+                lines.push(format!("  school  = {{{venue}}},"));
+            }
+        } else if effective_type == DocumentType::Report {
+            if let Some(publisher) = &self.publisher {
+                lines.push(format!("  institution = {{{publisher}}},"));
+            } else if let Some(venue) = &self.venue {
+                lines.push(format!("  institution = {{{venue}}},"));
+            }
+        } else if effective_type != DocumentType::Book {
+            if let Some(venue) = &self.venue {
+                lines.push(format!("  journal = {{{venue}}},"));
+            } else if let Some(journal) = &self.journal {
+                lines.push(format!("  journal = {{{journal}}},"));
+            }
         }
 
         if let Some(publisher) = &self.publisher {
-            lines.push(format!("  publisher = {{{publisher}}},"));
+            if effective_type != DocumentType::Thesis && effective_type != DocumentType::Report {
+                lines.push(format!("  publisher = {{{publisher}}},"));
+            }
         }
 
         if let Some(doi) = &self.doi {

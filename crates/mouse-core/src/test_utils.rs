@@ -1,5 +1,6 @@
 use crate::model::{
-    Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
+    Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
+    ReferenceNode,
 };
 use std::path::PathBuf;
 
@@ -71,5 +72,6 @@ pub fn mock_document(id: impl Into<String>, title: impl Into<String>) -> Documen
         duplicate_paths: vec![],
         simhash: None,
         processing_status: ProcessingStatus::Unprocessed,
+        document_type: DocumentType::Document,
     }
 }

@@ -13,7 +13,9 @@ pub fn generate_formatted_citation(doc: &Document, style: CitationStyle) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Author, DocumentFile, FileRole, FulltextFormat, ProcessingStatus};
+    use crate::model::{
+        Author, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -55,6 +57,7 @@ mod tests {
             duplicate_paths: vec![],
             simhash: None,
             processing_status: ProcessingStatus::Unprocessed,
+            document_type: DocumentType::JournalArticle,
         };
 
         let bib = generate_bibtex(&doc);
@@ -63,6 +66,45 @@ mod tests {
         assert!(bib.contains("author  = {Vaswani and Shazeer},"));
         assert!(bib.contains("year    = {2017},"));
         assert!(bib.contains("eprint  = {1706.03762},"));
+    }
+
+    #[test]
+    fn test_bibtex_generation_document_types() {
+        use crate::test_utils::mock_document;
+
+        // Conference Proceedings
+        let mut conf_doc = mock_document("conf1", "Graph Neural Networks");
+        conf_doc.venue = Some("ICLR 2024".into());
+        conf_doc.document_type = DocumentType::ConferenceProceedings;
+        let bib_conf = generate_bibtex(&conf_doc);
+        assert!(bib_conf.contains("@inproceedings{"));
+        assert!(bib_conf.contains("booktitle = {ICLR 2024}"));
+
+        // Thesis
+        let mut thesis_doc = mock_document("thesis1", "Seismic Interferometry Ph.D. Thesis");
+        thesis_doc.publisher = Some("Delft University of Technology".into());
+        thesis_doc.document_type = DocumentType::Thesis;
+        let bib_thesis = generate_bibtex(&thesis_doc);
+        assert!(bib_thesis.contains("@phdthesis{"));
+        assert!(bib_thesis.contains("school  = {Delft University of Technology}"));
+
+        // Book Chapter
+        let mut chapter_doc = mock_document("chap1", "Wavefield Inversion");
+        chapter_doc.venue = Some("Handbook of Geophysical Exploration".into());
+        chapter_doc.pages = Some("45-90".into());
+        chapter_doc.document_type = DocumentType::BookChapter;
+        let bib_chapter = generate_bibtex(&chapter_doc);
+        assert!(bib_chapter.contains("@incollection{"));
+        assert!(bib_chapter.contains("booktitle = {Handbook of Geophysical Exploration}"));
+        assert!(bib_chapter.contains("pages   = {45-90}"));
+
+        // Report
+        let mut rep_doc = mock_document("rep1", "CWP Annual Project Report");
+        rep_doc.publisher = Some("Center for Wave Phenomena".into());
+        rep_doc.document_type = DocumentType::Report;
+        let bib_rep = generate_bibtex(&rep_doc);
+        assert!(bib_rep.contains("@techreport{"));
+        assert!(bib_rep.contains("institution = {Center for Wave Phenomena}"));
     }
 
     #[test]
@@ -104,6 +146,7 @@ mod tests {
             duplicate_paths: vec![],
             simhash: None,
             processing_status: ProcessingStatus::Unprocessed,
+            document_type: DocumentType::Document,
         };
 
         let apa = generate_formatted_citation(&doc, CitationStyle::Apa);

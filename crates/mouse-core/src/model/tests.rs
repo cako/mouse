@@ -167,3 +167,78 @@ fn test_metadata_health_inspection() {
     assert_eq!(health.author_count, 1);
     assert_eq!(health.references_count, 0);
 }
+
+#[test]
+fn test_document_type_inference() {
+    // 1. Thesis
+    let mut thesis = mock_document("t1", "Full Waveform Inversion");
+    thesis.venue = Some("Ph.D. Thesis, Stanford University".into());
+    assert_eq!(thesis.doc_type(), DocumentType::Thesis);
+
+    let mut dissertation = mock_document("t2", "Doctoral Dissertation in Applied Geophysics");
+    dissertation.venue = None;
+    assert_eq!(dissertation.doc_type(), DocumentType::Thesis);
+
+    // 2. Report
+    let mut report = mock_document("r1", "CWP Annual Project Review");
+    report.venue = Some("Technical Report 102, Colorado School of Mines".into());
+    assert_eq!(report.doc_type(), DocumentType::Report);
+
+    let mut white_paper = mock_document("r2", "Next Generation Seismic Imaging: White Paper");
+    white_paper.venue = None;
+    assert_eq!(white_paper.doc_type(), DocumentType::Report);
+
+    // 3. Presentation
+    let mut slides = mock_document("p1", "Keynote Talk: Machine Learning in Geophysics");
+    slides.venue = None;
+    assert_eq!(slides.doc_type(), DocumentType::Presentation);
+
+    let mut poster = mock_document("p2", "Wavefield Decomposition");
+    poster.file_name = "poster_seg2023.pdf".into();
+    assert_eq!(poster.doc_type(), DocumentType::Presentation);
+
+    // 4. Book vs Book Chapter
+    let mut book = mock_document("b1", "Seismic Interferometry");
+    book.publisher = Some("Cambridge University Press".into());
+    book.venue = Some("Geophysical Monograph Series".into());
+    assert_eq!(book.doc_type(), DocumentType::Book);
+
+    let mut chapter = mock_document("c1", "Interferometric Wavefield Synthesis");
+    chapter.publisher = Some("Springer Press".into());
+    chapter.venue = Some("Advances in Geophysics, Vol. 4".into());
+    chapter.pages = Some("120-155".into());
+    assert_eq!(chapter.doc_type(), DocumentType::BookChapter);
+
+    // 5. Conference Proceedings
+    let mut conf = mock_document("cf1", "Deep Residual Learning");
+    conf.venue = Some("CVPR Proceedings".into());
+    assert_eq!(conf.doc_type(), DocumentType::ConferenceProceedings);
+
+    // 6. Explicit override
+    let mut overridden = mock_document("ov1", "Some Paper");
+    overridden.venue = Some("Ph.D. Thesis".into());
+    overridden.document_type = DocumentType::JournalArticle;
+    assert_eq!(overridden.doc_type(), DocumentType::JournalArticle);
+}
+
+#[test]
+fn test_document_type_from_str() {
+    assert_eq!(
+        DocumentType::from("journal_article"),
+        DocumentType::JournalArticle
+    );
+    assert_eq!(
+        DocumentType::from("Conference Proceedings"),
+        DocumentType::ConferenceProceedings
+    );
+    assert_eq!(DocumentType::from("thesis"), DocumentType::Thesis);
+    assert_eq!(DocumentType::from("report"), DocumentType::Report);
+    assert_eq!(DocumentType::from("slides"), DocumentType::Presentation);
+    assert_eq!(
+        DocumentType::from("book chapter"),
+        DocumentType::BookChapter
+    );
+    assert_eq!(DocumentType::from("book"), DocumentType::Book);
+    assert_eq!(DocumentType::from("preprint"), DocumentType::Preprint);
+    assert_eq!(DocumentType::from("unknown_type"), DocumentType::Document);
+}

@@ -1542,6 +1542,14 @@ impl MouseApp {
                             });
                             ui.end_row();
 
+                            ui.label(RichText::new("Document Type:").color(colors.text_muted));
+                            ui.label(
+                                RichText::new(doc.doc_type().as_str())
+                                    .strong()
+                                    .color(colors.accent),
+                            );
+                            ui.end_row();
+
                             if !doc.authors.is_empty() {
                                 ui.label(RichText::new("Authors (First & Last):").color(colors.text_muted));
                                 ui.vertical(|ui| {

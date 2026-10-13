@@ -1,5 +1,6 @@
 use crate::model::{
-    Author, Document, DocumentFile, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
+    Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
+    ReferenceNode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -133,6 +134,7 @@ impl Database {
                 duplicate_paths TEXT,
                 simhash INTEGER,
                 processing_status TEXT NOT NULL DEFAULT 'Unprocessed',
+                document_type TEXT NOT NULL DEFAULT 'document',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
@@ -222,6 +224,10 @@ impl Database {
             "ALTER TABLE documents ADD COLUMN decompiled_content TEXT",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE documents ADD COLUMN document_type TEXT DEFAULT 'document'",
+            [],
+        );
 
         // Data sanitization migrations for speaker asterisks and HTML entities
         let _ = conn.execute(
@@ -287,8 +293,8 @@ impl Database {
                 id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                 doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                 fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                pdftotext_content, tex_content, decompiled_content, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, CURRENT_TIMESTAMP)",
+                pdftotext_content, tex_content, decompiled_content, document_type, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, CURRENT_TIMESTAMP)",
             params![
                 doc.id,
                 doc.file_path.to_string_lossy(),
@@ -316,6 +322,7 @@ impl Database {
                 doc.pdftotext_content,
                 doc.tex_content,
                 doc.decompiled_content,
+                doc.doc_type().db_str(),
             ],
         )?;
 
@@ -417,7 +424,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content
+                    pdftotext_content, tex_content, decompiled_content, document_type
              FROM documents
              ORDER BY title ASC",
         )?;
@@ -428,6 +435,7 @@ impl Database {
             let dup_json: Option<String> = row.get(20)?;
             let simhash_raw: Option<i64> = row.get(21)?;
             let proc_status_str: Option<String> = row.get(22).ok();
+            let doc_type_str: Option<String> = row.get(26).ok();
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
@@ -447,6 +455,10 @@ impl Database {
                 .as_deref()
                 .map(ProcessingStatus::from)
                 .unwrap_or(ProcessingStatus::Unprocessed);
+            let document_type = doc_type_str
+                .as_deref()
+                .map(DocumentType::from)
+                .unwrap_or(DocumentType::Document);
 
             Ok(Document {
                 id: row.get(0)?,
@@ -480,6 +492,7 @@ impl Database {
                 duplicate_paths,
                 simhash: simhash_raw.map(|h| h as u64),
                 processing_status,
+                document_type,
             })
         })?;
 
@@ -506,7 +519,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content
+                    pdftotext_content, tex_content, decompiled_content, document_type
              FROM documents WHERE id = ?1",
         )?;
 
@@ -517,6 +530,7 @@ impl Database {
                 let dup_json: Option<String> = row.get(20)?;
                 let simhash_raw: Option<i64> = row.get(21)?;
                 let proc_status_str: Option<String> = row.get(22).ok();
+                let doc_type_str: Option<String> = row.get(26).ok();
 
                 let fulltext_format = match fulltext_fmt_str.as_str() {
                     "Tex" => FulltextFormat::Tex,
@@ -536,6 +550,10 @@ impl Database {
                     .as_deref()
                     .map(ProcessingStatus::from)
                     .unwrap_or(ProcessingStatus::Unprocessed);
+                let document_type = doc_type_str
+                    .as_deref()
+                    .map(DocumentType::from)
+                    .unwrap_or(DocumentType::Document);
 
                 Ok(Document {
                     id: row.get(0)?,
@@ -569,6 +587,7 @@ impl Database {
                     duplicate_paths,
                     simhash: simhash_raw.map(|h| h as u64),
                     processing_status,
+                    document_type,
                 })
             })
             .optional()?;
@@ -785,7 +804,7 @@ impl Database {
                     d.venue, d.venue_short, d.publisher, d.doi, d.arxiv_id, d.journal, d.volume, d.pages,
                     d.abstract_text, d.fulltext_content, d.fulltext_format, d.tags, d.file_size_bytes,
                     d.duplicate_paths, d.simhash, d.processing_status,
-                    d.pdftotext_content, d.tex_content, d.decompiled_content
+                    d.pdftotext_content, d.tex_content, d.decompiled_content, d.document_type
              FROM documents_fts fts
              JOIN documents d ON fts.id = d.id
              WHERE documents_fts MATCH ?1
@@ -799,6 +818,7 @@ impl Database {
             let dup_json: Option<String> = row.get(20)?;
             let simhash_raw: Option<i64> = row.get(21)?;
             let proc_status_str: Option<String> = row.get(22).ok();
+            let doc_type_str: Option<String> = row.get(26).ok();
 
             let fulltext_format = match fulltext_fmt_str.as_str() {
                 "Tex" => FulltextFormat::Tex,
@@ -818,6 +838,10 @@ impl Database {
                 .as_deref()
                 .map(ProcessingStatus::from)
                 .unwrap_or(ProcessingStatus::Unprocessed);
+            let document_type = doc_type_str
+                .as_deref()
+                .map(DocumentType::from)
+                .unwrap_or(DocumentType::Document);
 
             Ok(Document {
                 id: row.get(0)?,
@@ -851,6 +875,7 @@ impl Database {
                 duplicate_paths,
                 simhash: simhash_raw.map(|h| h as u64),
                 processing_status,
+                document_type,
             })
         })?;
 

@@ -987,42 +987,7 @@ fn render_context_menu(
 }
 
 fn infer_document_type(doc: &Document) -> &'static str {
-    let venue_lower = doc.venue.as_deref().unwrap_or("").to_lowercase();
-    let journal_lower = doc.journal.as_deref().unwrap_or("").to_lowercase();
-    let publisher_lower = doc.publisher.as_deref().unwrap_or("").to_lowercase();
-
-    if venue_lower.contains("proceeding")
-        || venue_lower.contains("conference")
-        || venue_lower.contains("proc.")
-        || venue_lower.contains("symposium")
-        || venue_lower.contains("workshop")
-        || venue_lower.contains("congress")
-        || venue_lower.contains("iclr")
-        || venue_lower.contains("neurips")
-        || venue_lower.contains("icml")
-        || venue_lower.contains("cvpr")
-        || venue_lower.contains("eccv")
-        || venue_lower.contains("iccv")
-        || venue_lower.contains("acl")
-        || venue_lower.contains("emnlp")
-    {
-        "Conference Proceedings"
-    } else if venue_lower.contains("book")
-        || publisher_lower.contains("press")
-        || publisher_lower.contains("springer")
-    {
-        "Book / Chapter"
-    } else if doc.arxiv_id.is_some() && (venue_lower.contains("arxiv") || venue_lower.is_empty()) {
-        "Preprint (arXiv)"
-    } else if !venue_lower.is_empty() || !journal_lower.is_empty() {
-        "Journal Article"
-    } else if doc.arxiv_id.is_some() {
-        "Preprint (arXiv)"
-    } else if doc.doi.is_some() {
-        "Journal Article"
-    } else {
-        "Document"
-    }
+    doc.doc_type().as_str()
 }
 
 fn render_metadata_inspector(

@@ -1,0 +1,22 @@
+[package]
+name = "mouse-cli"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "CLI tool for Mouse: ingesting paper folders, running extraction pipelines, and managing research paper databases"
+
+[[bin]]
+name = "mouse"
+path = "src/main.rs"
+
+[dependencies]
+mouse-core = { path = "../mouse-core" }
+clap = { version = "4.5", features = ["derive"] }
+indicatif = { version = "0.17", features = ["rayon"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = "0.4"
+walkdir = "2.5"
+colored = "2.1"
