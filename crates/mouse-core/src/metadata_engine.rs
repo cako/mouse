@@ -384,7 +384,7 @@ impl MetadataEngine {
             volume: None,
             pages: None,
             abstract_text,
-            text_content: fulltext_content.clone(),
+            text_content: None,
             fulltext_content: fulltext_content.clone(),
             fulltext_format,
             pdftotext_content: if fulltext_format == FulltextFormat::Txt {
@@ -485,11 +485,8 @@ impl MetadataEngine {
         if let Some(text) = fulltext {
             updated.pdftotext_content = Some(text.clone());
             if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
-                updated.fulltext_content = Some(text.clone());
+                updated.fulltext_content = Some(text);
                 updated.fulltext_format = fmt;
-            }
-            if updated.text_content.is_none() {
-                updated.text_content = Some(text);
             }
         }
 

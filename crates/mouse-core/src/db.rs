@@ -183,10 +183,16 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi);
             CREATE INDEX IF NOT EXISTS idx_docs_arxiv ON documents(arxiv_id);
             CREATE INDEX IF NOT EXISTS idx_docs_simhash ON documents(simhash);
+            CREATE INDEX IF NOT EXISTS idx_docs_year ON documents(year);
+            CREATE INDEX IF NOT EXISTS idx_docs_status ON documents(processing_status);
+            CREATE INDEX IF NOT EXISTS idx_docs_type ON documents(document_type);
+            CREATE INDEX IF NOT EXISTS idx_docs_title ON documents(title);
             CREATE INDEX IF NOT EXISTS idx_ref_source ON references_graph(source_document_id);
             CREATE INDEX IF NOT EXISTS idx_ref_resolved ON references_graph(resolved_document_id);
             CREATE INDEX IF NOT EXISTS idx_ref_simhash ON references_graph(simhash);
             CREATE INDEX IF NOT EXISTS idx_files_doc ON document_files(document_id);
+            CREATE INDEX IF NOT EXISTS idx_authors_doc_pos ON document_authors(document_id, position);
+            CREATE INDEX IF NOT EXISTS idx_keywords_doc ON document_keywords(document_id);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
                 id UNINDEXED,
@@ -226,6 +232,30 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE documents ADD COLUMN document_type TEXT DEFAULT 'document'",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_authors_doc_pos ON document_authors(document_id, position)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_keywords_doc ON document_keywords(document_id)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_year ON documents(year)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_status ON documents(processing_status)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_type ON documents(document_type)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_title ON documents(title)",
             [],
         );
 
@@ -477,7 +507,7 @@ impl Database {
                 volume: row.get(13)?,
                 pages: row.get(14)?,
                 abstract_text: row.get(15)?,
-                text_content: row.get(16)?,
+                text_content: None,
                 fulltext_content: row.get(16)?,
                 fulltext_format,
                 pdftotext_content: row.get(23)?,
@@ -572,7 +602,7 @@ impl Database {
                     volume: row.get(13)?,
                     pages: row.get(14)?,
                     abstract_text: row.get(15)?,
-                    text_content: row.get(16)?,
+                    text_content: None,
                     fulltext_content: row.get(16)?,
                     fulltext_format,
                     pdftotext_content: row.get(23)?,
@@ -860,7 +890,7 @@ impl Database {
                 volume: row.get(13)?,
                 pages: row.get(14)?,
                 abstract_text: row.get(15)?,
-                text_content: row.get(16)?,
+                text_content: None,
                 fulltext_content: row.get(16)?,
                 fulltext_format,
                 pdftotext_content: row.get(23)?,

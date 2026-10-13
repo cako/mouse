@@ -48,7 +48,26 @@ enum Commands {
 
     /// Query CrossRef and arXiv APIs for authoritative metadata, venues, and references
     Enrich {
+        /// Also run Gemini LLM extraction on documents without resolved identifiers
+        #[arg(long)]
+        gemini: bool,
+
         /// Force re-enrichment even if already enriched
+        #[arg(short, long)]
+        force: bool,
+
+        /// Maximum number of documents to process
+        #[arg(short, long)]
+        limit: Option<usize>,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Extract metadata & references using Gemini Flash LLM (and resolve any discovered DOIs/arXiv IDs)
+    Gemini {
+        /// Force re-extracting with Gemini even if already enriched
         #[arg(short, long)]
         force: bool,
 
@@ -284,10 +303,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Enrich { force, limit, db } => {
+        Commands::Enrich {
+            gemini,
+            force,
+            limit,
+            db,
+        } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
             run_enrich_step(&database, &engine, force, limit).await?;
+            if gemini {
+                run_gemini_step(&database, &engine, force, limit).await?;
+            }
+        }
+
+        Commands::Gemini { force, limit, db } => {
+            let database = open_db(db.as_deref())?;
+            let engine = Arc::new(MetadataEngine::new(database.clone()));
+            run_gemini_step(&database, &engine, force, limit).await?;
         }
 
         Commands::Fulltext { force, limit, db } => {
@@ -383,6 +416,95 @@ async fn run_enrich_step(
     if fail_count > 0 {
         println!(
             "  • Unresolved identifiers: {}",
+            fail_count.to_string().yellow()
+        );
+    }
+
+    Ok(())
+}
+
+async fn run_gemini_step(
+    database: &Database,
+    engine: &Arc<MetadataEngine>,
+    force: bool,
+    limit: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "\n{} Step: Gemini LLM Extraction (Front Matter, Abstract, References)",
+        "✨".magenta()
+    );
+    let all = database.get_all_documents().unwrap_or_default();
+    let mut targets: Vec<Document> = all
+        .into_iter()
+        .filter(|d| !d.is_enriched() || force)
+        .collect();
+
+    if let Some(lim) = limit {
+        targets.truncate(lim);
+    }
+
+    let total = targets.len();
+    if total == 0 {
+        println!(
+            "{}",
+            "✓ All eligible documents are already enriched.".green()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Querying Gemini LLM for {} documents...",
+        total.to_string().magenta().bold()
+    );
+    let start = Instant::now();
+    let pb = ProgressBar::new(total as u64);
+    pb.set_style(progress_bar_style());
+
+    let mut success_count = 0;
+    let mut fail_count = 0;
+
+    for doc in targets {
+        pb.set_message(truncate_msg(&doc.title, 40));
+
+        // Sleep 1.5 seconds between requests to politely respect Gemini API limits
+        tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+
+        let res = engine.extract_with_llm(&doc);
+        match res {
+            Ok(_) => {
+                success_count += 1;
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str.contains("429") || err_str.contains("ResourceExhausted") {
+                    // Backoff on rate limit
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    if engine.extract_with_llm(&doc).is_ok() {
+                        success_count += 1;
+                    } else {
+                        fail_count += 1;
+                    }
+                } else {
+                    fail_count += 1;
+                }
+            }
+        }
+        pb.inc(1);
+    }
+
+    pb.finish_with_message("Gemini extraction completed");
+    println!(
+        "{} Gemini LLM Extraction Finished in {:.2}s:",
+        "✓".green().bold(),
+        start.elapsed().as_secs_f64()
+    );
+    println!(
+        "  • Successfully enriched: {}",
+        success_count.to_string().green().bold()
+    );
+    if fail_count > 0 {
+        println!(
+            "  • Unresolved or error:   {}",
             fail_count.to_string().yellow()
         );
     }

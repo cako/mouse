@@ -71,6 +71,19 @@ static DOI_RE: LazyLock<Regex> =
 static JOURNAL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<arxiv:journal_ref>([^<]+)</arxiv:journal_ref>").unwrap());
 
+fn wait_for_arxiv_rate_limit() {
+    static LAST_ARXIV_REQ: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST_ARXIV_REQ.lock().unwrap();
+    if let Some(t) = *last {
+        let elapsed = t.elapsed();
+        if elapsed < std::time::Duration::from_millis(3000) {
+            std::thread::sleep(std::time::Duration::from_millis(3000) - elapsed);
+        }
+    }
+    *last = Some(std::time::Instant::now());
+}
+
 impl ArxivClient {
     pub fn new() -> Self {
         let client = crate::create_blocking_http_client(
@@ -83,11 +96,23 @@ impl ArxivClient {
     /// Fetches arXiv metadata and attempts to download the LaTeX source (.tex)
     pub fn fetch(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
         let clean_id = arxiv_id.trim().to_string();
+        // Query base id without version suffix for API query (e.g. 1706.03762v7 -> 1706.03762)
+        let base_id = if let Some((base, ver)) = clean_id.split_once('v') {
+            if ver.chars().all(|c| c.is_ascii_digit()) {
+                base.to_string()
+            } else {
+                clean_id.clone()
+            }
+        } else {
+            clean_id.clone()
+        };
+
         let (tex_source, references) = self.download_latex_source(&clean_id);
         let client = self.client.clone();
 
         crate::run_blocking_safe(move || {
-            let api_url = format!("https://export.arxiv.org/api/query?id_list={clean_id}");
+            wait_for_arxiv_rate_limit();
+            let api_url = format!("https://export.arxiv.org/api/query?id_list={base_id}");
 
             let resp = client.get(&api_url).send()?;
             if !resp.status().is_success() {
@@ -182,15 +207,29 @@ impl ArxivClient {
 
     /// Downloads and decompresses the arXiv LaTeX source archive, extracting the main .tex content and .bbl references
     pub fn download_latex_source(&self, arxiv_id: &str) -> (Option<String>, Vec<ReferenceNode>) {
-        let src_url = format!("https://arxiv.org/src/{arxiv_id}");
-        let client = self.client.clone();
-        let bytes_opt = crate::run_blocking_safe(move || {
-            let resp = client.get(&src_url).send().ok()?;
-            if !resp.status().is_success() {
-                return None;
+        let cache_dir = crate::expand_tilde(std::path::Path::new("~/.mouse/cache/arxiv_sources"));
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let safe_name = arxiv_id.replace('/', "_");
+        let cache_file = cache_dir.join(format!("{safe_name}.tar.gz"));
+
+        let bytes_opt: Option<Vec<u8>> = if cache_file.exists() {
+            std::fs::read(&cache_file).ok()
+        } else {
+            let src_url = format!("https://arxiv.org/src/{arxiv_id}");
+            let client = self.client.clone();
+            let downloaded: Option<Vec<u8>> = crate::run_blocking_safe(move || {
+                wait_for_arxiv_rate_limit();
+                let resp = client.get(&src_url).send().ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.bytes().ok().map(|b| b.to_vec())
+            });
+            if let Some(ref b) = downloaded {
+                let _ = std::fs::write(&cache_file, b);
             }
-            resp.bytes().ok()
-        });
+            downloaded
+        };
 
         let bytes = match bytes_opt {
             Some(b) => b,
