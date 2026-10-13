@@ -214,7 +214,27 @@ fn test_document_type_inference() {
     conf.venue = Some("CVPR Proceedings".into());
     assert_eq!(conf.doc_type(), DocumentType::ConferenceProceedings);
 
-    // 6. Explicit override
+    // 6. Preprints (arXiv, bioRxiv, EarthArXiv, SSRN, etc.)
+    let mut biorxiv_doc = mock_document("pre1", "Genomic Architecture of Adaptation");
+    biorxiv_doc.venue = Some("bioRxiv".into());
+    biorxiv_doc.arxiv_id = None;
+    assert_eq!(biorxiv_doc.doc_type(), DocumentType::Preprint);
+    assert_eq!(biorxiv_doc.doc_type().as_str(), "Preprint");
+
+    let mut eartharxiv_doc = mock_document(
+        "pre2",
+        "Fault Zone Imaging with Distributed Acoustic Sensing",
+    );
+    eartharxiv_doc.venue = Some("EarthArXiv".into());
+    eartharxiv_doc.arxiv_id = None;
+    assert_eq!(eartharxiv_doc.doc_type(), DocumentType::Preprint);
+
+    let mut ssrn_doc = mock_document("pre3", "Economic Impacts of Global Trade");
+    ssrn_doc.venue = Some("SSRN Electronic Journal (Preprint)".into());
+    ssrn_doc.arxiv_id = None;
+    assert_eq!(ssrn_doc.doc_type(), DocumentType::Preprint);
+
+    // 7. Explicit override
     let mut overridden = mock_document("ov1", "Some Paper");
     overridden.venue = Some("Ph.D. Thesis".into());
     overridden.document_type = DocumentType::JournalArticle;

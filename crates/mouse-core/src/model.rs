@@ -397,7 +397,7 @@ impl DocumentType {
         match self {
             DocumentType::JournalArticle => "Journal Article",
             DocumentType::ConferenceProceedings => "Conference Proceedings",
-            DocumentType::Preprint => "Preprint (arXiv)",
+            DocumentType::Preprint => "Preprint",
             DocumentType::Book => "Book",
             DocumentType::BookChapter => "Book Chapter",
             DocumentType::Thesis => "Thesis",
@@ -457,7 +457,7 @@ impl From<&str> for DocumentType {
             | "conference"
             | "proceedings"
             | "inproceedings" => DocumentType::ConferenceProceedings,
-            "preprint" | "preprint (arxiv)" | "arxiv" => DocumentType::Preprint,
+            "preprint" | "preprints" | "preprint (arxiv)" | "arxiv" => DocumentType::Preprint,
             "book" => DocumentType::Book,
             "book_chapter" | "book chapter" | "chapter" | "incollection" | "inbook" => {
                 DocumentType::BookChapter
@@ -953,16 +953,28 @@ impl Document {
             }
         }
 
-        // 6. Preprint (arXiv / bioRxiv / etc.)
-        if self.arxiv_id.is_some() && (venue_lower.contains("arxiv") || venue_lower.is_empty()) {
-            return DocumentType::Preprint;
-        }
-        if venue_lower.contains("arxiv")
-            || venue_lower.contains("biorxiv")
-            || venue_lower.contains("medrxiv")
-            || venue_lower.contains("chemrxiv")
-            || venue_lower.contains("ssrn")
-            || venue_lower.contains("preprint")
+        // 6. Preprint (arXiv, bioRxiv, medRxiv, EarthArXiv, ChemRxiv, SSRN, TechRxiv, etc.)
+        let is_preprint = |s: &str| {
+            contains_word(s, "preprint")
+                || contains_word(s, "preprints")
+                || contains_word(s, "eprint")
+                || s.contains("arxiv")
+                || s.contains("biorxiv")
+                || s.contains("medrxiv")
+                || s.contains("chemrxiv")
+                || s.contains("eartharxiv")
+                || s.contains("techrxiv")
+                || s.contains("ssrn")
+                || s.contains("research square")
+                || s.contains("osf preprints")
+                || s.contains("preprints.org")
+        };
+        if self.arxiv_id.is_some()
+            || is_preprint(&venue_lower)
+            || is_preprint(&journal_lower)
+            || is_preprint(&publisher_lower)
+            || is_preprint(&title_lower)
+            || self.tags.iter().any(|t| is_preprint(&t.to_lowercase()))
         {
             return DocumentType::Preprint;
         }
