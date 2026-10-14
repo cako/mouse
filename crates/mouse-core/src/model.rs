@@ -1547,14 +1547,14 @@ impl Document {
             false
         };
 
-        let simhash_matches = if let (Some(h_a), Some(h_b)) = (self.simhash, other.simhash) {
+        let simhash_matches = {
+            let h_a = self.simhash.unwrap_or_else(|| self.calculate_simhash());
+            let h_b = other.simhash.unwrap_or_else(|| other.calculate_simhash());
             h_a != 0
                 && h_b != 0
                 && crate::simhash::hamming_distance(h_a, h_b) <= 3
                 && !norm_title_a.is_empty()
                 && !norm_title_b.is_empty()
-        } else {
-            false
         };
 
         if !title_matches && !simhash_matches {
@@ -1942,20 +1942,48 @@ fn check_title_similarity(t1: &str, t2: &str) -> bool {
     let union = words1.union(&words2).count();
     let jaccard = (intersection as f64) / (union as f64);
 
-    if jaccard >= 0.85 {
+    if jaccard >= 0.70 {
         return true;
     }
 
     // Prefix/subtitle containment
-    if intersection >= 4 && (t1.starts_with(t2) || t2.starts_with(t1)) {
+    if intersection >= 3 && (t1.starts_with(t2) || t2.starts_with(t1)) {
         return true;
     }
 
-    if jaccard >= 0.70 && intersection >= 5 {
+    if jaccard >= 0.50 && intersection >= 3 {
+        return true;
+    }
+
+    // Character 3-gram similarity for compound words (e.g. "antialiasing" vs "anti aliasing")
+    if char_trigram_jaccard(t1, t2) >= 0.65 {
         return true;
     }
 
     false
+}
+
+fn char_trigram_jaccard(s1: &str, s2: &str) -> f64 {
+    let clean1: Vec<char> = s1.chars().filter(|c| c.is_alphanumeric()).collect();
+    let clean2: Vec<char> = s2.chars().filter(|c| c.is_alphanumeric()).collect();
+    if clean1.len() < 3 || clean2.len() < 3 {
+        return 0.0;
+    }
+    let mut trigrams1 = std::collections::HashSet::new();
+    for w in clean1.windows(3) {
+        trigrams1.insert((w[0], w[1], w[2]));
+    }
+    let mut trigrams2 = std::collections::HashSet::new();
+    for w in clean2.windows(3) {
+        trigrams2.insert((w[0], w[1], w[2]));
+    }
+    let inter = trigrams1.intersection(&trigrams2).count();
+    let union = trigrams1.union(&trigrams2).count();
+    if union == 0 {
+        0.0
+    } else {
+        (inter as f64) / (union as f64)
+    }
 }
 
 fn is_title_stopword(w: &str) -> bool {

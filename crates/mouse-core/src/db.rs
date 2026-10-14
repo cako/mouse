@@ -566,15 +566,16 @@ impl Database {
         // Cluster documents into groups representing the same article
         let mut clusters: Vec<Vec<Document>> = Vec::new();
         for doc in docs {
-            let mut matched = false;
-            for cluster in &mut clusters {
+            let mut matched_idx = None;
+            for (idx, cluster) in clusters.iter().enumerate() {
                 if cluster.iter().any(|c| c.is_same_article(&doc)) {
-                    cluster.push(doc);
-                    matched = true;
+                    matched_idx = Some(idx);
                     break;
                 }
             }
-            if !matched {
+            if let Some(idx) = matched_idx {
+                clusters[idx].push(doc);
+            } else {
                 clusters.push(vec![doc]);
             }
         }
@@ -742,6 +743,8 @@ impl Database {
                     publisher = COALESCE(publisher, ?3),
                     updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?4",
+                rusqlite::params![v_name, v_short, v_pub, id],
+            );
         }
 
         // --- 3. Targeted Venue Recovery for Special Formats & Reports ---
@@ -853,7 +856,7 @@ impl Database {
             ),
         ];
 
-        for (pattern, venue, short, pub, doc_type) in targeted_venues {
+        for (pattern, venue, short, publisher_opt, doc_type) in targeted_venues {
             let _ = conn.execute(
                 "UPDATE documents SET 
                     venue = ?1,
@@ -862,7 +865,7 @@ impl Database {
                     document_type = ?4,
                     updated_at = CURRENT_TIMESTAMP
                  WHERE (file_name LIKE ?5 OR title LIKE ?5) AND (venue IS NULL OR venue = '')",
-                rusqlite::params![venue, short, pub, doc_type, pattern],
+                rusqlite::params![venue, short, publisher_opt, doc_type, pattern],
             );
         }
 

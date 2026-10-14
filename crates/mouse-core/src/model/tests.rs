@@ -262,3 +262,118 @@ fn test_document_type_from_str() {
     assert_eq!(DocumentType::from("preprint"), DocumentType::Preprint);
     assert_eq!(DocumentType::from("unknown_type"), DocumentType::Document);
 }
+
+#[test]
+fn test_is_same_article_exact_doi() {
+    let mut doc1 = mock_document("1", "Title One");
+    doc1.doi = Some("https://doi.org/10.1190/1.1444684".into());
+
+    let mut doc2 = mock_document("2", "Different Filename Title");
+    doc2.doi = Some("10.1190/1.1444684".into());
+
+    assert!(doc1.is_same_article(&doc2));
+    assert!(doc2.is_same_article(&doc1));
+
+    // Different DOIs are not the same
+    doc2.doi = Some("10.1190/GEO2011-0148.1".into());
+    assert!(!doc1.is_same_article(&doc2));
+}
+
+#[test]
+fn test_is_same_article_arxiv_versions() {
+    let mut doc1 = mock_document("1", "Paperly Download Title");
+    doc1.arxiv_id = Some("1805.02632v1".into());
+
+    let mut doc2 = mock_document("2", "Mendeley Stored Paper");
+    doc2.arxiv_id = Some("arXiv:1805.02632v2".into());
+
+    assert!(doc1.is_same_article(&doc2));
+    assert!(doc2.is_same_article(&doc1));
+
+    // Different arXiv IDs are not the same
+    doc2.arxiv_id = Some("1706.03762".into());
+    assert!(!doc1.is_same_article(&doc2));
+}
+
+#[test]
+fn test_is_same_article_mendeley_author_permutations() {
+    let mut doc1 = mock_document("1", "Antialiasing methods in Kirchhoff migration");
+    doc1.authors = vec![
+        mock_author("Ray", "Abma"),
+        mock_author("Jacob", "Sun"),
+        mock_author("Nikolas", "Bernitsas"),
+    ];
+    doc1.year = Some(1999);
+    doc1.venue = Some("Geophysics".into());
+
+    let mut doc2 = mock_document("2", "Anti‐aliasing in Kirchhoff migration");
+    doc2.authors = vec![
+        mock_author("Jacob", "Sun"),
+        mock_author("Ray", "Abma"),
+        mock_author("Nikolas", "Bernitsas"),
+    ];
+    doc2.year = Some(1999);
+    doc2.venue = Some("Geophysics".into());
+
+    assert!(doc1.is_same_article(&doc2));
+}
+
+#[test]
+fn test_is_same_article_multi_parts_never_merged() {
+    let mut part1 = mock_document(
+        "p1",
+        "Estimation of multiple scattering by iterative inversion, Part I: Theoretical considerations",
+    );
+    part1.authors = vec![mock_author("A. J.", "Berkhout"), mock_author("D. J.", "Verschuur")];
+    part1.year = Some(1997);
+    part1.venue = Some("Geophysics".into());
+
+    let mut part2 = mock_document(
+        "p2",
+        "Estimation of multiple scattering by iterative inversion, Part II: Practical aspects and examples",
+    );
+    part2.authors = vec![mock_author("A. J.", "Berkhout"), mock_author("D. J.", "Verschuur")];
+    part2.year = Some(1997);
+    part2.venue = Some("Geophysics".into());
+
+    assert!(!part1.is_same_article(&part2));
+    assert!(!part2.is_same_article(&part1));
+}
+
+#[test]
+fn test_is_same_article_casing_and_hyphen_differences() {
+    let mut doc1 = mock_document(
+        "1",
+        "FREQUENCY-SELECTIVE DESIGN OF THE KIRCHHOFF MIGRATION OPERATOR",
+    );
+    doc1.authors = vec![mock_author("Samuel", "Gray")];
+    doc1.year = Some(1992);
+    doc1.venue = Some("Geophysical Prospecting".into());
+
+    let mut doc2 = mock_document(
+        "2",
+        "Frequency-selective design of the Kirchhoff migration operator",
+    );
+    doc2.authors = vec![mock_author("Samuel", "Gray")];
+    doc2.year = Some(1992);
+    doc2.venue = Some("Geophysical Prospecting".into());
+
+    assert!(doc1.is_same_article(&doc2));
+}
+
+#[test]
+fn test_is_better_canonical_selection() {
+    let mut enriched = mock_document("e1", "Theory of Rays");
+    enriched.file_path = PathBuf::from("/home/cdacosta/Articles/Chapman et al. - 1999 - On the Theory of Complex Rays.pdf");
+    enriched.file_name = "Chapman et al. - 1999 - On the Theory of Complex Rays.pdf".into();
+    enriched.processing_status = ProcessingStatus::Enriched;
+    enriched.doi = Some("10.1137/S0036144598341258".into());
+
+    let mut raw_hash = mock_document("r1", "On the Theory of Complex Rays");
+    raw_hash.file_path = PathBuf::from("/home/cdacosta/Articles/.paperly/cache/lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf");
+    raw_hash.file_name = "lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf".into();
+    raw_hash.processing_status = ProcessingStatus::Parsed;
+
+    assert!(is_better_canonical(&enriched, &raw_hash));
+    assert!(!is_better_canonical(&raw_hash, &enriched));
+}
