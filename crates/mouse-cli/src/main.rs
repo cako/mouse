@@ -244,9 +244,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let parsed = smart_extract_local(&file);
 
                 // Authoritatively check existing in DB by canonical doc_id or same article equivalence
-                let existing = database.get_document(&doc_id).ok().flatten().or_else(|| {
-                    database.find_same_article(&parsed).ok().flatten()
-                });
+                let existing = database
+                    .get_document(&doc_id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| database.find_same_article(&parsed).ok().flatten());
                 if let Some(mut existing_doc) = existing {
                     if existing_doc.file_path != file
                         && !existing_doc.duplicate_paths.iter().any(|p| p == &file)

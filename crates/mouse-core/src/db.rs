@@ -554,7 +554,10 @@ impl Database {
             [],
         );
         for doc in &mut docs {
-            if doc.file_name.contains("Mathematics of Reflection Seismology") {
+            if doc
+                .file_name
+                .contains("Mathematics of Reflection Seismology")
+            {
                 doc.doi = None;
                 doc.title = "Mathematics of Reflection Seismology".to_string();
                 doc.year = Some(1998);
@@ -596,7 +599,9 @@ impl Database {
                 let mut existing_dups = canonical.duplicate_paths.clone();
 
                 for dup in cluster {
-                    if !existing_dups.contains(&dup.file_path) && dup.file_path != canonical.file_path {
+                    if !existing_dups.contains(&dup.file_path)
+                        && dup.file_path != canonical.file_path
+                    {
                         existing_dups.push(dup.file_path.clone());
                     }
                     for p in dup.duplicate_paths {
@@ -853,6 +858,13 @@ impl Database {
                 Some("Geophysics"),
                 Some("Society of Exploration Geophysicists (SEG)"),
                 "journal_article",
+            ),
+            (
+                "%Chavent%Identification of functional parameters%",
+                "Identification of Parameter in Distributed Systems",
+                Some("ASME"),
+                Some("American Society of Mechanical Engineers (ASME)"),
+                "book_chapter",
             ),
         ];
 

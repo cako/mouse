@@ -324,7 +324,10 @@ fn test_is_same_article_multi_parts_never_merged() {
         "p1",
         "Estimation of multiple scattering by iterative inversion, Part I: Theoretical considerations",
     );
-    part1.authors = vec![mock_author("A. J.", "Berkhout"), mock_author("D. J.", "Verschuur")];
+    part1.authors = vec![
+        mock_author("A. J.", "Berkhout"),
+        mock_author("D. J.", "Verschuur"),
+    ];
     part1.year = Some(1997);
     part1.venue = Some("Geophysics".into());
 
@@ -332,7 +335,10 @@ fn test_is_same_article_multi_parts_never_merged() {
         "p2",
         "Estimation of multiple scattering by iterative inversion, Part II: Practical aspects and examples",
     );
-    part2.authors = vec![mock_author("A. J.", "Berkhout"), mock_author("D. J.", "Verschuur")];
+    part2.authors = vec![
+        mock_author("A. J.", "Berkhout"),
+        mock_author("D. J.", "Verschuur"),
+    ];
     part2.year = Some(1997);
     part2.venue = Some("Geophysics".into());
 
@@ -364,13 +370,16 @@ fn test_is_same_article_casing_and_hyphen_differences() {
 #[test]
 fn test_is_better_canonical_selection() {
     let mut enriched = mock_document("e1", "Theory of Rays");
-    enriched.file_path = PathBuf::from("/home/cdacosta/Articles/Chapman et al. - 1999 - On the Theory of Complex Rays.pdf");
+    enriched.file_path = PathBuf::from(
+        "/home/cdacosta/Articles/Chapman et al. - 1999 - On the Theory of Complex Rays.pdf",
+    );
     enriched.file_name = "Chapman et al. - 1999 - On the Theory of Complex Rays.pdf".into();
     enriched.processing_status = ProcessingStatus::Enriched;
     enriched.doi = Some("10.1137/S0036144598341258".into());
 
     let mut raw_hash = mock_document("r1", "On the Theory of Complex Rays");
-    raw_hash.file_path = PathBuf::from("/home/cdacosta/Articles/.paperly/cache/lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf");
+    raw_hash.file_path =
+        PathBuf::from("/home/cdacosta/Articles/.paperly/cache/lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf");
     raw_hash.file_name = "lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf".into();
     raw_hash.processing_status = ProcessingStatus::Parsed;
 
