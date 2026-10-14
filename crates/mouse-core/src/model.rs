@@ -1,5 +1,7 @@
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CitationStyle {
@@ -551,18 +553,47 @@ impl Document {
         format!("{} et al.", self.authors[0].display_name())
     }
 
-    /// Display string for venue showing "Long Title (Short Title)" or single string if no pair exists
+    /// Display string for venue showing only the full title (or short title if full is missing).
+    /// Does not append parenthesized short venue e.g. "Venue (Short Venue)".
     pub fn venue_display(&self) -> Option<String> {
-        match (&self.venue, &self.venue_short) {
-            (Some(v), Some(s)) if !s.is_empty() && s != v => Some(format!(
-                "{} ({})",
-                crate::text_utils::unescape_html(v),
-                crate::text_utils::unescape_html(s)
-            )),
-            (Some(v), _) => Some(crate::text_utils::unescape_html(v)),
-            (None, Some(s)) => Some(crate::text_utils::unescape_html(s)),
-            (None, None) => None,
+        let raw = match (&self.venue, &self.venue_short) {
+            (Some(v), _) if !v.trim().is_empty() => Some(v.as_str()),
+            (_, Some(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            _ => None,
+        }?;
+
+        let unescaped = crate::text_utils::unescape_html(raw.trim());
+        if let Some(short) = &self.venue_short {
+            let short_suffix = format!("({})", short.trim());
+            if unescaped.ends_with(&short_suffix) {
+                let trimmed = unescaped[..unescaped.len() - short_suffix.len()].trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
         }
+
+        if unescaped.ends_with(')') {
+            if let Some(open_idx) = unescaped.rfind('(') {
+                let inner = unescaped[open_idx + 1..unescaped.len() - 1].trim();
+                let prefix = unescaped[..open_idx].trim();
+                if !prefix.is_empty()
+                    && !inner.is_empty()
+                    && inner.len() <= 12
+                    && inner.chars().all(|c| {
+                        c.is_ascii_uppercase()
+                            || c.is_ascii_digit()
+                            || c == ' '
+                            || c == '-'
+                            || c == '.'
+                    })
+                {
+                    return Some(prefix.to_string());
+                }
+            }
+        }
+
+        Some(unescaped)
     }
 
     /// Computes the 64-bit SimHash of this document using title, primary author surname, and year.
@@ -894,6 +925,8 @@ impl Document {
                 || s.contains("white paper")
                 || s.contains("working paper")
                 || s.contains("technical note")
+                || s.contains("lecture notes")
+                || s.contains("inversion project")
                 || s.contains("sep report")
                 || s.contains("cwp report")
         };
@@ -1771,7 +1804,11 @@ pub fn is_raw_hash_filename(file_name: &str) -> bool {
     {
         return true;
     }
-    if stem.eq_ignore_ascii_case("no title") || stem.starts_with("book0") {
+    let lower_stem = stem.to_lowercase();
+    static GENERIC_PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:untitled|no\s*title|unknown|download|\d+|[a-z]?\d{4,}|(?:book|doc|document|paper|file|draft|manuscript|output|main)\d*)$").unwrap()
+    });
+    if lower_stem.starts_with("unknown - unknown") || GENERIC_PLACEHOLDER_RE.is_match(&lower_stem) {
         return true;
     }
     false
@@ -1794,21 +1831,25 @@ pub fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
         return cand_status > exist_status;
     }
 
-    // 2. Prefer stable real user directory (~/Articles) over sample_articles, /tmp, or .paperly
-    let cand_in_articles = candidate.file_path.to_string_lossy().contains("/Articles/")
-        && !candidate.file_path.to_string_lossy().contains(".paperly")
-        && !candidate
-            .file_path
-            .to_string_lossy()
-            .contains("sample_articles");
-    let exist_in_articles = existing.file_path.to_string_lossy().contains("/Articles/")
-        && !existing.file_path.to_string_lossy().contains(".paperly")
-        && !existing
-            .file_path
-            .to_string_lossy()
-            .contains("sample_articles");
-    if cand_in_articles != exist_in_articles {
-        return cand_in_articles;
+    // 2. Prefer standard persistent user documents over temporary, trash, or hidden cache directories
+    let is_cache_or_temp = |p: &std::path::Path| {
+        let lossy = p.to_string_lossy();
+        lossy.starts_with("/tmp")
+            || lossy.contains("/.cache/")
+            || lossy.contains("/.trash/")
+            || p.components().any(|c| {
+                if let std::path::Component::Normal(s) = c {
+                    let s_str = s.to_string_lossy();
+                    s_str.starts_with('.') || s_str.starts_with("temp")
+                } else {
+                    false
+                }
+            })
+    };
+    let cand_is_temp = is_cache_or_temp(&candidate.file_path);
+    let exist_is_temp = is_cache_or_temp(&existing.file_path);
+    if cand_is_temp != exist_is_temp {
+        return !cand_is_temp;
     }
 
     // 3. Prefer a clean, descriptive filename without duplicate markers like (2), (3)

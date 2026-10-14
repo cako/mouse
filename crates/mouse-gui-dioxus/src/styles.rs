@@ -628,6 +628,27 @@ body {
   white-space: nowrap;
 }
 
+.venue-badge {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.venue-badge:hover {
+  color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.venue-badge.active {
+  color: var(--accent);
+  font-weight: 600;
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent);
+}
+
 /* Badge Pills */
 .badge {
   display: inline-block;

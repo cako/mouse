@@ -94,6 +94,19 @@ pub fn detect_venue_in_text(text: &str) -> Option<String> {
         }
         let lower = trimmed.to_lowercase();
 
+        // The Rice Inversion Project (TRIP) / Rice University
+        if lower.contains("the rice inversion project")
+            || lower.contains("rice inversion project")
+            || lower.contains("trip annual report")
+        {
+            return Some("The Rice Inversion Project, Rice University".to_string());
+        }
+
+        // Center for Wave Phenomena (CWP)
+        if lower.contains("center for wave phenomena") || lower.contains("cwp-") {
+            return Some("Center for Wave Phenomena, Colorado School of Mines".to_string());
+        }
+
         // Skip affiliation lines to prevent false matches (e.g. "Department of Geophysics")
         if lower.contains("department of")
             || lower.contains("dept.")

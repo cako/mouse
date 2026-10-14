@@ -370,8 +370,12 @@ async fn run_enrich_step(
         .into_iter()
         .filter(|d| {
             let needs_venue = d.venue.is_none() || d.venue.as_deref() == Some("");
+            let needs_id = (d.doi.is_none() || d.doi.as_deref() == Some(""))
+                && (d.arxiv_id.is_none() || d.arxiv_id.as_deref() == Some(""))
+                && !d.title.is_empty()
+                && d.title != "Untitled";
             let needs_enrich = (d.arxiv_id.is_some() || d.doi.is_some()) && !d.is_enriched();
-            force || needs_enrich || needs_venue
+            force || needs_enrich || needs_venue || needs_id
         })
         .collect();
 

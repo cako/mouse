@@ -84,20 +84,20 @@ fn test_venue_display_formatting() {
     doc.venue_short = Some("NeurIPS".to_string());
     assert_eq!(
         doc.venue_display(),
-        Some("Advances in Neural Information Processing Systems (NeurIPS)".to_string())
+        Some("Advances in Neural Information Processing Systems".to_string())
     );
 
-    // Matching short and full venue does not duplicate
+    // Matching short and full venue returns clean title
     doc.venue = Some("Geophysics".to_string());
     doc.venue_short = Some("Geophysics".to_string());
     assert_eq!(doc.venue_display(), Some("Geophysics".to_string()));
 
-    // Venue with HTML entity &amp; is unescaped
+    // Venue with HTML entity &amp; is unescaped without short venue suffix
     doc.venue = Some("International Meeting for Applied Geoscience &amp; Energy".to_string());
     doc.venue_short = Some("IMAGE".to_string());
     assert_eq!(
         doc.venue_display(),
-        Some("International Meeting for Applied Geoscience & Energy (IMAGE)".to_string())
+        Some("International Meeting for Applied Geoscience & Energy".to_string())
     );
 
     // Venue with HTML entity &amp; without short venue
@@ -106,6 +106,19 @@ fn test_venue_display_formatting() {
         doc.venue_display(),
         Some("International Meeting for Applied Geoscience & Energy".to_string())
     );
+
+    // Trailing short venue in parentheses is stripped
+    doc.venue = Some("Advances in Neural Information Processing Systems (NeurIPS)".to_string());
+    doc.venue_short = Some("NeurIPS".to_string());
+    assert_eq!(
+        doc.venue_display(),
+        Some("Advances in Neural Information Processing Systems".to_string())
+    );
+
+    // Only short venue present falls back to it
+    doc.venue = None;
+    doc.venue_short = Some("NeurIPS".to_string());
+    assert_eq!(doc.venue_display(), Some("NeurIPS".to_string()));
 
     // No venue
     doc.venue = None;
@@ -371,15 +384,14 @@ fn test_is_same_article_casing_and_hyphen_differences() {
 fn test_is_better_canonical_selection() {
     let mut enriched = mock_document("e1", "Theory of Rays");
     enriched.file_path = PathBuf::from(
-        "/home/cdacosta/Articles/Chapman et al. - 1999 - On the Theory of Complex Rays.pdf",
+        "/home/user/Papers/Chapman et al. - 1999 - On the Theory of Complex Rays.pdf",
     );
     enriched.file_name = "Chapman et al. - 1999 - On the Theory of Complex Rays.pdf".into();
     enriched.processing_status = ProcessingStatus::Enriched;
     enriched.doi = Some("10.1137/S0036144598341258".into());
 
     let mut raw_hash = mock_document("r1", "On the Theory of Complex Rays");
-    raw_hash.file_path =
-        PathBuf::from("/home/cdacosta/Articles/.paperly/cache/lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf");
+    raw_hash.file_path = PathBuf::from("/home/user/Papers/.cache/lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf");
     raw_hash.file_name = "lrLw-3FZldCJjuzsvnxBVUEyGsIQ.pdf".into();
     raw_hash.processing_status = ProcessingStatus::Parsed;
 

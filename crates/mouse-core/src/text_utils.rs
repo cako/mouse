@@ -185,6 +185,18 @@ pub fn clean_author_raw_str(s: &str) -> String {
         .to_string()
 }
 
+/// Safely truncates a string to at most `max_bytes` without slicing inside a multi-byte UTF-8 character boundary.
+pub fn safe_truncate_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

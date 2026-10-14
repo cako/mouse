@@ -456,22 +456,25 @@ impl MetadataEngine {
             updated.arxiv_id = arxiv_id;
         }
 
-        if (updated.title.is_empty()
+        if updated.title.is_empty()
             || updated.title == "Untitled"
-            || !crate::text_utils::is_plausible_title(&updated.title))
-            && embedded_title.is_some()
+            || !crate::text_utils::is_plausible_title(&updated.title)
+            || updated
+                .title
+                .to_lowercase()
+                .starts_with("unknown - unknown")
+            || crate::model::is_raw_hash_filename(&updated.file_name)
         {
-            if let Some(ref t) = embedded_title {
-                if is_valid_embedded_title(t) {
-                    updated.title = clean_title(t);
-                }
+            if let Some(ref t) = embedded_title.filter(|t| is_valid_embedded_title(t)) {
+                updated.title = clean_title(t);
+            } else if let Some(t) = extract_candidate_title_from_text(&header_text) {
+                updated.title = t;
             }
         }
 
-        if (updated.authors.is_empty()
+        if updated.authors.is_empty()
             || updated.authors[0].last_name == "Unknown"
-            || !crate::text_utils::is_plausible_author_name(&updated.authors[0].last_name))
-            && !embedded_authors.is_empty()
+            || !crate::text_utils::is_plausible_author_name(&updated.authors[0].last_name)
         {
             let valid_emb: Vec<Author> = embedded_authors
                 .into_iter()
@@ -479,12 +482,27 @@ impl MetadataEngine {
                 .collect();
             if !valid_emb.is_empty() {
                 updated.authors = valid_emb;
+            } else {
+                let valid_text = extract_candidate_authors_from_text(&header_text);
+                if !valid_text.is_empty() {
+                    updated.authors = valid_text;
+                }
             }
         }
 
-        if updated.year.is_none() && embedded_year.is_some() {
-            updated.year = embedded_year;
-            updated.publication_date = embedded_year.map(|y| y.to_string());
+        if updated.year.is_none() {
+            if let Some(y) = extract_year_from_header_text(&header_text).or(embedded_year) {
+                updated.year = Some(y);
+                updated.publication_date = Some(y.to_string());
+            }
+        }
+
+        if updated.venue.is_none() {
+            updated.venue = crate::publisher::detect_venue_in_text(&header_text);
+        }
+
+        if updated.document_type == DocumentType::Document {
+            updated.document_type = updated.infer_document_type();
         }
 
         if !embedded_keywords.is_empty() {
@@ -830,8 +848,11 @@ impl MetadataEngine {
             updated.references = llm_meta.references;
         }
 
-        // If Gemini discovered a DOI or arXiv ID, attempt official resolution to get authoritative metadata
-        if updated.doi.is_some() || updated.arxiv_id.is_some() {
+        // Attempt official resolution: if an identifier was found, or via CrossRef bibliographic search by title & author
+        if updated.doi.is_some()
+            || updated.arxiv_id.is_some()
+            || (!updated.title.is_empty() && updated.title != "Untitled")
+        {
             if let Ok(enriched_doc) = self.populate_from_identifiers(&updated) {
                 return Ok(enriched_doc);
             }
@@ -1031,7 +1052,98 @@ fn detect_document_files(canonical_path: &Path, file_size_bytes: u64) -> Vec<Doc
     files
 }
 
-/// Extract text from first 2 pages using pdftotext
+/// Check if extracted text from pdftotext is usable or corrupted/empty/Type-3 font gibberish
+pub fn is_usable_extracted_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let alpha_count = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count < 25 {
+        return false;
+    }
+    let non_ws_count = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws_count > 0 && (alpha_count as f64 / non_ws_count as f64) < 0.40 {
+        return false;
+    }
+    let common_tokens = [
+        "the",
+        "and",
+        "of",
+        "in",
+        "to",
+        "for",
+        "with",
+        "on",
+        "at",
+        "by",
+        "from",
+        "an",
+        "abstract",
+        "university",
+        "department",
+        "introduction",
+        "paper",
+        "data",
+        "model",
+        "results",
+        "method",
+        "seismic",
+        "wave",
+        "imaging",
+        "analysis",
+        "theory",
+        "journal",
+    ];
+    let lower = trimmed.to_lowercase();
+    common_tokens.iter().any(|&token| {
+        lower.split_whitespace().any(|word| {
+            let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
+            clean == token
+        })
+    })
+}
+
+/// Fallback OCR for page 1 using pdftoppm piped directly into tesseract stdin/stdout (zero temp files)
+pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
+    let mut ppm_child = std::process::Command::new("pdftoppm")
+        .arg("-png")
+        .arg("-r")
+        .arg("150")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg("1")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let ppm_out = ppm_child.stdout.take()?;
+
+    let tess_child = std::process::Command::new("tesseract")
+        .arg("stdin")
+        .arg("stdout")
+        .stdin(ppm_out)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let tess_out = tess_child.wait_with_output().ok()?;
+    let _ = ppm_child.wait();
+
+    if tess_out.status.success() {
+        let text = String::from_utf8_lossy(&tess_out.stdout).to_string();
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Extract text from first 2 pages using pdftotext, falling back to page 1 OCR if text is empty or corrupted
 pub fn extract_pdf_header_text(path: &Path) -> (String, usize) {
     let total_pages = get_pdf_page_count(path).unwrap_or(1);
     let output = std::process::Command::new("pdftotext")
@@ -1046,9 +1158,18 @@ pub fn extract_pdf_header_text(path: &Path) -> (String, usize) {
     if let Ok(out) = output {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout).to_string();
-            return (text, total_pages);
+            if is_usable_extracted_text(&text) {
+                return (text, total_pages);
+            }
         }
     }
+
+    if let Some(ocr_text) = extract_pdf_page1_ocr(path) {
+        if is_usable_extracted_text(&ocr_text) {
+            return (ocr_text, total_pages);
+        }
+    }
+
     (String::new(), total_pages)
 }
 
@@ -1737,11 +1858,15 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
             if is_header_or_skip_line(line) {
                 continue;
             }
-            title_lines_seen += 1;
-            if title_lines_seen >= 1 && (is_author_or_stop_line(line) || title_lines_seen >= 3) {
+            if is_author_or_stop_line(line) {
                 past_title = true;
+            } else {
+                title_lines_seen += 1;
+                if title_lines_seen >= 3 {
+                    past_title = true;
+                }
+                continue;
             }
-            continue;
         }
 
         if is_author_or_stop_line(line) {
@@ -1788,11 +1913,7 @@ pub fn extract_year_from_header_text(text: &str) -> Option<i32> {
     });
     static SIMPLE_YEAR_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
-    let snippet = if text.len() > 1500 {
-        &text[..1500]
-    } else {
-        text
-    };
+    let snippet = crate::text_utils::safe_truncate_str(text, 1500);
     if let Some(cap) = YEAR_RE.captures(snippet) {
         if let Some(m) = cap.get(1) {
             if let Ok(y) = m.as_str().parse::<i32>() {
@@ -1859,7 +1980,13 @@ pub fn smart_extract_local(path: &Path) -> Document {
     let final_title = if let Some(t) = title {
         t
     } else if let Some((_, _, ref t)) = mendeley_parsed {
-        t.clone()
+        if t.to_lowercase().starts_with("unknown - unknown")
+            || crate::model::is_raw_hash_filename(&file_name)
+        {
+            clean_title(&stem)
+        } else {
+            t.clone()
+        }
     } else if let Some(ref aid) = arxiv_id {
         if stem.to_lowercase().contains(aid) {
             format!("arXiv:{aid}")
@@ -1925,10 +2052,10 @@ pub fn smart_extract_local(path: &Path) -> Document {
         authors = vec![Author::new("", "Unknown")];
     }
 
-    // Year: Priority 1 embedded PDF year, Priority 2 text regex, Priority 3 filename fallback
-    let year = embedded_year
-        .or_else(|| extract_year_from_header_text(&header_text))
-        .or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
+    // Year: Priority 1 header text regex (actual publication date on document), Priority 2 filename, Priority 3 PDF creation date
+    let year = extract_year_from_header_text(&header_text)
+        .or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y))
+        .or(embedded_year);
     let pub_date = year.map(|y| y.to_string());
 
     let publisher = crate::publisher::detect_publisher_in_text(&header_text);
@@ -1951,7 +2078,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
         year,
     ));
 
-    Document {
+    let mut doc = Document {
         id,
         file_path: path.to_path_buf(),
         file_name,
@@ -1988,7 +2115,9 @@ pub fn smart_extract_local(path: &Path) -> Document {
         simhash,
         processing_status,
         document_type: DocumentType::Document,
-    }
+    };
+    doc.document_type = doc.infer_document_type();
+    doc
 }
 
 #[cfg(test)]

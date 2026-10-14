@@ -350,3 +350,36 @@ impl std::fmt::Display for CrossRefError {
 }
 
 impl std::error::Error for CrossRefError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_search_bibliographic_valenciano() {
+        let client = CrossRefClient::new();
+        let res = client
+            .search_bibliographic(
+                "2-D deconvolution imaging condition for shot-profile migration",
+                "Valenciano",
+            )
+            .unwrap();
+        assert!(res.is_some());
+        let meta = res.unwrap();
+        assert_eq!(meta.doi.as_deref(), Some("10.1190/1.1817454"));
+    }
+
+    #[test]
+    fn test_search_bibliographic_chang() {
+        let client = CrossRefClient::new();
+        let res = client
+            .search_bibliographic(
+                "3-D elastic prestack, reverse-time depth migration",
+                "Chang",
+            )
+            .unwrap();
+        assert!(res.is_some());
+        let meta = res.unwrap();
+        assert_eq!(meta.doi.as_deref(), Some("10.1190/1.1443620"));
+    }
+}

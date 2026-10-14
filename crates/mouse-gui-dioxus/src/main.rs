@@ -110,6 +110,72 @@ fn format_author_bubble(author: &Author) -> String {
     }
 }
 
+pub fn author_matches_selection(author: &Author, target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+
+    let parsed_target = Author::parse(target);
+
+    // 1. Direct string equality (case-insensitive) against to_bibtex_author() or full_name()
+    let bib = author.to_bibtex_author();
+    if bib.eq_ignore_ascii_case(target) || author.full_name().eq_ignore_ascii_case(target) {
+        return true;
+    }
+
+    // 2. Normalized last name comparison
+    let a_last = author.last_name.trim().to_lowercase();
+    let t_last = parsed_target.last_name.trim().to_lowercase();
+
+    if !a_last.is_empty() && !t_last.is_empty() {
+        if a_last != t_last {
+            return false;
+        }
+
+        // Surnames match! Now verify first name
+        let a_first = author.first_name.trim().to_lowercase();
+        let t_first = parsed_target.first_name.trim().to_lowercase();
+
+        if a_first.is_empty() || t_first.is_empty() {
+            // One of them has no first name specified
+            return true;
+        }
+
+        if a_first == t_first {
+            return true;
+        }
+
+        // Check initials: e.g. "C." or "Carlos" vs "C." or "Carlos"
+        let a_init = a_first.chars().find(|c| c.is_alphabetic());
+        let t_init = t_first.chars().find(|c| c.is_alphabetic());
+
+        if a_init != t_init {
+            // Different initial letter means definitely different person (e.g. "John" vs "Alice")
+            return false;
+        }
+
+        // Same initial. If one is an initial or abbreviation (e.g. "C." or "C" or len <= 2), they match
+        let a_is_abbrev = a_first.len() <= 2 || a_first.ends_with('.');
+        let t_is_abbrev = t_first.len() <= 2 || t_first.ends_with('.');
+
+        if a_is_abbrev || t_is_abbrev {
+            return true;
+        }
+
+        // Both are multi-character first names: compare primary tokens
+        let a_token = a_first.split_whitespace().next().unwrap_or(&a_first);
+        let t_token = t_first.split_whitespace().next().unwrap_or(&t_first);
+        return a_token == t_token;
+    }
+
+    // Fallback if last name was empty in either
+    author
+        .full_name()
+        .to_lowercase()
+        .contains(&target.to_lowercase())
+}
+
 // In-Memory Search Index and Advanced Query Parser
 #[derive(Debug, Clone, PartialEq)]
 enum SearchPredicate {
@@ -312,7 +378,14 @@ impl SearchIndexItem {
         let authors = doc
             .authors
             .iter()
-            .map(|a| a.full_name().to_lowercase())
+            .flat_map(|a| {
+                vec![
+                    a.full_name().to_lowercase(),
+                    a.to_bibtex_author().to_lowercase(),
+                    format_author_bubble(a).to_lowercase(),
+                    a.last_name.to_lowercase(),
+                ]
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let venue = doc
@@ -904,7 +977,14 @@ fn run_batch_enrich_metadata_action(
     let all = db.get_all_documents().unwrap_or_default();
     let targets: Vec<Document> = all
         .into_iter()
-        .filter(|d| !d.is_enriched() && (d.arxiv_id.is_some() || d.doi.is_some()))
+        .filter(|d| {
+            let has_id = d.arxiv_id.is_some() || d.doi.is_some();
+            let missing_id = (d.doi.is_none() || d.doi.as_deref() == Some(""))
+                && (d.arxiv_id.is_none() || d.arxiv_id.as_deref() == Some(""))
+                && !d.title.is_empty()
+                && d.title != "Untitled";
+            (!d.is_enriched() && has_id) || missing_id
+        })
         .collect();
     let total = targets.len();
     if total == 0 {
@@ -1121,7 +1201,12 @@ fn run_batch_all_action(
                     }
                 }
                 // 2. Online enrichment via DOI / arXiv
-                if !current.is_enriched() && (current.arxiv_id.is_some() || current.doi.is_some()) {
+                let has_id = current.arxiv_id.is_some() || current.doi.is_some();
+                let missing_id = (current.doi.is_none() || current.doi.as_deref() == Some(""))
+                    && (current.arxiv_id.is_none() || current.arxiv_id.as_deref() == Some(""))
+                    && !current.title.is_empty()
+                    && current.title != "Untitled";
+                if (!current.is_enriched() && has_id) || missing_id {
                     if let Ok(u) = engine_clone.populate_from_identifiers(&current) {
                         current = u;
                         s2_count += 1;
@@ -1953,7 +2038,7 @@ fn App() -> Element {
                 }
             }
             if let Some(ref auth) = sel_auth {
-                if !d.authors.iter().any(|a| a.contains(auth)) {
+                if !d.authors.iter().any(|a| author_matches_selection(a, auth)) {
                     return false;
                 }
             }
@@ -2072,7 +2157,10 @@ fn App() -> Element {
             *year_counts.entry(yr).or_insert(0) += 1;
         }
         for a in &d.authors {
-            *author_counts.entry(a.to_string()).or_insert(0) += 1;
+            let key = a.to_bibtex_author();
+            if !key.trim().is_empty() {
+                *author_counts.entry(key).or_insert(0) += 1;
+            }
         }
         if let Some(v) = d.venue_display() {
             if !v.trim().is_empty() {
@@ -2570,7 +2658,10 @@ fn App() -> Element {
                     div {
                         div { class: "sidebar-section-title", "Top Authors" }
                         if let Some(ref auth) = sel_auth {
-                            if !top_authors.iter().any(|(a, _)| a == auth || a.contains(auth)) {
+                            if !top_authors.iter().any(|(a, _)| {
+                                let parsed_a = Author::parse(a);
+                                author_matches_selection(&parsed_a, auth)
+                            }) {
                                 div {
                                     class: "sidebar-item active",
                                     onclick: move |_| selected_author.set(None),
@@ -2583,21 +2674,37 @@ fn App() -> Element {
                             }
                         }
                         for (auth, cnt) in top_authors {
-                            div {
-                                key: "{auth}",
-                                class: if selected_author.read().as_ref().map(|sel| auth == *sel || auth.contains(sel) || sel.contains(&auth)).unwrap_or(false) { "sidebar-item active" } else { "sidebar-item" },
-                                onclick: {
-                                    let auth = auth.clone();
-                                    move |_| {
-                                        if selected_author.read().as_ref() == Some(&auth) {
-                                            selected_author.set(None);
-                                        } else {
-                                            selected_author.set(Some(auth.clone()));
-                                        }
+                            {
+                                let is_auth_active = selected_author
+                                    .read()
+                                    .as_ref()
+                                    .map(|sel| {
+                                        let parsed_a = Author::parse(&auth);
+                                        author_matches_selection(&parsed_a, sel)
+                                    })
+                                    .unwrap_or(false);
+                                rsx! {
+                                    div {
+                                        key: "{auth}",
+                                        class: if is_auth_active { "sidebar-item active" } else { "sidebar-item" },
+                                        onclick: {
+                                            let auth = auth.clone();
+                                            move |_| {
+                                                let cur_opt = selected_author.read().clone();
+                                                if let Some(ref cur) = cur_opt {
+                                                    let parsed = Author::parse(&auth);
+                                                    if author_matches_selection(&parsed, cur) {
+                                                        selected_author.set(None);
+                                                        return;
+                                                    }
+                                                }
+                                                selected_author.set(Some(auth.clone()));
+                                            }
+                                        },
+                                        span { style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{auth}" }
+                                        span { class: "sidebar-badge", "{cnt}" }
                                     }
-                                },
-                                span { style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{auth}" }
-                                span { class: "sidebar-badge", "{cnt}" }
+                                }
                             }
                         }
                     }
@@ -2605,6 +2712,19 @@ fn App() -> Element {
                     // Top Venues Section
                     div {
                         div { class: "sidebar-section-title", "Top Venues" }
+                        if let Some(ref ven) = sel_ven {
+                            if !top_venues.iter().any(|(v, _)| v == ven) {
+                                div {
+                                    class: "sidebar-item active",
+                                    onclick: move |_| selected_venue.set(None),
+                                    span {
+                                        style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                        "🏛 {ven} (active)"
+                                    }
+                                    span { class: "sidebar-badge", "✕" }
+                                }
+                            }
+                        }
                         for (ven, cnt) in top_venues {
                             div {
                                 key: "{ven}",
@@ -2767,26 +2887,31 @@ fn App() -> Element {
                                                     for author in doc.authors.iter() {
                                                         {
                                                             let bubble_text = format_author_bubble(author);
-                                                            let filter_key = if !author.last_name.is_empty() {
-                                                                author.last_name.clone()
-                                                            } else {
-                                                                author.full_name()
-                                                            };
-                                                            let is_auth_active = selected_author.read().as_ref().map(|sel| filter_key == *sel || author.full_name() == *sel || sel.contains(&filter_key)).unwrap_or(false);
+                                                            let filter_key = author.to_bibtex_author();
+                                                            let is_auth_active = selected_author
+                                                                .read()
+                                                                .as_ref()
+                                                                .map(|sel| author_matches_selection(author, sel))
+                                                                .unwrap_or(false);
+                                                            let a_clone = author.clone();
                                                             rsx! {
                                                                 span {
-                                                                    key: "{author.full_name()}",
+                                                                    key: "{filter_key}",
                                                                     class: if is_auth_active { "author-bubble active" } else { "author-bubble" },
-                                                                    title: "Filter library by author: {author.full_name()}",
+                                                                    title: "Filter library by author: {filter_key}",
                                                                     onclick: {
                                                                         let fk = filter_key.clone();
+                                                                        let a_for_click = a_clone.clone();
                                                                         move |e: MouseEvent| {
                                                                             e.stop_propagation();
-                                                                            if selected_author.read().as_ref() == Some(&fk) {
-                                                                                selected_author.set(None);
-                                                                            } else {
-                                                                                selected_author.set(Some(fk.clone()));
+                                                                            let cur_opt = selected_author.read().clone();
+                                                                            if let Some(ref cur) = cur_opt {
+                                                                                if author_matches_selection(&a_for_click, cur) {
+                                                                                    selected_author.set(None);
+                                                                                    return;
+                                                                                }
                                                                             }
+                                                                            selected_author.set(Some(fk.clone()));
                                                                         }
                                                                     },
                                                                     "{bubble_text}"
@@ -2814,9 +2939,27 @@ fn App() -> Element {
                                                 }
                                             }
                                             td { class: "doc-venue-cell",
-                                                span {
-                                                    title: "{doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default())}",
-                                                    "{doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default())}"
+                                                if let Some(v_disp) = doc.venue_display() {
+                                                    {
+                                                        let v_clone = v_disp.clone();
+                                                        let is_ven_active = selected_venue.read().as_ref() == Some(&v_disp);
+                                                        rsx! {
+                                                            span {
+                                                                class: if is_ven_active { "venue-badge active" } else { "venue-badge" },
+                                                                title: "Filter by venue: {v_disp}",
+                                                                style: "cursor: pointer;",
+                                                                onclick: move |e: MouseEvent| {
+                                                                    e.stop_propagation();
+                                                                    if selected_venue.read().as_ref() == Some(&v_clone) {
+                                                                        selected_venue.set(None);
+                                                                    } else {
+                                                                        selected_venue.set(Some(v_clone.clone()));
+                                                                    }
+                                                                },
+                                                                "{v_disp}"
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2899,26 +3042,31 @@ fn App() -> Element {
                                             for author in doc.authors.iter() {
                                                 {
                                                     let bubble_text = format_author_bubble(author);
-                                                    let filter_key = if !author.last_name.is_empty() {
-                                                        author.last_name.clone()
-                                                    } else {
-                                                        author.full_name()
-                                                    };
-                                                    let is_auth_active = selected_author.read().as_ref().map(|sel| filter_key == *sel || author.full_name() == *sel || sel.contains(&filter_key)).unwrap_or(false);
+                                                    let filter_key = author.to_bibtex_author();
+                                                    let is_auth_active = selected_author
+                                                        .read()
+                                                        .as_ref()
+                                                        .map(|sel| author_matches_selection(author, sel))
+                                                        .unwrap_or(false);
+                                                    let a_clone = author.clone();
                                                     rsx! {
                                                         span {
-                                                            key: "{author.full_name()}",
+                                                            key: "{filter_key}",
                                                             class: if is_auth_active { "author-bubble active" } else { "author-bubble" },
-                                                            title: "Filter library by author: {author.full_name()}",
+                                                            title: "Filter library by author: {filter_key}",
                                                             onclick: {
                                                                 let fk = filter_key.clone();
+                                                                let a_for_click = a_clone.clone();
                                                                 move |e: MouseEvent| {
                                                                     e.stop_propagation();
-                                                                    if selected_author.read().as_ref() == Some(&fk) {
-                                                                        selected_author.set(None);
-                                                                    } else {
-                                                                        selected_author.set(Some(fk.clone()));
+                                                                    let cur_opt = selected_author.read().clone();
+                                                                    if let Some(ref cur) = cur_opt {
+                                                                        if author_matches_selection(&a_for_click, cur) {
+                                                                            selected_author.set(None);
+                                                                            return;
+                                                                        }
                                                                     }
+                                                                    selected_author.set(Some(fk.clone()));
                                                                 }
                                                             },
                                                             "{bubble_text}"
@@ -2930,8 +3078,26 @@ fn App() -> Element {
                                         span { "•" }
                                         span { "{doc.file_name} ({doc.file_size_bytes as f64 / 1_048_576.0:.1} MB)" }
                                         if let Some(ref v) = doc.venue_display() {
-                                            span { "•" }
-                                            span { style: "color: var(--text-muted);", "{v}" }
+                                            {
+                                                let v_clone = v.clone();
+                                                let is_ven_active = selected_venue.read().as_ref() == Some(v);
+                                                rsx! {
+                                                    span { "•" }
+                                                    span {
+                                                        style: if is_ven_active { "color: var(--accent); font-weight: 500; cursor: pointer;" } else { "color: var(--text-muted); cursor: pointer;" },
+                                                        title: "Filter by venue: {v}",
+                                                        onclick: move |e: MouseEvent| {
+                                                            e.stop_propagation();
+                                                            if selected_venue.read().as_ref() == Some(&v_clone) {
+                                                                selected_venue.set(None);
+                                                            } else {
+                                                                selected_venue.set(Some(v_clone.clone()));
+                                                            }
+                                                        },
+                                                        "{v}"
+                                                    }
+                                                }
+                                            }
                                         }
                                         if !doc.references.is_empty() {
                                             span { "•" }
@@ -3020,5 +3186,61 @@ fn App() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mouse_core::Author;
+
+    #[test]
+    fn test_author_matches_selection_same_last_different_first() {
+        let auth1 = Author::new("John", "Smith");
+        let auth2 = Author::new("Alice", "Smith");
+        assert!(!author_matches_selection(&auth1, "Smith, Alice"));
+        assert!(!author_matches_selection(&auth2, "Smith, John"));
+        assert!(author_matches_selection(&auth1, "Smith, John"));
+        assert!(author_matches_selection(&auth2, "Smith, Alice"));
+    }
+
+    #[test]
+    fn test_author_matches_selection_initials_and_abbrev() {
+        let auth = Author::new("Carlos", "da Costa Filho");
+        assert!(author_matches_selection(&auth, "da Costa Filho, Carlos"));
+        assert!(author_matches_selection(&auth, "da Costa Filho, C."));
+        assert!(author_matches_selection(&auth, "da Costa Filho, C"));
+
+        let auth_antonio = Author::new("Antonio", "da Costa Filho");
+        assert!(!author_matches_selection(
+            &auth_antonio,
+            "da Costa Filho, Carlos"
+        ));
+        assert!(!author_matches_selection(
+            &auth_antonio,
+            "da Costa Filho, C."
+        ));
+    }
+
+    #[test]
+    fn test_author_matches_selection_single_letter_initials() {
+        let auth_y = Author::new("Y.", "Wang");
+        let auth_h = Author::new("H.", "Wang");
+        assert!(author_matches_selection(&auth_y, "Wang, Y."));
+        assert!(!author_matches_selection(&auth_y, "Wang, H."));
+        assert!(!author_matches_selection(&auth_h, "Wang, Y."));
+        assert!(author_matches_selection(&auth_h, "Wang, H."));
+    }
+
+    #[test]
+    fn test_author_bubble_formatting() {
+        let auth1 = Author::new("Carlos", "da Costa Filho");
+        assert_eq!(format_author_bubble(&auth1), "da Costa Filho, C.");
+
+        let auth2 = Author::new("Ashish", "Vaswani");
+        assert_eq!(format_author_bubble(&auth2), "Vaswani, A.");
+
+        let auth3 = Author::new("Yoshua", "Bengio");
+        assert_eq!(format_author_bubble(&auth3), "Bengio, Y.");
     }
 }

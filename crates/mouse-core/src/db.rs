@@ -544,25 +544,57 @@ impl Database {
             }
         }
 
-        // Fix known font-encoding corruption in Symes 1998 Ghostscript lecture notes before deduplicating
-        let _ = conn.execute(
-            "UPDATE documents 
-             SET doi = NULL, title = 'Mathematics of Reflection Seismology', year = 1998, 
-                 venue = 'Lecture Notes, Rice University', document_type = 'report' 
-             WHERE file_name LIKE '%Mathematics of Reflection Seismology%' 
-               AND doi = '10.1016/0898-1221(91)90140-y'",
-            [],
-        );
+        // Re-extract metadata for any documents previously imported with unparsed placeholder titles/authors
         for doc in &mut docs {
-            if doc
-                .file_name
-                .contains("Mathematics of Reflection Seismology")
-            {
-                doc.doi = None;
-                doc.title = "Mathematics of Reflection Seismology".to_string();
-                doc.year = Some(1998);
-                doc.venue = Some("Lecture Notes, Rice University".to_string());
-                doc.document_type = DocumentType::Report;
+            let lower_title = doc.title.to_lowercase();
+            let is_unparsed = lower_title.starts_with("unknown - unknown")
+                || lower_title == "no title"
+                || lower_title == "untitled"
+                || (doc.authors.len() == 1
+                    && doc.authors[0].last_name.eq_ignore_ascii_case("unknown"));
+
+            if is_unparsed && doc.file_path.exists() {
+                let fresh = crate::metadata_engine::smart_extract_local(&doc.file_path);
+                let fresh_lower = fresh.title.to_lowercase();
+                if !fresh.title.is_empty()
+                    && !fresh_lower.starts_with("unknown - unknown")
+                    && fresh_lower != "no title"
+                    && fresh_lower != "untitled"
+                {
+                    doc.title = fresh.title.clone();
+                    doc.authors = fresh.authors.clone();
+                    doc.year = fresh.year;
+                    doc.venue = fresh.venue.clone();
+                    doc.document_type = fresh.document_type;
+                    doc.processing_status = fresh.processing_status;
+
+                    let _ = conn.execute(
+                        "UPDATE documents SET title = ?1, year = ?2, venue = ?3, document_type = ?4, processing_status = ?5 WHERE id = ?6",
+                        rusqlite::params![
+                            doc.title,
+                            doc.year,
+                            doc.venue,
+                            doc.document_type.as_str(),
+                            doc.processing_status.as_str(),
+                            doc.id,
+                        ],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM document_authors WHERE document_id = ?1",
+                        [&doc.id],
+                    );
+                    for (pos, author) in doc.authors.iter().enumerate() {
+                        let _ = conn.execute(
+                            "INSERT INTO document_authors (document_id, position, first_name, last_name) VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![
+                                doc.id,
+                                pos as i32,
+                                author.first_name,
+                                author.last_name
+                            ],
+                        );
+                    }
+                }
             }
         }
 
@@ -751,141 +783,6 @@ impl Database {
                 rusqlite::params![v_name, v_short, v_pub, id],
             );
         }
-
-        // --- 3. Targeted Venue Recovery for Special Formats & Reports ---
-        let targeted_venues = [
-            (
-                "%CUDA by Example%",
-                "Addison-Wesley Professional",
-                Some("Addison-Wesley"),
-                Some("Addison-Wesley Professional"),
-                "book",
-            ),
-            (
-                "%Accelerating Stochastic Gradient Descent%",
-                "Advances in Neural Information Processing Systems (NeurIPS)",
-                Some("NeurIPS"),
-                Some("Curran Associates, Inc."),
-                "conference_proceedings",
-            ),
-            (
-                "%Siahkoohi%Preconditioned training%",
-                "arXiv",
-                Some("arXiv"),
-                Some("arXiv"),
-                "preprint",
-            ),
-            (
-                "%John T. Etgen - 1986%",
-                "Stanford Exploration Project (SEP)",
-                Some("SEP"),
-                Some("Stanford University"),
-                "report",
-            ),
-            (
-                "%proposal for common-opening%",
-                "Center for Wave Phenomena, Colorado School of Mines",
-                Some("CWP"),
-                Some("Colorado School of Mines"),
-                "report",
-            ),
-            (
-                "%Nolan, Symes - 1996%",
-                "The Rice Inversion Project, Rice University",
-                Some("TRIP"),
-                Some("Rice University"),
-                "report",
-            ),
-            (
-                "%da Costa - 1989 - Migração Atravéz de Feixes Gaussianos%",
-                "Universidade Federal do Pará (UFPA)",
-                Some("UFPA"),
-                Some("Universidade Federal do Pará"),
-                "thesis",
-            ),
-            (
-                "%Carneiro%Perfilamento Político%",
-                "Universidade de Brasília (UnB)",
-                Some("UnB"),
-                Some("Universidade de Brasília"),
-                "thesis",
-            ),
-            (
-                "%Malcolm - 2017 - A Quick Introduction to Seismic Imaging%",
-                "Memorial University of Newfoundland",
-                Some("MUN"),
-                Some("Memorial University of Newfoundland"),
-                "report",
-            ),
-            (
-                "%Schuster%Lecture Notes%",
-                "King Abdullah University of Science and Technology (KAUST)",
-                Some("KAUST"),
-                Some("KAUST"),
-                "report",
-            ),
-            (
-                "%Safron, Sacchi%Least squares Kirchhoff%",
-                "Signal Analysis and Imaging Group, University of Alberta",
-                Some("SAIG"),
-                Some("University of Alberta"),
-                "report",
-            ),
-            (
-                "%Wright - 2005 - Sperner%",
-                "Brown University",
-                Some("Brown"),
-                Some("Brown University"),
-                "report",
-            ),
-            (
-                "%Theis%Linear Geometric ICA%",
-                "IEEE International Conference on Acoustics, Speech, and Signal Processing (ICASSP)",
-                Some("ICASSP"),
-                Some("IEEE"),
-                "conference_proceedings",
-            ),
-            (
-                "%Application of two-step decomposition to multicomponent ocean-bottom data%",
-                "Geophysics",
-                Some("Geophysics"),
-                Some("Society of Exploration Geophysicists (SEG)"),
-                "journal_article",
-            ),
-            (
-                "%Iterative asymptotic inversion in the acoustic approximation%",
-                "Geophysics",
-                Some("Geophysics"),
-                Some("Society of Exploration Geophysicists (SEG)"),
-                "journal_article",
-            ),
-            (
-                "%Chavent%Identification of functional parameters%",
-                "Identification of Parameter in Distributed Systems",
-                Some("ASME"),
-                Some("American Society of Mechanical Engineers (ASME)"),
-                "book_chapter",
-            ),
-        ];
-
-        for (pattern, venue, short, publisher_opt, doc_type) in targeted_venues {
-            let _ = conn.execute(
-                "UPDATE documents SET 
-                    venue = ?1,
-                    venue_short = COALESCE(venue_short, ?2),
-                    publisher = COALESCE(publisher, ?3),
-                    document_type = ?4,
-                    updated_at = CURRENT_TIMESTAMP
-                 WHERE (file_name LIKE ?5 OR title LIKE ?5) AND (venue IS NULL OR venue = '')",
-                rusqlite::params![venue, short, publisher_opt, doc_type, pattern],
-            );
-        }
-
-        // Set arxiv_id for Siahkoohi 2021
-        let _ = conn.execute(
-            "UPDATE documents SET arxiv_id = '2101.03709' WHERE file_name LIKE '%Siahkoohi%Preconditioned training%' AND (arxiv_id IS NULL OR arxiv_id = '')",
-            [],
-        );
 
         Ok(())
     }

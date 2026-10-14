@@ -269,3 +269,72 @@ fn test_clean_spaced_letters_full_words() {
         "Normal Unspaced Title"
     );
 }
+
+#[test]
+fn test_is_usable_extracted_text() {
+    assert!(!is_usable_extracted_text(""));
+    assert!(!is_usable_extracted_text("   \x0c\x0c  "));
+    // Type 3 font garbage without valid words
+    let gibberish = "F—; =DK7I3].C?LM= @\"[7I%; F--™M, #   % d 1 0\"  #a %  OYE*; =\"=d@BIBC?L";
+    assert!(!is_usable_extracted_text(gibberish));
+
+    // Valid academic text
+    let valid = "Mathematics of Reflection Seismology\nWilliam W. Symes\nDepartment of Computational and Applied Mathematics, Rice University";
+    assert!(is_usable_extracted_text(valid));
+}
+
+#[test]
+fn test_symes_header_ocr_extraction() {
+    let ocr_text = "\
+Mathematics of Reflection Seismology
+
+William W. Symes*
+
+August 2, 1998
+
+Contents
+
+1 Introduction and Overview
+2 The Nature of Seismic Reflection Data
+3 Acoustic Model of Reflection
+
+*The Rice Inversion Project, Department of Computational and Applied Mathematics, Rice University, Houston TX 77251-1892
+";
+
+    assert_eq!(
+        extract_candidate_title_from_text(ocr_text),
+        Some("Mathematics of Reflection Seismology".to_string())
+    );
+
+    let authors = extract_candidate_authors_from_text(ocr_text);
+    assert_eq!(authors.len(), 1);
+    assert_eq!(authors[0].first_name, "William W.");
+    assert_eq!(authors[0].last_name, "Symes");
+
+    assert_eq!(extract_year_from_header_text(ocr_text), Some(1998));
+
+    assert_eq!(
+        crate::publisher::detect_venue_in_text(ocr_text),
+        Some("The Rice Inversion Project, Rice University".to_string())
+    );
+}
+
+#[test]
+fn test_smart_extract_local_symes_book0_file() {
+    let book0_path = std::path::Path::new(
+        "/home/cdacosta/Articles/Unknown/Unknown/Unknown - Unknown - book0.pdf.pdf",
+    );
+    if book0_path.exists() {
+        let doc = smart_extract_local(book0_path);
+        assert_eq!(doc.title, "Mathematics of Reflection Seismology");
+        assert_eq!(doc.authors[0].last_name, "Symes");
+        assert_eq!(doc.authors[0].first_name, "William W.");
+        assert_eq!(doc.year, Some(1998));
+        assert_eq!(doc.document_type, DocumentType::Report);
+        assert!(doc
+            .venue
+            .as_deref()
+            .unwrap_or("")
+            .contains("Rice University"));
+    }
+}

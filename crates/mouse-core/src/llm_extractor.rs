@@ -77,7 +77,7 @@ impl GeminiExtractor {
                 .iter()
                 .map(|text| {
                     let clean = if text.len() > 8000 {
-                        &text[..8000]
+                        crate::text_utils::safe_truncate_str(text, 8000)
                     } else if text.trim().is_empty() {
                         "academic research document"
                     } else {
@@ -163,11 +163,7 @@ impl GeminiExtractor {
     /// Single-shot comprehensive metadata & references extraction to minimize token cost and API calls.
     pub fn extract(&self, text_snippet: &str) -> Result<LlmExtractedMetadata, LlmError> {
         // Limit snippet to first ~6,000 chars to minimize latency and tokens
-        let clean_snippet = if text_snippet.len() > 6000 {
-            &text_snippet[..6000]
-        } else {
-            text_snippet
-        };
+        let clean_snippet = crate::text_utils::safe_truncate_str(text_snippet, 6000);
         let prompt = format!(
             "You are an expert academic paper metadata extractor. Analyze the following text extracted from a research paper (header, front matter, and bibliography/references section).\n\
 Extract ALL requested fields into a clean JSON object.\n\
