@@ -345,6 +345,273 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
     },
 ];
 
+fn is_likely_venue_short_name(inside: &str, outside: &str) -> bool {
+    let lower_out = outside.to_lowercase();
+    // 1. Theses, dissertations, and academic degrees never have venue acronyms in parentheses
+    if lower_out.contains("thesis")
+        || lower_out.contains("dissertation")
+        || lower_out.contains("ph.d.")
+        || lower_out.contains("phd")
+        || lower_out.contains("doctoral")
+        || lower_out.contains("doctor of")
+        || lower_out.contains("master")
+        || lower_out.contains("bachelor")
+    {
+        return false;
+    }
+
+    let trimmed_in = inside.trim();
+    if trimmed_in.is_empty() || trimmed_in.len() > 25 {
+        return false;
+    }
+
+    // 2. Reject non-acronym qualifiers and journal sections
+    let lower_in = trimmed_in.to_lowercase();
+    let blacklisted = [
+        "general",
+        "atmospheres",
+        "oceans",
+        "solid earth",
+        "planets",
+        "space physics",
+        "biogeosciences",
+        "special issue",
+        "draft",
+        "preprint",
+        "under review",
+        "supplement",
+        "supplementary",
+        "part a",
+        "part b",
+        "part c",
+        "series a",
+        "series b",
+        "series c",
+        "extended abstract",
+    ];
+    if blacklisted
+        .iter()
+        .any(|&b| lower_in == b || lower_in.starts_with(b))
+    {
+        return false;
+    }
+
+    // 3. Must be an acronym or formatted abbreviation:
+    // - Mixed-case acronym with >= 2 uppercase letters (e.g. "NeurIPS", "Siggraph", "AISTATS")
+    // - Abbreviation containing dots (e.g. "Proc. IEEE", "Conf.", "Trans.")
+    // - All uppercase letters/digits/symbols with length between 2 and 12 (e.g. "ISMA", "CVPR", "IEEE", "PPIM 2025")
+    let upper_count = trimmed_in
+        .chars()
+        .filter(|c| c.is_ascii_uppercase())
+        .count();
+    let has_abbrev_dot = trimmed_in.contains('.');
+
+    if upper_count >= 2 || has_abbrev_dot {
+        return true;
+    }
+
+    if trimmed_in.len() >= 2
+        && trimmed_in.len() <= 12
+        && trimmed_in.chars().all(|c| {
+            c.is_ascii_uppercase()
+                || c.is_ascii_digit()
+                || c == ' '
+                || c == '-'
+                || c == '\''
+                || c == '&'
+        })
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Determines if a string represents a thesis or dissertation degree/venue.
+pub fn is_thesis_venue(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    lower.contains("thesis")
+        || lower.contains("dissertation")
+        || lower.contains("doctor of philosophy")
+        || lower.contains("ph.d.")
+        || lower.contains("phd")
+        || lower.contains("doctoral")
+        || lower.contains("master's")
+        || lower.contains("masters")
+        || lower.contains("master of")
+        || lower.contains("m.sc.")
+        || lower.contains("msc")
+}
+
+fn is_pure_thesis_indicator(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    let lower_trim = lower.trim();
+    if lower_trim == "thesis"
+        || lower_trim == "dissertation"
+        || lower_trim == "doctoral dissertation"
+        || lower_trim == "doctoral thesis"
+        || lower_trim == "ph.d. thesis"
+        || lower_trim == "phd thesis"
+        || lower_trim == "ph.d. dissertation"
+        || lower_trim == "phd dissertation"
+        || lower_trim == "ph.d."
+        || lower_trim == "phd"
+        || lower_trim == "doctor of philosophy"
+        || lower_trim == "thesis for doctor of philosophy"
+        || lower_trim == "master's thesis"
+        || lower_trim == "masters thesis"
+        || lower_trim == "master thesis"
+        || lower_trim == "master of science thesis"
+        || lower_trim == "master of science"
+        || lower_trim == "m.sc. thesis"
+        || lower_trim == "msc thesis"
+    {
+        return true;
+    }
+    if lower_trim.starts_with("thesis for doctor of philosophy")
+        || lower_trim.starts_with("ph.d. thesis")
+        || lower_trim.starts_with("phd thesis")
+        || lower_trim.starts_with("master's thesis")
+        || lower_trim.starts_with("master of science thesis")
+    {
+        let inst_keywords = [
+            "university",
+            "institute",
+            "college",
+            "school",
+            "universidade",
+            "universität",
+            "école",
+        ];
+        if !inst_keywords.iter().any(|k| lower_trim.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_institution_from_thesis_str(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let lower = trimmed.to_lowercase();
+
+    // 1. Try comma separation: e.g. "Ph.D. Thesis, California Institute of Technology"
+    if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed
+            .split(',')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        let non_thesis: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|p| !is_pure_thesis_indicator(p))
+            .collect();
+
+        if !non_thesis.is_empty() {
+            let non_thesis_joined = non_thesis.join(", ");
+            let inst_part = non_thesis
+                .iter()
+                .find(|p| {
+                    let l = p.to_lowercase();
+                    l.contains("university")
+                        || l.contains("institute")
+                        || l.contains("college")
+                        || l.contains("school")
+                        || l.contains("universidade")
+                        || l.contains("universität")
+                })
+                .copied()
+                .unwrap_or(non_thesis_joined.as_str());
+
+            let clean_inst =
+                if inst_part.to_lowercase().contains("department of") && inst_part.contains(',') {
+                    inst_part.split(',').last().unwrap_or(inst_part).trim()
+                } else {
+                    inst_part
+                };
+
+            if !clean_inst.is_empty() {
+                return Some(clean_inst.to_string());
+            }
+        }
+    }
+
+    // 2. Try prefix before thesis suffix: e.g. "University of Calgary Master's Thesis"
+    let suffixes = [
+        "master's thesis",
+        "masters thesis",
+        "master of science thesis",
+        "master thesis",
+        "ph.d. thesis",
+        "phd thesis",
+        "doctoral thesis",
+        "doctoral dissertation",
+        "dissertation",
+        "thesis",
+    ];
+
+    for suff in suffixes {
+        if lower.ends_with(suff) && lower.len() > suff.len() {
+            let prefix = trimmed[..trimmed.len() - suff.len()]
+                .trim()
+                .trim_end_matches(['-', ',', ':'])
+                .trim();
+            if !prefix.is_empty() {
+                let l_pref = prefix.to_lowercase();
+                let inst_keywords = [
+                    "university",
+                    "institute",
+                    "college",
+                    "school",
+                    "universidade",
+                    "universität",
+                    "école",
+                ];
+                if inst_keywords.iter().any(|k| l_pref.contains(k)) {
+                    return Some(prefix.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Normalizes a thesis or dissertation venue into concise "PhD Thesis" or "MSc Thesis" form,
+/// optionally appending the university or research institution if present.
+pub fn normalize_thesis_venue(raw: &str, institution: Option<&str>) -> String {
+    let unescaped = crate::text_utils::unescape_html(raw);
+    let trimmed = unescaped.trim();
+    let lower = trimmed.to_lowercase();
+
+    let level = if lower.contains("master") || lower.contains("m.sc.") || lower.contains("msc") {
+        "MSc Thesis"
+    } else if lower.contains("bachelor") || lower.contains("b.sc.") || lower.contains("bsc") {
+        "BSc Thesis"
+    } else {
+        "PhD Thesis"
+    };
+
+    let school = extract_institution_from_thesis_str(trimmed).or_else(|| {
+        institution.and_then(|inst| {
+            let inst_trim = inst.trim();
+            if !inst_trim.is_empty() && !is_thesis_venue(inst_trim) {
+                Some(inst_trim.to_string())
+            } else {
+                None
+            }
+        })
+    });
+
+    if let Some(s) = school {
+        if !s.is_empty() {
+            return format!("{level}, {s}");
+        }
+    }
+    level.to_string()
+}
+
 /// Normalizes a venue string into a long title, an optional short title, and an optional publisher.
 /// If a venue cannot be resolved to a short and long pair, returns the trimmed raw string as the single title.
 pub fn normalize_venue(raw: &str) -> NormalizedVenue {
@@ -361,6 +628,17 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
             name: "arXiv".to_string(),
             short_name: Some("arXiv".to_string()),
             publisher: Some("arXiv".to_string()),
+        };
+    }
+
+    // Direct normalization for Thesis / Dissertation to concise "PhD Thesis" / "MSc Thesis"
+    if is_thesis_venue(trimmed) {
+        let detected_pub = crate::publisher::detect_publisher_in_text(trimmed);
+        let norm_thesis = normalize_thesis_venue(trimmed, detected_pub.as_deref());
+        return NormalizedVenue {
+            name: norm_thesis,
+            short_name: None,
+            publisher: detected_pub,
         };
     }
 
@@ -406,13 +684,32 @@ pub fn normalize_venue(raw: &str) -> NormalizedVenue {
                 .trim_end_matches(['-', ':', ','])
                 .trim();
             let inside = trimmed[open + 1..close].trim();
-            if !outside.is_empty() && !inside.is_empty() && inside.len() <= 25 {
-                let detected_pub = crate::publisher::detect_publisher_in_text(trimmed);
-                return NormalizedVenue {
-                    name: outside.to_string(),
-                    short_name: Some(inside.to_string()),
-                    publisher: detected_pub,
-                };
+            if !outside.is_empty() && !inside.is_empty() {
+                if is_likely_venue_short_name(inside, outside) {
+                    let detected_pub = crate::publisher::detect_publisher_in_text(trimmed);
+                    return NormalizedVenue {
+                        name: outside.to_string(),
+                        short_name: Some(inside.to_string()),
+                        publisher: detected_pub,
+                    };
+                } else {
+                    let lower_out = outside.to_lowercase();
+                    let is_thesis = lower_out.contains("thesis")
+                        || lower_out.contains("dissertation")
+                        || lower_out.contains("ph.d.")
+                        || lower_out.contains("phd")
+                        || lower_out.contains("doctoral")
+                        || lower_out.contains("doctor of")
+                        || lower_out.contains("master");
+                    if is_thesis {
+                        let detected_pub = crate::publisher::detect_publisher_in_text(trimmed);
+                        return NormalizedVenue {
+                            name: outside.to_string(),
+                            short_name: None,
+                            publisher: detected_pub,
+                        };
+                    }
+                }
             }
         }
     }
@@ -562,5 +859,57 @@ mod tests {
 
         let v4 = normalize_venue("Workshop on Systems &amp; Control");
         assert_eq!(v4.name, "Workshop on Systems & Control");
+    }
+
+    #[test]
+    fn test_parenthesis_extraction_thesis_and_qualifiers() {
+        // Doctoral thesis with academic discipline in parens normalizes to "PhD Thesis"
+        let v1 = normalize_venue("Thesis for Doctor of Philosophy (Geophysics)");
+        assert_eq!(v1.name, "PhD Thesis");
+        assert_eq!(v1.short_name, None);
+
+        // PhD dissertation with major
+        let v2 = normalize_venue("Ph.D. Dissertation (Computer Science)");
+        assert_eq!(v2.name, "PhD Thesis");
+        assert_eq!(v2.short_name, None);
+
+        // Master's thesis
+        let v3 = normalize_venue("Master's Thesis (Applied Mathematics)");
+        assert_eq!(v3.name, "MSc Thesis");
+        assert_eq!(v3.short_name, None);
+
+        // Thesis with university institution
+        let v_caltech = normalize_venue("Ph.D. Thesis, California Institute of Technology");
+        assert_eq!(
+            v_caltech.name,
+            "PhD Thesis, California Institute of Technology"
+        );
+        assert_eq!(v_caltech.short_name, None);
+
+        let v_eth = normalize_venue("Dissertation, Swiss Federal Institute of Technology Zurich");
+        assert_eq!(
+            v_eth.name,
+            "PhD Thesis, Swiss Federal Institute of Technology Zurich"
+        );
+
+        let v_alberta = normalize_venue(
+            "Master of Science thesis, Department of Physics, University of Alberta",
+        );
+        assert_eq!(v_alberta.name, "MSc Thesis, University of Alberta");
+
+        let v_calgary = normalize_venue("University of Calgary Master's Thesis");
+        assert_eq!(v_calgary.name, "MSc Thesis, University of Calgary");
+
+        let v_ubc = normalize_venue("Master's thesis, The University of British Columbia");
+        assert_eq!(v_ubc.name, "MSc Thesis, The University of British Columbia");
+
+        // Journal with section qualifier in parentheses
+        let v4 = normalize_venue("Journal of the Royal Statistical Society. Series A (General)");
+        assert_eq!(v4.short_name, None);
+
+        // Valid mixed-case acronym not in registry
+        let v5 = normalize_venue("International Workshop on Neural Audio (NeurAudio)");
+        assert_eq!(v5.name, "International Workshop on Neural Audio");
+        assert_eq!(v5.short_name.as_deref(), Some("NeurAudio"));
     }
 }

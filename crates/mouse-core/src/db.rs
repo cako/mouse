@@ -282,6 +282,36 @@ impl Database {
              WHERE venue LIKE '%&amp%' OR title LIKE '%&amp%'",
             [],
         );
+
+        // Sanitize existing titles containing raw HTML tags, footnote markers, or spacing glitches
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT id, title FROM documents WHERE title LIKE '%<%>%'")
+        {
+            let updates: Vec<(String, String)> = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .filter_map(|(id, title)| {
+                            let cleaned = crate::text_utils::clean_title_html(&title);
+                            if cleaned != title {
+                                Some((id, cleaned))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for (id, cleaned) in updates {
+                let _ = conn.execute(
+                    "UPDATE documents SET title = ? WHERE id = ?",
+                    rusqlite::params![cleaned, id],
+                );
+            }
+        }
         let _ = conn.execute(
             "UPDATE documents SET 
                 venue_short = 'IMAGE'
@@ -296,6 +326,42 @@ impl Database {
              WHERE (venue = 'International Meeting for Applied Geoscience & Energy' 
                     OR venue = 'International Meeting for Applied Geoscience &amp; Energy')
                AND (venue_short IS NULL OR venue_short = '')",
+            [],
+        );
+
+        // Self-healing migration: normalize thesis venues to concise "PhD Thesis" / "MSc Thesis" form and clear spurious venue_short
+        let _ = conn.execute(
+            "UPDATE documents SET 
+                venue = CASE 
+                    WHEN (venue LIKE '%master%' OR venue LIKE '%m.sc%' OR venue LIKE '%msc%') AND publisher IS NOT NULL AND publisher != ''
+                        THEN 'MSc Thesis, ' || publisher
+                    WHEN (venue LIKE '%master%' OR venue LIKE '%m.sc%' OR venue LIKE '%msc%')
+                        THEN 'MSc Thesis'
+                    WHEN publisher IS NOT NULL AND publisher != ''
+                        THEN 'PhD Thesis, ' || publisher
+                    ELSE 'PhD Thesis'
+                END,
+                venue_short = NULL 
+             WHERE (document_type = 'thesis' OR venue LIKE '%thesis%' OR venue LIKE '%dissertation%' OR venue LIKE '%doctor of philosophy%')",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE references_graph SET 
+                venue = CASE 
+                    WHEN (venue LIKE '%master%' OR venue LIKE '%m.sc%' OR venue LIKE '%msc%')
+                        THEN 'MSc Thesis'
+                    ELSE 'PhD Thesis'
+                END,
+                venue_short = NULL 
+             WHERE (venue LIKE '%thesis%' OR venue LIKE '%dissertation%' OR venue LIKE '%doctor of philosophy%')",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE documents SET venue_short = NULL WHERE venue_short = 'General'",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE references_graph SET venue_short = NULL WHERE venue_short = 'General'",
             [],
         );
 

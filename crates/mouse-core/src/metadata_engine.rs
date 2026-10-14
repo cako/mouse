@@ -343,6 +343,14 @@ impl MetadataEngine {
             }
         }
         let final_publisher = final_publisher.map(|p| normalize_publisher(&p));
+        if let Some(ref v) = final_venue {
+            if crate::venue::is_thesis_venue(v) {
+                final_venue = Some(crate::venue::normalize_thesis_venue(
+                    v,
+                    final_publisher.as_deref(),
+                ));
+            }
+        }
 
         // Normalize references and calculate reference simhashes
         for r in &mut references {
@@ -719,6 +727,14 @@ impl MetadataEngine {
             }
         }
         updated.publisher = updated.publisher.map(|p| normalize_publisher(&p));
+        if let Some(ref v) = updated.venue {
+            if crate::venue::is_thesis_venue(v) {
+                updated.venue = Some(crate::venue::normalize_thesis_venue(
+                    v,
+                    updated.publisher.as_deref(),
+                ));
+            }
+        }
 
         // Normalize references simhashes
         for r in &mut updated.references {
@@ -874,6 +890,14 @@ impl MetadataEngine {
             }
         }
         updated.publisher = updated.publisher.map(|p| normalize_publisher(&p));
+        if let Some(ref v) = updated.venue {
+            if crate::venue::is_thesis_venue(v) {
+                updated.venue = Some(crate::venue::normalize_thesis_venue(
+                    v,
+                    updated.publisher.as_deref(),
+                ));
+            }
+        }
 
         for r in &mut updated.references {
             if let Some(ref v) = r.venue {

@@ -124,6 +124,26 @@ fn test_venue_display_formatting() {
     doc.venue = None;
     doc.venue_short = None;
     assert_eq!(doc.venue_display(), None);
+
+    // Thesis venues format to "PhD Thesis" and "MSc Thesis"
+    let mut thesis_doc = mock_document("t1", "Dissertation Title");
+    thesis_doc.venue = Some("Thesis for Doctor of Philosophy".to_string());
+    thesis_doc.publisher = Some("Colorado School of Mines".to_string());
+    assert_eq!(
+        thesis_doc.venue_display(),
+        Some("PhD Thesis, Colorado School of Mines".to_string())
+    );
+
+    let mut msc_doc = mock_document("t2", "Master Thesis");
+    msc_doc.venue = Some("University of Calgary Master's Thesis".to_string());
+    assert_eq!(
+        msc_doc.venue_display(),
+        Some("MSc Thesis, University of Calgary".to_string())
+    );
+
+    let mut generic_phd = mock_document("t3", "General PhD");
+    generic_phd.venue = Some("Ph.D. Thesis".to_string());
+    assert_eq!(generic_phd.venue_display(), Some("PhD Thesis".to_string()));
 }
 
 #[test]

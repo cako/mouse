@@ -15,8 +15,9 @@ pub mod vector_db;
 pub mod venue;
 
 pub use text_utils::{
-    clean_author_raw_str, clean_author_token, contains_unprintable_or_control,
-    is_plausible_author_name, is_plausible_title, strip_control_and_unprintable, unescape_html,
+    clean_author_raw_str, clean_author_token, clean_title_html, contains_unprintable_or_control,
+    html_to_bibtex, is_plausible_author_name, is_plausible_title, parse_title_tokens,
+    strip_control_and_unprintable, strip_html_tags, unescape_html, TitleToken,
 };
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};

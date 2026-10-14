@@ -562,6 +562,14 @@ impl Document {
             _ => None,
         }?;
 
+        // Format thesis venues into clean "PhD Thesis" / "MSc Thesis"
+        if crate::venue::is_thesis_venue(raw) || self.doc_type() == DocumentType::Thesis {
+            return Some(crate::venue::normalize_thesis_venue(
+                raw,
+                self.publisher.as_deref(),
+            ));
+        }
+
         let unescaped = crate::text_utils::unescape_html(raw.trim());
         if let Some(short) = &self.venue_short {
             let short_suffix = format!("({})", short.trim());
@@ -904,6 +912,9 @@ impl Document {
                 || s.contains("master's thesis")
                 || s.contains("masters thesis")
                 || s.contains("master thesis")
+                || s.contains("msc thesis")
+                || s.contains("m.sc. thesis")
+                || s.contains("doctor of philosophy")
         };
         if is_thesis(&venue_lower)
             || is_thesis(&journal_lower)
@@ -1094,8 +1105,8 @@ impl Document {
             .map(|y| y.to_string())
             .unwrap_or_else(|| "nd".to_string());
 
-        let title_word = self
-            .title
+        let clean_title = crate::text_utils::strip_html_tags(&self.title);
+        let title_word = clean_title
             .split_whitespace()
             .next()
             .unwrap_or("paper")
@@ -1105,6 +1116,11 @@ impl Document {
             .to_lowercase();
 
         format!("{}{}{}", author_token, year_str, title_word)
+    }
+
+    /// Returns the document title with all HTML tags stripped to clean plain text.
+    pub fn plain_title(&self) -> String {
+        crate::text_utils::strip_html_tags(&self.title)
     }
 
     /// Format as clean BibTeX entry.
@@ -1126,7 +1142,13 @@ impl Document {
             DocumentType::Thesis => {
                 let s = self.title.to_lowercase();
                 let v = self.venue.as_deref().unwrap_or("").to_lowercase();
-                if s.contains("master") || v.contains("master") {
+                if s.contains("master")
+                    || v.contains("master")
+                    || s.contains("msc")
+                    || v.contains("msc")
+                    || s.contains("m.sc.")
+                    || v.contains("m.sc.")
+                {
                     "mastersthesis"
                 } else {
                     "phdthesis"
@@ -1142,9 +1164,11 @@ impl Document {
             other => other.bibtex_entry_type(),
         };
 
+        let bib_title = crate::text_utils::html_to_bibtex(&self.title);
+
         let mut lines = Vec::new();
         lines.push(format!("@{entry_type}{{{key},"));
-        lines.push(format!("  title   = {{{}}},", self.title));
+        lines.push(format!("  title   = {{{bib_title}}},"));
         lines.push(format!("  author  = {{{author_str}}},"));
 
         if let Some(year) = self.year {

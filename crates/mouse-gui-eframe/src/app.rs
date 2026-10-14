@@ -1029,7 +1029,8 @@ impl MouseApp {
                         if interact.double_clicked() {
                             double_clicked_doc = Some(doc.clone());
                         }
-                        col_ui.label(RichText::new(&doc.title).size(13.5).color(if is_selected {
+                        let plain_t = doc.plain_title();
+                        col_ui.label(RichText::new(&plain_t).size(13.5).color(if is_selected {
                             colors.accent
                         } else {
                             colors.text_secondary
@@ -1193,7 +1194,8 @@ impl MouseApp {
                                 );
                             }
 
-                            ui.label(RichText::new(&doc.title).size(14.0).strong().color(
+                            let plain_t = doc.plain_title();
+                            ui.label(RichText::new(&plain_t).size(14.0).strong().color(
                                 if is_selected {
                                     colors.accent
                                 } else {
@@ -1323,8 +1325,9 @@ impl MouseApp {
                 ui.set_width(ui.available_width());
 
                 // Title
+                let plain_t = doc.plain_title();
                 ui.label(
-                    RichText::new(&doc.title)
+                    RichText::new(&plain_t)
                         .size(17.0)
                         .strong()
                         .color(colors.text_primary),

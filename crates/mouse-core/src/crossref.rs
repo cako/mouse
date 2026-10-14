@@ -169,7 +169,7 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
         .and_then(|v| v.as_str())
         .unwrap_or("Untitled")
         .trim();
-    let title = crate::text_utils::unescape_html(raw_title);
+    let title = crate::text_utils::clean_title_html(raw_title);
 
     let mut authors = Vec::new();
     if let Some(author_arr) = message.get("author").and_then(|a| a.as_array()) {

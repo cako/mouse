@@ -6,7 +6,7 @@ use mouse_core::{
     bibtex::{generate_bibtex, generate_formatted_citation},
     db::Database,
     metadata_engine::MetadataEngine,
-    model::{Author, CitationStyle, Document},
+    model::{Author, CitationStyle, Document, DocumentType},
     scanner::LibraryScanner,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -375,7 +375,13 @@ struct SearchIndexItem {
 
 impl SearchIndexItem {
     pub fn from_document(doc: &Document) -> Self {
-        let title = doc.title.to_lowercase();
+        let raw_title = doc.title.to_lowercase();
+        let plain_title = doc.plain_title().to_lowercase();
+        let title = if raw_title == plain_title {
+            raw_title
+        } else {
+            format!("{raw_title} {plain_title}")
+        };
         let authors = doc
             .authors
             .iter()
@@ -1264,11 +1270,12 @@ fn render_context_menu(
     doc: Document,
     is_starred: bool,
     mut starred_ids: Signal<HashSet<String>>,
-    mut documents: Signal<Vec<Document>>,
-    mut selected_id: Signal<Option<String>>,
+    documents: Signal<Vec<Document>>,
+    selected_id: Signal<Option<String>>,
     mut context_menu: Signal<Option<ContextMenuState>>,
     mut notification: Signal<Option<String>>,
-    mut status_msg: Signal<String>,
+    status_msg: Signal<String>,
+    mut confirm_delete_doc: Signal<Option<Document>>,
     db: Database,
     engine: Arc<MetadataEngine>,
 ) -> Element {
@@ -1285,9 +1292,6 @@ fn render_context_menu(
     let doc_key = doc.citation_key();
     let doc_path_str = doc.file_path.to_string_lossy().to_string();
     let doc_id = doc.id.clone();
-    let doc_title = doc.title.clone();
-    let doc_id_del = doc.id.clone();
-    let db_del = db.clone();
     let doc_open = doc.clone();
     let doc_loc = doc.clone();
     let doc_bib = doc.clone();
@@ -1434,25 +1438,11 @@ fn render_context_menu(
             div { class: "context-menu-divider" }
             div {
                 class: "context-menu-item danger",
-                onclick: move |_| {
-                    context_menu.set(None);
-                    match db_del.delete_document(&doc_id_del) {
-                        Ok(true) => {
-                            documents.write().retain(|d| d.id != doc_id_del);
-                            if selected_id.read().as_deref() == Some(&doc_id_del) {
-                                selected_id.set(None);
-                            }
-                            starred_ids.write().remove(&doc_id_del);
-                            notification.set(Some(format!("Removed \"{doc_title}\" from library")));
-                            status_msg.set(format!("Removed \"{doc_title}\" from database"));
-                        }
-                        Ok(false) => {
-                            notification.set(Some("Document not found in database".into()));
-                        }
-                        Err(e) => {
-                            notification.set(Some(format!("Error removing document: {e}")));
-                            status_msg.set(format!("Error removing document: {e}"));
-                        }
+                onclick: {
+                    let doc_c = doc.clone();
+                    move |_| {
+                        context_menu.set(None);
+                        confirm_delete_doc.set(Some(doc_c.clone()));
                     }
                 },
                 "🗑️ Remove Document"
@@ -1461,8 +1451,47 @@ fn render_context_menu(
     }
 }
 
+fn render_formatted_title(title: &str) -> Element {
+    if !title.contains('<') {
+        return rsx! { span { "{title}" } };
+    }
+
+    let tokens = mouse_core::parse_title_tokens(title);
+    rsx! {
+        span { class: "formatted-title",
+            for (idx, token) in tokens.into_iter().enumerate() {
+                {
+                    match token {
+                        mouse_core::TitleToken::Text(t) => rsx! { span { key: "{idx}", "{t}" } },
+                        mouse_core::TitleToken::Italic(t) => rsx! { i { key: "{idx}", "{t}" } },
+                        mouse_core::TitleToken::Bold(t) => rsx! { b { key: "{idx}", "{t}" } },
+                        mouse_core::TitleToken::Superscript(t) => rsx! { sup { key: "{idx}", "{t}" } },
+                        mouse_core::TitleToken::Subscript(t) => rsx! { sub { key: "{idx}", "{t}" } },
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn infer_document_type(doc: &Document) -> &'static str {
-    doc.doc_type().as_str()
+    if doc.doc_type() == DocumentType::Thesis {
+        let title_lower = doc.title.to_lowercase();
+        let venue_lower = doc.venue.as_deref().unwrap_or("").to_lowercase();
+        if title_lower.contains("master")
+            || title_lower.contains("m.sc.")
+            || title_lower.contains("msc")
+            || venue_lower.contains("master")
+            || venue_lower.contains("m.sc.")
+            || venue_lower.contains("msc")
+        {
+            "MSc Thesis"
+        } else {
+            "PhD Thesis"
+        }
+    } else {
+        doc.doc_type().as_str()
+    }
 }
 
 fn render_metadata_inspector(
@@ -1708,7 +1737,7 @@ fn render_metadata_inspector(
                     }
                     tr {
                         td { class: "meta-label", "title" }
-                        td { class: "meta-value", "{doc.title}" }
+                        td { class: "meta-value", {render_formatted_title(&doc.title)} }
                     }
                     tr {
                         td { class: "meta-label", "type" }
@@ -1976,12 +2005,12 @@ fn App() -> Element {
     let mut selected_author = use_signal(|| None::<String>);
     let mut selected_year = use_signal(|| None::<i32>);
     let mut selected_venue = use_signal(|| None::<String>);
-    let starred_ids = use_signal(HashSet::<String>::new);
+    let mut starred_ids = use_signal(HashSet::<String>::new);
     let mut library_filter = use_signal(|| LibraryFilter::All);
     let mut view_mode = use_signal(|| ViewMode::Table);
     let mut theme = use_signal(|| Theme::Light);
     let mut library_path = use_signal(|| initial_path);
-    let status_msg = use_signal(|| {
+    let mut status_msg = use_signal(|| {
         format!(
             "Loaded {} documents from SQLite database in {:.1} ms",
             documents.read().len(),
@@ -1992,6 +2021,7 @@ fn App() -> Element {
     let rescan_feedback = use_signal(|| None::<String>);
     let mut import_feedback = use_signal(|| None::<String>);
     let mut context_menu = use_signal(|| None::<ContextMenuState>);
+    let mut confirm_delete_doc = use_signal(|| None::<Document>);
     let is_batch_running = use_signal(|| false);
 
     // Resizing & Sorting State
@@ -2938,7 +2968,7 @@ fn App() -> Element {
                                                 }
                                             },
                                             td { class: "doc-title-cell",
-                                                span { "{doc.title}" }
+                                                {render_formatted_title(&doc.title)}
                                                 if doc.has_duplicates() {
                                                     span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
                                                         "{doc.duplicate_count()} dupes"
@@ -3005,7 +3035,11 @@ fn App() -> Element {
                                                 if let Some(v_disp) = doc.venue_display() {
                                                     {
                                                         let v_clone = v_disp.clone();
-                                                        let is_ven_active = selected_venue.read().as_ref() == Some(&v_disp);
+                                                        let is_ven_active = selected_venue.read().as_ref().map(|sel| {
+                                                            &v_disp == sel
+                                                                || doc.venue.as_deref() == Some(sel)
+                                                                || doc.venue_short.as_deref() == Some(sel)
+                                                        }).unwrap_or(false);
                                                         rsx! {
                                                             span {
                                                                 class: if is_ven_active { "venue-badge active" } else { "venue-badge" },
@@ -3013,7 +3047,7 @@ fn App() -> Element {
                                                                 style: "cursor: pointer;",
                                                                 onclick: move |e: MouseEvent| {
                                                                     e.stop_propagation();
-                                                                    if selected_venue.read().as_ref() == Some(&v_clone) {
+                                                                    if is_ven_active {
                                                                         selected_venue.set(None);
                                                                     } else {
                                                                         selected_venue.set(Some(v_clone.clone()));
@@ -3066,7 +3100,7 @@ fn App() -> Element {
                                         }
                                     },
                                     div { class: "card-title",
-                                        span { "{doc.title}" }
+                                        {render_formatted_title(&doc.title)}
                                         if doc.has_duplicates() {
                                             span { class: "badge badge-duplicate", style: "margin-left: 6px; font-size: 10.5px;",
                                                 "{doc.duplicate_count()} dupes"
@@ -3143,7 +3177,11 @@ fn App() -> Element {
                                         if let Some(ref v) = doc.venue_display() {
                                             {
                                                 let v_clone = v.clone();
-                                                let is_ven_active = selected_venue.read().as_ref() == Some(v);
+                                                let is_ven_active = selected_venue.read().as_ref().map(|sel| {
+                                                    v == sel
+                                                        || doc.venue.as_deref() == Some(sel)
+                                                        || doc.venue_short.as_deref() == Some(sel)
+                                                }).unwrap_or(false);
                                                 rsx! {
                                                     span { "•" }
                                                     span {
@@ -3151,7 +3189,7 @@ fn App() -> Element {
                                                         title: "Filter by venue: {v}",
                                                         onclick: move |e: MouseEvent| {
                                                             e.stop_propagation();
-                                                            if selected_venue.read().as_ref() == Some(&v_clone) {
+                                                            if is_ven_active {
                                                                 selected_venue.set(None);
                                                             } else {
                                                                 selected_venue.set(Some(v_clone.clone()));
@@ -3242,9 +3280,84 @@ fn App() -> Element {
                             context_menu,
                             notification,
                             status_msg,
+                            confirm_delete_doc,
                             db.clone(),
                             metadata_engine.clone(),
                         )
+                    }
+                }
+            }
+
+            // "Are You Sure?" Confirmation Dialog for Document Removal
+            if let Some(doc_to_remove) = confirm_delete_doc.read().clone() {
+                {
+                    let doc_id = doc_to_remove.id.clone();
+                    let doc_title = doc_to_remove.title.clone();
+                    let db = db.clone();
+                    rsx! {
+                        div {
+                            class: "modal-backdrop",
+                            onclick: move |_| confirm_delete_doc.set(None),
+                            div {
+                                class: "modal-dialog",
+                                onclick: move |e| e.stop_propagation(),
+                                div { class: "modal-header",
+                                    div { class: "modal-icon-danger", "⚠️" }
+                                    h3 { class: "modal-title", "Remove Document" }
+                                    button {
+                                        class: "modal-close-btn",
+                                        onclick: move |_| confirm_delete_doc.set(None),
+                                        "✕"
+                                    }
+                                }
+                                div { class: "modal-body",
+                                    p { "Are you sure you want to remove this document from your library?" }
+                                    div { class: "modal-doc-highlight",
+                                        "{doc_title}"
+                                    }
+                                    div { class: "modal-note",
+                                        "Note: This removes the document and its index from your Mouse database. The original file on disk will not be deleted."
+                                    }
+                                }
+                                div { class: "modal-actions",
+                                    button {
+                                        class: "btn",
+                                        onclick: move |_| confirm_delete_doc.set(None),
+                                        "Cancel"
+                                    }
+                                    button {
+                                        class: "btn btn-danger",
+                                        onclick: {
+                                            let doc_id = doc_id.clone();
+                                            let doc_title = doc_title.clone();
+                                            let db = db.clone();
+                                            move |_| {
+                                                confirm_delete_doc.set(None);
+                                                match db.delete_document(&doc_id) {
+                                                    Ok(true) => {
+                                                        documents.write().retain(|d| d.id != doc_id);
+                                                        if selected_id.read().as_deref() == Some(&doc_id) {
+                                                            selected_id.set(None);
+                                                        }
+                                                        starred_ids.write().remove(&doc_id);
+                                                        notification.set(Some(format!("Removed \"{doc_title}\" from library")));
+                                                        status_msg.set(format!("Removed \"{doc_title}\" from database"));
+                                                    }
+                                                    Ok(false) => {
+                                                        notification.set(Some("Document not found in database".into()));
+                                                    }
+                                                    Err(e) => {
+                                                        notification.set(Some(format!("Error removing document: {e}")));
+                                                        status_msg.set(format!("Error removing document: {e}"));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        "Remove Document"
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

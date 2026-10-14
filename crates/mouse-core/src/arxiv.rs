@@ -132,11 +132,12 @@ impl ArxivClient {
                 .and_then(|c| c.get(1))
                 .map(|m| {
                     let unescaped = crate::text_utils::unescape_html(m.as_str());
-                    unescaped
+                    let cleaned = unescaped
                         .replace('\n', " ")
                         .split_whitespace()
                         .collect::<Vec<_>>()
-                        .join(" ")
+                        .join(" ");
+                    crate::text_utils::clean_title_html(&cleaned)
                 })
                 .unwrap_or_else(|| format!("arXiv:{clean_id}"));
 
