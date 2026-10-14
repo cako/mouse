@@ -2,9 +2,10 @@ use crate::model::{
     Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
     ReferenceNode,
 };
+use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug)]
 pub enum DbError {
@@ -298,6 +299,129 @@ impl Database {
             [],
         );
 
+        // Self-healing migration for font-encoding glyph corruption / unprintable control characters
+        static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?P<authors>.+?)\s*-\s*(?P<year>\d{4})\s*-\s*(?P<title>.+?)(?:\.pdf)?$")
+                .unwrap()
+        });
+
+        let mut repairs = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, file_name, title FROM documents")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+
+            for row in rows.flatten() {
+                let (id, file_name, title) = row;
+                if crate::text_utils::contains_unprintable_or_control(&title)
+                    || !crate::text_utils::is_plausible_title(&title)
+                {
+                    let stem = file_name.strip_suffix(".pdf").unwrap_or(&file_name);
+                    if let Some(caps) = MENDELEY_RE.captures(stem) {
+                        let new_title = caps.name("title").map(|m| m.as_str()).unwrap_or(&title);
+                        let clean = crate::metadata_engine::clean_title(new_title);
+                        let authors_raw = caps
+                            .name("authors")
+                            .map(|m| m.as_str())
+                            .unwrap_or("Unknown");
+                        let parsed_authors = crate::scanner::parse_authors_string(authors_raw);
+                        repairs.push((id, clean, parsed_authors));
+                    }
+                }
+            }
+        }
+
+        for (id, clean_title, authors) in repairs {
+            let _ = conn.execute(
+                "UPDATE documents SET title = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                rusqlite::params![clean_title, id],
+            );
+            let _ = conn.execute(
+                "DELETE FROM document_authors WHERE document_id = ?1",
+                rusqlite::params![id],
+            );
+            for (pos, author) in authors.iter().enumerate() {
+                let _ = conn.execute(
+                    "INSERT INTO document_authors (document_id, position, first_name, last_name) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![id, pos as i32, author.first_name, author.last_name],
+                );
+            }
+        }
+
+        // Clean any leftover corrupted rows in document_authors
+        let mut corrupted_author_ids = Vec::new();
+        {
+            let mut stmt_a = conn
+                .prepare("SELECT id, document_id, first_name, last_name FROM document_authors")?;
+            let author_rows = stmt_a.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for a_row in author_rows.flatten() {
+                let (aid, _doc_id, first, last) = a_row;
+                if crate::text_utils::contains_unprintable_or_control(&last)
+                    || crate::text_utils::contains_unprintable_or_control(&first)
+                    || !crate::text_utils::is_plausible_author_name(&last)
+                {
+                    corrupted_author_ids.push(aid);
+                }
+            }
+        }
+
+        for aid in corrupted_author_ids {
+            let _ = conn.execute(
+                "DELETE FROM document_authors WHERE id = ?1",
+                rusqlite::params![aid],
+            );
+        }
+
+        // If any document was left with 0 authors due to corrupt author deletion, heal from file_name
+        let mut empty_author_docs = Vec::new();
+        {
+            let mut stmt_no_auth = conn.prepare(
+                "SELECT d.id, d.file_name FROM documents d 
+                 LEFT JOIN document_authors a ON d.id = a.document_id 
+                 WHERE a.id IS NULL",
+            )?;
+            let rows = stmt_no_auth.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows.flatten() {
+                empty_author_docs.push(row);
+            }
+        }
+
+        for (doc_id, file_name) in empty_author_docs {
+            let stem = file_name.strip_suffix(".pdf").unwrap_or(&file_name);
+            if let Some(caps) = MENDELEY_RE.captures(stem) {
+                let authors_raw = caps
+                    .name("authors")
+                    .map(|m| m.as_str())
+                    .unwrap_or("Unknown");
+                let parsed_authors = crate::scanner::parse_authors_string(authors_raw);
+                for (pos, author) in parsed_authors.iter().enumerate() {
+                    let _ = conn.execute(
+                        "INSERT INTO document_authors (document_id, position, first_name, last_name) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![doc_id, pos as i32, author.first_name, author.last_name],
+                    );
+                }
+            } else {
+                let _ = conn.execute(
+                    "INSERT INTO document_authors (document_id, position, first_name, last_name) VALUES (?1, 0, '', 'Unknown')",
+                    rusqlite::params![doc_id],
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -318,6 +442,34 @@ impl Database {
         let doc_simhash = doc.simhash.unwrap_or_else(|| doc.calculate_simhash());
         let effective_ft = doc.effective_fulltext().map(|s| s.to_string());
 
+        let raw_title = crate::text_utils::strip_control_and_unprintable(&doc.title);
+        let sanitized_title = if crate::text_utils::is_plausible_title(&raw_title) {
+            raw_title
+        } else {
+            crate::metadata_engine::clean_title(
+                doc.file_name.strip_suffix(".pdf").unwrap_or(&doc.file_name),
+            )
+        };
+
+        let mut clean_authors: Vec<Author> = doc
+            .authors
+            .iter()
+            .map(|a| Author {
+                first_name: crate::text_utils::strip_control_and_unprintable(&a.first_name),
+                last_name: crate::text_utils::strip_control_and_unprintable(&a.last_name),
+            })
+            .filter(|a| crate::text_utils::is_plausible_author_name(&a.last_name))
+            .collect();
+        if clean_authors.is_empty() {
+            clean_authors = vec![Author::new("", "Unknown")];
+        }
+
+        let display_authors = clean_authors
+            .iter()
+            .map(|a| a.full_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+
         tx.execute(
             "INSERT OR REPLACE INTO documents (
                 id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
@@ -329,7 +481,7 @@ impl Database {
                 doc.id,
                 doc.file_path.to_string_lossy(),
                 doc.file_name,
-                doc.title,
+                sanitized_title,
                 doc.has_et_al as i32,
                 doc.publication_date,
                 doc.year,
@@ -363,8 +515,8 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 doc.id,
-                doc.title,
-                doc.display_authors(),
+                sanitized_title,
+                display_authors,
                 doc.abstract_text,
                 effective_ft,
                 tags_json,
@@ -376,7 +528,7 @@ impl Database {
             "DELETE FROM document_authors WHERE document_id = ?1",
             params![doc.id],
         )?;
-        for (pos, author) in doc.authors.iter().enumerate() {
+        for (pos, author) in clean_authors.iter().enumerate() {
             tx.execute(
                 "INSERT INTO document_authors (document_id, position, first_name, last_name) VALUES (?1, ?2, ?3, ?4)",
                 params![doc.id, pos as i32, author.first_name, author.last_name],

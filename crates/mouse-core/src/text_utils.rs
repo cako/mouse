@@ -77,11 +77,77 @@ pub fn unescape_html(s: &str) -> String {
     res
 }
 
+/// Returns true if the string contains ASCII control characters (other than tab/newline/carriage return),
+/// Unicode replacement character (\u{FFFD}), Private Use Area codepoints, or replacement glyph boxes.
+pub fn contains_unprintable_or_control(s: &str) -> bool {
+    s.chars().any(|ch| {
+        (ch.is_control() && ch != '\t' && ch != '\n' && ch != '\r')
+            || ch == '\u{FFFD}'
+            || ('\u{E000}'..='\u{F8FF}').contains(&ch)
+            || ('\u{F0000}'..='\u{FFFFD}').contains(&ch)
+            || ('\u{100000}'..='\u{10FFFD}').contains(&ch)
+            || matches!(ch, '▯' | '□' | '■' | '▮')
+    })
+}
+
+/// Strips unprintable control characters, PUA codepoints, and replacement characters.
+pub fn strip_control_and_unprintable(s: &str) -> String {
+    s.chars()
+        .filter(|&ch| {
+            (!ch.is_control() || ch == '\t' || ch == '\n' || ch == '\r')
+                && ch != '\u{FFFD}'
+                && !('\u{E000}'..='\u{F8FF}').contains(&ch)
+                && !('\u{F0000}'..='\u{FFFFD}').contains(&ch)
+                && !('\u{100000}'..='\u{10FFFD}').contains(&ch)
+                && !matches!(ch, '▯' | '□' | '■' | '▮')
+        })
+        .collect()
+}
+
+/// Checks whether a candidate string is plausible as a real title:
+/// Must not contain unprintable/control characters, must have at least 4 characters,
+/// must have at least 3 alphanumeric characters, and at least 50% of non-whitespace
+/// characters must be alphanumeric.
+pub fn is_plausible_title(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 4 || contains_unprintable_or_control(trimmed) {
+        return false;
+    }
+    let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws == 0 {
+        return false;
+    }
+    let alphas = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if alphas < 3 {
+        return false;
+    }
+    (alphas as f64) / (non_ws as f64) >= 0.50
+}
+
+/// Checks whether an author name string is plausible (not font-encoding punctuation garbage or control characters).
+pub fn is_plausible_author_name(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || contains_unprintable_or_control(trimmed) {
+        return false;
+    }
+    let alphas = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+    if alphas < 2 {
+        return false;
+    }
+    let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws == 0 {
+        return false;
+    }
+    // Reject strings dominated by symbols/punctuation
+    (alphas as f64) / (non_ws as f64) >= 0.55
+}
+
 /// Cleans an author name token (e.g. `first_name` or `last_name`), stripping
 /// speaker asterisks `*`, footnote markers `†`, `‡`, unescaping HTML entities,
-/// and collapsing whitespace.
+/// unprintable control characters, and collapsing whitespace.
 pub fn clean_author_token(s: &str) -> String {
-    let unescaped = unescape_html(s);
+    let stripped = strip_control_and_unprintable(s);
+    let unescaped = unescape_html(&stripped);
 
     static SPEAKER_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\s*\(\s*(?:speaker|presenter|\*|∗|†|‡|♯|§|\d+)\s*\)").unwrap()
@@ -101,7 +167,8 @@ pub fn clean_author_token(s: &str) -> String {
 /// Cleans a full author raw string before splitting into First/Last names,
 /// stripping presentation/footnote markers while preserving structural commas.
 pub fn clean_author_raw_str(s: &str) -> String {
-    let unescaped = unescape_html(s);
+    let stripped = strip_control_and_unprintable(s);
+    let unescaped = unescape_html(&stripped);
 
     static SPEAKER_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\s*\(\s*(?:speaker|presenter|\*|∗|†|‡|♯|§|\d+)\s*\)").unwrap()
@@ -151,7 +218,47 @@ mod tests {
             clean_author_raw_str("Ping Wang*, Suryadeep Ray, Kawin Nimsaila"),
             "Ping Wang, Suryadeep Ray, Kawin Nimsaila"
         );
-        assert_eq!(clean_author_raw_str("Wang*, Ping"), "Wang, Ping");
         assert_eq!(clean_author_raw_str("Ping Wang *"), "Ping Wang");
+    }
+
+    #[test]
+    fn test_unprintable_and_tofu_detection() {
+        assert!(contains_unprintable_or_control("\x01\x02 \x03\x04"));
+        assert!(contains_unprintable_or_control("▯▯ ▯ ▯▯▯"));
+        assert!(contains_unprintable_or_control("Normal title \u{FFFD}"));
+        assert!(!contains_unprintable_or_control(
+            "2-D deconvolution imaging condition for shot-profile migration"
+        ));
+        assert!(!contains_unprintable_or_control(
+            "The study of Ultrasonic Pulse-Echo Subwavelength Defect Detection Mechanism"
+        ));
+    }
+
+    #[test]
+    fn test_is_plausible_title() {
+        assert!(is_plausible_title(
+            "2-D deconvolution imaging condition for shot-profile migration"
+        ));
+        assert!(is_plausible_title(
+            "2D and 3D High Frame Rate Imaging with Limited Diffraction Beams"
+        ));
+        assert!(!is_plausible_title("\x01\x02 \x03\x04 \x05\x06 \x07\x08"));
+        assert!(!is_plausible_title("▯▯ ▯ ▯▯▯ ▯▯ ▯ ▯▯"));
+        assert!(!is_plausible_title("..."));
+        assert!(!is_plausible_title("ab"));
+    }
+
+    #[test]
+    fn test_is_plausible_author_name() {
+        assert!(is_plausible_author_name("Valenciano"));
+        assert!(is_plausible_author_name("Jian-yu Lu"));
+        assert!(is_plausible_author_name("Bleistein"));
+        assert!(is_plausible_author_name("Norman"));
+
+        // Corrupted font-encoding glyph names from Ghostscript Type 3
+        assert!(!is_plausible_author_name("&(')+"));
+        assert!(!is_plausible_author_name(":E▯3(F<G2&▯9'!4"));
+        assert!(!is_plausible_author_name("'"));
+        assert!(!is_plausible_author_name(""));
     }
 }

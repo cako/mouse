@@ -456,7 +456,11 @@ impl MetadataEngine {
             updated.arxiv_id = arxiv_id;
         }
 
-        if (updated.title.is_empty() || updated.title == "Untitled") && embedded_title.is_some() {
+        if (updated.title.is_empty()
+            || updated.title == "Untitled"
+            || !crate::text_utils::is_plausible_title(&updated.title))
+            && embedded_title.is_some()
+        {
             if let Some(ref t) = embedded_title {
                 if is_valid_embedded_title(t) {
                     updated.title = clean_title(t);
@@ -464,10 +468,18 @@ impl MetadataEngine {
             }
         }
 
-        if (updated.authors.is_empty() || updated.authors[0].last_name == "Unknown")
+        if (updated.authors.is_empty()
+            || updated.authors[0].last_name == "Unknown"
+            || !crate::text_utils::is_plausible_author_name(&updated.authors[0].last_name))
             && !embedded_authors.is_empty()
         {
-            updated.authors = embedded_authors;
+            let valid_emb: Vec<Author> = embedded_authors
+                .into_iter()
+                .filter(|a| crate::text_utils::is_plausible_author_name(&a.last_name))
+                .collect();
+            if !valid_emb.is_empty() {
+                updated.authors = valid_emb;
+            }
         }
 
         if updated.year.is_none() && embedded_year.is_some() {
@@ -1213,7 +1225,8 @@ pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<Stri
 }
 
 pub fn clean_title(title: &str) -> String {
-    let unescaped = crate::text_utils::unescape_html(title)
+    let stripped = crate::text_utils::strip_control_and_unprintable(title);
+    let unescaped = crate::text_utils::unescape_html(&stripped)
         .replace('‐', "-")
         .replace('—', "-")
         .replace('_', " ");
@@ -1240,6 +1253,9 @@ pub fn compute_path_hash(path: &Path) -> u64 {
 pub fn is_valid_embedded_title(t: &str) -> bool {
     let trimmed = t.trim();
     if trimmed.len() < 4 || trimmed.len() > 300 {
+        return false;
+    }
+    if !crate::text_utils::is_plausible_title(trimmed) {
         return false;
     }
     let lower = trimmed.to_lowercase();
@@ -1664,7 +1680,7 @@ pub fn extract_candidate_title_from_text(text: &str) -> Option<String> {
             res = res[..res.len() - 1].trim().to_string();
         }
         let cleaned = clean_title(&res);
-        if !cleaned.is_empty() {
+        if !cleaned.is_empty() && crate::text_utils::is_plausible_title(&cleaned) {
             return Some(cleaned);
         }
     }
@@ -1723,12 +1739,16 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
         }
 
         let parsed = crate::scanner::parse_authors_string(line);
-        if !parsed.is_empty()
-            && parsed
-                .iter()
-                .any(|a| !a.last_name.is_empty() && a.last_name != "Unknown")
-        {
-            return parsed;
+        let valid_parsed: Vec<Author> = parsed
+            .into_iter()
+            .filter(|a| {
+                !a.last_name.is_empty()
+                    && a.last_name != "Unknown"
+                    && crate::text_utils::is_plausible_author_name(&a.last_name)
+            })
+            .collect();
+        if !valid_parsed.is_empty() {
+            return valid_parsed;
         }
     }
     Vec::new()
@@ -1803,7 +1823,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
     });
 
     // Title: Priority 1 embedded PDF title, Priority 2 PDF header text candidate, Priority 3 fallback
-    let mut title = embedded_title;
+    let mut title = embedded_title.filter(|t| crate::text_utils::is_plausible_title(t));
 
     if title.is_none() && !header_text.trim().is_empty() {
         title = extract_candidate_title_from_text(&header_text);
@@ -1839,6 +1859,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
             && last != "ghostscript"
             && last != "microsoft"
             && first != "microsoft"
+            && crate::text_utils::is_plausible_author_name(&a.last_name)
     };
 
     // Authors: Priority 1 embedded PDF authors, Priority 2 PDF header text candidates, Priority 3 fallback
@@ -1857,7 +1878,10 @@ pub fn smart_extract_local(path: &Path) -> Document {
     let mut has_et_al = false;
     if authors.is_empty() {
         if let Some((ref a_raw, _, _)) = mendeley_parsed {
-            authors = crate::scanner::parse_authors_string(a_raw);
+            authors = crate::scanner::parse_authors_string(a_raw)
+                .into_iter()
+                .filter(is_valid_author)
+                .collect();
             has_et_al = a_raw.to_lowercase().contains("et al");
         }
     }
