@@ -64,15 +64,9 @@ impl MouseApp {
             .unwrap_or_else(|_| Database::open("./mouse.db").expect("create local db"));
         let metadata_engine = MetadataEngine::new(db.clone());
 
-        // Start in experiment mode if sample_articles exists, else full articles dir
-        let experiment_dir = LibraryScanner::default_experiment_dir();
-        let is_experiment_mode =
-            experiment_dir.exists() && experiment_dir != LibraryScanner::default_documents_dir();
-        let library_path = if is_experiment_mode {
-            experiment_dir
-        } else {
-            LibraryScanner::default_documents_dir()
-        };
+        // Default to the standard documents directory
+        let library_path = LibraryScanner::default_documents_dir();
+        let is_experiment_mode = false;
 
         // Load documents from SQLite if available, else scan directory and cache into DB
         let start = Instant::now();

@@ -370,6 +370,8 @@ body {
 /* Sidebar */
 .app-sidebar {
   width: 250px;
+  min-width: 160px;
+  max-width: 650px;
   background: var(--bg-app);
   border-right: 1px solid var(--border);
   display: flex;
@@ -401,6 +403,16 @@ body {
   color: var(--text-secondary);
   cursor: pointer;
   transition: all 0.1s ease;
+  min-width: 0;
+  gap: 8px;
+}
+
+.sidebar-item > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-item:hover {
@@ -420,6 +432,7 @@ body {
   color: var(--text-secondary);
   padding: 1px 7px;
   border-radius: 10px;
+  flex-shrink: 0;
 }
 
 /* Main Content */
@@ -837,7 +850,7 @@ body {
   flex-shrink: 0;
 }
 
-/* Resizer Splitter between Content and Inspector */
+/* Resizer Splitter between Panels (Sidebar & Inspector) */
 .panel-resizer {
   width: 6px;
   margin-left: -3px;
@@ -993,6 +1006,15 @@ body {
 
 .context-menu-item:hover {
   background: var(--accent);
+  color: #FFFFFF;
+}
+
+.context-menu-item.danger {
+  color: #EF4444;
+}
+
+.context-menu-item.danger:hover {
+  background: #EF4444;
   color: #FFFFFF;
 }
 

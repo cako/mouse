@@ -210,7 +210,7 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
 
 #[test]
 fn test_process_arxiv_1805_02632() {
-    let p = PathBuf::from("/home/cdacosta/Articles/1805.02632.pdf");
+    let p = mouse_core::LibraryScanner::default_documents_dir().join("1805.02632.pdf");
     if !p.exists() {
         return;
     }

@@ -519,6 +519,12 @@ impl MetadataEngine {
                 updated.fulltext_format = fmt;
             }
         }
+        if updated.tex_content.is_some() {
+            updated.fulltext_format = FulltextFormat::Tex;
+            if updated.fulltext_content.is_none() {
+                updated.fulltext_content = updated.tex_content.clone();
+            }
+        }
 
         if !updated.tags.iter().any(|t| t == "extracted:local") {
             updated.tags.push("extracted:local".to_string());

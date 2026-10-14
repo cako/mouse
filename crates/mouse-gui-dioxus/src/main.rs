@@ -37,6 +37,7 @@ const DEFAULT_TITLE_WIDTH: f64 = 380.0;
 const DEFAULT_AUTHORS_WIDTH: f64 = 240.0;
 const DEFAULT_YEAR_WIDTH: f64 = 75.0;
 const DEFAULT_VENUE_WIDTH: f64 = 220.0;
+const DEFAULT_SIDEBAR_WIDTH: f64 = 250.0;
 const DEFAULT_INSPECTOR_WIDTH: f64 = 390.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +452,10 @@ impl SearchIndexItem {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ActiveResize {
+    Sidebar {
+        start_x: f64,
+        start_width: f64,
+    },
     Inspector {
         start_x: f64,
         start_width: f64,
@@ -1259,11 +1264,11 @@ fn render_context_menu(
     doc: Document,
     is_starred: bool,
     mut starred_ids: Signal<HashSet<String>>,
-    documents: Signal<Vec<Document>>,
-    selected_id: Signal<Option<String>>,
+    mut documents: Signal<Vec<Document>>,
+    mut selected_id: Signal<Option<String>>,
     mut context_menu: Signal<Option<ContextMenuState>>,
     mut notification: Signal<Option<String>>,
-    status_msg: Signal<String>,
+    mut status_msg: Signal<String>,
     db: Database,
     engine: Arc<MetadataEngine>,
 ) -> Element {
@@ -1272,14 +1277,17 @@ fn render_context_menu(
     } else {
         menu.x
     };
-    let menu_y = if menu.y + 320.0 > 880.0 {
-        (menu.y - 280.0).max(10.0)
+    let menu_y = if menu.y + 400.0 > 880.0 {
+        (menu.y - 380.0).max(10.0)
     } else {
         menu.y
     };
     let doc_key = doc.citation_key();
     let doc_path_str = doc.file_path.to_string_lossy().to_string();
     let doc_id = doc.id.clone();
+    let doc_title = doc.title.clone();
+    let doc_id_del = doc.id.clone();
+    let db_del = db.clone();
     let doc_open = doc.clone();
     let doc_loc = doc.clone();
     let doc_bib = doc.clone();
@@ -1422,6 +1430,32 @@ fn render_context_menu(
                     }
                 },
                 if is_starred { "☆ Unstar Document" } else { "⭐ Star Document" }
+            }
+            div { class: "context-menu-divider" }
+            div {
+                class: "context-menu-item danger",
+                onclick: move |_| {
+                    context_menu.set(None);
+                    match db_del.delete_document(&doc_id_del) {
+                        Ok(true) => {
+                            documents.write().retain(|d| d.id != doc_id_del);
+                            if selected_id.read().as_deref() == Some(&doc_id_del) {
+                                selected_id.set(None);
+                            }
+                            starred_ids.write().remove(&doc_id_del);
+                            notification.set(Some(format!("Removed \"{doc_title}\" from library")));
+                            status_msg.set(format!("Removed \"{doc_title}\" from database"));
+                        }
+                        Ok(false) => {
+                            notification.set(Some("Document not found in database".into()));
+                        }
+                        Err(e) => {
+                            notification.set(Some(format!("Error removing document: {e}")));
+                            status_msg.set(format!("Error removing document: {e}"));
+                        }
+                    }
+                },
+                "🗑️ Remove Document"
             }
         }
     }
@@ -1961,6 +1995,7 @@ fn App() -> Element {
     let is_batch_running = use_signal(|| false);
 
     // Resizing & Sorting State
+    let mut sidebar_width = use_signal(|| DEFAULT_SIDEBAR_WIDTH);
     let mut col_title_width = use_signal(|| DEFAULT_TITLE_WIDTH);
     let mut col_authors_width = use_signal(|| DEFAULT_AUTHORS_WIDTH);
     let mut col_year_width = use_signal(|| DEFAULT_YEAR_WIDTH);
@@ -2209,6 +2244,7 @@ fn App() -> Element {
     let venue_w = *col_venue_width.read();
     let total_table_w = title_w + authors_w + year_w + venue_w;
     let insp_w = *inspector_width.read();
+    let side_w = *sidebar_width.read();
 
     let table_style = format!("table-layout: fixed; width: 100%; min-width: {total_table_w:.0}px;");
     let th_title_style =
@@ -2219,7 +2255,9 @@ fn App() -> Element {
     let th_year_style =
         format!("width: {year_w:.0}px; min-width: {year_w:.0}px; max-width: {year_w:.0}px;");
     let th_venue_style = format!("min-width: {venue_w:.0}px;");
+    let sidebar_style = format!("width: {side_w:.0}px;");
     let inspector_style = format!("width: {insp_w:.0}px;");
+    let is_sidebar_resizing = matches!(*active_resize.read(), Some(ActiveResize::Sidebar { .. }));
     let is_inspector_resizing =
         matches!(*active_resize.read(), Some(ActiveResize::Inspector { .. }));
 
@@ -2268,6 +2306,11 @@ fn App() -> Element {
                         let coords = e.client_coordinates();
                         if let Some(active) = *active_resize.read() {
                             match active {
+                                ActiveResize::Sidebar { start_x, start_width } => {
+                                    let delta = coords.x - start_x;
+                                    let new_w = (start_width + delta).clamp(160.0, 650.0);
+                                    sidebar_width.set(new_w);
+                                }
                                 ActiveResize::Inspector { start_x, start_width } => {
                                     let delta = start_x - coords.x;
                                     let new_w = (start_width + delta).clamp(240.0, 850.0);
@@ -2550,7 +2593,9 @@ fn App() -> Element {
             // Main Body: Sidebar, Content, Inspector
             div { class: "app-body",
                 // Sidebar
-                aside { class: "app-sidebar",
+                aside {
+                    class: "app-sidebar",
+                    style: "{sidebar_style}",
                     div {
                         div { class: "sidebar-section-title", "Library (SQLite DB)" }
                         // All Documents
@@ -2666,7 +2711,7 @@ fn App() -> Element {
                                     class: "sidebar-item active",
                                     onclick: move |_| selected_author.set(None),
                                     span {
-                                        style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                        title: "{auth}",
                                         "👤 {auth} (active)"
                                     }
                                     span { class: "sidebar-badge", "✕" }
@@ -2701,7 +2746,7 @@ fn App() -> Element {
                                                 selected_author.set(Some(auth.clone()));
                                             }
                                         },
-                                        span { style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", "{auth}" }
+                                        span { title: "{auth}", "{auth}" }
                                         span { class: "sidebar-badge", "{cnt}" }
                                     }
                                 }
@@ -2718,7 +2763,7 @@ fn App() -> Element {
                                     class: "sidebar-item active",
                                     onclick: move |_| selected_venue.set(None),
                                     span {
-                                        style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                        title: "{ven}",
                                         "🏛 {ven} (active)"
                                     }
                                     span { class: "sidebar-badge", "✕" }
@@ -2740,7 +2785,6 @@ fn App() -> Element {
                                     }
                                 },
                                 span {
-                                    style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
                                     title: "{ven}",
                                     "{ven}"
                                 }
@@ -2748,6 +2792,25 @@ fn App() -> Element {
                             }
                         }
                     }
+                }
+
+                // Resizer Splitter between Sidebar and Content
+                div {
+                    class: if is_sidebar_resizing { "panel-resizer active" } else { "panel-resizer" },
+                    title: "Drag to resize sidebar (Double-click to reset)",
+                    onmousedown: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        e.prevent_default();
+                        let coords = e.client_coordinates();
+                        active_resize.set(Some(ActiveResize::Sidebar {
+                            start_x: coords.x,
+                            start_width: *sidebar_width.read(),
+                        }));
+                    },
+                    ondoubleclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        sidebar_width.set(DEFAULT_SIDEBAR_WIDTH);
+                    },
                 }
 
                 // Central Main Documents Content

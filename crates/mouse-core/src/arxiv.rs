@@ -210,11 +210,30 @@ impl ArxivClient {
         let cache_dir = crate::expand_tilde(std::path::Path::new("~/.mouse/cache/arxiv_sources"));
         let _ = std::fs::create_dir_all(&cache_dir);
         let safe_name = arxiv_id.replace('/', "_");
-        let cache_file = cache_dir.join(format!("{safe_name}.tar.gz"));
-
-        let bytes_opt: Option<Vec<u8>> = if cache_file.exists() {
-            std::fs::read(&cache_file).ok()
+        let base_id = if let Some((base, _)) = safe_name.split_once('v') {
+            base
         } else {
+            &safe_name
+        };
+        let cache_file = if cache_dir.join(format!("{safe_name}.tar.gz")).exists() {
+            Some(cache_dir.join(format!("{safe_name}.tar.gz")))
+        } else if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            entries.flatten().map(|e| e.path()).find(|p| {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    name == format!("{base_id}.tar.gz")
+                        || (name.starts_with(&format!("{base_id}v")) && name.ends_with(".tar.gz"))
+                } else {
+                    false
+                }
+            })
+        } else {
+            None
+        };
+
+        let bytes_opt: Option<Vec<u8>> = if let Some(ref cf) = cache_file {
+            std::fs::read(cf).ok()
+        } else {
+            let target_cache = cache_dir.join(format!("{safe_name}.tar.gz"));
             let src_url = format!("https://arxiv.org/src/{arxiv_id}");
             let client = self.client.clone();
             let downloaded: Option<Vec<u8>> = crate::run_blocking_safe(move || {
@@ -226,7 +245,7 @@ impl ArxivClient {
                 resp.bytes().ok().map(|b| b.to_vec())
             });
             if let Some(ref b) = downloaded {
-                let _ = std::fs::write(&cache_file, b);
+                let _ = std::fs::write(&target_cache, b);
             }
             downloaded
         };

@@ -321,11 +321,10 @@ Contents
 
 #[test]
 fn test_smart_extract_local_symes_book0_file() {
-    let book0_path = std::path::Path::new(
-        "/home/cdacosta/Articles/Unknown/Unknown/Unknown - Unknown - book0.pdf.pdf",
-    );
+    let book0_path = crate::scanner::LibraryScanner::default_documents_dir()
+        .join("Unknown/Unknown/Unknown - Unknown - book0.pdf.pdf");
     if book0_path.exists() {
-        let doc = smart_extract_local(book0_path);
+        let doc = smart_extract_local(&book0_path);
         assert_eq!(doc.title, "Mathematics of Reflection Seismology");
         assert_eq!(doc.authors[0].last_name, "Symes");
         assert_eq!(doc.authors[0].first_name, "William W.");
