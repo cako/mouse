@@ -994,7 +994,8 @@ fn run_batch_enrich_metadata_action(
                 && (d.arxiv_id.is_none() || d.arxiv_id.as_deref() == Some(""))
                 && !d.title.is_empty()
                 && d.title != "Untitled";
-            (!d.is_enriched() && has_id) || missing_id
+            let missing_refs = has_id && d.references.is_empty();
+            (!d.is_enriched() && has_id) || missing_id || missing_refs
         })
         .collect();
     let total = targets.len();
@@ -1016,6 +1017,7 @@ fn run_batch_enrich_metadata_action(
     spawn(async move {
         let (tx, rx) = futures_channel::oneshot::channel();
         let engine_clone = engine.clone();
+        let db_clone = db.clone();
 
         std::thread::spawn(move || {
             let mut count = 0;
@@ -1024,6 +1026,7 @@ fn run_batch_enrich_metadata_action(
                     count += 1;
                 }
             }
+            let _ = db_clone.resolve_reference_edges();
             let _ = tx.send(count);
         });
 
@@ -1217,7 +1220,8 @@ fn run_batch_all_action(
                     && (current.arxiv_id.is_none() || current.arxiv_id.as_deref() == Some(""))
                     && !current.title.is_empty()
                     && current.title != "Untitled";
-                if (!current.is_enriched() && has_id) || missing_id {
+                let missing_refs = has_id && current.references.is_empty();
+                if (!current.is_enriched() && has_id) || missing_id || missing_refs {
                     if let Ok(u) = engine_clone.populate_from_identifiers(&current) {
                         current = u;
                         s2_count += 1;
@@ -2211,29 +2215,77 @@ fn App() -> Element {
         }
     }
 
-    // Sidebar facet counts
+    // Sidebar facet counts (cascading / progressive drill-down)
     let mut year_counts: BTreeMap<i32, usize> = BTreeMap::new();
     let mut author_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut venue_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
 
     for d in all_docs.iter() {
-        if let Some(yr) = d.year {
-            *year_counts.entry(yr).or_insert(0) += 1;
+        // Base library view filter
+        let matches_lib = match cur_filter {
+            LibraryFilter::All => true,
+            LibraryFilter::Enriched => d.is_enriched(),
+            LibraryFilter::Unprocessed => d.is_unprocessed(),
+            LibraryFilter::Starred => starred_set.contains(&d.id),
+            LibraryFilter::Duplicates => d.has_duplicates(),
+        };
+        if !matches_lib {
+            continue;
         }
-        for a in &d.authors {
-            let key = a.to_bibtex_author();
-            if !key.trim().is_empty() {
-                *author_counts.entry(key).or_insert(0) += 1;
+
+        // Search query text filter
+        if !parsed_query.is_empty() {
+            if let Some(item) = index_map.get(&d.id) {
+                if !item.matches(&parsed_query) {
+                    continue;
+                }
+            } else {
+                continue;
             }
         }
-        if let Some(v) = d.venue_display() {
-            if !v.trim().is_empty() {
-                *venue_counts.entry(v).or_insert(0) += 1;
+
+        let matches_yr = sel_yr.is_none() || d.year == sel_yr;
+        let matches_auth = sel_auth
+            .as_ref()
+            .map(|auth| d.authors.iter().any(|a| author_matches_selection(a, auth)))
+            .unwrap_or(true);
+        let matches_ven = sel_ven
+            .as_ref()
+            .map(|ven| {
+                d.venue_display().as_ref() == Some(ven)
+                    || d.venue.as_ref() == Some(ven)
+                    || d.venue_short.as_ref() == Some(ven)
+            })
+            .unwrap_or(true);
+
+        // 1. Top Years: scoped by Author and Venue selections (omitting Year itself so user can browse/switch years)
+        if matches_auth && matches_ven {
+            if let Some(yr) = d.year {
+                *year_counts.entry(yr).or_insert(0) += 1;
             }
-        } else if let Some(ref v) = d.venue {
-            if !v.trim().is_empty() {
-                *venue_counts.entry(v.clone()).or_insert(0) += 1;
+        }
+
+        // 2. Top Authors: scoped by Year and Venue selections (omitting Author itself so user can browse/switch authors)
+        if matches_yr && matches_ven {
+            for a in &d.authors {
+                let key = a.to_bibtex_author();
+                if !key.trim().is_empty() {
+                    *author_counts.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // 3. Top Venues: scoped by Year and Author selections (omitting Venue itself so user can browse/switch venues)
+        if matches_yr && matches_auth {
+            if let Some(v) = d.venue_display() {
+                if !v.trim().is_empty() {
+                    *venue_counts.entry(v).or_insert(0) += 1;
+                }
+            } else if let Some(ref v) = d.venue {
+                if !v.trim().is_empty() {
+                    *venue_counts.entry(v.clone()).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -2612,6 +2664,7 @@ fn App() -> Element {
                                     library_filter.set(LibraryFilter::Duplicates);
                                     selected_author.set(None);
                                     selected_year.set(None);
+                                    selected_venue.set(None);
                                 }
                             },
                             "⚠️ {total_duplicates} Duplicates ({total_duplicate_bytes as f64 / (1024.0 * 1024.0):.1} MB)"

@@ -166,7 +166,7 @@ impl Database {
             );
 
             CREATE TABLE IF NOT EXISTS references_graph (
-                id TEXT PRIMARY KEY,
+                id TEXT NOT NULL,
                 source_document_id TEXT NOT NULL,
                 raw_citation TEXT,
                 title TEXT,
@@ -178,6 +178,7 @@ impl Database {
                 arxiv_id TEXT,
                 resolved_document_id TEXT,
                 simhash INTEGER,
+                PRIMARY KEY (source_document_id, id),
                 FOREIGN KEY(source_document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
@@ -257,6 +258,12 @@ impl Database {
         );
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_docs_title ON documents(title)",
+            [],
+        );
+
+        // Scope reference IDs to source document to prevent cross-document edge collisions
+        let _ = conn.execute(
+            "UPDATE references_graph SET id = source_document_id || ':' || id WHERE id NOT LIKE source_document_id || ':%'",
             [],
         );
 
@@ -994,33 +1001,40 @@ impl Database {
             )?;
         }
 
-        // Update references
-        tx.execute(
-            "DELETE FROM references_graph WHERE source_document_id = ?1",
-            params![doc.id],
-        )?;
-        for r in &doc.references {
-            let authors_json = serde_json::to_string(&r.authors)?;
-            let ref_simhash = r.simhash.unwrap_or_else(|| r.calculate_simhash());
+        // Update references: only replace if doc.references is populated to avoid wiping on partial updates
+        if !doc.references.is_empty() {
             tx.execute(
-                "INSERT OR REPLACE INTO references_graph (
-                    id, source_document_id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    r.id,
-                    doc.id,
-                    r.raw_citation,
-                    r.title,
-                    authors_json,
-                    r.year,
-                    r.venue,
-                    r.venue_short,
-                    r.doi,
-                    r.arxiv_id,
-                    r.resolved_document_id,
-                    ref_simhash as i64,
-                ],
+                "DELETE FROM references_graph WHERE source_document_id = ?1",
+                params![doc.id],
             )?;
+            for (idx, r) in doc.references.iter().enumerate() {
+                let authors_json = serde_json::to_string(&r.authors)?;
+                let ref_simhash = r.simhash.unwrap_or_else(|| r.calculate_simhash());
+                let edge_id = if r.id.starts_with(&format!("{}:", doc.id)) {
+                    r.id.clone()
+                } else {
+                    format!("{}:{}:{}", doc.id, idx, r.id)
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO references_graph (
+                        id, source_document_id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        edge_id,
+                        doc.id,
+                        r.raw_citation,
+                        r.title,
+                        authors_json,
+                        r.year,
+                        r.venue,
+                        r.venue_short,
+                        r.doi,
+                        r.arxiv_id,
+                        r.resolved_document_id,
+                        ref_simhash as i64,
+                    ],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -1502,6 +1516,92 @@ impl Database {
                 }
                 if let Some(target_id) = best_doc {
                     simhash_matches.push((ref_id.clone(), target_id));
+                }
+            }
+        }
+
+        let mut resolved_by_simhash = 0;
+        for (ref_id, target_doc_id) in simhash_matches {
+            resolved_by_simhash += tx.execute(
+                "UPDATE references_graph SET resolved_document_id = ?1 WHERE id = ?2 AND resolved_document_id IS NULL",
+                params![target_doc_id, ref_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash)
+    }
+
+    /// Resolves reference graph edges for a single document against local library documents
+    /// using matching DOI, arXiv ID, and 64-bit SimHash Hamming distance.
+    pub fn resolve_reference_edges_for_doc(&self, doc_id: &str) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // 1. Link references by matching DOI
+        let resolved_by_doi = tx.execute(
+            "UPDATE references_graph
+             SET resolved_document_id = (SELECT id FROM documents WHERE LOWER(documents.doi) = LOWER(references_graph.doi))
+             WHERE source_document_id = ?1 AND resolved_document_id IS NULL AND doi IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM documents WHERE LOWER(documents.doi) = LOWER(references_graph.doi)
+             )",
+            params![doc_id],
+        )?;
+
+        // 2. Link references by matching arXiv ID
+        let resolved_by_arxiv = tx.execute(
+            "UPDATE references_graph
+             SET resolved_document_id = (SELECT id FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id))
+             WHERE source_document_id = ?1 AND resolved_document_id IS NULL AND arxiv_id IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id)
+             )",
+            params![doc_id],
+        )?;
+
+        // 3. Link references by 64-bit SimHash Hamming distance <= 5
+        let mut simhash_matches = Vec::new();
+        {
+            let mut ref_stmt = tx.prepare(
+                "SELECT id, simhash FROM references_graph WHERE source_document_id = ?1 AND resolved_document_id IS NULL AND simhash IS NOT NULL"
+            )?;
+            let unresolved_refs: Vec<(String, u64)> = ref_stmt
+                .query_map(params![doc_id], |row| {
+                    let id: String = row.get(0)?;
+                    let hash_i64: i64 = row.get(1)?;
+                    Ok((id, hash_i64 as u64))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+
+            if !unresolved_refs.is_empty() {
+                let mut doc_stmt =
+                    tx.prepare("SELECT id, simhash FROM documents WHERE simhash IS NOT NULL")?;
+                let docs: Vec<(String, u64)> = doc_stmt
+                    .query_map([], |row| {
+                        let id: String = row.get(0)?;
+                        let hash_i64: i64 = row.get(1)?;
+                        Ok((id, hash_i64 as u64))
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+
+                const MAX_HAMMING_DISTANCE: u32 = 5;
+                for (ref_id, ref_hash) in &unresolved_refs {
+                    let mut best_doc = None;
+                    let mut min_dist = MAX_HAMMING_DISTANCE + 1;
+                    for (target_doc_id, doc_hash) in &docs {
+                        if target_doc_id == doc_id {
+                            continue;
+                        }
+                        let dist = crate::simhash::hamming_distance(*ref_hash, *doc_hash);
+                        if dist < min_dist {
+                            min_dist = dist;
+                            best_doc = Some(target_doc_id.clone());
+                        }
+                    }
+                    if let Some(target_id) = best_doc {
+                        simhash_matches.push((ref_id.clone(), target_id));
+                    }
                 }
             }
         }

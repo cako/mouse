@@ -375,7 +375,8 @@ async fn run_enrich_step(
                 && !d.title.is_empty()
                 && d.title != "Untitled";
             let needs_enrich = (d.arxiv_id.is_some() || d.doi.is_some()) && !d.is_enriched();
-            force || needs_enrich || needs_venue || needs_id
+            let needs_refs = (d.doi.is_some() || d.arxiv_id.is_some()) && d.references.is_empty();
+            force || needs_enrich || needs_venue || needs_id || needs_refs
         })
         .collect();
 
@@ -423,6 +424,7 @@ async fn run_enrich_step(
     }
 
     pb.finish_with_message("Enrichment completed");
+    let _ = database.resolve_reference_edges();
     println!(
         "{} Online Enrichment Finished in {:.2}s:",
         "✓".green().bold(),

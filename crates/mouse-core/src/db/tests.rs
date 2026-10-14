@@ -314,3 +314,81 @@ fn test_processing_status_roundtrip() {
     let all = db.get_all_documents().unwrap();
     assert_eq!(all.len(), 2);
 }
+
+#[test]
+fn test_shared_reference_edges_no_collision() {
+    let db = Database::open_in_memory().expect("open in-memory db");
+
+    let mut target_doc = mock_document("target_paper", "Landmark Paper on Wave Equation");
+    target_doc.doi = Some("10.1190/landmark.1234".to_string());
+    target_doc.year = Some(1971);
+    db.upsert_document(&target_doc).unwrap();
+
+    let mut doc_a = mock_document("doc_a", "First Citing Paper");
+    doc_a.references = vec![ReferenceNode {
+        id: "doi:10.1190/landmark.1234".to_string(),
+        raw_citation: None,
+        title: Some("Landmark Paper on Wave Equation".to_string()),
+        authors: vec![mock_author("Jon", "Claerbout")],
+        year: Some(1971),
+        venue: Some("Geophysics".to_string()),
+        venue_short: None,
+        doi: Some("10.1190/landmark.1234".to_string()),
+        arxiv_id: None,
+        resolved_document_id: None,
+        simhash: None,
+    }];
+    db.upsert_document(&doc_a).unwrap();
+
+    let mut doc_b = mock_document("doc_b", "Second Citing Paper");
+    doc_b.references = vec![ReferenceNode {
+        id: "doi:10.1190/landmark.1234".to_string(),
+        raw_citation: None,
+        title: Some("Landmark Paper on Wave Equation".to_string()),
+        authors: vec![mock_author("Jon", "Claerbout")],
+        year: Some(1971),
+        venue: Some("Geophysics".to_string()),
+        venue_short: None,
+        doi: Some("10.1190/landmark.1234".to_string()),
+        arxiv_id: None,
+        resolved_document_id: None,
+        simhash: None,
+    }];
+    db.upsert_document(&doc_b).unwrap();
+
+    // Verify both doc_a and doc_b still retain their reference in the DB
+    let retrieved_a = db.get_document("doc_a").unwrap().unwrap();
+    let retrieved_b = db.get_document("doc_b").unwrap().unwrap();
+    assert_eq!(
+        retrieved_a.references.len(),
+        1,
+        "doc_a must retain its reference"
+    );
+    assert_eq!(
+        retrieved_b.references.len(),
+        1,
+        "doc_b must retain its reference"
+    );
+
+    // Resolve reference edges
+    let resolved = db.resolve_reference_edges().unwrap();
+    assert_eq!(
+        resolved, 2,
+        "Both reference edges must be resolved to target"
+    );
+
+    let retrieved_a_after = db.get_document("doc_a").unwrap().unwrap();
+    let retrieved_b_after = db.get_document("doc_b").unwrap().unwrap();
+    assert_eq!(
+        retrieved_a_after.references[0]
+            .resolved_document_id
+            .as_deref(),
+        Some("target_paper")
+    );
+    assert_eq!(
+        retrieved_b_after.references[0]
+            .resolved_document_id
+            .as_deref(),
+        Some("target_paper")
+    );
+}

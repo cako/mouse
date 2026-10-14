@@ -419,7 +419,7 @@ impl MetadataEngine {
         // Save into SQLite
         self.db.upsert_document(&doc)?;
         // Update knowledge graph references
-        let _ = self.db.resolve_reference_edges();
+        let _ = self.db.resolve_reference_edges_for_doc(&doc.id);
 
         Ok(doc)
     }
@@ -764,7 +764,7 @@ impl MetadataEngine {
         }
 
         self.db.upsert_document(&updated)?;
-        let _ = self.db.resolve_reference_edges();
+        let _ = self.db.resolve_reference_edges_for_doc(&updated.id);
 
         Ok(updated)
     }
@@ -926,7 +926,7 @@ impl MetadataEngine {
         }
 
         self.db.upsert_document(&updated)?;
-        let _ = self.db.resolve_reference_edges();
+        let _ = self.db.resolve_reference_edges_for_doc(&updated.id);
 
         Ok(updated)
     }

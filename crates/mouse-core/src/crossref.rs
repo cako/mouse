@@ -268,6 +268,7 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
                 .map(|s| s.trim().to_string());
             let ref_title = r_val
                 .get("article-title")
+                .or_else(|| r_val.get("volume-title"))
                 .and_then(|t| t.as_str())
                 .map(|s| crate::text_utils::unescape_html(s.trim()));
             let ref_author = r_val
