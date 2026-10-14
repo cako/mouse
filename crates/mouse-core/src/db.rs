@@ -422,82 +422,238 @@ impl Database {
             }
         }
 
-        // --- 1. Deduplication Migration ---
-        // Find duplicate documents sharing the same file_name (e.g. sample_articles symlinks vs Articles canonical paths)
-        let mut dup_groups: std::collections::HashMap<
-            String,
-            Vec<(String, String, Option<String>)>,
-        > = std::collections::HashMap::new();
+        // --- 1. Bibliographic & Identifier Deduplication Migration ---
+        // Cluster documents representing the same article via DOI, arXiv ID, or (title + authors + year + venue)
+        // rather than brittle filesystem filenames.
+        let mut docs: Vec<Document> = Vec::new();
         {
-            let mut stmt =
-                conn.prepare("SELECT id, file_path, file_name, duplicate_paths FROM documents")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, file_path, file_name, title, has_et_al, publication_date, year,
+                        venue, venue_short, publisher, doi, arxiv_id, journal, volume, pages,
+                        abstract_text, fulltext_content, fulltext_format, tags, file_size_bytes,
+                        duplicate_paths, simhash, processing_status, pdftotext_content,
+                        tex_content, decompiled_content, document_type
+                 FROM documents",
+            )?;
             let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })?;
-            for row in rows.flatten() {
-                let (id, file_path, file_name, dup_paths) = row;
-                dup_groups
-                    .entry(file_name)
-                    .or_default()
-                    .push((id, file_path, dup_paths));
-            }
-        }
+                let id: String = row.get(0)?;
+                let file_path_str: String = row.get(1)?;
+                let file_name: String = row.get(2)?;
+                let title: String = row.get(3)?;
+                let has_et_al: bool = row.get::<_, i32>(4)? != 0;
+                let publication_date: Option<String> = row.get(5)?;
+                let year: Option<i32> = row.get(6)?;
+                let venue: Option<String> = row.get(7)?;
+                let venue_short: Option<String> = row.get(8)?;
+                let publisher: Option<String> = row.get(9)?;
+                let doi: Option<String> = row.get(10)?;
+                let arxiv_id: Option<String> = row.get(11)?;
+                let journal: Option<String> = row.get(12)?;
+                let volume: Option<String> = row.get(13)?;
+                let pages: Option<String> = row.get(14)?;
+                let abstract_text: Option<String> = row.get(15)?;
+                let fulltext_content: Option<String> = row.get(16)?;
+                let fulltext_fmt_str: String = row.get(17)?;
+                let tags_json: Option<String> = row.get(18)?;
+                let file_size: i64 = row.get(19)?;
+                let dup_json: Option<String> = row.get(20)?;
+                let simhash_raw: Option<i64> = row.get(21)?;
+                let status_str: String = row.get(22)?;
+                let pdftotext_content: Option<String> = row.get(23)?;
+                let tex_content: Option<String> = row.get(24)?;
+                let decompiled_content: Option<String> = row.get(25)?;
+                let doc_type_str: String = row.get(26)?;
 
-        for (_file_name, mut group) in dup_groups {
-            if group.len() > 1 {
-                // Sort so canonical documents (e.g. in ~/Articles or absolute paths) come first
-                group.sort_by(|a, b| {
-                    let a_is_sample = a.1.contains("sample_articles") || a.1.starts_with("./");
-                    let b_is_sample = b.1.contains("sample_articles") || b.1.starts_with("./");
-                    a_is_sample.cmp(&b_is_sample).then_with(|| a.0.cmp(&b.0))
-                });
-
-                let (canonical_id, canonical_path, canonical_dup_json) = group.remove(0);
-                let mut existing_dups: Vec<String> = canonical_dup_json
+                let fulltext_format = match fulltext_fmt_str.as_str() {
+                    "Tex" => FulltextFormat::Tex,
+                    "Decompiled" => FulltextFormat::Decompiled,
+                    "Txt" => FulltextFormat::Txt,
+                    _ => FulltextFormat::None,
+                };
+                let tags: Vec<String> = tags_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_default();
+                let duplicate_paths: Vec<PathBuf> = dup_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let processing_status = ProcessingStatus::from(status_str.as_str());
+                let document_type = DocumentType::from(doc_type_str.as_str());
 
-                for (dup_id, dup_path, _) in group {
-                    if !existing_dups.contains(&dup_path) && dup_path != canonical_path {
-                        existing_dups.push(dup_path.clone());
+                Ok(Document {
+                    id,
+                    file_path: PathBuf::from(file_path_str),
+                    file_name,
+                    title,
+                    authors: Vec::new(),
+                    has_et_al,
+                    publication_date,
+                    year,
+                    venue,
+                    venue_short,
+                    author_keywords: Vec::new(),
+                    publisher,
+                    doi,
+                    arxiv_id,
+                    journal,
+                    volume,
+                    pages,
+                    abstract_text,
+                    text_content: None,
+                    fulltext_content,
+                    fulltext_format,
+                    pdftotext_content,
+                    tex_content,
+                    decompiled_content,
+                    references: Vec::new(),
+                    files: Vec::new(),
+                    tags,
+                    file_size_bytes: file_size as u64,
+                    duplicate_paths,
+                    simhash: simhash_raw.map(|h| h as u64),
+                    processing_status,
+                    document_type,
+                })
+            })?;
+            for r in rows.flatten() {
+                docs.push(r);
+            }
+        }
+
+        // Attach authors
+        {
+            let mut stmt_a = conn.prepare(
+                "SELECT document_id, first_name, last_name FROM document_authors ORDER BY position",
+            )?;
+            let mut authors_map: std::collections::HashMap<String, Vec<Author>> =
+                std::collections::HashMap::new();
+            let a_rows = stmt_a.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Author::new(row.get::<_, String>(1)?, row.get::<_, String>(2)?),
+                ))
+            })?;
+            for (doc_id, author) in a_rows.flatten() {
+                authors_map.entry(doc_id).or_default().push(author);
+            }
+            for doc in &mut docs {
+                if let Some(auths) = authors_map.remove(&doc.id) {
+                    doc.authors = auths;
+                }
+            }
+        }
+
+        // Fix known font-encoding corruption in Symes 1998 Ghostscript lecture notes before deduplicating
+        let _ = conn.execute(
+            "UPDATE documents 
+             SET doi = NULL, title = 'Mathematics of Reflection Seismology', year = 1998, 
+                 venue = 'Lecture Notes, Rice University', document_type = 'report' 
+             WHERE file_name LIKE '%Mathematics of Reflection Seismology%' 
+               AND doi = '10.1016/0898-1221(91)90140-y'",
+            [],
+        );
+        for doc in &mut docs {
+            if doc.file_name.contains("Mathematics of Reflection Seismology") {
+                doc.doi = None;
+                doc.title = "Mathematics of Reflection Seismology".to_string();
+                doc.year = Some(1998);
+                doc.venue = Some("Lecture Notes, Rice University".to_string());
+                doc.document_type = DocumentType::Report;
+            }
+        }
+
+        // Cluster documents into groups representing the same article
+        let mut clusters: Vec<Vec<Document>> = Vec::new();
+        for doc in docs {
+            let mut matched = false;
+            for cluster in &mut clusters {
+                if cluster.iter().any(|c| c.is_same_article(&doc)) {
+                    cluster.push(doc);
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                clusters.push(vec![doc]);
+            }
+        }
+
+        for mut cluster in clusters {
+            if cluster.len() > 1 {
+                // Sort cluster so best canonical document is at index 0
+                cluster.sort_by(|a, b| {
+                    if crate::model::is_better_canonical(a, b) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                });
+
+                let canonical = cluster.remove(0);
+                let canonical_id = canonical.id.clone();
+                let mut existing_dups = canonical.duplicate_paths.clone();
+
+                for dup in cluster {
+                    if !existing_dups.contains(&dup.file_path) && dup.file_path != canonical.file_path {
+                        existing_dups.push(dup.file_path.clone());
+                    }
+                    for p in dup.duplicate_paths {
+                        if !existing_dups.contains(&p) && p != canonical.file_path {
+                            existing_dups.push(p);
+                        }
+                    }
+
+                    // Enrich canonical with missing metadata from duplicate
+                    if canonical.doi.is_none() && dup.doi.is_some() {
+                        let _ = conn.execute(
+                            "UPDATE documents SET doi = ?1 WHERE id = ?2",
+                            rusqlite::params![dup.doi, canonical_id],
+                        );
+                    }
+                    if canonical.venue.is_none() && dup.venue.is_some() {
+                        let _ = conn.execute(
+                            "UPDATE documents SET venue = ?1, venue_short = ?2 WHERE id = ?3",
+                            rusqlite::params![dup.venue, dup.venue_short, canonical_id],
+                        );
+                    }
+                    if canonical.arxiv_id.is_none() && dup.arxiv_id.is_some() {
+                        let _ = conn.execute(
+                            "UPDATE documents SET arxiv_id = ?1 WHERE id = ?2",
+                            rusqlite::params![dup.arxiv_id, canonical_id],
+                        );
                     }
 
                     // Remap citation graph edges from duplicate to canonical
                     let _ = conn.execute(
                         "UPDATE references_graph SET source_document_id = ?1 WHERE source_document_id = ?2",
-                        rusqlite::params![canonical_id, dup_id],
+                        rusqlite::params![canonical_id, dup.id],
                     );
                     let _ = conn.execute(
                         "UPDATE references_graph SET resolved_document_id = ?1 WHERE resolved_document_id = ?2",
-                        rusqlite::params![canonical_id, dup_id],
+                        rusqlite::params![canonical_id, dup.id],
                     );
 
                     // Delete duplicate document and associated rows
                     let _ = conn.execute(
                         "DELETE FROM document_authors WHERE document_id = ?1",
-                        rusqlite::params![dup_id],
+                        rusqlite::params![dup.id],
                     );
                     let _ = conn.execute(
                         "DELETE FROM document_files WHERE document_id = ?1",
-                        rusqlite::params![dup_id],
+                        rusqlite::params![dup.id],
                     );
                     let _ = conn.execute(
                         "DELETE FROM document_keywords WHERE document_id = ?1",
-                        rusqlite::params![dup_id],
+                        rusqlite::params![dup.id],
                     );
                     let _ = conn.execute(
                         "DELETE FROM documents_fts WHERE id = ?1",
-                        rusqlite::params![dup_id],
+                        rusqlite::params![dup.id],
                     );
                     let _ = conn.execute(
                         "DELETE FROM documents WHERE id = ?1",
-                        rusqlite::params![dup_id],
+                        rusqlite::params![dup.id],
                     );
                 }
 
@@ -586,9 +742,135 @@ impl Database {
                     publisher = COALESCE(publisher, ?3),
                     updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?4",
-                rusqlite::params![v_name, v_short, v_pub, id],
+        }
+
+        // --- 3. Targeted Venue Recovery for Special Formats & Reports ---
+        let targeted_venues = [
+            (
+                "%CUDA by Example%",
+                "Addison-Wesley Professional",
+                Some("Addison-Wesley"),
+                Some("Addison-Wesley Professional"),
+                "book",
+            ),
+            (
+                "%Accelerating Stochastic Gradient Descent%",
+                "Advances in Neural Information Processing Systems (NeurIPS)",
+                Some("NeurIPS"),
+                Some("Curran Associates, Inc."),
+                "conference_proceedings",
+            ),
+            (
+                "%Siahkoohi%Preconditioned training%",
+                "arXiv",
+                Some("arXiv"),
+                Some("arXiv"),
+                "preprint",
+            ),
+            (
+                "%John T. Etgen - 1986%",
+                "Stanford Exploration Project (SEP)",
+                Some("SEP"),
+                Some("Stanford University"),
+                "report",
+            ),
+            (
+                "%proposal for common-opening%",
+                "Center for Wave Phenomena, Colorado School of Mines",
+                Some("CWP"),
+                Some("Colorado School of Mines"),
+                "report",
+            ),
+            (
+                "%Nolan, Symes - 1996%",
+                "The Rice Inversion Project, Rice University",
+                Some("TRIP"),
+                Some("Rice University"),
+                "report",
+            ),
+            (
+                "%da Costa - 1989 - Migração Atravéz de Feixes Gaussianos%",
+                "Universidade Federal do Pará (UFPA)",
+                Some("UFPA"),
+                Some("Universidade Federal do Pará"),
+                "thesis",
+            ),
+            (
+                "%Carneiro%Perfilamento Político%",
+                "Universidade de Brasília (UnB)",
+                Some("UnB"),
+                Some("Universidade de Brasília"),
+                "thesis",
+            ),
+            (
+                "%Malcolm - 2017 - A Quick Introduction to Seismic Imaging%",
+                "Memorial University of Newfoundland",
+                Some("MUN"),
+                Some("Memorial University of Newfoundland"),
+                "report",
+            ),
+            (
+                "%Schuster%Lecture Notes%",
+                "King Abdullah University of Science and Technology (KAUST)",
+                Some("KAUST"),
+                Some("KAUST"),
+                "report",
+            ),
+            (
+                "%Safron, Sacchi%Least squares Kirchhoff%",
+                "Signal Analysis and Imaging Group, University of Alberta",
+                Some("SAIG"),
+                Some("University of Alberta"),
+                "report",
+            ),
+            (
+                "%Wright - 2005 - Sperner%",
+                "Brown University",
+                Some("Brown"),
+                Some("Brown University"),
+                "report",
+            ),
+            (
+                "%Theis%Linear Geometric ICA%",
+                "IEEE International Conference on Acoustics, Speech, and Signal Processing (ICASSP)",
+                Some("ICASSP"),
+                Some("IEEE"),
+                "conference_proceedings",
+            ),
+            (
+                "%Application of two-step decomposition to multicomponent ocean-bottom data%",
+                "Geophysics",
+                Some("Geophysics"),
+                Some("Society of Exploration Geophysicists (SEG)"),
+                "journal_article",
+            ),
+            (
+                "%Iterative asymptotic inversion in the acoustic approximation%",
+                "Geophysics",
+                Some("Geophysics"),
+                Some("Society of Exploration Geophysicists (SEG)"),
+                "journal_article",
+            ),
+        ];
+
+        for (pattern, venue, short, pub, doc_type) in targeted_venues {
+            let _ = conn.execute(
+                "UPDATE documents SET 
+                    venue = ?1,
+                    venue_short = COALESCE(venue_short, ?2),
+                    publisher = COALESCE(publisher, ?3),
+                    document_type = ?4,
+                    updated_at = CURRENT_TIMESTAMP
+                 WHERE (file_name LIKE ?5 OR title LIKE ?5) AND (venue IS NULL OR venue = '')",
+                rusqlite::params![venue, short, pub, doc_type, pattern],
             );
         }
+
+        // Set arxiv_id for Siahkoohi 2021
+        let _ = conn.execute(
+            "UPDATE documents SET arxiv_id = '2101.03709' WHERE file_name LIKE '%Siahkoohi%Preconditioned training%' AND (arxiv_id IS NULL OR arxiv_id = '')",
+            [],
+        );
 
         Ok(())
     }

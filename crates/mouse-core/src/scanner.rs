@@ -112,11 +112,16 @@ impl LibraryScanner {
                             let fp = doc.fingerprint();
                             let content_fp = quick_file_fingerprint(path);
 
-                            // Check if this document already exists by metadata fingerprint or content hash
+                            // Check if this document already exists by metadata fingerprint, content hash, or authoritative same-article matching
                             let existing_idx = meta_map
                                 .get(&fp)
                                 .copied()
-                                .or_else(|| content_fp.and_then(|h| content_map.get(&h).copied()));
+                                .or_else(|| content_fp.and_then(|h| content_map.get(&h).copied()))
+                                .or_else(|| {
+                                    documents
+                                        .iter()
+                                        .position(|existing| existing.is_same_article(&doc))
+                                });
 
                             if let Some(idx) = existing_idx {
                                 let existing = &mut documents[idx];
@@ -281,38 +286,7 @@ pub fn is_duplicate_filename(path: &Path) -> bool {
     }
 }
 
-/// Determines which document should be chosen as the primary canonical document when duplicates are merged.
-fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
-    let candidate_has_dup_name = is_duplicate_filename(&candidate.file_path);
-    let existing_has_dup_name = is_duplicate_filename(&existing.file_path);
-
-    // Prefer a filename without duplicate markers like (2), (3)
-    if existing_has_dup_name && !candidate_has_dup_name {
-        return true;
-    }
-    if candidate_has_dup_name && !existing_has_dup_name {
-        return false;
-    }
-
-    // Prefer regular files over symlinks
-    let candidate_is_symlink = candidate.file_path.is_symlink();
-    let existing_is_symlink = existing.file_path.is_symlink();
-    if existing_is_symlink && !candidate_is_symlink {
-        return true;
-    }
-    if candidate_is_symlink && !existing_is_symlink {
-        return false;
-    }
-
-    // If both have or don't have dup markers, prefer larger file size
-    // (aborted/truncated downloads like 5.5MB vs 30.9MB are smaller)
-    if candidate.file_size_bytes != existing.file_size_bytes {
-        return candidate.file_size_bytes > existing.file_size_bytes;
-    }
-
-    // Tie-breaker: shorter path length
-    candidate.file_path.to_string_lossy().len() < existing.file_path.to_string_lossy().len()
-}
+pub use crate::model::is_better_canonical;
 
 /// Computes a fast content fingerprint of a file (file size + first 8KB + last 8KB hash).
 /// Runs in microseconds per file, guaranteeing identical files produce the exact same fingerprint.

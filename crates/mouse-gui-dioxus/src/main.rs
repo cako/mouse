@@ -6,7 +6,7 @@ use mouse_core::{
     bibtex::{generate_bibtex, generate_formatted_citation},
     db::Database,
     metadata_engine::MetadataEngine,
-    model::{CitationStyle, Document},
+    model::{Author, CitationStyle, Document},
     scanner::LibraryScanner,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -44,7 +44,336 @@ enum ResizableColumn {
     Title,
     Authors,
     Year,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortColumn {
+    Title,
+    Authors,
+    Year,
     Venue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SortState {
+    column: SortColumn,
+    direction: SortDirection,
+}
+
+fn toggle_column_sort(mut sort_state: Signal<Option<SortState>>, col: SortColumn) {
+    let cur = *sort_state.read();
+    match cur {
+        Some(s) if s.column == col => match s.direction {
+            SortDirection::Ascending => sort_state.set(Some(SortState {
+                column: col,
+                direction: SortDirection::Descending,
+            })),
+            SortDirection::Descending => sort_state.set(None),
+        },
+        _ => sort_state.set(Some(SortState {
+            column: col,
+            direction: SortDirection::Ascending,
+        })),
+    }
+}
+
+fn format_author_bubble(author: &Author) -> String {
+    if author.last_name.is_empty() {
+        return author.first_name.clone();
+    }
+    if author.first_name.is_empty() {
+        return author.last_name.clone();
+    }
+    let initials: Vec<String> = author
+        .first_name
+        .split_whitespace()
+        .filter_map(|w| {
+            let ch = w.chars().next()?;
+            if ch.is_alphabetic() {
+                Some(format!("{ch}."))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if initials.is_empty() {
+        author.last_name.clone()
+    } else {
+        format!("{}, {}", author.last_name, initials.join(" "))
+    }
+}
+
+// In-Memory Search Index and Advanced Query Parser
+#[derive(Debug, Clone, PartialEq)]
+enum SearchPredicate {
+    Author(String),
+    YearExact(i32),
+    YearSubstr(String),
+    YearGreater(i32),
+    YearLess(i32),
+    YearRange(i32, i32),
+    Venue(String),
+    Title(String),
+    Doi(String),
+    Arxiv(String),
+    Tag(String),
+    General(String),
+    Negated(Box<SearchPredicate>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedSearchQuery {
+    predicates: Vec<SearchPredicate>,
+}
+
+impl ParsedSearchQuery {
+    pub fn parse(input: &str) -> Self {
+        let input = input.trim();
+        if input.is_empty() {
+            return Self::default();
+        }
+
+        let mut predicates = Vec::new();
+        for raw_clause in input.split('&') {
+            let clause = raw_clause.trim();
+            if clause.is_empty() {
+                continue;
+            }
+            let tokens = tokenize_search_clause(clause);
+            for tok in tokens {
+                if let Some(pred) = parse_token_predicate(&tok) {
+                    predicates.push(pred);
+                }
+            }
+        }
+        Self { predicates }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.predicates.is_empty()
+    }
+}
+
+fn tokenize_search_clause(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            in_quotes = !in_quotes;
+            i += 1;
+        } else if c.is_whitespace() && !in_quotes {
+            if !current.is_empty() {
+                tokens.push(current.clone());
+                current.clear();
+            }
+            i += 1;
+        } else {
+            current.push(c);
+            i += 1;
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    let mut merged = Vec::new();
+    let mut j = 0;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        let lower = tok.to_lowercase();
+        let is_prefix = [
+            "author:", "a:", "year:", "y:", "yr:", "venue:", "v:", "journal:", "j:", "title:",
+            "t:", "doi:", "arxiv:", "tag:",
+        ]
+        .iter()
+        .any(|&p| lower == p);
+
+        if is_prefix && j + 1 < tokens.len() {
+            merged.push(format!("{}{}", tok, tokens[j + 1]));
+            j += 2;
+        } else {
+            merged.push(tok.clone());
+            j += 1;
+        }
+    }
+
+    merged
+}
+
+fn parse_token_predicate(tok: &str) -> Option<SearchPredicate> {
+    let tok = tok.trim();
+    if tok.is_empty() {
+        return None;
+    }
+
+    let (is_negated, core) = if tok.starts_with('!') {
+        (true, &tok[1..])
+    } else if tok.starts_with('-') && tok.len() > 1 && !tok[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        (true, &tok[1..])
+    } else {
+        (false, tok)
+    };
+
+    let pred = if let Some(val) = strip_ci(core, "author:").or_else(|| strip_ci(core, "a:")) {
+        SearchPredicate::Author(clean_query_val(val))
+    } else if let Some(val) = strip_ci(core, "year:")
+        .or_else(|| strip_ci(core, "y:"))
+        .or_else(|| strip_ci(core, "yr:"))
+    {
+        let clean = clean_query_val(val);
+        if let Some(gt) = clean.strip_prefix('>') {
+            if let Ok(y) = gt.trim().parse::<i32>() {
+                SearchPredicate::YearGreater(y)
+            } else {
+                SearchPredicate::YearSubstr(clean)
+            }
+        } else if let Some(lt) = clean.strip_prefix('<') {
+            if let Ok(y) = lt.trim().parse::<i32>() {
+                SearchPredicate::YearLess(y)
+            } else {
+                SearchPredicate::YearSubstr(clean)
+            }
+        } else if let Some((s_str, e_str)) = clean.split_once('-') {
+            if let (Ok(s), Ok(e)) = (s_str.trim().parse::<i32>(), e_str.trim().parse::<i32>()) {
+                SearchPredicate::YearRange(s, e)
+            } else {
+                SearchPredicate::YearSubstr(clean)
+            }
+        } else if let Ok(y) = clean.parse::<i32>() {
+            SearchPredicate::YearExact(y)
+        } else {
+            SearchPredicate::YearSubstr(clean)
+        }
+    } else if let Some(val) = strip_ci(core, "venue:")
+        .or_else(|| strip_ci(core, "v:"))
+        .or_else(|| strip_ci(core, "journal:"))
+        .or_else(|| strip_ci(core, "j:"))
+    {
+        SearchPredicate::Venue(clean_query_val(val))
+    } else if let Some(val) = strip_ci(core, "title:").or_else(|| strip_ci(core, "t:")) {
+        SearchPredicate::Title(clean_query_val(val))
+    } else if let Some(val) = strip_ci(core, "doi:") {
+        SearchPredicate::Doi(clean_query_val(val))
+    } else if let Some(val) = strip_ci(core, "arxiv:") {
+        SearchPredicate::Arxiv(clean_query_val(val))
+    } else if let Some(val) = strip_ci(core, "tag:") {
+        SearchPredicate::Tag(clean_query_val(val))
+    } else {
+        SearchPredicate::General(clean_query_val(core))
+    };
+
+    if is_negated {
+        Some(SearchPredicate::Negated(Box::new(pred)))
+    } else {
+        Some(pred)
+    }
+}
+
+fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn clean_query_val(s: &str) -> String {
+    s.trim_matches('"').trim().to_lowercase()
+}
+
+#[derive(Clone, PartialEq)]
+struct SearchIndexItem {
+    authors: String,
+    year: Option<i32>,
+    venue: String,
+    title: String,
+    doi: String,
+    arxiv_id: String,
+    tags: String,
+    all_text: String,
+}
+
+impl SearchIndexItem {
+    pub fn from_document(doc: &Document) -> Self {
+        let title = doc.title.to_lowercase();
+        let authors = doc
+            .authors
+            .iter()
+            .map(|a| a.full_name().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let venue = doc
+            .venue_display()
+            .unwrap_or_else(|| doc.venue.clone().unwrap_or_default())
+            .to_lowercase();
+        let doi = doc.doi.as_deref().unwrap_or_default().to_lowercase();
+        let arxiv_id = doc.arxiv_id.as_deref().unwrap_or_default().to_lowercase();
+        let tags = doc.tags.join(" ").to_lowercase();
+        let abstract_snippet = doc
+            .abstract_text
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        let filename = doc.file_name.to_lowercase();
+
+        let all_text = format!(
+            "{title} {authors} {venue} {doi} {arxiv_id} {tags} {filename} {abstract_snippet}"
+        );
+
+        Self {
+            title,
+            authors,
+            year: doc.year,
+            venue,
+            doi,
+            arxiv_id,
+            tags,
+            all_text,
+        }
+    }
+
+    pub fn matches(&self, query: &ParsedSearchQuery) -> bool {
+        query.predicates.iter().all(|p| self.matches_predicate(p))
+    }
+
+    fn matches_predicate(&self, pred: &SearchPredicate) -> bool {
+        match pred {
+            SearchPredicate::Author(auth) => self.authors.contains(auth),
+            SearchPredicate::YearExact(yr) => self.year == Some(*yr),
+            SearchPredicate::YearSubstr(s) => {
+                if let Some(y) = self.year {
+                    y.to_string().contains(s)
+                } else {
+                    false
+                }
+            }
+            SearchPredicate::YearGreater(yr) => self.year.map(|y| y > *yr).unwrap_or(false),
+            SearchPredicate::YearLess(yr) => self.year.map(|y| y < *yr).unwrap_or(false),
+            SearchPredicate::YearRange(s, e) => {
+                self.year.map(|y| y >= *s && y <= *e).unwrap_or(false)
+            }
+            SearchPredicate::Venue(ven) => self.venue.contains(ven),
+            SearchPredicate::Title(title) => self.title.contains(title),
+            SearchPredicate::Doi(doi) => self.doi.contains(doi),
+            SearchPredicate::Arxiv(aid) => self.arxiv_id.contains(aid),
+            SearchPredicate::Tag(tag) => self.tags.contains(tag),
+            SearchPredicate::General(txt) => self.all_text.contains(txt),
+            SearchPredicate::Negated(inner) => !self.matches_predicate(inner),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1546,13 +1875,24 @@ fn App() -> Element {
     let mut context_menu = use_signal(|| None::<ContextMenuState>);
     let is_batch_running = use_signal(|| false);
 
-    // Resizing State
+    // Resizing & Sorting State
     let mut col_title_width = use_signal(|| DEFAULT_TITLE_WIDTH);
     let mut col_authors_width = use_signal(|| DEFAULT_AUTHORS_WIDTH);
     let mut col_year_width = use_signal(|| DEFAULT_YEAR_WIDTH);
-    let mut col_venue_width = use_signal(|| DEFAULT_VENUE_WIDTH);
+    let col_venue_width = use_signal(|| DEFAULT_VENUE_WIDTH);
     let mut inspector_width = use_signal(|| DEFAULT_INSPECTOR_WIDTH);
     let mut active_resize = use_signal(|| None::<ActiveResize>);
+    let sort_state = use_signal(|| None::<SortState>);
+
+    // Cached In-Memory Search Index for Instant Filtering
+    let search_index = use_memo(move || {
+        let docs = documents.read();
+        let mut map = std::collections::HashMap::with_capacity(docs.len());
+        for doc in docs.iter() {
+            map.insert(doc.id.clone(), SearchIndexItem::from_document(doc));
+        }
+        map
+    });
 
     // Force surface layout & input hitbox commit on startup
     use_effect(move || {
@@ -1571,14 +1911,17 @@ fn App() -> Element {
     let docs_with_duplicates: usize = all_docs.iter().filter(|d| d.has_duplicates()).count();
 
     // Query & Filtering
-    let q = search_query.read().trim().to_lowercase();
+    let q = search_query.read().trim().to_string();
+    let parsed_query = ParsedSearchQuery::parse(&q);
+    let index_map = search_index.read();
+
     let sel_auth = selected_author.read().clone();
     let sel_yr = *selected_year.read();
     let sel_ven = selected_venue.read().clone();
     let cur_filter = *library_filter.read();
     let starred_set = starred_ids.read().clone();
 
-    let filtered_docs: Vec<Document> = all_docs
+    let mut filtered_docs: Vec<Document> = all_docs
         .iter()
         .filter(|d| {
             match cur_filter {
@@ -1622,13 +1965,101 @@ fn App() -> Element {
                     return false;
                 }
             }
-            if !q.is_empty() && !d.matches_query(&q) {
-                return false;
+            if !parsed_query.is_empty() {
+                if let Some(item) = index_map.get(&d.id) {
+                    if !item.matches(&parsed_query) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
             }
             true
         })
         .cloned()
         .collect();
+
+    // Column Sorting
+    if let Some(sort) = *sort_state.read() {
+        match sort.column {
+            SortColumn::Title => {
+                filtered_docs.sort_by(|a, b| {
+                    let cmp = a
+                        .title
+                        .trim()
+                        .to_lowercase()
+                        .cmp(&b.title.trim().to_lowercase());
+                    if sort.direction == SortDirection::Ascending {
+                        cmp
+                    } else {
+                        cmp.reverse()
+                    }
+                });
+            }
+            SortColumn::Authors => {
+                filtered_docs.sort_by(|a, b| {
+                    let a_auth = a
+                        .authors
+                        .first()
+                        .map(|x| x.last_name.to_lowercase())
+                        .unwrap_or_default();
+                    let b_auth = b
+                        .authors
+                        .first()
+                        .map(|x| x.last_name.to_lowercase())
+                        .unwrap_or_default();
+                    let cmp = a_auth.cmp(&b_auth);
+                    if sort.direction == SortDirection::Ascending {
+                        cmp
+                    } else {
+                        cmp.reverse()
+                    }
+                });
+            }
+            SortColumn::Year => {
+                filtered_docs.sort_by(|a, b| {
+                    let a_yr = a
+                        .year
+                        .unwrap_or(if sort.direction == SortDirection::Ascending {
+                            i32::MAX
+                        } else {
+                            i32::MIN
+                        });
+                    let b_yr = b
+                        .year
+                        .unwrap_or(if sort.direction == SortDirection::Ascending {
+                            i32::MAX
+                        } else {
+                            i32::MIN
+                        });
+                    let cmp = a_yr.cmp(&b_yr);
+                    if sort.direction == SortDirection::Ascending {
+                        cmp
+                    } else {
+                        cmp.reverse()
+                    }
+                });
+            }
+            SortColumn::Venue => {
+                filtered_docs.sort_by(|a, b| {
+                    let a_ven = a
+                        .venue_display()
+                        .unwrap_or_else(|| a.venue.clone().unwrap_or_default())
+                        .to_lowercase();
+                    let b_ven = b
+                        .venue_display()
+                        .unwrap_or_else(|| b.venue.clone().unwrap_or_default())
+                        .to_lowercase();
+                    let cmp = a_ven.cmp(&b_ven);
+                    if sort.direction == SortDirection::Ascending {
+                        cmp
+                    } else {
+                        cmp.reverse()
+                    }
+                });
+            }
+        }
+    }
 
     // Sidebar facet counts
     let mut year_counts: BTreeMap<i32, usize> = BTreeMap::new();
@@ -1699,11 +2130,39 @@ fn App() -> Element {
     );
     let th_year_style =
         format!("width: {year_w:.0}px; min-width: {year_w:.0}px; max-width: {year_w:.0}px;");
-    let th_venue_style =
-        format!("width: {venue_w:.0}px; min-width: {venue_w:.0}px; max-width: {venue_w:.0}px;");
+    let th_venue_style = format!("min-width: {venue_w:.0}px;");
     let inspector_style = format!("width: {insp_w:.0}px;");
     let is_inspector_resizing =
         matches!(*active_resize.read(), Some(ActiveResize::Inspector { .. }));
+
+    let title_sort_icon = match *sort_state.read() {
+        Some(s) if s.column == SortColumn::Title => match s.direction {
+            SortDirection::Ascending => " ▲",
+            SortDirection::Descending => " ▼",
+        },
+        _ => "",
+    };
+    let authors_sort_icon = match *sort_state.read() {
+        Some(s) if s.column == SortColumn::Authors => match s.direction {
+            SortDirection::Ascending => " ▲",
+            SortDirection::Descending => " ▼",
+        },
+        _ => "",
+    };
+    let year_sort_icon = match *sort_state.read() {
+        Some(s) if s.column == SortColumn::Year => match s.direction {
+            SortDirection::Ascending => " ▲",
+            SortDirection::Descending => " ▼",
+        },
+        _ => "",
+    };
+    let venue_sort_icon = match *sort_state.read() {
+        Some(s) if s.column == SortColumn::Venue => match s.direction {
+            SortDirection::Ascending => " ▲",
+            SortDirection::Descending => " ▼",
+        },
+        _ => "",
+    };
 
     rsx! {
         style { {styles::APP_CSS} }
@@ -1737,9 +2196,6 @@ fn App() -> Element {
                                         }
                                         ResizableColumn::Year => {
                                             col_year_width.set((start_width + delta).clamp(50.0, 180.0));
-                                        }
-                                        ResizableColumn::Venue => {
-                                            col_venue_width.set((start_width + delta).clamp(80.0, 800.0));
                                         }
                                     }
                                 }
@@ -1968,7 +2424,7 @@ fn App() -> Element {
                         input {
                             class: "search-input",
                             r#type: "text",
-                            placeholder: "Search library by title, authors, year, venue, DOI, arXiv ID (e.g. 1805.02632)...",
+                            placeholder: "Search library (e.g. title, author:bla & year:2024, venue:neurips)...",
                             value: "{search_query.read()}",
                             oninput: move |evt| search_query.set(evt.value()),
                         }
@@ -2084,6 +2540,16 @@ fn App() -> Element {
                     // Top Years Section
                     div {
                         div { class: "sidebar-section-title", "Top Years" }
+                        if let Some(yr) = sel_yr {
+                            if !top_years.iter().any(|(y, _)| *y == yr) {
+                                div {
+                                    class: "sidebar-item active",
+                                    onclick: move |_| selected_year.set(None),
+                                    span { "📅 {yr} (active)" }
+                                    span { class: "sidebar-badge", "✕" }
+                                }
+                            }
+                        }
                         for (yr, cnt) in top_years {
                             div {
                                 class: if *selected_year.read() == Some(yr) { "sidebar-item active" } else { "sidebar-item" },
@@ -2103,10 +2569,23 @@ fn App() -> Element {
                     // Top Authors Section
                     div {
                         div { class: "sidebar-section-title", "Top Authors" }
+                        if let Some(ref auth) = sel_auth {
+                            if !top_authors.iter().any(|(a, _)| a == auth || a.contains(auth)) {
+                                div {
+                                    class: "sidebar-item active",
+                                    onclick: move |_| selected_author.set(None),
+                                    span {
+                                        style: "max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+                                        "👤 {auth} (active)"
+                                    }
+                                    span { class: "sidebar-badge", "✕" }
+                                }
+                            }
+                        }
                         for (auth, cnt) in top_authors {
                             div {
                                 key: "{auth}",
-                                class: if selected_author.read().as_ref() == Some(&auth) { "sidebar-item active" } else { "sidebar-item" },
+                                class: if selected_author.read().as_ref().map(|sel| auth == *sel || auth.contains(sel) || sel.contains(&auth)).unwrap_or(false) { "sidebar-item active" } else { "sidebar-item" },
                                 onclick: {
                                     let auth = auth.clone();
                                     move |_| {
@@ -2163,7 +2642,8 @@ fn App() -> Element {
                                         th {
                                             class: "col-title",
                                             style: "{th_title_style}",
-                                            span { class: "th-label", "Title" }
+                                            onclick: move |_| toggle_column_sort(sort_state, SortColumn::Title),
+                                            span { class: "th-label", "Title{title_sort_icon}" }
                                             span {
                                                 class: "col-resizer",
                                                 title: "Drag to resize (Double-click to reset)",
@@ -2186,7 +2666,8 @@ fn App() -> Element {
                                         th {
                                             class: "col-authors",
                                             style: "{th_authors_style}",
-                                            span { class: "th-label", "Authors" }
+                                            onclick: move |_| toggle_column_sort(sort_state, SortColumn::Authors),
+                                            span { class: "th-label", "Authors{authors_sort_icon}" }
                                             span {
                                                 class: "col-resizer",
                                                 title: "Drag to resize (Double-click to reset)",
@@ -2209,7 +2690,8 @@ fn App() -> Element {
                                         th {
                                             class: "col-year",
                                             style: "{th_year_style}",
-                                            span { class: "th-label", "Year" }
+                                            onclick: move |_| toggle_column_sort(sort_state, SortColumn::Year),
+                                            span { class: "th-label", "Year{year_sort_icon}" }
                                             span {
                                                 class: "col-resizer",
                                                 title: "Drag to resize (Double-click to reset)",
@@ -2232,27 +2714,9 @@ fn App() -> Element {
                                         th {
                                             class: "col-venue",
                                             style: "{th_venue_style}",
-                                            span { class: "th-label", "Venue" }
-                                            span {
-                                                class: "col-resizer",
-                                                title: "Drag to resize (Double-click to reset)",
-                                                onmousedown: move |e: MouseEvent| {
-                                                    e.stop_propagation();
-                                                    e.prevent_default();
-                                                    let coords = e.client_coordinates();
-                                                    active_resize.set(Some(ActiveResize::Column {
-                                                        col: ResizableColumn::Venue,
-                                                        start_x: coords.x,
-                                                        start_width: *col_venue_width.read(),
-                                                    }));
-                                                },
-                                                ondoubleclick: move |e: MouseEvent| {
-                                                    e.stop_propagation();
-                                                    col_venue_width.set(DEFAULT_VENUE_WIDTH);
-                                                },
-                                            }
+                                            onclick: move |_| toggle_column_sort(sort_state, SortColumn::Venue),
+                                            span { class: "th-label", "Venue{venue_sort_icon}" }
                                         }
-                                        th { class: "col-filler" }
                                     }
                                 }
                                 tbody {
@@ -2298,10 +2762,55 @@ fn App() -> Element {
                                                     }
                                                 }
                                             }
-                                            td { class: "doc-authors-cell", "{doc.display_authors()}" }
+                                            td { class: "doc-authors-cell",
+                                                div { class: "author-bubbles-container",
+                                                    for author in doc.authors.iter() {
+                                                        {
+                                                            let bubble_text = format_author_bubble(author);
+                                                            let filter_key = if !author.last_name.is_empty() {
+                                                                author.last_name.clone()
+                                                            } else {
+                                                                author.full_name()
+                                                            };
+                                                            let is_auth_active = selected_author.read().as_ref().map(|sel| filter_key == *sel || author.full_name() == *sel || sel.contains(&filter_key)).unwrap_or(false);
+                                                            rsx! {
+                                                                span {
+                                                                    key: "{author.full_name()}",
+                                                                    class: if is_auth_active { "author-bubble active" } else { "author-bubble" },
+                                                                    title: "Filter library by author: {author.full_name()}",
+                                                                    onclick: {
+                                                                        let fk = filter_key.clone();
+                                                                        move |e: MouseEvent| {
+                                                                            e.stop_propagation();
+                                                                            if selected_author.read().as_ref() == Some(&fk) {
+                                                                                selected_author.set(None);
+                                                                            } else {
+                                                                                selected_author.set(Some(fk.clone()));
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    "{bubble_text}"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             td { class: "doc-year-cell",
                                                 if let Some(yr) = doc.year {
-                                                    span { class: "badge badge-year", "{yr}" }
+                                                    span {
+                                                        class: if *selected_year.read() == Some(yr) { "badge badge-year active" } else { "badge badge-year" },
+                                                        title: "Filter library by year {yr}",
+                                                        onclick: move |e: MouseEvent| {
+                                                            e.stop_propagation();
+                                                            if *selected_year.read() == Some(yr) {
+                                                                selected_year.set(None);
+                                                            } else {
+                                                                selected_year.set(Some(yr));
+                                                            }
+                                                        },
+                                                        "{yr}"
+                                                    }
                                                 }
                                             }
                                             td { class: "doc-venue-cell",
@@ -2310,7 +2819,6 @@ fn App() -> Element {
                                                     "{doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default())}"
                                                 }
                                             }
-                                            td { class: "col-filler-cell" }
                                         }
                                     }
                                 }
@@ -2370,12 +2878,55 @@ fn App() -> Element {
                                                 span { class: "badge badge-doi", "DOI" }
                                             }
                                             if let Some(yr) = doc.year {
-                                                span { class: "badge badge-year", "{yr}" }
+                                                span {
+                                                    class: if *selected_year.read() == Some(yr) { "badge badge-year active" } else { "badge badge-year" },
+                                                    title: "Filter library by year {yr}",
+                                                    onclick: move |e: MouseEvent| {
+                                                        e.stop_propagation();
+                                                        if *selected_year.read() == Some(yr) {
+                                                            selected_year.set(None);
+                                                        } else {
+                                                            selected_year.set(Some(yr));
+                                                        }
+                                                    },
+                                                    "{yr}"
+                                                }
                                             }
                                         }
                                     }
                                     div { class: "card-meta",
-                                        span { style: "font-weight: 500;", "{doc.display_authors()}" }
+                                        div { class: "author-bubbles-container", style: "display: inline-flex; margin-right: 6px;",
+                                            for author in doc.authors.iter() {
+                                                {
+                                                    let bubble_text = format_author_bubble(author);
+                                                    let filter_key = if !author.last_name.is_empty() {
+                                                        author.last_name.clone()
+                                                    } else {
+                                                        author.full_name()
+                                                    };
+                                                    let is_auth_active = selected_author.read().as_ref().map(|sel| filter_key == *sel || author.full_name() == *sel || sel.contains(&filter_key)).unwrap_or(false);
+                                                    rsx! {
+                                                        span {
+                                                            key: "{author.full_name()}",
+                                                            class: if is_auth_active { "author-bubble active" } else { "author-bubble" },
+                                                            title: "Filter library by author: {author.full_name()}",
+                                                            onclick: {
+                                                                let fk = filter_key.clone();
+                                                                move |e: MouseEvent| {
+                                                                    e.stop_propagation();
+                                                                    if selected_author.read().as_ref() == Some(&fk) {
+                                                                        selected_author.set(None);
+                                                                    } else {
+                                                                        selected_author.set(Some(fk.clone()));
+                                                                    }
+                                                                }
+                                                            },
+                                                            "{bubble_text}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         span { "•" }
                                         span { "{doc.file_name} ({doc.file_size_bytes as f64 / 1_048_576.0:.1} MB)" }
                                         if let Some(ref v) = doc.venue_display() {

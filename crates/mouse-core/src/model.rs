@@ -1484,24 +1484,117 @@ impl Document {
         opener::open(target).map_err(|e| std::io::Error::other(e.to_string()))
     }
 
+    /// Authoritatively determines if two documents represent the exact same scholarly article or publication,
+    /// relying on DOI, arXiv ID, or title + authors + year + venue equivalence,
+    /// rather than brittle filesystem filenames.
+    pub fn is_same_article(&self, other: &Document) -> bool {
+        // Fast path: identical document ID or exact same canonical file path
+        if self.id == other.id || self.file_path == other.file_path {
+            return true;
+        }
+
+        // 1. Authoritative DOI equivalence
+        if let (Some(doi_a), Some(doi_b)) = (&self.doi, &other.doi) {
+            let clean_a = normalize_doi(doi_a);
+            let clean_b = normalize_doi(doi_b);
+            if !clean_a.is_empty() && !clean_b.is_empty() {
+                if clean_a == clean_b {
+                    // Guard against OCR/fuzzy mismatch where years differ wildly (> 3 yrs) and titles share no words
+                    if let (Some(y_a), Some(y_b)) = (self.year, other.year) {
+                        if (y_a - y_b).abs() > 3 {
+                            let norm_a = normalize_title(&self.title);
+                            let norm_b = normalize_title(&other.title);
+                            if !check_title_similarity(&norm_a, &norm_b) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                } else {
+                    // Different valid DOIs denote distinct published articles
+                    return false;
+                }
+            }
+        }
+
+        // 2. Authoritative arXiv ID equivalence
+        if let (Some(arxiv_a), Some(arxiv_b)) = (&self.arxiv_id, &other.arxiv_id) {
+            let clean_a = normalize_arxiv_id(arxiv_a);
+            let clean_b = normalize_arxiv_id(arxiv_b);
+            if !clean_a.is_empty() && !clean_b.is_empty() {
+                if clean_a == clean_b {
+                    return true;
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        // 3. Multi-part publications must NEVER be merged (Part I vs Part II, Chapter 1 vs 2)
+        if has_conflicting_parts(&self.title, &other.title)
+            || has_conflicting_parts(&self.file_name, &other.file_name)
+        {
+            return false;
+        }
+
+        // 4. Normalized title similarity
+        let norm_title_a = normalize_title(&self.title);
+        let norm_title_b = normalize_title(&other.title);
+
+        let title_matches = if !norm_title_a.is_empty() && !norm_title_b.is_empty() {
+            check_title_similarity(&norm_title_a, &norm_title_b)
+        } else {
+            false
+        };
+
+        let simhash_matches = if let (Some(h_a), Some(h_b)) = (self.simhash, other.simhash) {
+            h_a != 0
+                && h_b != 0
+                && crate::simhash::hamming_distance(h_a, h_b) <= 3
+                && !norm_title_a.is_empty()
+                && !norm_title_b.is_empty()
+        } else {
+            false
+        };
+
+        if !title_matches && !simhash_matches {
+            return false;
+        }
+
+        // 5. Author compatibility: must share at least one author surname when authors are known
+        if !check_authors_compatibility(&self.authors, &other.authors) {
+            return false;
+        }
+
+        // 6. Year compatibility: within 2 years (accounts for preprint vs journal publication lag)
+        if let (Some(y_a), Some(y_b)) = (self.year, other.year) {
+            if (y_a - y_b).abs() > 2 {
+                return false;
+            }
+        }
+
+        // 7. Venue compatibility
+        if !check_venues_compatibility(self.venue.as_deref(), other.venue.as_deref()) {
+            return false;
+        }
+
+        true
+    }
+
     /// Returns a deterministic deduplication fingerprint for the document.
     pub fn fingerprint(&self) -> String {
         if let Some(arxiv) = &self.arxiv_id {
-            let clean_arxiv = arxiv.trim().to_lowercase();
-            let base_arxiv = if let Some((base, ver)) = clean_arxiv.split_once('v') {
-                if ver.chars().all(|c| c.is_ascii_digit()) {
-                    base
-                } else {
-                    &clean_arxiv
-                }
-            } else {
-                &clean_arxiv
-            };
-            return format!("arxiv:{}", base_arxiv);
+            let base_arxiv = normalize_arxiv_id(arxiv);
+            if !base_arxiv.is_empty() {
+                return format!("arxiv:{}", base_arxiv);
+            }
         }
 
         if let Some(doi) = &self.doi {
-            return format!("doi:{}", doi.trim().to_lowercase());
+            let clean_doi = normalize_doi(doi);
+            if !clean_doi.is_empty() {
+                return format!("doi:{}", clean_doi);
+            }
         }
 
         let norm_author = self
@@ -1510,11 +1603,11 @@ impl Document {
             .map(|a| {
                 a.last_name
                     .chars()
-                    .filter(|c| c.is_alphanumeric())
+                    .filter(|c| c.is_alphabetic())
                     .collect::<String>()
                     .to_lowercase()
             })
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s != "unknown")
             .unwrap_or_else(|| "unknown".to_string());
 
         let year_str = self
@@ -1522,12 +1615,7 @@ impl Document {
             .map(|y| y.to_string())
             .unwrap_or_else(|| "none".to_string());
 
-        let norm_title: String = self
-            .title
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-            .to_lowercase();
+        let norm_title = normalize_title(&self.title);
 
         format!("meta:{}:{}:{}", norm_author, year_str, norm_title)
     }
@@ -1593,6 +1681,367 @@ impl Document {
             Ok((count, bytes_freed))
         }
     }
+}
+
+/// Normalizes a DOI string by removing common URL/protocol prefixes, trimming whitespace, and converting to lowercase.
+pub fn normalize_doi(doi: &str) -> String {
+    let s = doi.trim();
+    let s = s.strip_prefix("https://doi.org/").unwrap_or(s);
+    let s = s.strip_prefix("http://dx.doi.org/").unwrap_or(s);
+    let s = s.strip_prefix("https://dx.doi.org/").unwrap_or(s);
+    let s = s.strip_prefix("http://doi.org/").unwrap_or(s);
+    let s = s.strip_prefix("doi:").unwrap_or(s);
+    s.trim().to_lowercase()
+}
+
+/// Normalizes an arXiv ID string by stripping the "arxiv:" prefix, trailing version (e.g. v1, v2), and lowercase.
+pub fn normalize_arxiv_id(arxiv_id: &str) -> String {
+    let s = arxiv_id.trim();
+    let s = s.strip_prefix("arxiv:").unwrap_or(s);
+    let s = s.strip_prefix("arXiv:").unwrap_or(s);
+    let s = s.trim().to_lowercase();
+    if let Some((base, ver)) = s.split_once('v') {
+        if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) {
+            return base.to_string();
+        }
+    }
+    s
+}
+
+/// Cleans duplicate title/filename copy counters like "(2)", "(3)", "(copy)" while preserving 4-digit years.
+fn clean_duplicate_title_suffixes(title: &str) -> &str {
+    let s = title.trim();
+    if let Some(idx) = s.rfind('(') {
+        if s.ends_with(')') {
+            let inside = s[idx + 1..s.len() - 1].trim();
+            if (inside.len() < 4 && inside.chars().all(|c| c.is_ascii_digit()))
+                || inside.eq_ignore_ascii_case("copy")
+            {
+                return s[..idx].trim();
+            }
+        }
+    }
+    s
+}
+
+/// Normalizes an article title for authoritative bibliographic comparison:
+/// strips duplicate counters, removes punctuation/symbols, collapses whitespace, and lowercases.
+pub fn normalize_title(title: &str) -> String {
+    let cleaned = clean_duplicate_title_suffixes(title);
+    cleaned
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Returns true if a file stem or path indicates a duplicate copy on disk (e.g. `(2)`, `(3)`, `(copy)`).
+pub fn is_duplicate_filename(path: &std::path::Path) -> bool {
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let trimmed = stem.trim();
+        if let Some(idx) = trimmed.rfind('(') {
+            if trimmed.ends_with(')') {
+                let inside = trimmed[idx + 1..trimmed.len() - 1].trim();
+                return (inside.len() < 4 && inside.chars().all(|c| c.is_ascii_digit()))
+                    || inside.eq_ignore_ascii_case("copy");
+            }
+        }
+    }
+    false
+}
+
+/// Checks if a filename is a non-informative raw hash, UUID, or raw arXiv ID (e.g. `lrLw-...`, `1805.02632.pdf`, `book0.pdf.pdf`).
+pub fn is_raw_hash_filename(file_name: &str) -> bool {
+    let name = file_name.trim();
+    let stem = name
+        .strip_suffix(".pdf")
+        .or_else(|| name.strip_suffix(".PDF"))
+        .unwrap_or(name);
+    if stem.chars().all(|c| c.is_ascii_digit() || c == '.') && stem.contains('.') {
+        return true;
+    }
+    if !stem.contains(' ')
+        && stem.len() >= 20
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return true;
+    }
+    if stem.eq_ignore_ascii_case("no title") || stem.starts_with("book0") {
+        return true;
+    }
+    false
+}
+
+/// Determines which document should be chosen as the primary canonical document when duplicates are merged.
+pub fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
+    // 1. Prefer enriched / parsed status over unprocessed
+    let cand_status = match candidate.processing_status {
+        ProcessingStatus::Enriched => 3,
+        ProcessingStatus::Parsed => 2,
+        ProcessingStatus::Unprocessed => 1,
+    };
+    let exist_status = match existing.processing_status {
+        ProcessingStatus::Enriched => 3,
+        ProcessingStatus::Parsed => 2,
+        ProcessingStatus::Unprocessed => 1,
+    };
+    if cand_status != exist_status {
+        return cand_status > exist_status;
+    }
+
+    // 2. Prefer stable real user directory (~/Articles) over sample_articles, /tmp, or .paperly
+    let cand_in_articles = candidate.file_path.to_string_lossy().contains("/Articles/")
+        && !candidate.file_path.to_string_lossy().contains(".paperly")
+        && !candidate
+            .file_path
+            .to_string_lossy()
+            .contains("sample_articles");
+    let exist_in_articles = existing.file_path.to_string_lossy().contains("/Articles/")
+        && !existing.file_path.to_string_lossy().contains(".paperly")
+        && !existing
+            .file_path
+            .to_string_lossy()
+            .contains("sample_articles");
+    if cand_in_articles != exist_in_articles {
+        return cand_in_articles;
+    }
+
+    // 3. Prefer a clean, descriptive filename without duplicate markers like (2), (3)
+    let cand_has_dup_name = is_duplicate_filename(&candidate.file_path);
+    let exist_has_dup_name = is_duplicate_filename(&existing.file_path);
+    if exist_has_dup_name && !cand_has_dup_name {
+        return true;
+    }
+    if cand_has_dup_name && !exist_has_dup_name {
+        return false;
+    }
+
+    // Prefer meaningful Mendeley filename over raw hash or arxiv ID filename (e.g. lrLw-... or 1805.02632.pdf)
+    let cand_is_hash = is_raw_hash_filename(&candidate.file_name);
+    let exist_is_hash = is_raw_hash_filename(&existing.file_name);
+    if exist_is_hash && !cand_is_hash {
+        return true;
+    }
+    if cand_is_hash && !exist_is_hash {
+        return false;
+    }
+
+    // 4. Prefer regular files over symlinks
+    let cand_is_symlink = candidate.file_path.is_symlink();
+    let exist_is_symlink = existing.file_path.is_symlink();
+    if exist_is_symlink && !cand_is_symlink {
+        return true;
+    }
+    if cand_is_symlink && !exist_is_symlink {
+        return false;
+    }
+
+    // 5. Prefer document with more metadata fields (DOI, venue, abstract, fulltext)
+    let cand_score = (candidate.doi.is_some() as i32 * 2)
+        + (candidate.venue.is_some() as i32 * 2)
+        + (candidate.abstract_text.is_some() as i32)
+        + (candidate.pdftotext_content.is_some() as i32);
+    let exist_score = (existing.doi.is_some() as i32 * 2)
+        + (existing.venue.is_some() as i32 * 2)
+        + (existing.abstract_text.is_some() as i32)
+        + (existing.pdftotext_content.is_some() as i32);
+    if cand_score != exist_score {
+        return cand_score > exist_score;
+    }
+
+    // 6. Prefer larger file size (aborted/truncated downloads are smaller)
+    if candidate.file_size_bytes != existing.file_size_bytes {
+        return candidate.file_size_bytes > existing.file_size_bytes;
+    }
+
+    // Tie-breaker: shorter path length
+    candidate.file_path.to_string_lossy().len() < existing.file_path.to_string_lossy().len()
+}
+
+fn has_conflicting_parts(a: &str, b: &str) -> bool {
+    let a_lower = a.to_lowercase();
+    let b_lower = b.to_lowercase();
+    let part_pairs = [
+        ("part i", "part ii"),
+        ("part 1", "part 2"),
+        ("part 1", "part ii"),
+        ("part i", "part 2"),
+        ("part 2", "part 3"),
+        ("part ii", "part iii"),
+        ("chapter 1", "chapter 2"),
+        ("parameter estimation i", "parameter estimation ii"),
+    ];
+    for (p1, p2) in part_pairs {
+        if (a_lower.contains(p1) && b_lower.contains(p2))
+            || (a_lower.contains(p2) && b_lower.contains(p1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn author_surnames(authors: &[Author]) -> Vec<String> {
+    authors
+        .iter()
+        .map(|a| {
+            a.last_name
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty() && s != "unknown" && s != "et" && s != "al")
+        .collect()
+}
+
+fn check_authors_compatibility(a_authors: &[Author], b_authors: &[Author]) -> bool {
+    if a_authors.is_empty() || b_authors.is_empty() {
+        return true;
+    }
+    let a_surnames = author_surnames(a_authors);
+    let b_surnames = author_surnames(b_authors);
+    if a_surnames.is_empty() || b_surnames.is_empty() {
+        return true;
+    }
+
+    for a in &a_surnames {
+        for b in &b_surnames {
+            if a == b || a.contains(b) || b.contains(a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_title_similarity(t1: &str, t2: &str) -> bool {
+    if t1 == t2 && !t1.is_empty() {
+        return true;
+    }
+
+    let words1: std::collections::HashSet<&str> = t1
+        .split_whitespace()
+        .filter(|w| !is_title_stopword(w))
+        .collect();
+    let words2: std::collections::HashSet<&str> = t2
+        .split_whitespace()
+        .filter(|w| !is_title_stopword(w))
+        .collect();
+
+    if words1.is_empty() || words2.is_empty() {
+        return false;
+    }
+
+    let intersection = words1.intersection(&words2).count();
+    let union = words1.union(&words2).count();
+    let jaccard = (intersection as f64) / (union as f64);
+
+    if jaccard >= 0.85 {
+        return true;
+    }
+
+    // Prefix/subtitle containment
+    if intersection >= 4 && (t1.starts_with(t2) || t2.starts_with(t1)) {
+        return true;
+    }
+
+    if jaccard >= 0.70 && intersection >= 5 {
+        return true;
+    }
+
+    false
+}
+
+fn is_title_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "via"
+            | "using"
+            | "is"
+            | "are"
+            | "was"
+    )
+}
+
+fn check_venues_compatibility(v1: Option<&str>, v2: Option<&str>) -> bool {
+    let (v1, v2) = match (v1, v2) {
+        (Some(a), Some(b)) => (a.trim(), b.trim()),
+        _ => return true,
+    };
+    if v1.is_empty() || v2.is_empty() {
+        return true;
+    }
+
+    let low1 = v1.to_lowercase();
+    let low2 = v2.to_lowercase();
+
+    // Preprints are compatible with journals/conferences
+    if low1.contains("arxiv")
+        || low1.contains("preprint")
+        || low2.contains("arxiv")
+        || low2.contains("preprint")
+    {
+        return true;
+    }
+
+    if low1 == low2 || low1.contains(&low2) || low2.contains(&low1) {
+        return true;
+    }
+
+    let is_seg1 = low1.contains("seg") || low1.contains("exploration geophysicists");
+    let is_seg2 = low2.contains("seg") || low2.contains("exploration geophysicists");
+    if is_seg1 && is_seg2 {
+        return true;
+    }
+
+    let is_eage1 = low1.contains("eage") || low1.contains("geoscientists & engineers");
+    let is_eage2 = low2.contains("eage") || low2.contains("geoscientists & engineers");
+    if is_eage1 && is_eage2 {
+        return true;
+    }
+
+    let is_ieee1 = low1.contains("ieee");
+    let is_ieee2 = low2.contains("ieee");
+    if is_ieee1 && is_ieee2 {
+        return true;
+    }
+
+    let is_major1 = is_mutually_exclusive_journal(&low1);
+    let is_major2 = is_mutually_exclusive_journal(&low2);
+    if is_major1 && is_major2 && low1 != low2 {
+        return false;
+    }
+
+    true
+}
+
+fn is_mutually_exclusive_journal(low: &str) -> bool {
+    low == "geophysics"
+        || low == "geophysical prospecting"
+        || low == "geophysical journal international"
+        || low.contains("physical review")
+        || low.contains("nature")
+        || low.contains("science")
+        || low.contains("acoustical society of america")
 }
 
 /// Metadata health breakdown assessing deep parsing and extraction coverage.

@@ -461,6 +461,20 @@ body {
   position: relative;
   box-sizing: border-box;
   user-select: none;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.doc-table th:hover {
+  color: var(--text-primary);
+}
+
+.sort-indicator {
+  margin-left: 5px;
+  font-size: 10px;
+  color: var(--accent);
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .col-resizer {
@@ -545,16 +559,6 @@ body {
   box-sizing: border-box;
 }
 
-.col-filler {
-  width: auto;
-  padding: 0;
-  border-bottom: 1px solid var(--border);
-}
-
-.col-filler-cell {
-  padding: 0;
-}
-
 /* Normal weight titles - no bolding on hover */
 .doc-title-cell {
   font-weight: 400;
@@ -570,6 +574,45 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.author-bubbles-container {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  align-items: center;
+  overflow: hidden;
+}
+
+.author-bubble {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-panel-alt);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.12s ease;
+  user-select: none;
+}
+
+.author-bubble:hover {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.author-bubble.active {
+  background: var(--accent);
+  color: #FFFFFF;
+  border-color: var(--accent);
+  font-weight: 600;
 }
 
 .doc-year-cell {
@@ -620,6 +663,22 @@ body {
   background: var(--badge-year-bg);
   color: var(--badge-year-text);
   border-color: var(--border);
+  cursor: pointer;
+  transition: all 0.12s ease;
+  user-select: none;
+}
+
+.badge-year:hover {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.badge-year.active {
+  background: var(--accent);
+  color: #FFFFFF;
+  border-color: var(--accent);
+  font-weight: 600;
 }
 
 .badge-enriched {

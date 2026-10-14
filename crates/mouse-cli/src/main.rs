@@ -375,11 +375,9 @@ async fn run_enrich_step(
     let mut targets: Vec<Document> = all
         .into_iter()
         .filter(|d| {
-            (d.arxiv_id.is_some()
-                || d.doi.is_some()
-                || d.venue.is_none()
-                || d.venue.as_deref() == Some(""))
-                && (!d.is_enriched() || force)
+            let needs_venue = d.venue.is_none() || d.venue.as_deref() == Some("");
+            let needs_enrich = (d.arxiv_id.is_some() || d.doi.is_some()) && !d.is_enriched();
+            force || needs_enrich || needs_venue
         })
         .collect();
 

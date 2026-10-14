@@ -127,10 +127,29 @@ impl CrossRefClient {
                             .chars()
                             .filter(|c| c.is_alphanumeric())
                             .collect::<String>();
-                        if score > 40.0
+                        let words_orig: Vec<&str> = title_s
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| w.len() > 3)
+                            .collect();
+                        let words_top: Vec<&str> = top_title
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| w.len() > 3)
+                            .collect();
+                        let matches = words_orig
+                            .iter()
+                            .filter(|w| words_top.iter().any(|t| t.eq_ignore_ascii_case(w)))
+                            .count();
+                        let overlap = if !words_orig.is_empty() {
+                            (matches as f64) / (words_orig.len() as f64)
+                        } else {
+                            0.0
+                        };
+
+                        if score >= 20.0
                             && (norm_top.contains(&norm_orig)
                                 || norm_orig.contains(&norm_top)
-                                || norm_top == norm_orig)
+                                || norm_top == norm_orig
+                                || overlap >= 0.65)
                         {
                             return parse_crossref_message(top_item).map(Some);
                         }

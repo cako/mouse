@@ -607,21 +607,47 @@ impl MetadataEngine {
 
         // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef bibliographic search
         if !resolved {
-            let first_author = updated
-                .authors
-                .first()
-                .map(|a| a.last_name.as_str())
+            let stem = updated
+                .file_name
+                .strip_suffix(".pdf")
+                .unwrap_or(&updated.file_name);
+            let mendeley_author = MENDELEY_RE.captures(stem).and_then(|caps| {
+                caps.name("authors").map(|m| {
+                    let raw = m.as_str();
+                    let first = raw.split(',').next().unwrap_or(raw).trim();
+                    crate::text_utils::clean_author_token(first)
+                })
+            });
+            let mendeley_title = MENDELEY_RE
+                .captures(stem)
+                .and_then(|caps| caps.name("title").map(|m| clean_title(m.as_str())));
+
+            let search_author = mendeley_author
+                .as_deref()
+                .filter(|a| !a.is_empty() && *a != "Unknown")
+                .or_else(|| {
+                    updated
+                        .authors
+                        .first()
+                        .map(|a| a.last_name.as_str())
+                        .filter(|l| !l.is_empty() && *l != "Unknown")
+                })
                 .unwrap_or("");
-            if !updated.title.is_empty() && updated.title != "Untitled" && first_author != "Unknown"
-            {
+
+            let search_title = mendeley_title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&updated.title);
+
+            if !search_title.is_empty() && search_title != "Untitled" && !search_author.is_empty() {
                 tracing::info!(
                     "Searching CrossRef for: {} ({})",
-                    updated.title,
-                    first_author
+                    search_title,
+                    search_author
                 );
                 if let Ok(Some(cr_meta)) = self
                     .crossref
-                    .search_bibliographic(&updated.title, first_author)
+                    .search_bibliographic(search_title, search_author)
                 {
                     updated.title = clean_title(&cr_meta.title);
                     if !cr_meta.authors.is_empty() {
