@@ -1235,6 +1235,223 @@ impl Database {
         }
     }
 
+    fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+        let fulltext_fmt_str: String = row.get(17)?;
+        let tags_json: Option<String> = row.get(18)?;
+        let dup_json: Option<String> = row.get(20)?;
+        let simhash_raw: Option<i64> = row.get(21)?;
+        let proc_status_str: Option<String> = row.get(22).ok();
+        let doc_type_str: Option<String> = row.get(26).ok();
+
+        let fulltext_format = match fulltext_fmt_str.as_str() {
+            "Tex" => FulltextFormat::Tex,
+            "Decompiled" => FulltextFormat::Decompiled,
+            "Txt" => FulltextFormat::Txt,
+            _ => FulltextFormat::None,
+        };
+
+        let tags: Vec<String> = tags_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let duplicate_paths: Vec<PathBuf> = dup_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let file_size: i64 = row.get(19)?;
+        let processing_status = proc_status_str
+            .as_deref()
+            .map(ProcessingStatus::from)
+            .unwrap_or(ProcessingStatus::Unprocessed);
+        let document_type = doc_type_str
+            .as_deref()
+            .map(DocumentType::from)
+            .unwrap_or(DocumentType::Document);
+
+        Ok(Document {
+            id: row.get(0)?,
+            file_path: PathBuf::from(row.get::<_, String>(1)?),
+            file_name: row.get(2)?,
+            title: row.get(3)?,
+            has_et_al: row.get::<_, i32>(4)? != 0,
+            publication_date: row.get(5)?,
+            year: row.get(6)?,
+            venue: row.get(7)?,
+            venue_short: row.get(8)?,
+            publisher: row.get(9)?,
+            doi: row.get(10)?,
+            arxiv_id: row.get(11)?,
+            journal: row.get(12)?,
+            volume: row.get(13)?,
+            pages: row.get(14)?,
+            abstract_text: row.get(15)?,
+            text_content: None,
+            fulltext_content: row.get(16)?,
+            fulltext_format,
+            pdftotext_content: row.get(23)?,
+            tex_content: row.get(24)?,
+            decompiled_content: row.get(25)?,
+            authors: Vec::new(),
+            author_keywords: Vec::new(),
+            references: Vec::new(),
+            files: Vec::new(),
+            tags,
+            file_size_bytes: file_size as u64,
+            duplicate_paths,
+            simhash: simhash_raw.map(|h| h as u64),
+            processing_status,
+            document_type,
+        })
+    }
+
+    /// Fetches all documents with matching DOI (normalized).
+    pub fn get_documents_by_doi(&self, doi: &str) -> Result<Vec<Document>, DbError> {
+        let clean = crate::model::normalize_doi(doi);
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
+                    doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                    pdftotext_content, tex_content, decompiled_content, document_type
+             FROM documents
+             WHERE doi IS NOT NULL AND (
+                LOWER(doi) = LOWER(?1) OR
+                LOWER(REPLACE(REPLACE(REPLACE(doi, 'https://doi.org/', ''), 'http://dx.doi.org/', ''), 'https://dx.doi.org/', '')) = ?1
+             )",
+        )?;
+        let rows = stmt.query_map(params![clean], Self::map_document_row)?;
+        let mut docs = Vec::new();
+        for r in rows {
+            docs.push(r?);
+        }
+        for doc in &mut docs {
+            doc.authors = self.fetch_authors_for_doc(&conn, &doc.id)?;
+            doc.author_keywords = self.fetch_keywords_for_doc(&conn, &doc.id)?;
+            doc.files = self.fetch_files_for_doc(&conn, &doc.id)?;
+            doc.references = self.fetch_references_for_doc(&conn, &doc.id)?;
+        }
+        Ok(docs)
+    }
+
+    /// Fetches all documents with matching arXiv ID (normalized base ID).
+    pub fn get_documents_by_arxiv(&self, arxiv_id: &str) -> Result<Vec<Document>, DbError> {
+        let clean = crate::model::normalize_arxiv_id(arxiv_id);
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let like_pat = format!("%{}%", clean);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
+                    doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                    pdftotext_content, tex_content, decompiled_content, document_type
+             FROM documents
+             WHERE arxiv_id IS NOT NULL AND (
+                LOWER(arxiv_id) = LOWER(?1) OR
+                LOWER(arxiv_id) LIKE ?2
+             )",
+        )?;
+        let rows = stmt.query_map(params![clean, like_pat], Self::map_document_row)?;
+        let mut docs = Vec::new();
+        for r in rows {
+            docs.push(r?);
+        }
+        for doc in &mut docs {
+            doc.authors = self.fetch_authors_for_doc(&conn, &doc.id)?;
+            doc.author_keywords = self.fetch_keywords_for_doc(&conn, &doc.id)?;
+            doc.files = self.fetch_files_for_doc(&conn, &doc.id)?;
+            doc.references = self.fetch_references_for_doc(&conn, &doc.id)?;
+        }
+        Ok(docs)
+    }
+
+    /// Fetches documents within a publication year range [start_year, end_year].
+    pub fn get_documents_by_year_range(
+        &self,
+        start_year: i32,
+        end_year: i32,
+    ) -> Result<Vec<Document>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
+                    doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                    pdftotext_content, tex_content, decompiled_content, document_type
+             FROM documents
+             WHERE year BETWEEN ?1 AND ?2",
+        )?;
+        let rows = stmt.query_map(params![start_year, end_year], Self::map_document_row)?;
+        let mut docs = Vec::new();
+        for r in rows {
+            docs.push(r?);
+        }
+        for doc in &mut docs {
+            doc.authors = self.fetch_authors_for_doc(&conn, &doc.id)?;
+            doc.author_keywords = self.fetch_keywords_for_doc(&conn, &doc.id)?;
+            doc.files = self.fetch_files_for_doc(&conn, &doc.id)?;
+            doc.references = self.fetch_references_for_doc(&conn, &doc.id)?;
+        }
+        Ok(docs)
+    }
+
+    /// Authoritatively finds if an existing document in the database represents the exact same article
+    /// as the given document, relying on DOI, arXiv ID, or title + venue + year + authors equivalence,
+    /// rather than brittle filesystem filenames.
+    pub fn find_same_article(&self, doc: &Document) -> Result<Option<Document>, DbError> {
+        // 1. Direct path/hash lookup first
+        if let Ok(Some(existing)) = self.get_document(&doc.id) {
+            return Ok(Some(existing));
+        }
+
+        // 2. Lookup by normalized DOI if present
+        if let Some(doi) = &doc.doi {
+            let clean = crate::model::normalize_doi(doi);
+            if !clean.is_empty() {
+                let candidates = self.get_documents_by_doi(&clean)?;
+                for candidate in candidates {
+                    if candidate.is_same_article(doc) {
+                        return Ok(Some(candidate));
+                    }
+                }
+            }
+        }
+
+        // 3. Lookup by arXiv ID if present
+        if let Some(arxiv) = &doc.arxiv_id {
+            let clean = crate::model::normalize_arxiv_id(arxiv);
+            if !clean.is_empty() {
+                let candidates = self.get_documents_by_arxiv(&clean)?;
+                for candidate in candidates {
+                    if candidate.is_same_article(doc) {
+                        return Ok(Some(candidate));
+                    }
+                }
+            }
+        }
+
+        // 4. Candidate lookup by year window (y-1 ..= y+1)
+        if let Some(y) = doc.year {
+            let candidates = self.get_documents_by_year_range(y - 1, y + 1)?;
+            for candidate in candidates {
+                if candidate.is_same_article(doc) {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+
+        // 5. Fallback scan across all documents
+        let all_docs = self.get_all_documents()?;
+        for candidate in all_docs {
+            if candidate.is_same_article(doc) {
+                return Ok(Some(candidate));
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Count total documents in DB
     pub fn count_documents(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock().unwrap();

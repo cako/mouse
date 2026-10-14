@@ -25,8 +25,9 @@ pub use http_client::{create_blocking_http_client, run_blocking_safe};
 pub use metadata_engine::{compute_path_hash, smart_extract_local, EngineError, MetadataEngine};
 
 pub use model::{
-    Article, Author, CitationStyle, Document, DocumentFile, DocumentType, FileRole, FulltextFormat,
-    MetadataHealth, ProcessingStatus, ReferenceNode, Venue,
+    is_better_canonical, normalize_arxiv_id, normalize_doi, normalize_title, Article, Author,
+    CitationStyle, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, MetadataHealth,
+    ProcessingStatus, ReferenceNode, Venue,
 };
 pub use publisher::normalize_publisher;
 pub use scanner::{

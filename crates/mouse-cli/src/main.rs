@@ -240,17 +240,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let path_hash = mouse_core::compute_path_hash(&canonical_file);
                 let doc_id = format!("{:016x}", path_hash);
 
-                // Check existing in DB by canonical doc_id or by file_name
-                let fname = canonical_file
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                // Extract metadata candidate from PDF
+                let parsed = smart_extract_local(&file);
+
+                // Authoritatively check existing in DB by canonical doc_id or same article equivalence
                 let existing = database.get_document(&doc_id).ok().flatten().or_else(|| {
-                    database
-                        .get_all_documents()
-                        .ok()?
-                        .into_iter()
-                        .find(|d| d.file_name == fname)
+                    database.find_same_article(&parsed).ok().flatten()
                 });
                 if let Some(mut existing_doc) = existing {
                     if existing_doc.file_path != file
@@ -266,9 +261,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 }
-
-                // Extract metadata from PDF contents directly
-                let parsed = smart_extract_local(&file);
                 match engine.extract_local_info_and_fulltext(&parsed) {
                     Ok(extracted) => {
                         ingested_count += 1;
