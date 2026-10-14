@@ -8,25 +8,42 @@
 !/README.md
 !/AGENTS.md
 !/GEMINI.md
-!/.agents/
-!/.agents/**
 !/.gitignore
 !/.env.example
+
+# Explicitly allow IDE and agent configurations (specific filetypes only)
 !/.vscode/
-!/.vscode/**
+/.vscode/**
+!/.vscode/**/
+!/.vscode/**/*.json
 
-# Explicitly allow Rust source trees and design artifacts
-!/crates/
-!/crates/**
+!/.agents/
+/.agents/**
+!/.agents/**/
+!/.agents/**/*.md
+
+# Explicitly allow design artifacts (markdown documentation only)
 !/artifacts/
-!/artifacts/**
+/artifacts/**
+!/artifacts/**/
+!/artifacts/**/*.md
 
-# Re-ignore all PDFs, data files, build artifacts, and secrets
-**/*.pdf
-sample_articles/
+# Explicitly allow Rust source trees and assets (specific filetypes only)
+!/crates/
+/crates/**
+!/crates/**/
+!/crates/**/*.rs
+!/crates/**/*.toml
+!/crates/**/*.tsv
+!/crates/**/*.ttf
+!/crates/**/*.md
+
+# Re-ignore build artifacts, local caches, and secrets
 **/target/
 **/.env
 **/.env*
 !**/.env.example
 **/*.rs.bk
 .mouse/
+**/*.pdf
+sample_articles/
