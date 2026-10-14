@@ -101,21 +101,23 @@ impl GeminiExtractor {
 
             let client = self.client.clone();
             let url_clone = url.clone();
-            let resp = crate::run_blocking_safe(move || {
-                client
-                    .post(&url_clone)
-                    .json(&body)
-                    .send()
-                    .map_err(|e| LlmError::Network(e.to_string()))
-            })?;
-
-            if !resp.status().is_success() {
+            let (status_code, text_res) = crate::run_blocking_safe(move || {
+                let resp = match client.post(&url_clone).json(&body).send() {
+                    Ok(r) => r,
+                    Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+                };
                 let code = resp.status().as_u16();
-                let err_txt = resp.text().unwrap_or_default();
-                return Err(LlmError::Status(code, err_txt));
+                let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+                (code, txt)
+            });
+
+            let text = text_res?;
+            if status_code < 200 || status_code >= 300 {
+                return Err(LlmError::Status(status_code, text));
             }
 
-            let resp_json: Value = resp.json().map_err(|e| LlmError::Json(e.to_string()))?;
+            let resp_json: Value =
+                serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
             let embeddings_arr = resp_json
                 .get("embeddings")
                 .and_then(|v| v.as_array())
@@ -218,21 +220,23 @@ PAPER TEXT:\n\
         });
 
         let client = self.client.clone();
-        let resp = crate::run_blocking_safe(move || {
-            client
-                .post(&url)
-                .json(&body)
-                .send()
-                .map_err(|e| LlmError::Network(e.to_string()))
-        })?;
-
-        if !resp.status().is_success() {
+        let (status_code, text_res) = crate::run_blocking_safe(move || {
+            let resp = match client.post(&url).json(&body).send() {
+                Ok(r) => r,
+                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+            };
             let code = resp.status().as_u16();
-            let err_txt = resp.text().unwrap_or_default();
-            return Err(LlmError::Status(code, err_txt));
+            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+            (code, txt)
+        });
+
+        let text = text_res?;
+        if status_code < 200 || status_code >= 300 {
+            return Err(LlmError::Status(status_code, text));
         }
 
-        let resp_json: Value = resp.json().map_err(|e| LlmError::Json(e.to_string()))?;
+        let resp_json: Value =
+            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
 
         let text_part = resp_json
             .pointer("/candidates/0/content/parts/0/text")
@@ -317,22 +321,23 @@ PAPERS BATCH:\n\
         });
 
         let client = self.client.clone();
-        let resp = crate::run_blocking_safe(move || {
-            client
-                .post(&url)
-                .json(&body)
-                .send()
-                .map_err(|e| LlmError::Network(e.to_string()))
-        })?;
+        let (status_code, text_res) = crate::run_blocking_safe(move || {
+            let resp = match client.post(&url).json(&body).send() {
+                Ok(r) => r,
+                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+            };
+            let code = resp.status().as_u16();
+            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+            (code, txt)
+        });
 
-        if !resp.status().is_success() {
-            return Err(LlmError::Status(
-                resp.status().as_u16(),
-                resp.text().unwrap_or_default(),
-            ));
+        let text = text_res?;
+        if status_code < 200 || status_code >= 300 {
+            return Err(LlmError::Status(status_code, text));
         }
 
-        let resp_json: Value = resp.json().map_err(|e| LlmError::Json(e.to_string()))?;
+        let resp_json: Value =
+            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
         let text_part = resp_json
             .pointer("/candidates/0/content/parts/0/text")
             .and_then(|t| t.as_str())

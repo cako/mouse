@@ -19,7 +19,7 @@ pub use text_utils::{clean_author_raw_str, clean_author_token, unescape_html};
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
 pub use db::Database;
 pub use http_client::{create_blocking_http_client, run_blocking_safe};
-pub use metadata_engine::{compute_path_hash, smart_extract_local, MetadataEngine};
+pub use metadata_engine::{compute_path_hash, smart_extract_local, EngineError, MetadataEngine};
 
 pub use model::{
     Article, Author, CitationStyle, Document, DocumentFile, DocumentType, FileRole, FulltextFormat,

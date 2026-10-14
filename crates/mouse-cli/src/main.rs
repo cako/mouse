@@ -469,7 +469,12 @@ async fn run_gemini_step(
         // Sleep 1.5 seconds between requests to politely respect Gemini API limits
         tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
 
-        let res = engine.extract_with_llm(&doc);
+        let engine_clone = engine.clone();
+        let doc_clone = doc.clone();
+        let res = tokio::task::spawn_blocking(move || engine_clone.extract_with_llm(&doc_clone))
+            .await
+            .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
         match res {
             Ok(_) => {
                 success_count += 1;
@@ -479,7 +484,15 @@ async fn run_gemini_step(
                 if err_str.contains("429") || err_str.contains("ResourceExhausted") {
                     // Backoff on rate limit
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                    if engine.extract_with_llm(&doc).is_ok() {
+                    let engine_retry = engine.clone();
+                    let doc_retry = doc.clone();
+                    let retry_res = tokio::task::spawn_blocking(move || {
+                        engine_retry.extract_with_llm(&doc_retry)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
+                    if retry_res.is_ok() {
                         success_count += 1;
                     } else {
                         fail_count += 1;
