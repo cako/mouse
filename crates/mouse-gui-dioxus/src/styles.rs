@@ -425,6 +425,7 @@ body {
 /* Main Content */
 .app-content {
   flex: 1;
+  min-width: 0;
   background: var(--bg-panel);
   display: flex;
   flex-direction: column;
@@ -442,6 +443,7 @@ body {
   width: 100%;
   border-collapse: collapse;
   text-align: left;
+  table-layout: fixed;
 }
 
 .doc-table th {
@@ -456,6 +458,47 @@ body {
   padding: 9px 12px;
   border-bottom: 1px solid var(--border);
   z-index: 10;
+  position: relative;
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.col-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 8px;
+  height: 100%;
+  cursor: col-resize;
+  user-select: none;
+  z-index: 12;
+}
+
+.col-resizer::after {
+  content: "";
+  position: absolute;
+  top: 20%;
+  bottom: 20%;
+  right: 0;
+  width: 1px;
+  background: var(--border);
+  transition: all 0.15s ease;
+}
+
+.col-resizer:hover::after,
+.col-resizer.active::after {
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+}
+
+.th-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .doc-table tr {
@@ -482,30 +525,40 @@ body {
   font-size: 13px;
   font-weight: 400;
   vertical-align: middle;
+  box-sizing: border-box;
 }
 
 .col-title {
-  width: 42%;
+  box-sizing: border-box;
 }
 
 .col-authors {
-  width: 28%;
+  box-sizing: border-box;
 }
 
 .col-year {
-  width: 80px;
   text-align: center;
+  box-sizing: border-box;
 }
 
 .col-venue {
-  width: 25%;
+  box-sizing: border-box;
+}
+
+.col-filler {
+  width: auto;
+  padding: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.col-filler-cell {
+  padding: 0;
 }
 
 /* Normal weight titles - no bolding on hover */
 .doc-title-cell {
   font-weight: 400;
   color: var(--text-primary);
-  max-width: 460px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -514,7 +567,6 @@ body {
 .doc-authors-cell {
   font-weight: 400;
   color: var(--text-secondary);
-  max-width: 260px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -528,7 +580,6 @@ body {
 .doc-venue-cell {
   color: var(--text-secondary);
   font-size: 12.5px;
-  max-width: 260px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -693,6 +744,8 @@ body {
 /* Right Inspector Panel */
 .app-inspector {
   width: 390px;
+  min-width: 240px;
+  max-width: 850px;
   background: var(--bg-panel);
   border-left: 1px solid var(--border);
   display: flex;
@@ -702,6 +755,35 @@ body {
   padding: 16px;
   gap: 14px;
   flex-shrink: 0;
+}
+
+/* Resizer Splitter between Content and Inspector */
+.panel-resizer {
+  width: 6px;
+  margin-left: -3px;
+  margin-right: -3px;
+  cursor: col-resize;
+  background: transparent;
+  transition: background-color 0.15s ease;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 20;
+  user-select: none;
+}
+
+.panel-resizer:hover,
+.panel-resizer.active {
+  background: var(--accent);
+}
+
+/* Fullscreen Overlay during active drag-resizing */
+.resize-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  cursor: col-resize !important;
+  user-select: none;
+  background: transparent;
 }
 
 .inspector-header-section {

@@ -422,6 +422,174 @@ impl Database {
             }
         }
 
+        // --- 1. Deduplication Migration ---
+        // Find duplicate documents sharing the same file_name (e.g. sample_articles symlinks vs Articles canonical paths)
+        let mut dup_groups: std::collections::HashMap<
+            String,
+            Vec<(String, String, Option<String>)>,
+        > = std::collections::HashMap::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, file_path, file_name, duplicate_paths FROM documents")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let (id, file_path, file_name, dup_paths) = row;
+                dup_groups
+                    .entry(file_name)
+                    .or_default()
+                    .push((id, file_path, dup_paths));
+            }
+        }
+
+        for (_file_name, mut group) in dup_groups {
+            if group.len() > 1 {
+                // Sort so canonical documents (e.g. in ~/Articles or absolute paths) come first
+                group.sort_by(|a, b| {
+                    let a_is_sample = a.1.contains("sample_articles") || a.1.starts_with("./");
+                    let b_is_sample = b.1.contains("sample_articles") || b.1.starts_with("./");
+                    a_is_sample.cmp(&b_is_sample).then_with(|| a.0.cmp(&b.0))
+                });
+
+                let (canonical_id, canonical_path, canonical_dup_json) = group.remove(0);
+                let mut existing_dups: Vec<String> = canonical_dup_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+
+                for (dup_id, dup_path, _) in group {
+                    if !existing_dups.contains(&dup_path) && dup_path != canonical_path {
+                        existing_dups.push(dup_path.clone());
+                    }
+
+                    // Remap citation graph edges from duplicate to canonical
+                    let _ = conn.execute(
+                        "UPDATE references_graph SET source_document_id = ?1 WHERE source_document_id = ?2",
+                        rusqlite::params![canonical_id, dup_id],
+                    );
+                    let _ = conn.execute(
+                        "UPDATE references_graph SET resolved_document_id = ?1 WHERE resolved_document_id = ?2",
+                        rusqlite::params![canonical_id, dup_id],
+                    );
+
+                    // Delete duplicate document and associated rows
+                    let _ = conn.execute(
+                        "DELETE FROM document_authors WHERE document_id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM document_files WHERE document_id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM document_keywords WHERE document_id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM documents_fts WHERE id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM documents WHERE id = ?1",
+                        rusqlite::params![dup_id],
+                    );
+                }
+
+                if let Ok(new_dup_json) = serde_json::to_string(&existing_dups) {
+                    let _ = conn.execute(
+                        "UPDATE documents SET duplicate_paths = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                        rusqlite::params![new_dup_json, canonical_id],
+                    );
+                }
+            }
+        }
+
+        // --- 2. Venue Recovery Migration ---
+        // For documents missing a venue, detect venue from text or known identifiers
+        let mut venue_updates = Vec::new();
+        {
+            let mut stmt_ven = conn.prepare(
+                "SELECT id, file_name, title, arxiv_id, publisher, pdftotext_content 
+                 FROM documents 
+                 WHERE venue IS NULL OR venue = ''",
+            )?;
+            let rows = stmt_ven.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+
+            for row in rows.flatten() {
+                let (id, file_name, title, arxiv_id, pub_opt, ft_opt) = row;
+                let mut resolved_venue = None;
+
+                // Priority 1: Check arXiv ID
+                if arxiv_id.is_some() {
+                    resolved_venue = Some((
+                        "arXiv".to_string(),
+                        Some("arXiv".to_string()),
+                        Some("arXiv".to_string()),
+                    ));
+                }
+
+                // Priority 2: Check text snippet using detect_venue_in_text
+                if resolved_venue.is_none() {
+                    if let Some(ref ft) = ft_opt {
+                        if let Some(v) = crate::publisher::detect_venue_in_text(ft) {
+                            let norm = crate::venue::normalize_venue(&v);
+                            resolved_venue = Some((norm.name, norm.short_name, norm.publisher));
+                        }
+                    }
+                }
+
+                // Priority 3: SEG Expanded Abstracts / SEG publisher heuristics
+                if resolved_venue.is_none() {
+                    if let Some(ref p) = pub_opt {
+                        if p.contains("SEG") || p.contains("Society of Exploration Geophysicists") {
+                            let lower_title = title.to_lowercase();
+                            let lower_file = file_name.to_lowercase();
+                            if lower_title.contains("expanded abstracts")
+                                || lower_file.contains("expanded abstracts")
+                            {
+                                resolved_venue = Some((
+                                    "SEG Technical Program Expanded Abstracts".to_string(),
+                                    Some("SEG Expanded Abstracts".to_string()),
+                                    Some("Society of Exploration Geophysicists (SEG)".to_string()),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((v_name, v_short, v_pub)) = resolved_venue {
+                    venue_updates.push((id, v_name, v_short, v_pub));
+                }
+            }
+        }
+
+        for (id, v_name, v_short, v_pub) in venue_updates {
+            let _ = conn.execute(
+                "UPDATE documents SET 
+                    venue = ?1,
+                    venue_short = COALESCE(venue_short, ?2),
+                    publisher = COALESCE(publisher, ?3),
+                    updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?4",
+                rusqlite::params![v_name, v_short, v_pub, id],
+            );
+        }
+
         Ok(())
     }
 

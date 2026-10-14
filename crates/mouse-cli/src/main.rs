@@ -236,12 +236,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_default();
                 pb.set_message(truncate_msg(&stem, 40));
 
-                let path_hash = mouse_core::compute_path_hash(&file);
+                let canonical_file = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                let path_hash = mouse_core::compute_path_hash(&canonical_file);
                 let doc_id = format!("{:016x}", path_hash);
 
-                // Check existing in DB
-                let existing = database.get_document(&doc_id).ok().flatten();
-                if let Some(existing_doc) = existing {
+                // Check existing in DB by canonical doc_id or by file_name
+                let fname = canonical_file
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let existing = database.get_document(&doc_id).ok().flatten().or_else(|| {
+                    database
+                        .get_all_documents()
+                        .ok()?
+                        .into_iter()
+                        .find(|d| d.file_name == fname)
+                });
+                if let Some(mut existing_doc) = existing {
+                    if existing_doc.file_path != file
+                        && !existing_doc.duplicate_paths.iter().any(|p| p == &file)
+                    {
+                        existing_doc.duplicate_paths.push(file.clone());
+                        let _ = database.upsert_document(&existing_doc);
+                    }
                     if !force && existing_doc.has_metadata() {
                         skipped_count += 1;
                         pb.inc(1);
@@ -357,7 +374,13 @@ async fn run_enrich_step(
     let all = database.get_all_documents().unwrap_or_default();
     let mut targets: Vec<Document> = all
         .into_iter()
-        .filter(|d| (d.arxiv_id.is_some() || d.doi.is_some()) && (!d.is_enriched() || force))
+        .filter(|d| {
+            (d.arxiv_id.is_some()
+                || d.doi.is_some()
+                || d.venue.is_none()
+                || d.venue.as_deref() == Some(""))
+                && (!d.is_enriched() || force)
+        })
         .collect();
 
     if let Some(lim) = limit {

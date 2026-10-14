@@ -1245,8 +1245,9 @@ pub fn clean_title(title: &str) -> String {
 pub fn compute_path_hash(path: &Path) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut hasher = DefaultHasher::new();
-    path.to_string_lossy().hash(&mut hasher);
+    canonical.to_string_lossy().hash(&mut hasher);
     hasher.finish()
 }
 

@@ -33,6 +33,33 @@ struct ContextMenuState {
     doc_id: String,
 }
 
+const DEFAULT_TITLE_WIDTH: f64 = 380.0;
+const DEFAULT_AUTHORS_WIDTH: f64 = 240.0;
+const DEFAULT_YEAR_WIDTH: f64 = 75.0;
+const DEFAULT_VENUE_WIDTH: f64 = 220.0;
+const DEFAULT_INSPECTOR_WIDTH: f64 = 390.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizableColumn {
+    Title,
+    Authors,
+    Year,
+    Venue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActiveResize {
+    Inspector {
+        start_x: f64,
+        start_width: f64,
+    },
+    Column {
+        col: ResizableColumn,
+        start_x: f64,
+        start_width: f64,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Table,
@@ -1519,6 +1546,14 @@ fn App() -> Element {
     let mut context_menu = use_signal(|| None::<ContextMenuState>);
     let is_batch_running = use_signal(|| false);
 
+    // Resizing State
+    let mut col_title_width = use_signal(|| DEFAULT_TITLE_WIDTH);
+    let mut col_authors_width = use_signal(|| DEFAULT_AUTHORS_WIDTH);
+    let mut col_year_width = use_signal(|| DEFAULT_YEAR_WIDTH);
+    let mut col_venue_width = use_signal(|| DEFAULT_VENUE_WIDTH);
+    let mut inspector_width = use_signal(|| DEFAULT_INSPECTOR_WIDTH);
+    let mut active_resize = use_signal(|| None::<ActiveResize>);
+
     // Force surface layout & input hitbox commit on startup
     use_effect(move || {
         let win = dioxus::desktop::window();
@@ -1649,6 +1684,27 @@ fn App() -> Element {
         Theme::Dark => "dark",
     };
 
+    let title_w = *col_title_width.read();
+    let authors_w = *col_authors_width.read();
+    let year_w = *col_year_width.read();
+    let venue_w = *col_venue_width.read();
+    let total_table_w = title_w + authors_w + year_w + venue_w;
+    let insp_w = *inspector_width.read();
+
+    let table_style = format!("table-layout: fixed; width: 100%; min-width: {total_table_w:.0}px;");
+    let th_title_style =
+        format!("width: {title_w:.0}px; min-width: {title_w:.0}px; max-width: {title_w:.0}px;");
+    let th_authors_style = format!(
+        "width: {authors_w:.0}px; min-width: {authors_w:.0}px; max-width: {authors_w:.0}px;"
+    );
+    let th_year_style =
+        format!("width: {year_w:.0}px; min-width: {year_w:.0}px; max-width: {year_w:.0}px;");
+    let th_venue_style =
+        format!("width: {venue_w:.0}px; min-width: {venue_w:.0}px; max-width: {venue_w:.0}px;");
+    let inspector_style = format!("width: {insp_w:.0}px;");
+    let is_inspector_resizing =
+        matches!(*active_resize.read(), Some(ActiveResize::Inspector { .. }));
+
     rsx! {
         style { {styles::APP_CSS} }
         div {
@@ -1656,6 +1712,45 @@ fn App() -> Element {
             "data-theme": "{theme_attr}",
             onclick: move |_| context_menu.set(None),
             oncontextmenu: move |e| e.prevent_default(),
+            onmouseup: move |_| active_resize.set(None),
+
+            if active_resize.read().is_some() {
+                div {
+                    class: "resize-overlay",
+                    onmousemove: move |e: MouseEvent| {
+                        let coords = e.client_coordinates();
+                        if let Some(active) = *active_resize.read() {
+                            match active {
+                                ActiveResize::Inspector { start_x, start_width } => {
+                                    let delta = start_x - coords.x;
+                                    let new_w = (start_width + delta).clamp(240.0, 850.0);
+                                    inspector_width.set(new_w);
+                                }
+                                ActiveResize::Column { col, start_x, start_width } => {
+                                    let delta = coords.x - start_x;
+                                    match col {
+                                        ResizableColumn::Title => {
+                                            col_title_width.set((start_width + delta).clamp(120.0, 1200.0));
+                                        }
+                                        ResizableColumn::Authors => {
+                                            col_authors_width.set((start_width + delta).clamp(80.0, 800.0));
+                                        }
+                                        ResizableColumn::Year => {
+                                            col_year_width.set((start_width + delta).clamp(50.0, 180.0));
+                                        }
+                                        ResizableColumn::Venue => {
+                                            col_venue_width.set((start_width + delta).clamp(80.0, 800.0));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    onmouseup: move |_| {
+                        active_resize.set(None);
+                    },
+                }
+            }
 
             // Top Header
             header {
@@ -2060,13 +2155,104 @@ fn App() -> Element {
                 main { class: "app-content",
                     if *view_mode.read() == ViewMode::Table {
                         div { class: "table-container",
-                            table { class: "doc-table",
+                            table {
+                                class: "doc-table",
+                                style: "{table_style}",
                                 thead {
                                     tr {
-                                        th { class: "col-title", "Title" }
-                                        th { class: "col-authors", "Authors" }
-                                        th { class: "col-year", "Year" }
-                                        th { class: "col-venue", "Venue" }
+                                        th {
+                                            class: "col-title",
+                                            style: "{th_title_style}",
+                                            span { class: "th-label", "Title" }
+                                            span {
+                                                class: "col-resizer",
+                                                title: "Drag to resize (Double-click to reset)",
+                                                onmousedown: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    e.prevent_default();
+                                                    let coords = e.client_coordinates();
+                                                    active_resize.set(Some(ActiveResize::Column {
+                                                        col: ResizableColumn::Title,
+                                                        start_x: coords.x,
+                                                        start_width: *col_title_width.read(),
+                                                    }));
+                                                },
+                                                ondoubleclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    col_title_width.set(DEFAULT_TITLE_WIDTH);
+                                                },
+                                            }
+                                        }
+                                        th {
+                                            class: "col-authors",
+                                            style: "{th_authors_style}",
+                                            span { class: "th-label", "Authors" }
+                                            span {
+                                                class: "col-resizer",
+                                                title: "Drag to resize (Double-click to reset)",
+                                                onmousedown: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    e.prevent_default();
+                                                    let coords = e.client_coordinates();
+                                                    active_resize.set(Some(ActiveResize::Column {
+                                                        col: ResizableColumn::Authors,
+                                                        start_x: coords.x,
+                                                        start_width: *col_authors_width.read(),
+                                                    }));
+                                                },
+                                                ondoubleclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    col_authors_width.set(DEFAULT_AUTHORS_WIDTH);
+                                                },
+                                            }
+                                        }
+                                        th {
+                                            class: "col-year",
+                                            style: "{th_year_style}",
+                                            span { class: "th-label", "Year" }
+                                            span {
+                                                class: "col-resizer",
+                                                title: "Drag to resize (Double-click to reset)",
+                                                onmousedown: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    e.prevent_default();
+                                                    let coords = e.client_coordinates();
+                                                    active_resize.set(Some(ActiveResize::Column {
+                                                        col: ResizableColumn::Year,
+                                                        start_x: coords.x,
+                                                        start_width: *col_year_width.read(),
+                                                    }));
+                                                },
+                                                ondoubleclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    col_year_width.set(DEFAULT_YEAR_WIDTH);
+                                                },
+                                            }
+                                        }
+                                        th {
+                                            class: "col-venue",
+                                            style: "{th_venue_style}",
+                                            span { class: "th-label", "Venue" }
+                                            span {
+                                                class: "col-resizer",
+                                                title: "Drag to resize (Double-click to reset)",
+                                                onmousedown: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    e.prevent_default();
+                                                    let coords = e.client_coordinates();
+                                                    active_resize.set(Some(ActiveResize::Column {
+                                                        col: ResizableColumn::Venue,
+                                                        start_x: coords.x,
+                                                        start_width: *col_venue_width.read(),
+                                                    }));
+                                                },
+                                                ondoubleclick: move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    col_venue_width.set(DEFAULT_VENUE_WIDTH);
+                                                },
+                                            }
+                                        }
+                                        th { class: "col-filler" }
                                     }
                                 }
                                 tbody {
@@ -2124,6 +2310,7 @@ fn App() -> Element {
                                                     "{doc.venue_display().unwrap_or_else(|| doc.venue.clone().unwrap_or_default())}"
                                                 }
                                             }
+                                            td { class: "col-filler-cell" }
                                         }
                                     }
                                 }
@@ -2206,8 +2393,29 @@ fn App() -> Element {
                     }
                 }
 
+                // Resizer Splitter between Content and Inspector
+                div {
+                    class: if is_inspector_resizing { "panel-resizer active" } else { "panel-resizer" },
+                    title: "Drag to resize inspector (Double-click to reset)",
+                    onmousedown: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        e.prevent_default();
+                        let coords = e.client_coordinates();
+                        active_resize.set(Some(ActiveResize::Inspector {
+                            start_x: coords.x,
+                            start_width: *inspector_width.read(),
+                        }));
+                    },
+                    ondoubleclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        inspector_width.set(DEFAULT_INSPECTOR_WIDTH);
+                    },
+                }
+
                 // Inspector Panel (Right)
-                aside { class: "app-inspector",
+                aside {
+                    class: "app-inspector",
+                    style: "{inspector_style}",
                     if let Some(doc) = selected_doc {
                         {render_metadata_inspector(
                             doc,
