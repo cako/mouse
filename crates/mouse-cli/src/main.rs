@@ -328,6 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "→".cyan().bold()
                 );
                 run_enrich_step(&database, &engine, force, limit).await?;
+                run_references_step(&database, &engine, force, limit).await?;
                 run_fulltext_step(&database, &engine, force, limit).await?;
                 run_embed_step(&database, &engine, force, limit).await?;
             }

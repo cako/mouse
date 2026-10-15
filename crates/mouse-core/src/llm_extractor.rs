@@ -49,7 +49,7 @@ impl GeminiExtractor {
     /// Initializes GeminiExtractor with key from environment or `.env`
     pub fn new() -> Result<Self, LlmError> {
         let api_key = find_gemini_api_key().ok_or(LlmError::NoApiKey)?;
-        let client = crate::create_blocking_http_client(20, None);
+        let client = crate::create_blocking_http_client(120, None);
 
         Ok(Self {
             api_key,
@@ -322,9 +322,22 @@ BIBLIOGRAPHY TEXT:\n\
                 LlmError::Json("Missing candidate text in Gemini response".to_string())
             })?;
 
-        let parsed: Value = serde_json::from_str(text_part).map_err(|e| {
-            LlmError::Json(format!("Failed to parse LLM JSON: {e} - Raw: {text_part}"))
-        })?;
+        let parsed: Value = match serde_json::from_str(text_part) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(repaired) = try_repair_json_array(text_part) {
+                    serde_json::from_str(&repaired).map_err(|e2| {
+                        LlmError::Json(format!(
+                            "Failed to parse LLM JSON: {e} (repair also failed: {e2}) - Raw: {text_part}"
+                        ))
+                    })?
+                } else {
+                    return Err(LlmError::Json(format!(
+                        "Failed to parse LLM JSON: {e} - Raw: {text_part}"
+                    )));
+                }
+            }
+        };
 
         if let Some(arr) = parsed.as_array() {
             Ok(parse_reference_array(arr))
@@ -400,11 +413,22 @@ BIBLIOGRAPHY TEXT:\n\
                 LlmError::Json("Missing candidate text in Gemini vision response".to_string())
             })?;
 
-        let parsed: Value = serde_json::from_str(text_part).map_err(|e| {
-            LlmError::Json(format!(
-                "Failed to parse LLM vision JSON: {e} - Raw: {text_part}"
-            ))
-        })?;
+        let parsed: Value = match serde_json::from_str(text_part) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(repaired) = try_repair_json_array(text_part) {
+                    serde_json::from_str(&repaired).map_err(|e2| {
+                        LlmError::Json(format!(
+                            "Failed to parse LLM vision JSON: {e} (repair also failed: {e2}) - Raw: {text_part}"
+                        ))
+                    })?
+                } else {
+                    return Err(LlmError::Json(format!(
+                        "Failed to parse LLM vision JSON: {e} - Raw: {text_part}"
+                    )));
+                }
+            }
+        };
 
         if let Some(arr) = parsed.as_array() {
             Ok(parse_reference_array(arr))
@@ -759,6 +783,20 @@ pub fn find_gemini_api_key() -> Option<String> {
     None
 }
 
+/// Attempts to repair a truncated JSON array by finding the last complete object and closing the array.
+pub fn try_repair_json_array(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    if let Some(last_brace) = trimmed.rfind('}') {
+        let candidate = format!("{}]", &trimmed[..=last_brace]);
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,4 +826,13 @@ mod tests {
             assert_eq!(vectors[1].len(), 384);
         }
     }
+
+    #[test]
+    fn test_try_repair_json_array() {
+        let truncated = r#"[{"title": "Paper 1", "year": 2020}, {"title": "Paper 2", "yea"#;
+        let repaired = try_repair_json_array(truncated).expect("should repair");
+        let parsed: serde_json::Value = serde_json::from_str(&repaired).expect("valid json");
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
 }
+
