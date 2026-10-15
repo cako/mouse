@@ -534,6 +534,11 @@ impl Document {
             return "Unknown Author".to_string();
         }
 
+        // Theses should only have a single author
+        if self.doc_type() == DocumentType::Thesis {
+            return self.authors[0].full_name();
+        }
+
         if self.has_et_al {
             return format!("{} et al.", self.authors[0].display_name());
         }
@@ -908,6 +913,11 @@ impl Document {
                 || contains_word(s, "dissertation")
                 || contains_word(s, "phd")
                 || contains_word(s, "doctoral")
+                || contains_word(s, "tese")
+                || contains_word(s, "dissertacao")
+                || contains_word(s, "doutorado")
+                || contains_word(s, "mestrado")
+                || s.contains("dissertação")
                 || s.contains("ph.d.")
                 || s.contains("master's thesis")
                 || s.contains("masters thesis")
@@ -920,6 +930,7 @@ impl Document {
             || is_thesis(&journal_lower)
             || is_thesis(&publisher_lower)
             || is_thesis(&title_lower)
+            || is_thesis(&file_name_lower)
             || self.tags.iter().any(|t| is_thesis(&t.to_lowercase()))
         {
             return DocumentType::Thesis;
@@ -1126,8 +1137,11 @@ impl Document {
     /// Format as clean BibTeX entry.
     pub fn to_bibtex(&self) -> String {
         let key = self.citation_key();
+        let effective_type = self.doc_type();
         let author_str = if self.authors.is_empty() {
             "Unknown".to_string()
+        } else if effective_type == DocumentType::Thesis {
+            self.authors[0].to_bibtex_author()
         } else {
             let names: Vec<String> = self.authors.iter().map(|a| a.to_bibtex_author()).collect();
             if self.has_et_al {
@@ -1137,7 +1151,6 @@ impl Document {
             }
         };
 
-        let effective_type = self.doc_type();
         let entry_type = match effective_type {
             DocumentType::Thesis => {
                 let s = self.title.to_lowercase();

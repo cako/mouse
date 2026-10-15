@@ -352,6 +352,31 @@ impl Database {
              WHERE (document_type = 'thesis' OR venue LIKE '%thesis%' OR venue LIKE '%dissertation%' OR venue LIKE '%doctor of philosophy%')",
             [],
         );
+
+        // Self-healing migration: documents with thesis venue must have document_type = 'thesis'
+        let _ = conn.execute(
+            "UPDATE documents SET document_type = 'thesis' 
+             WHERE document_type != 'thesis' 
+               AND (venue LIKE '%thesis%' OR venue LIKE '%dissertation%' OR venue LIKE '%doctor of philosophy%' OR venue LIKE '%tese%' OR venue LIKE '%dissertação%' OR venue LIKE '%doutorado%' OR venue LIKE '%mestrado%')",
+            [],
+        );
+
+        // Self-healing migration: theses should only have a single author
+        let _ = conn.execute(
+            "DELETE FROM document_authors 
+             WHERE position > 0 
+               AND document_id IN (
+                   SELECT id FROM documents 
+                   WHERE document_type = 'thesis' 
+                      OR venue LIKE '%thesis%' 
+                      OR venue LIKE '%dissertation%'
+                      OR venue LIKE '%tese%'
+                      OR venue LIKE '%dissertação%'
+                      OR venue LIKE '%doutorado%'
+                      OR venue LIKE '%mestrado%'
+               )",
+            [],
+        );
         let _ = conn.execute(
             "UPDATE references_graph SET 
                 venue = CASE 
@@ -897,6 +922,11 @@ impl Database {
             .collect();
         if clean_authors.is_empty() {
             clean_authors = vec![Author::new("", "Unknown")];
+        }
+
+        // Theses should only have a single author
+        if doc.doc_type() == DocumentType::Thesis && clean_authors.len() > 1 {
+            clean_authors.truncate(1);
         }
 
         let display_authors = clean_authors

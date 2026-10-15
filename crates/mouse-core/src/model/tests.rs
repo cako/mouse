@@ -212,6 +212,17 @@ fn test_document_type_inference() {
     dissertation.venue = None;
     assert_eq!(dissertation.doc_type(), DocumentType::Thesis);
 
+    let mut tese_portuguese = mock_document(
+        "t3",
+        "Tomografia Sísmica de Tempos de Percurso com e sem Vínculos",
+    );
+    tese_portuguese.venue = Some("Tese de Doutorado, Universidade Federal da Bahia".into());
+    assert_eq!(tese_portuguese.doc_type(), DocumentType::Thesis);
+
+    let mut dissertacao_portuguese = mock_document("t4", "Modelagem Numérica de Ondas Sísmicas");
+    dissertacao_portuguese.venue = Some("Dissertação de Mestrado, UFBA".into());
+    assert_eq!(dissertacao_portuguese.doc_type(), DocumentType::Thesis);
+
     // 2. Report
     let mut report = mock_document("r1", "CWP Annual Project Review");
     report.venue = Some("Technical Report 102, Colorado School of Mines".into());
@@ -417,4 +428,25 @@ fn test_is_better_canonical_selection() {
 
     assert!(is_better_canonical(&enriched, &raw_hash));
     assert!(!is_better_canonical(&raw_hash, &enriched));
+}
+
+#[test]
+fn test_thesis_single_author_enforcement() {
+    let mut thesis = mock_document(
+        "thesis_auth",
+        "Tomografia Sísmica de Tempos de Percurso com e sem Vínculos",
+    );
+    thesis.document_type = DocumentType::Thesis;
+    thesis.authors = vec![
+        mock_author("Donizeti de Jesus", "Carneiro"),
+        mock_author("Philip", "Carrion"), // advisor mistakenly parsed as coauthor
+    ];
+
+    // display_authors must only show the single degree candidate
+    assert_eq!(thesis.display_authors(), "Donizeti de Jesus Carneiro");
+
+    // to_bibtex must only output the single candidate as author
+    let bib = thesis.to_bibtex();
+    assert!(bib.contains("author  = {Carneiro, Donizeti de Jesus},"));
+    assert!(!bib.contains("Carrion"));
 }

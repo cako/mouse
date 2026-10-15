@@ -351,6 +351,17 @@ impl MetadataEngine {
                 ));
             }
         }
+        let is_thesis = final_venue
+            .as_deref()
+            .map(crate::venue::is_thesis_venue)
+            .unwrap_or(false)
+            || mendeley_parsed
+                .as_ref()
+                .map(|(_, _, t)| crate::venue::is_thesis_venue(t))
+                .unwrap_or(false);
+        if is_thesis && enriched_authors.len() > 1 {
+            enriched_authors.truncate(1);
+        }
 
         // Normalize references and calculate reference simhashes
         for r in &mut references {
@@ -511,6 +522,9 @@ impl MetadataEngine {
 
         if updated.document_type == DocumentType::Document {
             updated.document_type = updated.infer_document_type();
+        }
+        if updated.document_type == DocumentType::Thesis && updated.authors.len() > 1 {
+            updated.authors.truncate(1);
         }
 
         if !embedded_keywords.is_empty() {

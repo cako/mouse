@@ -1485,9 +1485,11 @@ fn infer_document_type(doc: &Document) -> &'static str {
         if title_lower.contains("master")
             || title_lower.contains("m.sc.")
             || title_lower.contains("msc")
+            || title_lower.contains("mestrado")
             || venue_lower.contains("master")
             || venue_lower.contains("m.sc.")
             || venue_lower.contains("msc")
+            || venue_lower.contains("mestrado")
         {
             "MSc Thesis"
         } else {
@@ -1508,7 +1510,11 @@ fn render_metadata_inspector(
     status_msg: Signal<String>,
 ) -> Element {
     let doc_type = infer_document_type(&doc);
-    let authors_str = doc.author_names().join(", ");
+    let authors_str = if doc.doc_type() == DocumentType::Thesis && !doc.authors.is_empty() {
+        doc.authors[0].full_name()
+    } else {
+        doc.author_names().join(", ")
+    };
     let year_str = doc.year.map(|y| y.to_string()).unwrap_or_default();
     let simhash_str = doc
         .simhash

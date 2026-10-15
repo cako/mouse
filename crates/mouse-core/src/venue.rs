@@ -441,6 +441,11 @@ pub fn is_thesis_venue(s: &str) -> bool {
         || lower.contains("master of")
         || lower.contains("m.sc.")
         || lower.contains("msc")
+        || lower.contains("tese")
+        || lower.contains("dissertação")
+        || lower.contains("dissertacao")
+        || lower.contains("doutorado")
+        || lower.contains("mestrado")
 }
 
 fn is_pure_thesis_indicator(s: &str) -> bool {
@@ -465,6 +470,12 @@ fn is_pure_thesis_indicator(s: &str) -> bool {
         || lower_trim == "master of science"
         || lower_trim == "m.sc. thesis"
         || lower_trim == "msc thesis"
+        || lower_trim == "tese"
+        || lower_trim == "tese de doutorado"
+        || lower_trim == "dissertação"
+        || lower_trim == "dissertacao"
+        || lower_trim == "dissertação de mestrado"
+        || lower_trim == "dissertacao de mestrado"
     {
         return true;
     }
@@ -585,7 +596,11 @@ pub fn normalize_thesis_venue(raw: &str, institution: Option<&str>) -> String {
     let trimmed = unescaped.trim();
     let lower = trimmed.to_lowercase();
 
-    let level = if lower.contains("master") || lower.contains("m.sc.") || lower.contains("msc") {
+    let level = if lower.contains("master")
+        || lower.contains("m.sc.")
+        || lower.contains("msc")
+        || lower.contains("mestrado")
+    {
         "MSc Thesis"
     } else if lower.contains("bachelor") || lower.contains("b.sc.") || lower.contains("bsc") {
         "BSc Thesis"

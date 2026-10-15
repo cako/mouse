@@ -226,10 +226,23 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
         }
     }
 
+    // For proceedings-article types, CrossRef puts the umbrella conference series
+    // as the first container-title and the specific proceedings volume as the second.
+    // E.g. ["International Meeting for Applied Geoscience & Energy",
+    //        "SEG Technical Program Expanded Abstracts 2003"]
+    // The second is more accurate for venue identification, especially for pre-2021
+    // SEG papers that CrossRef retroactively relabelled under the IMAGE umbrella.
+    let work_type = message.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let venue = message
         .get("container-title")
         .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            if work_type == "proceedings-article" && arr.len() > 1 {
+                arr.get(1).or_else(|| arr.first())
+            } else {
+                arr.first()
+            }
+        })
         .and_then(|v| v.as_str())
         .map(|s| crate::text_utils::unescape_html(s.trim()));
 
@@ -368,6 +381,15 @@ mod tests {
         assert!(res.is_some());
         let meta = res.unwrap();
         assert_eq!(meta.doi.as_deref(), Some("10.1190/1.1817454"));
+        // Should get the specific proceedings volume, not the IMAGE umbrella
+        assert!(
+            meta.venue
+                .as_deref()
+                .unwrap_or("")
+                .contains("SEG Technical Program Expanded Abstracts"),
+            "Expected SEG Technical Program Expanded Abstracts, got: {:?}",
+            meta.venue,
+        );
     }
 
     #[test]
