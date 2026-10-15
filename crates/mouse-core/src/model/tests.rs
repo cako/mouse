@@ -223,6 +223,26 @@ fn test_document_type_inference() {
     dissertacao_portuguese.venue = Some("Dissertação de Mestrado, UFBA".into());
     assert_eq!(dissertacao_portuguese.doc_type(), DocumentType::Thesis);
 
+    let mut these_french = mock_document("t5", "Imagerie sismique par inversion de forme d'onde");
+    these_french.venue = Some("Thèse de doctorat, Université Paris-Saclay".into());
+    assert_eq!(these_french.doc_type(), DocumentType::Thesis);
+
+    let mut doktorarbeit_german = mock_document("t6", "Numerische Wellenfeldmodellierung");
+    doktorarbeit_german.venue = Some("Doktorarbeit, Georg-August-Universität Göttingen".into());
+    assert_eq!(doktorarbeit_german.doc_type(), DocumentType::Thesis);
+
+    let mut tesis_spanish = mock_document("t7", "Inversión sísmica no lineal");
+    tesis_spanish.venue = Some("Tesis Doctoral, Universidad Nacional Autónoma de México".into());
+    assert_eq!(tesis_spanish.doc_type(), DocumentType::Thesis);
+
+    let mut proefschrift_dutch = mock_document("t8", "Wavefield Decomposition in Seabed Seismic");
+    proefschrift_dutch.venue = Some("Proefschrift, Technische Universiteit Delft".into());
+    assert_eq!(proefschrift_dutch.doc_type(), DocumentType::Thesis);
+
+    let mut avhandling_nordic = mock_document("t9", "Seismisk interferometri");
+    avhandling_nordic.venue = Some("Doktorsavhandling, Uppsala universitet".into());
+    assert_eq!(avhandling_nordic.doc_type(), DocumentType::Thesis);
+
     // 2. Report
     let mut report = mock_document("r1", "CWP Annual Project Review");
     report.venue = Some("Technical Report 102, Colorado School of Mines".into());
@@ -449,4 +469,32 @@ fn test_thesis_single_author_enforcement() {
     let bib = thesis.to_bibtex();
     assert!(bib.contains("author  = {Carneiro, Donizeti de Jesus},"));
     assert!(!bib.contains("Carrion"));
+}
+
+#[test]
+fn test_multilingual_thesis_bibtex() {
+    // German Masterarbeit -> mastersthesis
+    let mut de_doc = mock_document("de1", "Inversion elastischer Wellenfelder");
+    de_doc.document_type = DocumentType::Thesis;
+    de_doc.venue = Some("Masterarbeit, TU Bergakademie Freiberg".into());
+    de_doc.authors = vec![mock_author("Hans", "Müller")];
+    let de_bib = de_doc.to_bibtex();
+    assert!(de_bib.starts_with("@mastersthesis{"));
+
+    // French Thèse de doctorat -> phdthesis
+    let mut fr_doc = mock_document("fr1", "Propagations d'ondes");
+    fr_doc.document_type = DocumentType::Thesis;
+    fr_doc.venue = Some("Thèse de doctorat, École Polytechnique".into());
+    fr_doc.authors = vec![mock_author("Pierre", "Dubois")];
+    let fr_bib = fr_doc.to_bibtex();
+    assert!(fr_bib.starts_with("@phdthesis{"));
+
+    // Dutch Proefschrift -> phdthesis
+    let mut nl_doc = mock_document("nl1", "Seismic Interferometry");
+    nl_doc.document_type = DocumentType::Thesis;
+    nl_doc.venue = Some("Proefschrift, TU Delft".into());
+    nl_doc.authors = vec![mock_author("Kees", "van der Werff")];
+    let nl_bib = nl_doc.to_bibtex();
+    assert!(nl_bib.starts_with("@phdthesis{"));
+    assert!(nl_bib.contains("author  = {van der Werff, Kees},"));
 }

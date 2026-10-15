@@ -1482,15 +1482,25 @@ fn infer_document_type(doc: &Document) -> &'static str {
     if doc.doc_type() == DocumentType::Thesis {
         let title_lower = doc.title.to_lowercase();
         let venue_lower = doc.venue.as_deref().unwrap_or("").to_lowercase();
-        if title_lower.contains("master")
-            || title_lower.contains("m.sc.")
-            || title_lower.contains("msc")
-            || title_lower.contains("mestrado")
-            || venue_lower.contains("master")
-            || venue_lower.contains("m.sc.")
-            || venue_lower.contains("msc")
-            || venue_lower.contains("mestrado")
-        {
+        let is_master = |s: &str| {
+            s.contains("master")
+                || s.contains("m.sc.")
+                || s.contains("msc")
+                || s.contains("mestrado")
+                || s.contains("maestría")
+                || s.contains("maestria")
+                || s.contains("mémoire")
+                || s.contains("memoire")
+                || s.contains("masterarbeit")
+                || s.contains("diplomarbeit")
+                || s.contains("magisterarbeit")
+                || s.contains("masterscriptie")
+                || s.contains("afstudeerscriptie")
+                || s.contains("tesi magistrale")
+                || s.contains("masteroppgave")
+                || s.contains("hovedoppgave")
+        };
+        if is_master(&title_lower) || is_master(&venue_lower) {
             "MSc Thesis"
         } else {
             "PhD Thesis"

@@ -143,10 +143,20 @@ fn is_name_particle(s: &str) -> bool {
             | "della"
             | "di"
             | "du"
+            | "des"
+            | "la"
+            | "le"
             | "van"
             | "von"
             | "der"
             | "den"
+            | "ter"
+            | "te"
+            | "ten"
+            | "al"
+            | "el"
+            | "bin"
+            | "ibn"
     )
 }
 
@@ -907,17 +917,47 @@ impl Document {
             return DocumentType::Presentation;
         }
 
-        // 2. Thesis / Dissertation detection
+        // 2. Thesis / Dissertation detection across languages (EN, PT, ES, FR, DE, NL, IT, Scand)
         let is_thesis = |s: &str| {
             contains_word(s, "thesis")
                 || contains_word(s, "dissertation")
                 || contains_word(s, "phd")
                 || contains_word(s, "doctoral")
+                || contains_word(s, "doctorate")
+                // Portuguese & Spanish
                 || contains_word(s, "tese")
+                || contains_word(s, "tesis")
                 || contains_word(s, "dissertacao")
+                || contains_word(s, "disertacion")
                 || contains_word(s, "doutorado")
+                || contains_word(s, "doctorado")
                 || contains_word(s, "mestrado")
+                || contains_word(s, "maestria")
                 || s.contains("dissertação")
+                || s.contains("disertación")
+                || s.contains("maestría")
+                // French
+                || contains_word(s, "these")
+                || contains_word(s, "memoire")
+                || s.contains("thèse")
+                || s.contains("mémoire")
+                // German
+                || contains_word(s, "doktorarbeit")
+                || contains_word(s, "masterarbeit")
+                || contains_word(s, "diplomarbeit")
+                || contains_word(s, "habilitation")
+                // Dutch
+                || contains_word(s, "proefschrift")
+                || contains_word(s, "dissertatie")
+                || contains_word(s, "masterscriptie")
+                // Italian
+                || contains_word(s, "dottorato")
+                // Scandinavian
+                || contains_word(s, "avhandling")
+                || contains_word(s, "doktorsavhandling")
+                || contains_word(s, "doktoravhandling")
+                || contains_word(s, "masteroppgave")
+                || contains_word(s, "hovedoppgave")
                 || s.contains("ph.d.")
                 || s.contains("master's thesis")
                 || s.contains("masters thesis")
@@ -1155,13 +1195,35 @@ impl Document {
             DocumentType::Thesis => {
                 let s = self.title.to_lowercase();
                 let v = self.venue.as_deref().unwrap_or("").to_lowercase();
-                if s.contains("master")
+                let is_master = s.contains("master")
                     || v.contains("master")
                     || s.contains("msc")
                     || v.contains("msc")
                     || s.contains("m.sc.")
                     || v.contains("m.sc.")
-                {
+                    || s.contains("mestrado")
+                    || v.contains("mestrado")
+                    || s.contains("maestría")
+                    || v.contains("maestria")
+                    || s.contains("mémoire")
+                    || v.contains("memoire")
+                    || s.contains("masterarbeit")
+                    || v.contains("masterarbeit")
+                    || s.contains("diplomarbeit")
+                    || v.contains("diplomarbeit")
+                    || s.contains("magisterarbeit")
+                    || v.contains("magisterarbeit")
+                    || s.contains("masterscriptie")
+                    || v.contains("masterscriptie")
+                    || s.contains("afstudeerscriptie")
+                    || v.contains("afstudeerscriptie")
+                    || s.contains("tesi magistrale")
+                    || v.contains("tesi magistrale")
+                    || s.contains("masteroppgave")
+                    || v.contains("masteroppgave")
+                    || s.contains("hovedoppgave")
+                    || v.contains("hovedoppgave");
+                if is_master {
                     "mastersthesis"
                 } else {
                     "phdthesis"

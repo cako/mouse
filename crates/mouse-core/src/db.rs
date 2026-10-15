@@ -357,7 +357,12 @@ impl Database {
         let _ = conn.execute(
             "UPDATE documents SET document_type = 'thesis' 
              WHERE document_type != 'thesis' 
-               AND (venue LIKE '%thesis%' OR venue LIKE '%dissertation%' OR venue LIKE '%doctor of philosophy%' OR venue LIKE '%tese%' OR venue LIKE '%dissertação%' OR venue LIKE '%doutorado%' OR venue LIKE '%mestrado%')",
+               AND (venue LIKE '%thesis%' OR venue LIKE '%dissertation%' OR venue LIKE '%doctor of philosophy%' 
+                    OR venue LIKE '%tese%' OR venue LIKE '%tesis%' OR venue LIKE '%dissertação%' OR venue LIKE '%dissertacao%' 
+                    OR venue LIKE '%disertación%' OR venue LIKE '%doutorado%' OR venue LIKE '%doctorado%' OR venue LIKE '%mestrado%' 
+                    OR venue LIKE '%maestría%' OR venue LIKE '%thèse%' OR venue LIKE '%these%' OR venue LIKE '%mémoire%' 
+                    OR venue LIKE '%doktorarbeit%' OR venue LIKE '%masterarbeit%' OR venue LIKE '%diplomarbeit%' 
+                    OR venue LIKE '%proefschrift%' OR venue LIKE '%dissertatie%' OR venue LIKE '%avhandling%')",
             [],
         );
 
@@ -371,9 +376,20 @@ impl Database {
                       OR venue LIKE '%thesis%' 
                       OR venue LIKE '%dissertation%'
                       OR venue LIKE '%tese%'
+                      OR venue LIKE '%tesis%'
                       OR venue LIKE '%dissertação%'
+                      OR venue LIKE '%dissertacao%'
                       OR venue LIKE '%doutorado%'
+                      OR venue LIKE '%doctorado%'
                       OR venue LIKE '%mestrado%'
+                      OR venue LIKE '%maestría%'
+                      OR venue LIKE '%thèse%'
+                      OR venue LIKE '%these%'
+                      OR venue LIKE '%mémoire%'
+                      OR venue LIKE '%doktorarbeit%'
+                      OR venue LIKE '%proefschrift%'
+                      OR venue LIKE '%dissertatie%'
+                      OR venue LIKE '%avhandling%'
                )",
             [],
         );
