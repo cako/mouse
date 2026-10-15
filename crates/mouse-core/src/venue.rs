@@ -429,132 +429,11 @@ fn is_likely_venue_short_name(inside: &str, outside: &str) -> bool {
 
 /// Determines if a string represents a thesis or dissertation degree/venue.
 pub fn is_thesis_venue(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    // English
-    lower.contains("thesis")
-        || lower.contains("dissertation")
-        || lower.contains("doctor of philosophy")
-        || lower.contains("ph.d.")
-        || lower.contains("phd")
-        || lower.contains("doctoral")
-        || lower.contains("master's")
-        || lower.contains("masters")
-        || lower.contains("master of")
-        || lower.contains("m.sc.")
-        || lower.contains("msc")
-        // Portuguese & Spanish
-        || lower.contains("tese")
-        || lower.contains("tesis")
-        || lower.contains("dissertação")
-        || lower.contains("dissertacao")
-        || lower.contains("disertación")
-        || lower.contains("disertacion")
-        || lower.contains("doutorado")
-        || lower.contains("doctorado")
-        || lower.contains("mestrado")
-        || lower.contains("maestría")
-        || lower.contains("maestria")
-        || lower.contains("tesina")
-        // French
-        || lower.contains("thèse")
-        || lower.contains("these de doctorat")
-        || lower.contains("mémoire")
-        || lower.contains("memoire")
-        // German
-        || lower.contains("doktorarbeit")
-        || lower.contains("dissertation")
-        || lower.contains("habilitation")
-        || lower.contains("masterarbeit")
-        || lower.contains("diplomarbeit")
-        || lower.contains("magisterarbeit")
-        || lower.contains("bachelorarbeit")
-        // Dutch
-        || lower.contains("proefschrift")
-        || lower.contains("dissertatie")
-        || lower.contains("afstudeerscriptie")
-        || lower.contains("masterscriptie")
-        // Italian
-        || lower.contains("dottorato")
-        || lower.contains("tesi di laurea")
-        || lower.contains("tesi magistrale")
-        // Scandinavian
-        || lower.contains("avhandling")
-        || lower.contains("doktorsavhandling")
-        || lower.contains("doktoravhandling")
-        || lower.contains("masteroppgave")
-        || lower.contains("hovedoppgave")
+    crate::taxonomy::Taxonomy::global().is_thesis_text(s)
 }
 
 fn is_pure_thesis_indicator(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    let lower_trim = lower.trim();
-    if lower_trim == "thesis"
-        || lower_trim == "dissertation"
-        || lower_trim == "doctoral dissertation"
-        || lower_trim == "doctoral thesis"
-        || lower_trim == "ph.d. thesis"
-        || lower_trim == "phd thesis"
-        || lower_trim == "ph.d. dissertation"
-        || lower_trim == "phd dissertation"
-        || lower_trim == "ph.d."
-        || lower_trim == "phd"
-        || lower_trim == "doctor of philosophy"
-        || lower_trim == "thesis for doctor of philosophy"
-        || lower_trim == "master's thesis"
-        || lower_trim == "masters thesis"
-        || lower_trim == "master thesis"
-        || lower_trim == "master of science thesis"
-        || lower_trim == "master of science"
-        || lower_trim == "m.sc. thesis"
-        || lower_trim == "msc thesis"
-        || lower_trim == "tese"
-        || lower_trim == "tese de doutorado"
-        || lower_trim == "tesis"
-        || lower_trim == "tesis doctoral"
-        || lower_trim == "dissertação"
-        || lower_trim == "dissertacao"
-        || lower_trim == "dissertação de mestrado"
-        || lower_trim == "dissertacao de mestrado"
-        || lower_trim == "disertación"
-        || lower_trim == "disertacion"
-        || lower_trim == "thèse"
-        || lower_trim == "these"
-        || lower_trim == "thèse de doctorat"
-        || lower_trim == "mémoire"
-        || lower_trim == "memoire"
-        || lower_trim == "doktorarbeit"
-        || lower_trim == "proefschrift"
-        || lower_trim == "dissertatie"
-        || lower_trim == "avhandling"
-        || lower_trim == "doktorsavhandling"
-        || lower_trim == "doktoravhandling"
-        || lower_trim == "masterarbeit"
-        || lower_trim == "diplomarbeit"
-        || lower_trim == "masteroppgave"
-        || lower_trim == "hovedoppgave"
-    {
-        return true;
-    }
-    if lower_trim.starts_with("thesis for doctor of philosophy")
-        || lower_trim.starts_with("ph.d. thesis")
-        || lower_trim.starts_with("phd thesis")
-        || lower_trim.starts_with("master's thesis")
-        || lower_trim.starts_with("master of science thesis")
-    {
-        let inst_keywords = [
-            "university",
-            "institute",
-            "college",
-            "school",
-            "universidade",
-            "universität",
-            "école",
-        ];
-        if !inst_keywords.iter().any(|k| lower_trim.contains(k)) {
-            return true;
-        }
-    }
-    false
+    crate::taxonomy::Taxonomy::global().is_pure_thesis_indicator(s)
 }
 
 fn extract_institution_from_thesis_str(s: &str) -> Option<String> {
@@ -672,38 +551,7 @@ fn extract_institution_from_thesis_str(s: &str) -> Option<String> {
 pub fn normalize_thesis_venue(raw: &str, institution: Option<&str>) -> String {
     let unescaped = crate::text_utils::unescape_html(raw);
     let trimmed = unescaped.trim();
-    let lower = trimmed.to_lowercase();
-
-    let level = if lower.contains("master")
-        || lower.contains("m.sc.")
-        || lower.contains("msc")
-        || lower.contains("mestrado")
-        || lower.contains("maestría")
-        || lower.contains("maestria")
-        || lower.contains("mémoire")
-        || lower.contains("memoire")
-        || lower.contains("masterarbeit")
-        || lower.contains("diplomarbeit")
-        || lower.contains("magisterarbeit")
-        || lower.contains("masterscriptie")
-        || lower.contains("afstudeerscriptie")
-        || lower.contains("tesi magistrale")
-        || lower.contains("masteroppgave")
-        || lower.contains("hovedoppgave")
-    {
-        "MSc Thesis"
-    } else if lower.contains("bachelor")
-        || lower.contains("b.sc.")
-        || lower.contains("bsc")
-        || lower.contains("bachelorarbeit")
-        || lower.contains("tesi triennale")
-        || lower.contains("graduação")
-        || lower.contains("licenciatura")
-    {
-        "BSc Thesis"
-    } else {
-        "PhD Thesis"
-    };
+    let level = crate::taxonomy::Taxonomy::global().thesis_level(trimmed);
 
     let school = extract_institution_from_thesis_str(trimmed).or_else(|| {
         institution.and_then(|inst| {
@@ -724,8 +572,6 @@ pub fn normalize_thesis_venue(raw: &str, institution: Option<&str>) -> String {
     level.to_string()
 }
 
-/// Normalizes a venue string into a long title, an optional short title, and an optional publisher.
-/// If a venue cannot be resolved to a short and long pair, returns the trimmed raw string as the single title.
 pub fn normalize_venue(raw: &str) -> NormalizedVenue {
     let unescaped = crate::text_utils::unescape_html(raw);
     let trimmed = unescaped.trim();

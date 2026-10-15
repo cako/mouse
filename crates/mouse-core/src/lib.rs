@@ -9,11 +9,13 @@ pub mod model;
 pub mod publisher;
 pub mod scanner;
 pub mod simhash;
+pub mod taxonomy;
 pub mod test_utils;
 pub mod text_utils;
 pub mod vector_db;
 pub mod venue;
 
+pub use taxonomy::{Taxonomy, GLOBAL_TAXONOMY};
 pub use text_utils::{
     clean_author_raw_str, clean_author_token, clean_title_html, contains_unprintable_or_control,
     html_to_bibtex, is_plausible_author_name, is_plausible_title, parse_title_tokens,

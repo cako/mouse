@@ -36,6 +36,7 @@
 !/crates/**/*.toml
 !/crates/**/*.tsv
 !/crates/**/*.ttf
+!/crates/**/*.json
 !/crates/**/*.md
 
 # Re-ignore build artifacts, local caches, and secrets

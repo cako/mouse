@@ -133,38 +133,11 @@ impl From<String> for Author {
 }
 
 fn is_name_particle(s: &str) -> bool {
-    matches!(
-        s.to_lowercase().as_str(),
-        "da" | "de"
-            | "do"
-            | "das"
-            | "dos"
-            | "del"
-            | "della"
-            | "di"
-            | "du"
-            | "des"
-            | "la"
-            | "le"
-            | "van"
-            | "von"
-            | "der"
-            | "den"
-            | "ter"
-            | "te"
-            | "ten"
-            | "al"
-            | "el"
-            | "bin"
-            | "ibn"
-    )
+    crate::taxonomy::Taxonomy::global().is_name_particle(s)
 }
 
 fn is_generational_suffix(s: &str) -> bool {
-    matches!(
-        s.to_lowercase().trim_end_matches('.'),
-        "filho" | "neto" | "sobrinho" | "junior" | "júnior" | "jr" | "sr" | "ii" | "iii" | "iv"
-    )
+    crate::taxonomy::Taxonomy::global().is_generational_suffix(s)
 }
 
 impl PartialEq<&str> for Author {
@@ -900,103 +873,35 @@ impl Document {
         let title_lower = self.title.to_lowercase();
         let file_name_lower = self.file_name.to_lowercase();
 
+        let tax = crate::taxonomy::Taxonomy::global();
+
         // 1. Presentation slides / talk / poster
-        let is_presentation = |s: &str| {
-            contains_word(s, "presentation")
-                || contains_word(s, "slides")
-                || contains_word(s, "poster")
-                || contains_word(s, "keynote")
-                || s.contains("slide deck")
-                || contains_word(s, "talk")
-        };
-        if is_presentation(&title_lower)
-            || is_presentation(&file_name_lower)
-            || is_presentation(&venue_lower)
-            || self.tags.iter().any(|t| is_presentation(&t.to_lowercase()))
+        if tax.is_presentation_text(&title_lower)
+            || tax.is_presentation_text(&file_name_lower)
+            || tax.is_presentation_text(&venue_lower)
+            || self.tags.iter().any(|t| tax.is_presentation_text(t))
         {
             return DocumentType::Presentation;
         }
 
-        // 2. Thesis / Dissertation detection across languages (EN, PT, ES, FR, DE, NL, IT, Scand)
-        let is_thesis = |s: &str| {
-            contains_word(s, "thesis")
-                || contains_word(s, "dissertation")
-                || contains_word(s, "phd")
-                || contains_word(s, "doctoral")
-                || contains_word(s, "doctorate")
-                // Portuguese & Spanish
-                || contains_word(s, "tese")
-                || contains_word(s, "tesis")
-                || contains_word(s, "dissertacao")
-                || contains_word(s, "disertacion")
-                || contains_word(s, "doutorado")
-                || contains_word(s, "doctorado")
-                || contains_word(s, "mestrado")
-                || contains_word(s, "maestria")
-                || s.contains("dissertação")
-                || s.contains("disertación")
-                || s.contains("maestría")
-                // French
-                || contains_word(s, "these")
-                || contains_word(s, "memoire")
-                || s.contains("thèse")
-                || s.contains("mémoire")
-                // German
-                || contains_word(s, "doktorarbeit")
-                || contains_word(s, "masterarbeit")
-                || contains_word(s, "diplomarbeit")
-                || contains_word(s, "habilitation")
-                // Dutch
-                || contains_word(s, "proefschrift")
-                || contains_word(s, "dissertatie")
-                || contains_word(s, "masterscriptie")
-                // Italian
-                || contains_word(s, "dottorato")
-                // Scandinavian
-                || contains_word(s, "avhandling")
-                || contains_word(s, "doktorsavhandling")
-                || contains_word(s, "doktoravhandling")
-                || contains_word(s, "masteroppgave")
-                || contains_word(s, "hovedoppgave")
-                || s.contains("ph.d.")
-                || s.contains("master's thesis")
-                || s.contains("masters thesis")
-                || s.contains("master thesis")
-                || s.contains("msc thesis")
-                || s.contains("m.sc. thesis")
-                || s.contains("doctor of philosophy")
-        };
-        if is_thesis(&venue_lower)
-            || is_thesis(&journal_lower)
-            || is_thesis(&publisher_lower)
-            || is_thesis(&title_lower)
-            || is_thesis(&file_name_lower)
-            || self.tags.iter().any(|t| is_thesis(&t.to_lowercase()))
+        // 2. Thesis / Dissertation detection across languages
+        if tax.is_thesis_text(&venue_lower)
+            || tax.is_thesis_text(&journal_lower)
+            || tax.is_thesis_text(&publisher_lower)
+            || tax.is_thesis_text(&title_lower)
+            || tax.is_thesis_text(&file_name_lower)
+            || self.tags.iter().any(|t| tax.is_thesis_text(t))
         {
             return DocumentType::Thesis;
         }
 
         // 3. Technical Report / White paper / Working paper
-        let is_report = |s: &str| {
-            s.contains("technical report")
-                || s.contains("tech report")
-                || s.contains("tech. rep.")
-                || s.contains("research report")
-                || s.contains("open-file report")
-                || s.contains("annual report")
-                || s.contains("white paper")
-                || s.contains("working paper")
-                || s.contains("technical note")
-                || s.contains("lecture notes")
-                || s.contains("inversion project")
-                || s.contains("sep report")
-                || s.contains("cwp report")
-        };
-        if is_report(&venue_lower)
-            || is_report(&journal_lower)
-            || is_report(&publisher_lower)
-            || is_report(&title_lower)
-            || self.tags.iter().any(|t| is_report(&t.to_lowercase()))
+        if tax.is_report_text(&venue_lower)
+            || tax.is_report_text(&journal_lower)
+            || tax.is_report_text(&publisher_lower)
+            || tax.is_report_text(&title_lower)
+            || tax.is_report_text(&file_name_lower)
+            || self.tags.iter().any(|t| tax.is_report_text(t))
         {
             return DocumentType::Report;
         }
@@ -1193,37 +1098,10 @@ impl Document {
 
         let entry_type = match effective_type {
             DocumentType::Thesis => {
-                let s = self.title.to_lowercase();
-                let v = self.venue.as_deref().unwrap_or("").to_lowercase();
-                let is_master = s.contains("master")
-                    || v.contains("master")
-                    || s.contains("msc")
-                    || v.contains("msc")
-                    || s.contains("m.sc.")
-                    || v.contains("m.sc.")
-                    || s.contains("mestrado")
-                    || v.contains("mestrado")
-                    || s.contains("maestría")
-                    || v.contains("maestria")
-                    || s.contains("mémoire")
-                    || v.contains("memoire")
-                    || s.contains("masterarbeit")
-                    || v.contains("masterarbeit")
-                    || s.contains("diplomarbeit")
-                    || v.contains("diplomarbeit")
-                    || s.contains("magisterarbeit")
-                    || v.contains("magisterarbeit")
-                    || s.contains("masterscriptie")
-                    || v.contains("masterscriptie")
-                    || s.contains("afstudeerscriptie")
-                    || v.contains("afstudeerscriptie")
-                    || s.contains("tesi magistrale")
-                    || v.contains("tesi magistrale")
-                    || s.contains("masteroppgave")
-                    || v.contains("masteroppgave")
-                    || s.contains("hovedoppgave")
-                    || v.contains("hovedoppgave");
-                if is_master {
+                let s = &self.title;
+                let v = self.venue.as_deref().unwrap_or("");
+                let tax = crate::taxonomy::Taxonomy::global();
+                if tax.is_master_thesis_text(s) || tax.is_master_thesis_text(v) {
                     "mastersthesis"
                 } else {
                     "phdthesis"

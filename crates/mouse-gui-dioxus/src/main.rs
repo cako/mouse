@@ -1480,27 +1480,14 @@ fn render_formatted_title(title: &str) -> Element {
 
 fn infer_document_type(doc: &Document) -> &'static str {
     if doc.doc_type() == DocumentType::Thesis {
-        let title_lower = doc.title.to_lowercase();
-        let venue_lower = doc.venue.as_deref().unwrap_or("").to_lowercase();
-        let is_master = |s: &str| {
-            s.contains("master")
-                || s.contains("m.sc.")
-                || s.contains("msc")
-                || s.contains("mestrado")
-                || s.contains("maestría")
-                || s.contains("maestria")
-                || s.contains("mémoire")
-                || s.contains("memoire")
-                || s.contains("masterarbeit")
-                || s.contains("diplomarbeit")
-                || s.contains("magisterarbeit")
-                || s.contains("masterscriptie")
-                || s.contains("afstudeerscriptie")
-                || s.contains("tesi magistrale")
-                || s.contains("masteroppgave")
-                || s.contains("hovedoppgave")
-        };
-        if is_master(&title_lower) || is_master(&venue_lower) {
+        let tax = mouse_core::Taxonomy::global();
+        if tax.is_master_thesis_text(&doc.title)
+            || doc
+                .venue
+                .as_deref()
+                .map(|v| tax.is_master_thesis_text(v))
+                .unwrap_or(false)
+        {
             "MSc Thesis"
         } else {
             "PhD Thesis"
