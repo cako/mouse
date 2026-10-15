@@ -1,6 +1,7 @@
 use crate::model::{
     Author, Document, DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
     ExternalLandmarkNode, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
+    ReferenceProjection,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ pub enum DbError {
     Io(std::io::Error),
     Json(serde_json::Error),
     Projection(crate::projection::ProjectionError),
+    LocalEmbedding(crate::local_embeddings::LocalEmbeddingError),
 }
 
 impl std::fmt::Display for DbError {
@@ -21,6 +23,7 @@ impl std::fmt::Display for DbError {
             DbError::Io(e) => write!(f, "IO error: {e}"),
             DbError::Json(e) => write!(f, "JSON serialization error: {e}"),
             DbError::Projection(e) => write!(f, "Projection error: {e}"),
+            DbError::LocalEmbedding(e) => write!(f, "Local embedding error: {e}"),
         }
     }
 }
@@ -48,6 +51,12 @@ impl From<serde_json::Error> for DbError {
 impl From<crate::projection::ProjectionError> for DbError {
     fn from(e: crate::projection::ProjectionError) -> Self {
         DbError::Projection(e)
+    }
+}
+
+impl From<crate::local_embeddings::LocalEmbeddingError> for DbError {
+    fn from(e: crate::local_embeddings::LocalEmbeddingError) -> Self {
+        DbError::LocalEmbedding(e)
     }
 }
 
@@ -209,6 +218,21 @@ impl Database {
                 FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS reference_projections (
+                id TEXT PRIMARY KEY,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                cluster INTEGER DEFAULT 0,
+                is_external INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS reference_embeddings (
+                id TEXT PRIMARY KEY,
+                embedding BLOB NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
             CREATE INDEX IF NOT EXISTS idx_chunk_proj_doc ON document_chunk_projections(document_id);
             CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi);
             CREATE INDEX IF NOT EXISTS idx_docs_arxiv ON documents(arxiv_id);
@@ -309,6 +333,26 @@ impl Database {
              SET tags = json_insert(COALESCE(tags, '[]'), '$[#]', 'embedded') 
              WHERE id IN (SELECT document_id FROM document_embeddings) 
                AND (tags NOT LIKE '%embedded%' AND tags NOT LIKE '%vectorized%')",
+            [],
+        );
+
+        let _ = conn.execute(
+            "CREATE TABLE IF NOT EXISTS reference_projections (
+                id TEXT PRIMARY KEY,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                cluster INTEGER DEFAULT 0,
+                is_external INTEGER NOT NULL DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE TABLE IF NOT EXISTS reference_embeddings (
+                id TEXT PRIMARY KEY,
+                embedding BLOB NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )",
             [],
         );
 
@@ -1252,7 +1296,49 @@ impl Database {
         Ok(docs)
     }
 
-    /// Returns seminal external (non-library) papers that are cited by at least `min_in_degree` papers in the library.
+    /// Extracts and formats external paper authors from authors_json or raw_citation
+    fn format_external_author(
+        authors_json_str: Option<&str>,
+        raw_citation_str: Option<&str>,
+    ) -> String {
+        let mut author = String::new();
+        if let Some(a_str) = authors_json_str {
+            if let Ok(authors) = serde_json::from_str::<Vec<crate::model::Author>>(a_str) {
+                let valid_authors: Vec<_> = authors
+                    .into_iter()
+                    .filter(|a| !a.last_name.trim().is_empty())
+                    .collect();
+                if !valid_authors.is_empty() {
+                    author = match valid_authors.len() {
+                        1 => valid_authors[0].last_name.clone(),
+                        2 => format!(
+                            "{} & {}",
+                            valid_authors[0].last_name, valid_authors[1].last_name
+                        ),
+                        _ => format!("{} et al.", valid_authors[0].last_name),
+                    };
+                }
+            }
+        }
+        if author.is_empty() {
+            if let Some(raw) = raw_citation_str {
+                let clean = raw.trim().trim_start_matches(|c: char| {
+                    c == '[' || c.is_ascii_digit() || c == ']' || c == '.' || c.is_whitespace()
+                });
+                if let Some(comma) = clean.find(',') {
+                    let candidate = clean[..comma].trim();
+                    if !candidate.is_empty() && candidate.len() < 30 && !candidate.contains(' ') {
+                        author = candidate.to_string();
+                    }
+                }
+            }
+        }
+        if author.is_empty() {
+            author = "Unknown".to_string();
+        }
+        author
+    }
+
     /// Canonicalizes by DOI or normalized lowercase title.
     pub fn get_external_landmark_references(
         &self,
@@ -1295,42 +1381,10 @@ impl Database {
                 .map(|s| s.split(',').map(|id| id.trim().to_string()).collect())
                 .unwrap_or_default();
 
-            let mut author = String::new();
-            if let Some(ref a_str) = authors_json_str {
-                if let Ok(authors) = serde_json::from_str::<Vec<crate::model::Author>>(a_str) {
-                    let valid_authors: Vec<_> = authors
-                        .into_iter()
-                        .filter(|a| !a.last_name.trim().is_empty())
-                        .collect();
-                    if !valid_authors.is_empty() {
-                        author = match valid_authors.len() {
-                            1 => valid_authors[0].last_name.clone(),
-                            2 => format!(
-                                "{} & {}",
-                                valid_authors[0].last_name, valid_authors[1].last_name
-                            ),
-                            _ => format!("{} et al.", valid_authors[0].last_name),
-                        };
-                    }
-                }
-            }
-            if author.is_empty() {
-                if let Some(ref raw) = raw_citation_str {
-                    let clean = raw.trim().trim_start_matches(|c: char| {
-                        c == '[' || c.is_ascii_digit() || c == ']' || c == '.' || c.is_whitespace()
-                    });
-                    if let Some(comma) = clean.find(',') {
-                        let candidate = clean[..comma].trim();
-                        if !candidate.is_empty() && candidate.len() < 30 && !candidate.contains(' ')
-                        {
-                            author = candidate.to_string();
-                        }
-                    }
-                }
-            }
-            if author.is_empty() {
-                author = "Unknown".to_string();
-            }
+            let author = Self::format_external_author(
+                authors_json_str.as_deref(),
+                raw_citation_str.as_deref(),
+            );
 
             Ok(ExternalLandmarkNode {
                 key,
@@ -1351,6 +1405,73 @@ impl Database {
             landmarks.push(r?);
         }
         Ok(landmarks)
+    }
+
+    /// Returns a single external reference node by its canonical key (DOI or normalized title).
+    pub fn get_external_reference_by_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<ExternalLandmarkNode>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT 
+                COALESCE(doi, LOWER(TRIM(title))) as canonical_key,
+                MAX(title) as title,
+                MAX(venue) as venue,
+                MAX(year) as year,
+                MAX(doi) as doi,
+                COUNT(DISTINCT source_document_id) as in_degree,
+                GROUP_CONCAT(DISTINCT source_document_id) as citing_docs,
+                MAX(global_citations) as global_citations,
+                MAX(abstract_text) as abstract_text,
+                MAX(authors_json) as authors_json,
+                MAX(raw_citation) as raw_citation
+             FROM references_graph
+             WHERE (doi = ?1 OR LOWER(TRIM(title)) = ?1) AND title IS NOT NULL AND TRIM(title) != ''
+             GROUP BY canonical_key
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![key], |row| {
+            let canonical_key: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let venue: Option<String> = row.get(2)?;
+            let year: Option<i32> = row.get(3)?;
+            let doi: Option<String> = row.get(4)?;
+            let in_degree: usize = row.get(5)?;
+            let citing_str: Option<String> = row.get(6)?;
+            let global_citations: Option<i64> = row.get(7)?;
+            let abstract_text: Option<String> = row.get(8)?;
+            let authors_json_str: Option<String> = row.get(9)?;
+            let raw_citation_str: Option<String> = row.get(10)?;
+
+            let citing_doc_ids = citing_str
+                .map(|s| s.split(',').map(|id| id.trim().to_string()).collect())
+                .unwrap_or_default();
+
+            let author = Self::format_external_author(
+                authors_json_str.as_deref(),
+                raw_citation_str.as_deref(),
+            );
+
+            Ok(ExternalLandmarkNode {
+                key: canonical_key,
+                title,
+                author,
+                venue,
+                year,
+                doi,
+                in_degree,
+                citing_doc_ids,
+                global_citations,
+                abstract_text,
+            })
+        })?;
+
+        if let Some(r) = rows.next() {
+            Ok(Some(r?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Returns all 2D document projections for the Reference Explorer semantic graph.
@@ -1465,6 +1586,311 @@ impl Database {
         }
 
         self.save_document_projections(&projections)?;
+        Ok(projections.len())
+    }
+
+    /// Returns all 2D reference projections for the Reference Landscape.
+    pub fn get_reference_projections(&self) -> Result<Vec<ReferenceProjection>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, x, y, cluster, is_external
+             FROM reference_projections",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ReferenceProjection {
+                id: row.get::<_, String>(0)?,
+                x: row.get::<_, f64>(1)?,
+                y: row.get::<_, f64>(2)?,
+                cluster: row.get::<_, i32>(3)?,
+                is_external: row.get::<_, i32>(4)? != 0,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Saves a batch of 2D reference projections.
+    pub fn save_reference_projections(
+        &self,
+        projections: &[ReferenceProjection],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO reference_projections (id, x, y, cluster, is_external, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)",
+            )?;
+            for p in projections {
+                stmt.execute(params![
+                    p.id,
+                    p.x,
+                    p.y,
+                    p.cluster,
+                    if p.is_external { 1 } else { 0 }
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves a batch of reference embeddings into SQLite.
+    pub fn save_reference_embeddings(
+        &self,
+        embeddings: &[(String, Vec<f32>)],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO reference_embeddings (id, vector, dim, updated_at)
+                 VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
+            )?;
+            for (id, vec) in embeddings {
+                let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+                stmt.execute(params![id, bytes, vec.len() as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads all cached reference embeddings from SQLite.
+    pub fn get_reference_embeddings_map(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, vector, dim FROM reference_embeddings")?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            let dim: usize = row.get(2)?;
+            let vec: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            Ok((id, vec, dim))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (id, vec, dim) = r?;
+            if vec.len() == dim {
+                map.insert(id, vec);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Recomputes all reference embeddings and 2D FIt-SNE projections using local FastEmbed (`all-MiniLM-L6-v2`)
+    /// for both library documents and external landmark references. Caches vectors in SQLite.
+    pub fn recompute_reference_landscape_fastembed(
+        &self,
+        min_in_degree: usize,
+    ) -> Result<usize, DbError> {
+        let (ids, texts, is_exts) = {
+            let conn = self.conn.lock().unwrap();
+            let mut ids = Vec::new();
+            let mut texts = Vec::new();
+            let mut is_exts = Vec::new();
+
+            // 1. All library documents
+            let mut doc_stmt = conn.prepare(
+                "SELECT d.id, d.title, d.venue, d.year, d.abstract_text, da.last_name
+                 FROM documents d
+                 LEFT JOIN document_authors da ON da.document_id = d.id AND da.position = 0
+                 WHERE d.title IS NOT NULL AND TRIM(d.title) != ''
+                 ORDER BY d.id",
+            )?;
+            let doc_rows = doc_stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let venue: Option<String> = row.get(2)?;
+                let year: Option<i32> = row.get(3)?;
+                let abs: Option<String> = row.get(4)?;
+                let author: Option<String> = row.get(5)?;
+                Ok((id, title, venue, year, abs, author))
+            })?;
+            for r in doc_rows {
+                let (id, title, venue, year, abs, author) = r?;
+                let mut parts = Vec::new();
+                if let Some(a) = author {
+                    if let Some(y) = year {
+                        parts.push(format!("{a} ({y})."));
+                    } else {
+                        parts.push(format!("{a}."));
+                    }
+                } else if let Some(y) = year {
+                    parts.push(format!("({y})."));
+                }
+                parts.push(title);
+                if let Some(v) = venue {
+                    if !v.trim().is_empty() {
+                        parts.push(v);
+                    }
+                }
+                if let Some(a_text) = abs {
+                    if !a_text.trim().is_empty() {
+                        let snippet: String = a_text.chars().take(200).collect();
+                        parts.push(snippet);
+                    }
+                }
+                ids.push(id);
+                texts.push(parts.join(" "));
+                is_exts.push(false);
+            }
+
+            // 2. External landmark references
+            let mut ref_stmt = conn.prepare(
+                "SELECT 
+                    COALESCE(doi, LOWER(TRIM(title))) as canonical_key,
+                    MAX(title) as title,
+                    MAX(venue) as venue,
+                    MAX(year) as year,
+                    MAX(authors_json) as authors_json,
+                    MAX(raw_citation) as raw_citation,
+                    MAX(abstract_text) as abstract_text,
+                    COUNT(DISTINCT source_document_id) as in_degree
+                 FROM references_graph
+                 WHERE resolved_document_id IS NULL AND title IS NOT NULL AND TRIM(title) != ''
+                 GROUP BY canonical_key
+                 HAVING in_degree >= ?1
+                 ORDER BY in_degree DESC",
+            )?;
+            let ref_rows = ref_stmt.query_map(params![min_in_degree as i64], |row| {
+                let key: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let venue: Option<String> = row.get(2)?;
+                let year: Option<i32> = row.get(3)?;
+                let authors_json_str: Option<String> = row.get(4)?;
+                let raw_citation_str: Option<String> = row.get(5)?;
+                let abs: Option<String> = row.get(6)?;
+                Ok((
+                    key,
+                    title,
+                    venue,
+                    year,
+                    authors_json_str,
+                    raw_citation_str,
+                    abs,
+                ))
+            })?;
+            for r in ref_rows {
+                let (key, title, venue, year, authors_json_str, raw_citation_str, abs) = r?;
+                let author = Self::format_external_author(
+                    authors_json_str.as_deref(),
+                    raw_citation_str.as_deref(),
+                );
+                let mut parts = Vec::new();
+                if author != "Unknown" {
+                    if let Some(y) = year {
+                        parts.push(format!("{author} ({y})."));
+                    } else {
+                        parts.push(format!("{author}."));
+                    }
+                } else if let Some(y) = year {
+                    parts.push(format!("({y})."));
+                }
+                parts.push(title);
+                if let Some(v) = venue {
+                    if !v.trim().is_empty() {
+                        parts.push(v);
+                    }
+                }
+                if let Some(a_text) = abs {
+                    if !a_text.trim().is_empty() {
+                        let snippet: String = a_text.chars().take(200).collect();
+                        parts.push(snippet);
+                    }
+                }
+                ids.push(format!("ext:{key}"));
+                texts.push(parts.join(" "));
+                is_exts.push(true);
+            }
+
+            (ids, texts, is_exts)
+        };
+
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        // Check SQLite cache for already embedded items
+        let mut cached_map = self.get_reference_embeddings_map()?;
+        let mut uncached_indices = Vec::new();
+        let mut uncached_texts = Vec::new();
+
+        for (i, id) in ids.iter().enumerate() {
+            if !cached_map.contains_key(id) {
+                uncached_indices.push(i);
+                uncached_texts.push(texts[i].as_str());
+            }
+        }
+
+        // Generate embeddings locally via FastEmbed for any uncached texts
+        if !uncached_texts.is_empty() {
+            let engine = crate::local_embeddings::LocalEmbeddingEngine::new()?;
+            let new_embeddings = engine.embed_batch(uncached_texts, Some(64))?;
+
+            let mut to_save = Vec::with_capacity(new_embeddings.len());
+            for (sub_idx, &orig_idx) in uncached_indices.iter().enumerate() {
+                let id = ids[orig_idx].clone();
+                let vec = new_embeddings[sub_idx].clone();
+                cached_map.insert(id.clone(), vec.clone());
+                to_save.push((id, vec));
+            }
+            self.save_reference_embeddings(&to_save)?;
+        }
+
+        let embeddings: Vec<Vec<f32>> = ids
+            .iter()
+            .map(|id| cached_map.remove(id).unwrap_or_default())
+            .collect();
+
+        // 2D Projection with FIt-SNE
+        let opts = crate::projection::ProjectionOptions {
+            perplexity: 30.0,
+            epochs: if ids.len() > 5000 { 500 } else { 750 },
+            use_spectral_init: true,
+        };
+        let coords = crate::projection::fit_sne_2d(&embeddings, Some(opts))?;
+
+        let min_x = coords.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+        let max_x = coords.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = coords.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+        let max_y = coords.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+
+        let range_x = (max_x - min_x).max(1e-6);
+        let range_y = (max_y - min_y).max(1e-6);
+
+        let norm_points: Vec<(f64, f64)> = coords
+            .iter()
+            .map(|&(x, y)| {
+                let nx = (((x - min_x) / range_x) * 2000.0 - 1000.0) as f64;
+                let ny = (((y - min_y) / range_y) * 2000.0 - 1000.0) as f64;
+                (nx, ny)
+            })
+            .collect();
+
+        let k = 8.min(norm_points.len()).max(1);
+        let clusters = crate::projection::kmeans_2d(&norm_points, k, 30);
+
+        let mut projections = Vec::with_capacity(ids.len());
+        for (i, id) in ids.into_iter().enumerate() {
+            let (x, y) = norm_points[i];
+            projections.push(ReferenceProjection {
+                id,
+                x,
+                y,
+                cluster: clusters.get(i).copied().unwrap_or(0),
+                is_external: is_exts[i],
+            });
+        }
+
+        self.save_reference_projections(&projections)?;
         Ok(projections.len())
     }
 

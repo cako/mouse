@@ -262,6 +262,15 @@ pub struct DocumentProjection {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReferenceProjection {
+    pub id: String,
+    pub x: f64,
+    pub y: f64,
+    pub cluster: i32,
+    pub is_external: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DocumentChunkProjection {
     pub document_id: String,
     pub chunk_idx: usize,

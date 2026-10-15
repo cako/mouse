@@ -288,32 +288,54 @@
         // 3. Draw Citation Edges
         if (data.showCitations && edges.length > 0) {
             const edgeWidth = Math.max(1.0, Math.min(3.2, 1.2 * Math.pow(relZoom, 0.2)));
-            edges.forEach(e => {
-                const src = nodeMap.get(e.source);
-                const tgt = nodeMap.get(e.target);
-                if (!src || !tgt) return;
+            if (activeSelected) {
+                // When a paper is selected, draw vivid directional citation arrows connected to it
+                edges.forEach(e => {
+                    if (e.source !== activeSelected && e.target !== activeSelected) return;
+                    const src = nodeMap.get(e.source);
+                    const tgt = nodeMap.get(e.target);
+                    if (!src || !tgt) return;
 
-                const p1 = worldToScreen(src.x, src.y);
-                const p2 = worldToScreen(tgt.x, tgt.y);
-                const tgtRadius = getNodeRadius(tgt);
+                    const p1 = worldToScreen(src.x, src.y);
+                    const p2 = worldToScreen(tgt.x, tgt.y);
+                    const tgtRadius = getNodeRadius(tgt);
 
-                if (activeSelected) {
                     if (e.source === activeSelected) {
                         // Outbound citation: Selected paper cites this target paper (Cyan)
                         drawArrow(ctx2d, p1.x, p1.y, p2.x, p2.y, '#38bdf8', Math.max(2.2, edgeWidth * 1.5), 0.95, tgtRadius);
                     } else if (e.target === activeSelected) {
                         // Inbound citation: Source paper cites the selected paper (Gold)
                         drawArrow(ctx2d, p1.x, p1.y, p2.x, p2.y, '#f59e0b', Math.max(2.2, edgeWidth * 1.5), 0.95, tgtRadius);
-                    } else {
-                        // Unrelated edge: faint
-                        drawArrow(ctx2d, p1.x, p1.y, p2.x, p2.y, isDark ? '#475569' : '#94a3b8', edgeWidth * 0.75, 0.04, tgtRadius);
                     }
-                } else {
-                    // No paper selected: soft citation mesh
-                    const alpha = data.mode === "semantic" ? 0.08 : 0.16;
-                    drawArrow(ctx2d, p1.x, p1.y, p2.x, p2.y, isDark ? '#64748b' : '#94a3b8', edgeWidth, alpha, tgtRadius);
-                }
-            });
+                });
+            } else {
+                // When no paper is selected, draw high-performance batched citation mesh
+                const alpha = data.mode === "semantic" ? 0.08 : 0.16;
+                ctx2d.save();
+                ctx2d.strokeStyle = isDark ? '#64748b' : '#94a3b8';
+                ctx2d.lineWidth = edgeWidth;
+                ctx2d.globalAlpha = alpha;
+                ctx2d.beginPath();
+                const pad = 100;
+                edges.forEach(e => {
+                    const src = nodeMap.get(e.source);
+                    const tgt = nodeMap.get(e.target);
+                    if (!src || !tgt) return;
+
+                    const p1 = worldToScreen(src.x, src.y);
+                    const p2 = worldToScreen(tgt.x, tgt.y);
+
+                    // Viewport frustum culling: skip edge if neither endpoint is visible
+                    const p1Vis = p1.x >= -pad && p1.x <= width + pad && p1.y >= -pad && p1.y <= height + pad;
+                    const p2Vis = p2.x >= -pad && p2.x <= width + pad && p2.y >= -pad && p2.y <= height + pad;
+                    if (!p1Vis && !p2Vis) return;
+
+                    ctx2d.moveTo(p1.x, p1.y);
+                    ctx2d.lineTo(p2.x, p2.y);
+                });
+                ctx2d.stroke();
+                ctx2d.restore();
+            }
         }
 
         // 4. Draw Nodes

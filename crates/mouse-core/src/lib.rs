@@ -4,6 +4,7 @@ pub mod crossref;
 pub mod db;
 pub mod http_client;
 pub mod llm_extractor;
+pub mod local_embeddings;
 pub mod metadata_engine;
 pub mod model;
 pub mod projection;
@@ -32,7 +33,7 @@ pub use model::{
     is_better_canonical, normalize_arxiv_id, normalize_doi, normalize_title, Article, Author,
     CitationStyle, Document, DocumentChunkProjection, DocumentFile, DocumentProjection,
     DocumentType, ExternalLandmarkNode, FileRole, FulltextFormat, MetadataHealth, ProcessingStatus,
-    ReferenceNode, Venue,
+    ReferenceNode, ReferenceProjection, Venue,
 };
 pub use projection::{
     fit_sne_2d, kmeans_2d, project_multichunk_centroids, CentroidProjectionResult,

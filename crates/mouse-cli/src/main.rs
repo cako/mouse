@@ -131,6 +131,10 @@ enum Commands {
 
     /// Recompute 2D FIt-SNE projections and semantic clusters using pure Rust
     Project {
+        /// Minimum in-degree for external reference citations (default: 1 for ALL references)
+        #[arg(long, default_value_t = 1)]
+        min_citations: usize,
+
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
@@ -383,17 +387,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_embed_step(&database, &engine, force, limit).await?;
         }
 
-        Commands::Project { db } => {
+        Commands::Project { min_citations, db } => {
             let database = open_db(db.as_deref())?;
             println!(
-                "\n{} Step: Recomputing 2D FIt-SNE Projections in Pure Rust...",
+                "\n{} Step: Recomputing 2D FIt-SNE Semantic Projections in Pure Rust...",
                 "🗺️".cyan()
             );
-            let count = database.recompute_projections_fit_sne(None)?;
+            let count_sem = database.recompute_projections_fit_sne(None)?;
             println!(
-                "{} Successfully projected and clustered {} documents in SQLite",
+                "{} Successfully projected and clustered {} semantic library documents in SQLite",
                 "✓".green().bold(),
-                count.to_string().cyan().bold()
+                count_sem.to_string().cyan().bold()
+            );
+
+            println!(
+                "\n{} Step: Computing Reference Landscape Embeddings with local FastEmbed (min citations: {})...",
+                "🧠".cyan(),
+                min_citations
+            );
+            let count_ref = database.recompute_reference_landscape_fastembed(min_citations)?;
+            println!(
+                "{} Successfully projected and clustered {} reference landscape items in SQLite",
+                "✓".green().bold(),
+                count_ref.to_string().cyan().bold()
             );
         }
 

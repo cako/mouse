@@ -31,7 +31,6 @@ pub fn render_landscape(
     documents: Signal<Vec<Document>>,
     mut notification: Signal<Option<String>>,
 ) -> Element {
-    let projections = db.get_document_projections().unwrap_or_default();
     let edges = db.get_all_internal_citation_edges().unwrap_or_default();
     let in_degrees = db.get_citation_in_degrees().unwrap_or_default();
 
@@ -39,98 +38,11 @@ pub fn render_landscape(
     let doc_map: std::collections::HashMap<&str, &Document> =
         docs.iter().map(|d| (d.id.as_str(), d)).collect();
 
-    let mut nodes = Vec::with_capacity(projections.len());
-    for p in &projections {
-        if let Some(doc) = doc_map.get(p.document_id.as_str()) {
-            let author_str = doc
-                .authors
-                .first()
-                .map(|a| a.last_name.clone())
-                .unwrap_or_else(|| "Unknown".to_string());
-            nodes.push(json!({
-                "id": doc.id,
-                "title": doc.title,
-                "author": author_str,
-                "year": doc.year,
-                "venue": doc.venue,
-                "x": p.x,
-                "y": p.y,
-                "cluster": p.cluster,
-                "in_degree": in_degrees.get(&doc.id).copied().unwrap_or(0),
-                "out_degree": doc.references.len(),
-            }));
-        }
-    }
-
-    let edges_json: Vec<serde_json::Value> = edges
-        .iter()
-        .map(|(src, tgt)| {
-            json!({
-                "source": src,
-                "target": tgt,
-            })
-        })
-        .collect();
-
+    let mut nodes = Vec::new();
     let mut show_ghosts = use_signal(|| true);
+    let mut min_citations = use_signal(|| 1usize);
     let mut show_semantic_citations = use_signal(|| false);
 
-    let proj_map: std::collections::HashMap<&str, (f64, f64)> = projections
-        .iter()
-        .map(|p| (p.document_id.as_str(), (p.x, p.y)))
-        .collect();
-
-    let mut mut_edges = edges_json;
-    let mut ghost_count = 0;
-
-    // Discovery layer for Reference Landscape
-    if mode == LandscapeMode::Reference && *show_ghosts.read() {
-        if let Ok(landmarks) = db.get_external_landmark_references(2) {
-            ghost_count = landmarks.len();
-            for l in landmarks {
-                let mut sum_x = 0.0;
-                let mut sum_y = 0.0;
-                let mut count = 0;
-                for citing_id in &l.citing_doc_ids {
-                    if let Some(&(px, py)) = proj_map.get(citing_id.as_str()) {
-                        sum_x += px;
-                        sum_y += py;
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    let avg_x = sum_x / count as f64;
-                    let avg_y = sum_y / count as f64;
-                    let node_id = format!("ext:{}", l.key);
-                    nodes.push(json!({
-                        "id": node_id,
-                        "title": l.title,
-                        "author": l.author,
-                        "year": l.year,
-                        "venue": l.venue,
-                        "x": avg_x,
-                        "y": avg_y,
-                        "cluster": -1,
-                        "in_degree": l.in_degree,
-                        "out_degree": 0,
-                        "is_external": true,
-                        "doi": l.doi,
-                        "global_citations": l.global_citations,
-                        "abstract": l.abstract_text,
-                    }));
-                    for citing_id in &l.citing_doc_ids {
-                        mut_edges.push(json!({
-                            "source": citing_id,
-                            "target": node_id,
-                            "is_external": true,
-                        }));
-                    }
-                }
-            }
-        }
-    }
-
-    // Compute cluster centroids and metadata for Semantic Landscape
     let cluster_metadata = [
         (0, "Data Regularization & Stacking", "#3b82f6"),
         (1, "Reciprocity & Interferometry", "#10b981"),
@@ -142,36 +54,155 @@ pub fn render_landscape(
         (7, "Neural Networks & Optimization", "#6366f1"),
     ];
 
-    let cluster_labels_json: Vec<serde_json::Value> = cluster_metadata
+    let mut cluster_labels_json = Vec::new();
+
+    let mut edges_json: Vec<serde_json::Value> = edges
         .iter()
-        .filter_map(|&(c_id, label, color)| {
-            let mut sum_x = 0.0;
-            let mut sum_y = 0.0;
-            let mut cnt = 0;
-            for p in &projections {
-                if p.cluster == c_id {
-                    sum_x += p.x;
-                    sum_y += p.y;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 {
-                Some(json!({
-                    "cluster": c_id,
-                    "label": label,
-                    "color": color,
-                    "x": sum_x / cnt as f64,
-                    "y": sum_y / cnt as f64,
-                    "count": cnt,
-                }))
-            } else {
-                None
-            }
+        .map(|(src, tgt)| {
+            json!({
+                "source": src,
+                "target": tgt,
+            })
         })
         .collect();
 
+    let mut ghost_count = 0;
+
+    if mode == LandscapeMode::Reference {
+        // Reference Landscape: FastEmbed Title+Venue embeddings of all reference nodes (library & external landmarks)
+        let mut ref_projections = db.get_reference_projections().unwrap_or_default();
+        if ref_projections.is_empty() {
+            let _ = db.recompute_reference_landscape_fastembed(1);
+            ref_projections = db.get_reference_projections().unwrap_or_default();
+        }
+
+        let ref_proj_map: std::collections::HashMap<&str, &mouse_core::model::ReferenceProjection> =
+            ref_projections.iter().map(|p| (p.id.as_str(), p)).collect();
+
+        // 1. Library papers
+        for p in &ref_projections {
+            if !p.is_external {
+                if let Some(doc) = doc_map.get(p.id.as_str()) {
+                    let author_str = doc
+                        .authors
+                        .first()
+                        .map(|a| a.last_name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    nodes.push(json!({
+                        "id": doc.id,
+                        "title": doc.title,
+                        "author": author_str,
+                        "year": doc.year,
+                        "venue": doc.venue,
+                        "x": p.x,
+                        "y": p.y,
+                        "cluster": p.cluster,
+                        "in_degree": in_degrees.get(&doc.id).copied().unwrap_or(0),
+                        "out_degree": doc.references.len(),
+                        "is_external": false,
+                    }));
+                }
+            }
+        }
+
+        // 2. External Landmark Discovery papers
+        if *show_ghosts.read() {
+            let min_c = *min_citations.read();
+            if let Ok(landmarks) = db.get_external_landmark_references(min_c) {
+                ghost_count = landmarks.len();
+                for l in landmarks {
+                    let node_id = format!("ext:{}", l.key);
+                    // Use true FastEmbed coordinates from ref_projections!
+                    let (x, y, cluster) = if let Some(p) = ref_proj_map.get(node_id.as_str()) {
+                        (p.x, p.y, p.cluster)
+                    } else {
+                        (0.0, 0.0, -1)
+                    };
+
+                    nodes.push(json!({
+                        "id": node_id,
+                        "title": l.title,
+                        "author": l.author,
+                        "year": l.year,
+                        "venue": l.venue,
+                        "x": x,
+                        "y": y,
+                        "cluster": cluster,
+                        "in_degree": l.in_degree,
+                        "out_degree": 0,
+                        "is_external": true,
+                        "doi": l.doi,
+                        "global_citations": l.global_citations,
+                        "abstract": l.abstract_text,
+                    }));
+
+                    for citing_id in &l.citing_doc_ids {
+                        edges_json.push(json!({
+                            "source": citing_id,
+                            "target": node_id,
+                            "is_external": true,
+                        }));
+                    }
+                }
+            }
+        }
+    } else {
+        // Semantic Landscape: Deep full-text in-library embeddings
+        let projections = db.get_document_projections().unwrap_or_default();
+        for p in &projections {
+            if let Some(doc) = doc_map.get(p.document_id.as_str()) {
+                let author_str = doc
+                    .authors
+                    .first()
+                    .map(|a| a.last_name.clone())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                nodes.push(json!({
+                    "id": doc.id,
+                    "title": doc.title,
+                    "author": author_str,
+                    "year": doc.year,
+                    "venue": doc.venue,
+                    "x": p.x,
+                    "y": p.y,
+                    "cluster": p.cluster,
+                    "in_degree": in_degrees.get(&doc.id).copied().unwrap_or(0),
+                    "out_degree": doc.references.len(),
+                    "is_external": false,
+                }));
+            }
+        }
+
+        cluster_labels_json = cluster_metadata
+            .iter()
+            .filter_map(|&(c_id, label, color)| {
+                let mut sum_x = 0.0;
+                let mut sum_y = 0.0;
+                let mut cnt = 0;
+                for p in &projections {
+                    if p.cluster == c_id {
+                        sum_x += p.x;
+                        sum_y += p.y;
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    Some(json!({
+                        "cluster": c_id,
+                        "label": label,
+                        "color": color,
+                        "x": sum_x / cnt as f64,
+                        "y": sum_y / cnt as f64,
+                        "count": cnt,
+                    }))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+
     let total_nodes = nodes.len();
-    let total_edges = mut_edges.len();
+    let total_edges = edges_json.len();
     let cur_sel = selected_id.read().clone().unwrap_or_default();
 
     let show_citations_val = match mode {
@@ -185,7 +216,7 @@ pub fn render_landscape(
             LandscapeMode::Semantic => "semantic",
         },
         "nodes": nodes,
-        "edges": mut_edges,
+        "edges": edges_json,
         "selected_id": cur_sel,
         "show_citations": show_citations_val,
         "cluster_labels": cluster_labels_json,
@@ -209,11 +240,10 @@ pub fn render_landscape(
         spawn(async move {
             while let Ok(msg) = eval.recv::<String>().await {
                 if let Some(id) = msg.strip_prefix("SELECT:") {
+                    selected_id.set(Some(id.to_string()));
                     if id.starts_with("ext:") {
                         let title_part = id.trim_start_matches("ext:");
-                        notification.set(Some(format!("External Landmark: {title_part}")));
-                    } else {
-                        selected_id.set(Some(id.to_string()));
+                        notification.set(Some(format!("Selected Reference: {title_part}")));
                     }
                 } else if let Some(id) = msg.strip_prefix("OPEN:") {
                     if id.starts_with("ext:") {
@@ -288,8 +318,30 @@ pub fn render_landscape(
                             let cur = *show_ghosts.read();
                             show_ghosts.set(!cur);
                         },
-                        title: "Literature Discovery: Surface foundational external papers cited heavily by your library",
+                        title: "Literature Discovery: Toggle external references cited by your library",
                         "{ghost_btn_text}"
+                    }
+                    if *show_ghosts.read() {
+                        div { style: "display: inline-flex; align-items: center; gap: 2px; background: var(--bg-secondary); border-radius: 6px; padding: 2px; border: 1px solid var(--border-color);",
+                            button {
+                                class: if *min_citations.read() == 1 { "btn btn-sm btn-primary" } else { "btn btn-sm" },
+                                onclick: move |_| min_citations.set(1),
+                                title: "Show ALL cited references (10k+ papers)",
+                                "All (12k)"
+                            }
+                            button {
+                                class: if *min_citations.read() == 2 { "btn btn-sm btn-primary" } else { "btn btn-sm" },
+                                onclick: move |_| min_citations.set(2),
+                                title: "Show references cited at least 2 times",
+                                "Cited ≥2"
+                            }
+                            button {
+                                class: if *min_citations.read() == 3 { "btn btn-sm btn-primary" } else { "btn btn-sm" },
+                                onclick: move |_| min_citations.set(3),
+                                title: "Show seminal foundational references cited 3+ times",
+                                "Cited ≥3"
+                            }
+                        }
                     }
                 } else {
                     div { class: "graph-stats",

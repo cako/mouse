@@ -2045,6 +2045,123 @@ fn render_metadata_inspector(
     }
 }
 
+fn render_external_reference_inspector(
+    canonical_key: String,
+    db: Database,
+    mut selected_id: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
+) -> Element {
+    let landmark_opt = db
+        .get_external_reference_by_key(&canonical_key)
+        .unwrap_or(None);
+
+    if let Some(node) = landmark_opt {
+        let citing_docs: Vec<Document> = node
+            .citing_doc_ids
+            .iter()
+            .filter_map(|id| db.get_document(id).unwrap_or(None))
+            .collect();
+
+        let doi_url = node
+            .doi
+            .as_ref()
+            .map(|d| format!("https://doi.org/{}", d.trim_start_matches("doi:").trim()));
+
+        let global_cites_str = node
+            .global_citations
+            .map(|c| format!("🌍 {} global citations", c))
+            .unwrap_or_else(|| "Global citation count unavailable".to_string());
+
+        rsx! {
+            div { class: "inspector-content",
+                div { class: "inspector-header",
+                    div { style: "display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;",
+                        span {
+                            style: "display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 3px 8px; border-radius: 6px; background: rgba(192, 132, 252, 0.2); color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4);",
+                            "🔭 Literature Discovery Reference"
+                        }
+                        span {
+                            style: "font-size: 11px; color: var(--text-muted); font-weight: 600;",
+                            "Not in ~/Articles"
+                        }
+                    }
+                    h2 { class: "inspector-title", "{node.title}" }
+                    div { class: "inspector-authors",
+                        span { style: "font-weight: 600; color: var(--text-primary);", "{node.author}" }
+                        if let Some(y) = node.year {
+                            span { style: "color: var(--text-muted); margin-left: 6px;", "({y})" }
+                        }
+                    }
+                    if let Some(ref v) = node.venue {
+                        div { style: "font-size: 12px; color: var(--text-muted); margin-top: 4px; font-style: italic;", "{v}" }
+                    }
+                }
+
+                // Global Citations & DOI Badge
+                div { style: "padding: 12px 16px; border-bottom: 1px solid var(--border-color); display: flex; flex-direction: column; gap: 8px; background: var(--bg-secondary); border-radius: 8px; margin: 12px 16px;",
+                    div { style: "font-size: 12px; font-weight: 600; color: #c084fc;", "{global_cites_str}" }
+                    if let Some(url) = doi_url {
+                        a {
+                            href: "{url}",
+                            target: "_blank",
+                            style: "font-size: 11.5px; color: var(--accent-color); text-decoration: underline; word-break: break-all; font-family: monospace;",
+                            "🔗 {url}"
+                        }
+                    }
+                }
+
+                // Citing Library Papers Section
+                div { style: "padding: 12px 16px; border-bottom: 1px solid var(--border-color);",
+                    div { style: "font-size: 12px; font-weight: 700; color: var(--text-primary); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between;",
+                        span { "📚 Cited By In Your Library ({node.in_degree})" }
+                        span { style: "font-size: 11px; color: #f59e0b;", "★ Influential Citation" }
+                    }
+                    div { style: "display: flex; flex-direction: column; gap: 6px;",
+                        for doc in citing_docs {
+                            {
+                                let did = doc.id.clone();
+                                let d_title = doc.title.clone();
+                                let auth_str = doc.authors.first().map(|a| a.last_name.clone()).unwrap_or_else(|| "Unknown".to_string());
+                                let yr_str = doc.year.map(|y| format!(" ({y})")).unwrap_or_default();
+                                let ven_str = doc.venue.as_deref().unwrap_or("Article");
+                                let sub_info = format!("{auth_str}{yr_str} • {ven_str}");
+                                rsx! {
+                                    div {
+                                        key: "{did}",
+                                        style: "padding: 8px 10px; border-radius: 6px; background: var(--bg-secondary); border: 1px solid var(--border-color); cursor: pointer; transition: all 0.15s ease;",
+                                        onclick: move |_| {
+                                            selected_id.set(Some(did.clone()));
+                                            notification.set(Some(format!("Navigated to library paper: {d_title}")));
+                                        },
+                                        div { style: "font-size: 12px; font-weight: 600; color: var(--text-primary); line-height: 1.3;", "{doc.title}" }
+                                        div { style: "font-size: 11px; color: var(--text-muted); margin-top: 2px;", "{sub_info}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Abstract Section
+                if let Some(ref abs) = node.abstract_text {
+                    if !abs.trim().is_empty() {
+                        div { style: "padding: 12px 16px;",
+                            div { style: "font-size: 12px; font-weight: 700; color: var(--text-primary); margin-bottom: 6px;", "Abstract" }
+                            p { style: "font-size: 12px; line-height: 1.5; color: var(--text-secondary); margin: 0;", "{abs}" }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        rsx! {
+            div { style: "margin: auto; text-align: center; color: var(--text-muted); font-size: 13.5px; padding: 40px 20px;",
+                "Reference not found in database"
+            }
+        }
+    }
+}
+
 #[component]
 fn App() -> Element {
     // Determine initial directory: default articles directory (~/Articles)
@@ -3625,16 +3742,32 @@ fn App() -> Element {
                 aside {
                     class: "app-inspector",
                     style: "{inspector_style}",
-                    if let Some(doc) = selected_doc {
-                        {render_metadata_inspector(
-                            doc,
-                            db.clone(),
-                            metadata_engine.clone(),
-                            documents,
-                            selected_id,
-                            notification,
-                            status_msg,
-                        )}
+                    if let Some(ref sel_id) = *selected_id.read() {
+                        if sel_id.starts_with("ext:") {
+                            {
+                                let key = sel_id.trim_start_matches("ext:").to_string();
+                                render_external_reference_inspector(
+                                    key,
+                                    db.clone(),
+                                    selected_id,
+                                    notification,
+                                )
+                            }
+                        } else if let Some(doc) = selected_doc {
+                            {render_metadata_inspector(
+                                doc,
+                                db.clone(),
+                                metadata_engine.clone(),
+                                documents,
+                                selected_id,
+                                notification,
+                                status_msg,
+                            )}
+                        } else {
+                            div { style: "margin: auto; text-align: center; color: var(--text-muted); font-size: 13.5px; padding: 40px 20px;",
+                                "Select a document to inspect metadata"
+                            }
+                        }
                     } else {
                         div { style: "margin: auto; text-align: center; color: var(--text-muted); font-size: 13.5px; padding: 40px 20px;",
                             "Select a document to inspect metadata"
