@@ -1136,6 +1136,72 @@ impl Database {
         Ok(refs)
     }
 
+    /// Returns all internal citation edges between papers in the library (source_document_id, resolved_document_id).
+    pub fn get_all_internal_citation_edges(&self) -> Result<Vec<(String, String)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT source_document_id, resolved_document_id
+             FROM references_graph
+             WHERE resolved_document_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut edges = Vec::new();
+        for r in rows {
+            edges.push(r?);
+        }
+        Ok(edges)
+    }
+
+    /// Returns a map of document_id -> in-degree citation count within the library.
+    pub fn get_citation_in_degrees(
+        &self,
+    ) -> Result<std::collections::HashMap<String, usize>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT resolved_document_id, COUNT(*)
+             FROM references_graph
+             WHERE resolved_document_id IS NOT NULL
+             GROUP BY resolved_document_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (id, count) = r?;
+            map.insert(id, count);
+        }
+        Ok(map)
+    }
+
+    /// Returns all papers in the library that cite the given document_id.
+    pub fn get_citing_documents_for_doc(&self, doc_id: &str) -> Result<Vec<Document>, DbError> {
+        let citing_ids = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT source_document_id
+                 FROM references_graph
+                 WHERE resolved_document_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![doc_id], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for r in rows {
+                ids.push(r?);
+            }
+            ids
+        };
+
+        let mut docs = Vec::new();
+        for id in citing_ids {
+            if let Ok(Some(d)) = self.get_document(&id) {
+                docs.push(d);
+            }
+        }
+        Ok(docs)
+    }
+
     /// Full-text keyword/phrase search using SQLite FTS5 with BM25 relevance ranking.
     /// Matches against paper title, author names, abstract, full text, and tags.
     pub fn search_fulltext(&self, query: &str, limit: usize) -> Result<Vec<Document>, DbError> {

@@ -2110,7 +2110,6 @@ fn App() -> Element {
     // Reactive State
     let mut documents = use_signal(|| db_docs);
     let mut selected_id = use_signal(|| initial_selected_id);
-    let mut search_input = use_signal(String::new);
     let mut search_query = use_signal(String::new);
     let mut selected_author = use_signal(|| None::<String>);
     let mut selected_year = use_signal(|| None::<i32>);
@@ -2895,26 +2894,38 @@ fn App() -> Element {
                             class: "search-input",
                             r#type: "text",
                             placeholder: "Search library (e.g. title, author:bla & year:2024, venue:neurips)...",
-                            value: "{search_input.read()}",
+                            autofocus: true,
                             oninput: move |evt| {
                                 let val = evt.value();
-                                search_input.set(val.clone());
                                 search_query.set(val);
                                 scroll_start_row.set(0);
-                                let _ = document::eval(r#"
-                                    let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
-                                    if (c) c.scrollTop = 0;
-                                "#);
                             },
-                        }
-                        if !search_input.read().is_empty() {
-                            button {
-                                class: "search-clear-btn",
-                                onclick: move |_| {
-                                    search_input.set(String::new());
+                            onkeydown: move |evt: KeyboardEvent| {
+                                if evt.key() == Key::Escape {
                                     search_query.set(String::new());
                                     scroll_start_row.set(0);
                                     let _ = document::eval(r#"
+                                        let inp = document.querySelector('.search-input');
+                                        if (inp) {
+                                            inp.value = '';
+                                        }
+                                    "#);
+                                }
+                            },
+                        }
+                        if !search_query.read().is_empty() {
+                            button {
+                                class: "search-clear-btn",
+                                title: "Clear search (Escape)",
+                                onclick: move |_| {
+                                    search_query.set(String::new());
+                                    scroll_start_row.set(0);
+                                    let _ = document::eval(r#"
+                                        let inp = document.querySelector('.search-input');
+                                        if (inp) {
+                                            inp.value = '';
+                                            inp.focus();
+                                        }
                                         let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
                                         if (c) c.scrollTop = 0;
                                     "#);
