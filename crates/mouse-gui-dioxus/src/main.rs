@@ -765,6 +765,56 @@ fn extract_with_llm_action(
     });
 }
 
+/// Helper: Extract references using Smart Locator & Gemini in a background thread
+fn enrich_references_action(
+    db: Database,
+    engine: Arc<MetadataEngine>,
+    doc: Document,
+    mut documents: Signal<Vec<Document>>,
+    mut selected_id: Signal<Option<String>>,
+    mut notification: Signal<Option<String>>,
+    mut status_msg: Signal<String>,
+) {
+    let title = doc.title.clone();
+    status_msg.set(format!(
+        "Extracting references for \"{title}\" via Smart Locator & Gemini..."
+    ));
+    notification.set(Some(format!("📚 Extracting references for \"{title}\"...")));
+
+    spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        let engine_clone = engine.clone();
+
+        std::thread::spawn(move || {
+            let res = engine_clone.enrich_document_references(&doc);
+            let _ = tx.send(res);
+        });
+
+        match rx.await {
+            Ok(Ok(enriched)) => {
+                let count = enriched.references.len();
+                let enriched_title = enriched.title.clone();
+                let enriched_id = enriched.id.clone();
+                let docs = db.get_all_documents().unwrap_or_default();
+                documents.set(docs);
+                selected_id.set(Some(enriched_id));
+                notification.set(Some(format!(
+                    "✓ Extracted {count} references for \"{enriched_title}\"!"
+                )));
+                status_msg.set(format!("Saved {count} references for \"{enriched_title}\""));
+            }
+            Ok(Err(e)) => {
+                notification.set(Some(format!("Reference extraction error: {e}")));
+                status_msg.set(format!("Reference extraction error: {e}"));
+            }
+            Err(_) => {
+                notification.set(Some("Task interrupted".into()));
+                status_msg.set("Task interrupted".into());
+            }
+        }
+    });
+}
+
 /// Helper: Generate 384-d Gemini embeddings and store in LanceDB in a background thread
 fn generate_embeddings_action(
     db: Database,
@@ -1356,6 +1406,19 @@ fn render_context_menu(
                     }
                 },
                 "🤖 Extract with Gemini LLM"
+            }
+            div {
+                class: "context-menu-item",
+                onclick: {
+                    let doc_c = doc.clone();
+                    let db = db.clone();
+                    let engine = engine.clone();
+                    move |_| {
+                        context_menu.set(None);
+                        enrich_references_action(db.clone(), engine.clone(), doc_c.clone(), documents, selected_id, notification, status_msg);
+                    }
+                },
+                "📚 Extract References (Gemini OCR)"
             }
             div {
                 class: "context-menu-item",

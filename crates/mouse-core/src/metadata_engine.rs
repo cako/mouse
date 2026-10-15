@@ -55,6 +55,14 @@ static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?P<authors>.+?)\s*-\s*(?P<year>\d{4})\s*-\s*(?P<title>.+)$").unwrap()
 });
 
+static REF_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:REFERENCES|References|BIBLIOGRAPHY|Bibliography|REFERÊNCIAS|Referências|LITERATURE CITED|Literature Cited|General References)\s*\n").unwrap()
+});
+
+static APP_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:APPENDIX|Appendix|APÊNDICE|Apêndice|ABOUT THE AUTHOR|About the Author|BIOGRAPHY|Biography|AUTHOR BIOGRAPHY)\b").unwrap()
+});
+
 pub struct MetadataEngine {
     crossref: CrossRefClient,
     arxiv: ArxivClient,
@@ -106,11 +114,13 @@ impl MetadataEngine {
 
         // Step 3: Extract text snippet from PDF header (pages 1-2) and bibliography (last pages)
         let (header_text, total_pages) = extract_pdf_header_text(path);
-        let references_text = if total_pages > 1 {
-            extract_pdf_tail_text(path, total_pages)
-        } else {
-            String::new()
-        };
+        let references_text = locate_and_extract_references_text(path, None).unwrap_or_else(|| {
+            if total_pages > 1 {
+                extract_pdf_tail_text(path, total_pages)
+            } else {
+                String::new()
+            }
+        });
 
         // Step 4: Scan for explicit identifiers (DOI, arXiv ID)
         let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
@@ -837,11 +847,18 @@ impl MetadataEngine {
         })?;
 
         let (header_text, total_pages) = extract_pdf_header_text(&doc.file_path);
-        let references_text = if total_pages > 1 {
-            extract_pdf_tail_text(&doc.file_path, total_pages)
-        } else {
-            String::new()
-        };
+        let fulltext_ref = doc
+            .fulltext_content
+            .as_deref()
+            .or(doc.pdftotext_content.as_deref());
+        let references_text = locate_and_extract_references_text(&doc.file_path, fulltext_ref)
+            .unwrap_or_else(|| {
+                if total_pages > 1 {
+                    extract_pdf_tail_text(&doc.file_path, total_pages)
+                } else {
+                    String::new()
+                }
+            });
 
         let snippet = format!(
             "FRONT MATTER / HEADER TEXT:\n{}\n\nBIBLIOGRAPHY / REFERENCES SECTION:\n{}",
@@ -974,6 +991,93 @@ impl MetadataEngine {
             .push(format!("vectorized:{}chunks", chunk_count));
 
         self.db.upsert_document(&updated)?;
+
+        Ok(updated)
+    }
+
+    /// Enriches a document's references using the smart reference locator and Gemini LLM/Vision.
+    pub fn enrich_document_references(&self, doc: &Document) -> Result<Document, EngineError> {
+        let llm = self.llm.as_ref().ok_or_else(|| {
+            EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+        })?;
+
+        let mut updated = doc.clone();
+
+        // 1. Locate reference section text
+        let fulltext_ref = updated
+            .fulltext_content
+            .as_deref()
+            .or(updated.pdftotext_content.as_deref());
+        let ref_text_opt = locate_and_extract_references_text(&updated.file_path, fulltext_ref);
+
+        let mut extracted_refs = Vec::new();
+
+        if let Some(ref_text) = ref_text_opt.filter(|t| is_usable_extracted_text(t) && t.len() > 80)
+        {
+            tracing::info!(
+                "Extracting references from text (len={}) for \"{}\"",
+                ref_text.len(),
+                updated.title
+            );
+            match llm.extract_references_from_text(&ref_text) {
+                Ok(refs) => extracted_refs = refs,
+                Err(e) => {
+                    tracing::warn!(
+                        "Gemini text reference extraction failed for \"{}\": {e}",
+                        updated.title
+                    );
+                }
+            }
+        }
+
+        // 2. If text extraction produced no references or text was unusable, fallback to visual OCR on tail pages
+        if extracted_refs.is_empty() && updated.file_path.exists() {
+            tracing::info!(
+                "Falling back to Gemini Vision OCR for references on \"{}\"",
+                updated.title
+            );
+            let total_pages = get_pdf_page_count(&updated.file_path).unwrap_or(1);
+            let start_page = if total_pages > 3 { total_pages - 2 } else { 1 };
+            let images = render_pdf_pages_to_png(&updated.file_path, start_page, total_pages);
+            if !images.is_empty() {
+                match llm.extract_references_from_images(&images) {
+                    Ok(refs) => extracted_refs = refs,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Gemini vision reference extraction failed for \"{}\": {e}",
+                            updated.title
+                        );
+                    }
+                }
+            }
+        }
+
+        if extracted_refs.is_empty() {
+            return Err(EngineError::Extractor(format!(
+                "Could not extract any references for \"{}\"",
+                updated.title
+            )));
+        }
+
+        // Normalize venues and simhashes on references
+        for r in &mut extracted_refs {
+            if let Some(ref v) = r.venue {
+                let norm_v = crate::venue::normalize_venue_with_year(v, r.year);
+                r.venue = Some(norm_v.name);
+                r.venue_short = norm_v.short_name;
+            }
+            if r.simhash.is_none() {
+                r.simhash = Some(r.calculate_simhash());
+            }
+        }
+
+        updated.references = extracted_refs;
+        if !updated.tags.iter().any(|t| t == "enriched_refs:gemini") {
+            updated.tags.push("enriched_refs:gemini".to_string());
+        }
+
+        self.db.upsert_document(&updated)?;
+        let _ = self.db.resolve_reference_edges_for_doc(&updated.id);
 
         Ok(updated)
     }
@@ -1235,6 +1339,163 @@ pub fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
         }
     }
     String::new()
+}
+
+/// Smart reference locator that finds and isolates the bibliography/references section from a PDF.
+/// It first inspects available fulltext, and if absent or missing a clear header, performs a
+/// targeted backwards-page scan using `pdftotext`.
+pub fn locate_and_extract_references_text(path: &Path, fulltext: Option<&str>) -> Option<String> {
+    // 1. Check fulltext if already extracted
+    if let Some(ft) = fulltext {
+        if ft.len() > 500 && is_usable_extracted_text(ft) {
+            if let Some(snippet) = extract_references_snippet_from_text(ft) {
+                return Some(snippet);
+            }
+        }
+    }
+
+    // 2. If not found in fulltext or fulltext missing, scan the PDF pages directly
+    if path.exists() {
+        let total_pages = get_pdf_page_count(path).unwrap_or(1);
+        if total_pages <= 4 {
+            let tail = extract_pdf_tail_text(path, total_pages);
+            if is_usable_extracted_text(&tail) && !tail.trim().is_empty() {
+                return Some(extract_references_snippet_from_text(&tail).unwrap_or(tail));
+            }
+        } else {
+            // Scan backwards from total_pages down to (total_pages * 3 / 10).max(1), up to 25 pages back
+            let min_page = (total_pages * 3 / 10).max(1);
+            let check_start = total_pages;
+            let check_limit = check_start.saturating_sub(25).max(min_page);
+
+            for page in (check_limit..=check_start).rev() {
+                let page_out = std::process::Command::new("pdftotext")
+                    .arg("-f")
+                    .arg(page.to_string())
+                    .arg("-l")
+                    .arg(page.to_string())
+                    .arg(path)
+                    .arg("-")
+                    .output()
+                    .ok();
+
+                if let Some(out) = page_out {
+                    if out.status.success() {
+                        let page_text = String::from_utf8_lossy(&out.stdout);
+                        let wrapped = format!("\n{page_text}\n");
+                        if REF_SECTION_RE.is_match(&wrapped) {
+                            // Found bibliography starting on `page`! Extract from `page` up to `page + 10`
+                            let end_page = total_pages.min(page + 10);
+                            let combined_out = std::process::Command::new("pdftotext")
+                                .arg("-f")
+                                .arg(page.to_string())
+                                .arg("-l")
+                                .arg(end_page.to_string())
+                                .arg(path)
+                                .arg("-")
+                                .output()
+                                .ok();
+
+                            if let Some(c_out) = combined_out {
+                                if c_out.status.success() {
+                                    let combined_text =
+                                        String::from_utf8_lossy(&c_out.stdout).to_string();
+                                    if is_usable_extracted_text(&combined_text) {
+                                        return Some(
+                                            extract_references_snippet_from_text(&combined_text)
+                                                .unwrap_or(combined_text),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback: take the last 4 pages
+            let tail = extract_pdf_tail_text(path, total_pages);
+            if is_usable_extracted_text(&tail) && !tail.trim().is_empty() {
+                return Some(extract_references_snippet_from_text(&tail).unwrap_or(tail));
+            }
+        }
+    }
+
+    None
+}
+
+/// Helper: isolates bibliography from text by slicing between the reference heading and the next appendix.
+pub fn extract_references_snippet_from_text(text: &str) -> Option<String> {
+    let matches: Vec<_> = REF_SECTION_RE.find_iter(text).collect();
+    if matches.is_empty() {
+        return None;
+    }
+
+    // Skip occurrences in the first 25% of the document (e.g. Table of Contents or intro citations)
+    let threshold = text.len() / 4;
+    let chosen = matches
+        .iter()
+        .find(|m| m.start() >= threshold)
+        .or_else(|| matches.last())?;
+
+    let start_pos = chosen.start();
+    let remaining = &text[start_pos..];
+
+    // Check where the references end (e.g. an Appendix or Author Biography)
+    let cutoff = if remaining.len() > 100 {
+        APP_SECTION_RE
+            .find(&remaining[100..])
+            .map(|m| 100 + m.start())
+            .unwrap_or(remaining.len())
+    } else {
+        remaining.len()
+    };
+
+    let snippet = remaining[..cutoff].trim().to_string();
+    if snippet.len() >= 80 {
+        Some(snippet)
+    } else {
+        None
+    }
+}
+
+/// Renders PDF pages into PNG image bytes (150 DPI) using pdftoppm.
+pub fn render_pdf_pages_to_png(path: &Path, start_page: usize, end_page: usize) -> Vec<Vec<u8>> {
+    let temp_dir = std::env::temp_dir().join(format!("mouse_ocr_{:016x}", compute_path_hash(path)));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let output_prefix = temp_dir.join("page");
+
+    let status = std::process::Command::new("pdftoppm")
+        .arg("-png")
+        .arg("-r")
+        .arg("150")
+        .arg("-f")
+        .arg(start_page.to_string())
+        .arg("-l")
+        .arg(end_page.to_string())
+        .arg(path)
+        .arg(&output_prefix)
+        .status();
+
+    let mut images = Vec::new();
+    if status.map(|s| s.success()).unwrap_or(false) {
+        if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|e| e == "png").unwrap_or(false))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    images.push(bytes);
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    images
 }
 
 /// Extract fulltext content, trying pure-Rust pdf_oxide first with pdftotext fallback

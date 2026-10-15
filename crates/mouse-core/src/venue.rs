@@ -174,6 +174,7 @@ static VENUE_REGISTRY: &[VenueEntry] = &[
             "seg expanded abstracts",
             "society of exploration geophysicists annual meeting",
             "seg annual meeting",
+            "seg",
         ],
     },
     VenueEntry {
@@ -572,6 +573,25 @@ pub fn normalize_thesis_venue(raw: &str, institution: Option<&str>) -> String {
     level.to_string()
 }
 
+/// Normalizes a venue string taking the publication year into account.
+/// For example, pre-2021 papers cannot be IMAGE (which was established in 2021),
+/// so they are corrected to "SEG Technical Program Expanded Abstracts".
+pub fn normalize_venue_with_year(raw: &str, year: Option<i32>) -> NormalizedVenue {
+    let mut norm = normalize_venue(raw);
+    if year.map_or(false, |y| y < 2021) {
+        let is_image = norm.name == "International Meeting for Applied Geoscience & Energy"
+            || norm.short_name.as_deref() == Some("IMAGE");
+        if is_image {
+            norm.name = "SEG Technical Program Expanded Abstracts".to_string();
+            norm.short_name = Some("SEG Expanded Abstracts".to_string());
+            norm.publisher = Some("Society of Exploration Geophysicists (SEG)".to_string());
+        }
+    }
+    norm
+}
+
+/// Normalizes a venue string into a long title, an optional short title, and an optional publisher.
+/// If a venue cannot be resolved to a short and long pair, returns the trimmed raw string as the single title.
 pub fn normalize_venue(raw: &str) -> NormalizedVenue {
     let unescaped = crate::text_utils::unescape_html(raw);
     let trimmed = unescaped.trim();
@@ -862,5 +882,46 @@ mod tests {
         let v5 = normalize_venue("International Workshop on Neural Audio (NeurAudio)");
         assert_eq!(v5.name, "International Workshop on Neural Audio");
         assert_eq!(v5.short_name.as_deref(), Some("NeurAudio"));
+    }
+
+    #[test]
+    fn test_seg_expanded_abstracts_aliases() {
+        // Plain "SEG"
+        let v_seg = normalize_venue("SEG");
+        assert_eq!(v_seg.name, "SEG Technical Program Expanded Abstracts");
+        assert_eq!(v_seg.short_name.as_deref(), Some("SEG Expanded Abstracts"));
+
+        // With year suffix as returned by CrossRef
+        let v_seg_yr = normalize_venue("SEG Technical Program Expanded Abstracts 2003");
+        assert_eq!(v_seg_yr.name, "SEG Technical Program Expanded Abstracts");
+        assert_eq!(
+            v_seg_yr.short_name.as_deref(),
+            Some("SEG Expanded Abstracts")
+        );
+    }
+
+    #[test]
+    fn test_seg_and_pre_2021_image_correction() {
+        // Pre-2021 papers labelled as IMAGE should become SEG Expanded Abstracts
+        let v_pre2021 = normalize_venue_with_year(
+            "International Meeting for Applied Geoscience & Energy",
+            Some(2018),
+        );
+        assert_eq!(v_pre2021.name, "SEG Technical Program Expanded Abstracts");
+        assert_eq!(
+            v_pre2021.short_name.as_deref(),
+            Some("SEG Expanded Abstracts")
+        );
+
+        // Post-2021 (e.g. 2022) papers remain IMAGE
+        let v_post2021 = normalize_venue_with_year(
+            "International Meeting for Applied Geoscience & Energy",
+            Some(2022),
+        );
+        assert_eq!(
+            v_post2021.name,
+            "International Meeting for Applied Geoscience & Energy"
+        );
+        assert_eq!(v_post2021.short_name.as_deref(), Some("IMAGE"));
     }
 }

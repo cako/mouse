@@ -226,23 +226,13 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
         }
     }
 
-    // For proceedings-article types, CrossRef puts the umbrella conference series
-    // as the first container-title and the specific proceedings volume as the second.
-    // E.g. ["International Meeting for Applied Geoscience & Energy",
-    //        "SEG Technical Program Expanded Abstracts 2003"]
-    // The second is more accurate for venue identification, especially for pre-2021
-    // SEG papers that CrossRef retroactively relabelled under the IMAGE umbrella.
-    let work_type = message.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    // In CrossRef, container-title is arranged hierarchically from broadest umbrella
+    // down to the specific proceedings volume or journal section.
+    // Selecting the last entry picks the most specific venue title.
     let venue = message
         .get("container-title")
         .and_then(|c| c.as_array())
-        .and_then(|arr| {
-            if work_type == "proceedings-article" && arr.len() > 1 {
-                arr.get(1).or_else(|| arr.first())
-            } else {
-                arr.first()
-            }
-        })
+        .and_then(|arr| arr.last())
         .and_then(|v| v.as_str())
         .map(|s| crate::text_utils::unescape_html(s.trim()));
 

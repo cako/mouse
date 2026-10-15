@@ -162,8 +162,8 @@ impl GeminiExtractor {
 
     /// Single-shot comprehensive metadata & references extraction to minimize token cost and API calls.
     pub fn extract(&self, text_snippet: &str) -> Result<LlmExtractedMetadata, LlmError> {
-        // Limit snippet to first ~6,000 chars to minimize latency and tokens
-        let clean_snippet = crate::text_utils::safe_truncate_str(text_snippet, 6000);
+        // Generous limit of 60,000 chars to allow complete front matter and bibliography
+        let clean_snippet = crate::text_utils::safe_truncate_str(text_snippet, 60000);
         let prompt = format!(
             "You are an expert academic paper metadata extractor. Analyze the following text extracted from a research paper (header, front matter, and bibliography/references section).\n\
 Extract ALL requested fields into a clean JSON object.\n\
@@ -246,6 +246,173 @@ PAPER TEXT:\n\
         })?;
 
         parse_llm_json(&parsed)
+    }
+
+    /// Dedicated extraction of academic references from isolated bibliography text.
+    pub fn extract_references_from_text(
+        &self,
+        references_text: &str,
+    ) -> Result<Vec<ReferenceNode>, LlmError> {
+        if references_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let clean = crate::text_utils::safe_truncate_str(references_text, 100_000);
+        let prompt = format!(
+            "You are an expert academic reference and citation extractor. Analyze the following bibliography / references section from a research paper or thesis.\n\
+Extract EVERY cited reference into a clean JSON array.\n\
+Strictly return ONLY a valid JSON array matching this schema:\n\
+[\n\
+  {{\n\
+    \"title\": \"Cited title\",\n\
+    \"authors\": [{{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}}],\n\
+    \"year\": 2015,\n\
+    \"venue\": \"Cited journal or conference name\",\n\
+    \"doi\": \"10.xxxx/... or null\",\n\
+    \"raw_citation\": \"Unstructured citation text\"\n\
+  }}\n\
+]\n\n\
+BIBLIOGRAPHY TEXT:\n\
+---\n\
+{clean}\n\
+---"
+        );
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            self.model, self.api_key
+        );
+
+        let body = json!({
+            "contents": [
+                {
+                    "parts": [
+                        { "text": prompt }
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json"
+            }
+        });
+
+        let client = self.client.clone();
+        let (status_code, text_res) = crate::run_blocking_safe(move || {
+            let resp = match client.post(&url).json(&body).send() {
+                Ok(r) => r,
+                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+            };
+            let code = resp.status().as_u16();
+            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+            (code, txt)
+        });
+
+        let text = text_res?;
+        if status_code < 200 || status_code >= 300 {
+            return Err(LlmError::Status(status_code, text));
+        }
+
+        let resp_json: Value =
+            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+
+        let text_part = resp_json
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| {
+                LlmError::Json("Missing candidate text in Gemini response".to_string())
+            })?;
+
+        let parsed: Value = serde_json::from_str(text_part).map_err(|e| {
+            LlmError::Json(format!("Failed to parse LLM JSON: {e} - Raw: {text_part}"))
+        })?;
+
+        if let Some(arr) = parsed.as_array() {
+            Ok(parse_reference_array(arr))
+        } else if let Some(arr) = parsed.get("references").and_then(|r| r.as_array()) {
+            Ok(parse_reference_array(arr))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Dedicated visual OCR extraction of academic references from rendered page images.
+    pub fn extract_references_from_images(
+        &self,
+        image_bytes: &[Vec<u8>],
+    ) -> Result<Vec<ReferenceNode>, LlmError> {
+        if image_bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut parts = Vec::new();
+        for bytes in image_bytes {
+            let b64 = base64_encode(bytes);
+            parts.push(json!({
+                "inline_data": {
+                    "mime_type": "image/png",
+                    "data": b64
+                }
+            }));
+        }
+        parts.push(json!({
+            "text": "You are an expert academic bibliography and citation extractor. Perform OCR on these research paper bibliography / references pages.\nExtract EVERY cited reference into a clean JSON array matching this schema:\n[\n  {\n    \"title\": \"Cited title\",\n    \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n    \"year\": 2015,\n    \"venue\": \"Cited journal or conference name\",\n    \"doi\": \"10.xxxx/... or null\",\n    \"raw_citation\": \"Unstructured citation text\"\n  }\n]"
+        }));
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            self.model, self.api_key
+        );
+
+        let body = json!({
+            "contents": [
+                {
+                    "parts": parts
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json"
+            }
+        });
+
+        let client = self.client.clone();
+        let (status_code, text_res) = crate::run_blocking_safe(move || {
+            let resp = match client.post(&url).json(&body).send() {
+                Ok(r) => r,
+                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+            };
+            let code = resp.status().as_u16();
+            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+            (code, txt)
+        });
+
+        let text = text_res?;
+        if status_code < 200 || status_code >= 300 {
+            return Err(LlmError::Status(status_code, text));
+        }
+
+        let resp_json: Value =
+            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+
+        let text_part = resp_json
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| {
+                LlmError::Json("Missing candidate text in Gemini vision response".to_string())
+            })?;
+
+        let parsed: Value = serde_json::from_str(text_part).map_err(|e| {
+            LlmError::Json(format!(
+                "Failed to parse LLM vision JSON: {e} - Raw: {text_part}"
+            ))
+        })?;
+
+        if let Some(arr) = parsed.as_array() {
+            Ok(parse_reference_array(arr))
+        } else if let Some(arr) = parsed.get("references").and_then(|r| r.as_array()) {
+            Ok(parse_reference_array(arr))
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Batch extraction for multiple papers in a single API call to save money and latency.
@@ -435,80 +602,11 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
         .and_then(|a| a.as_str())
         .map(|s| s.trim().to_string());
 
-    let mut references = Vec::new();
-    if let Some(ref_arr) = parsed.get("references").and_then(|r| r.as_array()) {
-        for (i, r_val) in ref_arr.iter().enumerate() {
-            let ref_title = r_val
-                .get("title")
-                .and_then(|t| t.as_str())
-                .map(|s| s.trim().to_string());
-            let ref_year = r_val.get("year").and_then(|y| y.as_i64()).map(|n| n as i32);
-            let ref_venue = r_val
-                .get("venue")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string());
-            let ref_doi = r_val
-                .get("doi")
-                .and_then(|d| d.as_str())
-                .map(|s| s.trim().to_string());
-            let raw_citation = r_val
-                .get("raw_citation")
-                .and_then(|c| c.as_str())
-                .map(|s| s.trim().to_string());
-
-            let mut ref_authors = Vec::new();
-            if let Some(a_arr) = r_val.get("authors").and_then(|a| a.as_array()) {
-                for a_val in a_arr {
-                    if let Some(s) = a_val.as_str() {
-                        ref_authors.push(Author::parse(s));
-                    } else {
-                        let first = a_val
-                            .get("first_name")
-                            .or_else(|| a_val.get("first"))
-                            .and_then(|f| f.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        let last = a_val
-                            .get("last_name")
-                            .or_else(|| a_val.get("last"))
-                            .and_then(|l| l.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        if !first.is_empty() || !last.is_empty() {
-                            ref_authors.push(Author::new(first, last));
-                        }
-                    }
-                }
-            }
-
-            let id = if let Some(d) = &ref_doi {
-                format!("doi:{}", d.to_lowercase())
-            } else if let Some(t) = &ref_title {
-                let norm = t
-                    .to_lowercase()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect::<String>();
-                format!("llm_ref:{}:{}", ref_year.unwrap_or(0), norm)
-            } else {
-                format!("llm_ref:{i}")
-            };
-
-            references.push(ReferenceNode {
-                id,
-                raw_citation,
-                title: ref_title,
-                authors: ref_authors,
-                year: ref_year,
-                venue: ref_venue,
-                venue_short: None,
-                doi: ref_doi,
-                arxiv_id: None,
-                resolved_document_id: None,
-                simhash: None,
-            });
-        }
-    }
+    let references = parsed
+        .get("references")
+        .and_then(|r| r.as_array())
+        .map(|arr| parse_reference_array(arr))
+        .unwrap_or_default();
 
     Ok(LlmExtractedMetadata {
         title,
@@ -522,6 +620,112 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
         arxiv_id,
         references,
     })
+}
+
+/// Parses an array of JSON reference objects into normalized `ReferenceNode` structs.
+pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
+    let mut references = Vec::new();
+    for (i, r_val) in ref_arr.iter().enumerate() {
+        let ref_title = r_val
+            .get("title")
+            .and_then(|t| t.as_str())
+            .map(|s| s.trim().to_string());
+        let ref_year = r_val.get("year").and_then(|y| y.as_i64()).map(|n| n as i32);
+        let ref_venue = r_val
+            .get("venue")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string());
+        let ref_doi = r_val
+            .get("doi")
+            .and_then(|d| d.as_str())
+            .map(|s| s.trim().to_string());
+        let raw_citation = r_val
+            .get("raw_citation")
+            .and_then(|c| c.as_str())
+            .map(|s| s.trim().to_string());
+
+        let mut ref_authors = Vec::new();
+        if let Some(a_arr) = r_val.get("authors").and_then(|a| a.as_array()) {
+            for a_val in a_arr {
+                if let Some(s) = a_val.as_str() {
+                    ref_authors.push(Author::parse(s));
+                } else {
+                    let first = a_val
+                        .get("first_name")
+                        .or_else(|| a_val.get("first"))
+                        .and_then(|f| f.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let last = a_val
+                        .get("last_name")
+                        .or_else(|| a_val.get("last"))
+                        .and_then(|l| l.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !first.is_empty() || !last.is_empty() {
+                        ref_authors.push(Author::new(first, last));
+                    }
+                }
+            }
+        }
+
+        let id = if let Some(d) = &ref_doi {
+            format!("doi:{}", d.to_lowercase())
+        } else if let Some(t) = &ref_title {
+            let norm = t
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>();
+            format!("llm_ref:{}:{}", ref_year.unwrap_or(0), norm)
+        } else {
+            format!("llm_ref:{i}")
+        };
+
+        let mut node = ReferenceNode {
+            id,
+            raw_citation,
+            title: ref_title,
+            authors: ref_authors,
+            year: ref_year,
+            venue: ref_venue,
+            venue_short: None,
+            doi: ref_doi,
+            arxiv_id: None,
+            resolved_document_id: None,
+            simhash: None,
+        };
+        if node.simhash.is_none() {
+            node.simhash = Some(node.calculate_simhash());
+        }
+        references.push(node);
+    }
+    references
+}
+
+/// Standard base64 encoding without external dependencies.
+pub fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Helper to search for GEMINI_API_KEY from environment or `.env` files

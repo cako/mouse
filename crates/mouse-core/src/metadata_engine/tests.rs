@@ -337,3 +337,38 @@ fn test_smart_extract_local_symes_book0_file() {
             .contains("Rice University"));
     }
 }
+
+#[test]
+fn test_extract_references_snippet_from_text() {
+    let mock_text = r#"
+Introduction
+Here is the beginning of a research paper discussing seismic wavefields.
+Table of Contents: 1. Introduction, 2. Method, 3. References ... 10
+
+Methodology
+We formulate the wave equation in an acoustic isotropic medium.
+Extensive equations and derivations follow here for multiple pages...
+Padding out the document body to exceed the 25% threshold length for testing...
+More body text describing experiments, synthetic tests, and field data examples...
+
+REFERENCES
+
+Alkhalifah, T., 1994, Transformation to zero offset in transversely isotropic media: CWP-162.
+Tsvankin, I., 1995, Normal moveout from dipping reflectors: Geophysics, 60, 268-284.
+Wapenaar, K., 2004, Retrieving the elastodynamic Green's function of an arbitrary inhomogeneous medium: Phys. Rev. Lett., 93, 254301.
+
+APPENDIX A
+DERIVATION OF THE RAY PARAMETER
+Here is appendix text that should NOT be part of the bibliography snippet.
+"#;
+
+    let snippet = extract_references_snippet_from_text(mock_text);
+    assert!(snippet.is_some(), "Expected references snippet to be found");
+    let text = snippet.unwrap();
+    assert!(text.contains("REFERENCES"));
+    assert!(text.contains("Alkhalifah, T., 1994"));
+    assert!(text.contains("Tsvankin, I., 1995"));
+    assert!(text.contains("Wapenaar, K., 2004"));
+    assert!(!text.contains("APPENDIX A"));
+    assert!(!text.contains("DERIVATION OF THE RAY PARAMETER"));
+}

@@ -52,7 +52,26 @@ enum Commands {
         #[arg(long)]
         gemini: bool,
 
+        /// Also run Smart Reference Extraction on documents missing references
+        #[arg(long)]
+        references: bool,
+
         /// Force re-enrichment even if already enriched
+        #[arg(short, long)]
+        force: bool,
+
+        /// Maximum number of documents to process
+        #[arg(short, long)]
+        limit: Option<usize>,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Extract and resolve missing references using the Smart Reference Locator and Gemini LLM/Vision OCR
+    References {
+        /// Force re-extracting references even if document already has references
         #[arg(short, long)]
         force: bool,
 
@@ -316,6 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         Commands::Enrich {
             gemini,
+            references,
             force,
             limit,
             db,
@@ -326,6 +346,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if gemini {
                 run_gemini_step(&database, &engine, force, limit).await?;
             }
+            if references {
+                run_references_step(&database, &engine, force, limit).await?;
+            }
+        }
+
+        Commands::References { force, limit, db } => {
+            let database = open_db(db.as_deref())?;
+            let engine = Arc::new(MetadataEngine::new(database.clone()));
+            run_references_step(&database, &engine, force, limit).await?;
         }
 
         Commands::Gemini { force, limit, db } => {
@@ -539,6 +568,119 @@ async fn run_gemini_step(
     if fail_count > 0 {
         println!(
             "  • Unresolved or error:   {}",
+            fail_count.to_string().yellow()
+        );
+    }
+
+    Ok(())
+}
+
+async fn run_references_step(
+    database: &Database,
+    engine: &Arc<MetadataEngine>,
+    force: bool,
+    limit: Option<usize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "\n{} Step: Smart Reference Extraction (Text Locator & Gemini OCR)",
+        "📚".cyan()
+    );
+    let all = database.get_all_documents().unwrap_or_default();
+    let mut targets: Vec<Document> = all
+        .into_iter()
+        .filter(|d| force || d.references.is_empty())
+        .collect();
+
+    if let Some(lim) = limit {
+        targets.truncate(lim);
+    }
+
+    let total = targets.len();
+    if total == 0 {
+        println!(
+            "{}",
+            "✓ All eligible documents already have references in the citation graph.".green()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Extracting references for {} documents missing citations...",
+        total.to_string().cyan().bold()
+    );
+    let start = Instant::now();
+    let pb = ProgressBar::new(total as u64);
+    pb.set_style(progress_bar_style());
+
+    let mut success_count = 0;
+    let mut fail_count = 0;
+    let mut total_refs_extracted = 0;
+
+    for doc in targets {
+        pb.set_message(truncate_msg(&doc.title, 40));
+
+        // Sleep 1.0 second between LLM requests to politely respect Gemini API limits
+        tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+
+        let engine_clone = engine.clone();
+        let doc_clone = doc.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            engine_clone.enrich_document_references(&doc_clone)
+        })
+        .await
+        .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
+        match res {
+            Ok(enriched) => {
+                success_count += 1;
+                total_refs_extracted += enriched.references.len();
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if err_str.contains("429") || err_str.contains("ResourceExhausted") {
+                    // Backoff on rate limit
+                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    let engine_retry = engine.clone();
+                    let doc_retry = doc.clone();
+                    let retry_res = tokio::task::spawn_blocking(move || {
+                        engine_retry.enrich_document_references(&doc_retry)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
+                    if let Ok(enriched) = retry_res {
+                        success_count += 1;
+                        total_refs_extracted += enriched.references.len();
+                    } else {
+                        fail_count += 1;
+                    }
+                } else {
+                    fail_count += 1;
+                }
+            }
+        }
+        pb.inc(1);
+    }
+
+    pb.finish_with_message("Reference extraction completed");
+    let _ = database.resolve_reference_edges();
+
+    println!(
+        "{} Smart Reference Extraction Finished in {:.2}s:",
+        "✓".green().bold(),
+        start.elapsed().as_secs_f64()
+    );
+    println!(
+        "  • Successfully extracted references for: {}",
+        success_count.to_string().green().bold()
+    );
+    println!(
+        "  • Total citations parsed: {}",
+        total_refs_extracted.to_string().cyan().bold()
+    );
+    if fail_count > 0 {
+        println!(
+            "  • Unresolved or no references section:   {}",
             fail_count.to_string().yellow()
         );
     }
