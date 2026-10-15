@@ -257,6 +257,14 @@ pub struct DocumentProjection {
     pub cluster: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DocumentChunkProjection {
+    pub document_id: String,
+    pub chunk_idx: usize,
+    pub x: f64,
+    pub y: f64,
+}
+
 impl ReferenceNode {
     pub fn display_citation(&self) -> String {
         if let Some(raw) = &self.raw_citation {

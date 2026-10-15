@@ -30,10 +30,14 @@ pub use metadata_engine::{compute_path_hash, smart_extract_local, EngineError, M
 
 pub use model::{
     is_better_canonical, normalize_arxiv_id, normalize_doi, normalize_title, Article, Author,
-    CitationStyle, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, MetadataHealth,
-    ProcessingStatus, ReferenceNode, Venue,
+    CitationStyle, Document, DocumentChunkProjection, DocumentFile, DocumentProjection,
+    DocumentType, FileRole, FulltextFormat, MetadataHealth, ProcessingStatus, ReferenceNode,
+    Venue,
 };
-pub use projection::{fit_sne_2d, ProjectionError, ProjectionOptions};
+pub use projection::{
+    fit_sne_2d, kmeans_2d, project_multichunk_centroids, CentroidProjectionResult,
+    DocumentChunkEmbedding, ProjectionError, ProjectionOptions,
+};
 pub use publisher::normalize_publisher;
 pub use scanner::{
     expand_tilde, parse_article_from_pdf_path, parse_document_from_pdf_path, LibraryScanner,

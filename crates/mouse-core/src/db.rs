@@ -1,6 +1,6 @@
 use crate::model::{
-    Author, Document, DocumentFile, DocumentProjection, DocumentType, FileRole, FulltextFormat,
-    ProcessingStatus, ReferenceNode,
+    Author, Document, DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
+    FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -198,6 +198,16 @@ impl Database {
                 FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS document_chunk_projections (
+                document_id TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                PRIMARY KEY (document_id, chunk_idx),
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chunk_proj_doc ON document_chunk_projections(document_id);
             CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi);
             CREATE INDEX IF NOT EXISTS idx_docs_arxiv ON documents(arxiv_id);
             CREATE INDEX IF NOT EXISTS idx_docs_simhash ON documents(simhash);
@@ -1312,6 +1322,101 @@ impl Database {
 
         self.save_document_projections(&projections)?;
         Ok(projections.len())
+    }
+
+    /// Returns 2D chunk projections, optionally filtered by a specific document ID.
+    pub fn get_document_chunk_projections(
+        &self,
+        document_id: Option<&str>,
+    ) -> Result<Vec<DocumentChunkProjection>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut list = Vec::new();
+        if let Some(doc_id) = document_id {
+            let mut stmt = conn.prepare(
+                "SELECT document_id, chunk_idx, x, y
+                 FROM document_chunk_projections
+                 WHERE document_id = ?1
+                 ORDER BY chunk_idx",
+            )?;
+            let rows = stmt.query_map(params![doc_id], |row| {
+                Ok(DocumentChunkProjection {
+                    document_id: row.get::<_, String>(0)?,
+                    chunk_idx: row.get::<_, usize>(1)?,
+                    x: row.get::<_, f64>(2)?,
+                    y: row.get::<_, f64>(3)?,
+                })
+            })?;
+            for r in rows {
+                list.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT document_id, chunk_idx, x, y
+                 FROM document_chunk_projections
+                 ORDER BY document_id, chunk_idx",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DocumentChunkProjection {
+                    document_id: row.get::<_, String>(0)?,
+                    chunk_idx: row.get::<_, usize>(1)?,
+                    x: row.get::<_, f64>(2)?,
+                    y: row.get::<_, f64>(3)?,
+                })
+            })?;
+            for r in rows {
+                list.push(r?);
+            }
+        }
+        Ok(list)
+    }
+
+    /// Saves a batch of 2D document chunk projections.
+    pub fn save_document_chunk_projections(
+        &self,
+        chunks: &[DocumentChunkProjection],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO document_chunk_projections (document_id, chunk_idx, x, y)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for c in chunks {
+                stmt.execute(params![c.document_id, c.chunk_idx, c.x, c.y])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves multi-chunk projection results: document centroids to `document_projections`
+    /// and per-chunk coordinates to `document_chunk_projections` in a single atomic transaction.
+    pub fn save_multichunk_projection_results(
+        &self,
+        results: &[crate::projection::CentroidProjectionResult],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt_doc = tx.prepare(
+                "INSERT OR REPLACE INTO document_projections (document_id, x, y, cluster, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
+            )?;
+            let mut stmt_chunk = tx.prepare(
+                "INSERT OR REPLACE INTO document_chunk_projections (document_id, chunk_idx, x, y)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+
+            for r in results {
+                stmt_doc.execute(params![r.document_id, r.x, r.y, r.cluster])?;
+                for c in &r.chunks {
+                    stmt_chunk.execute(params![c.document_id, c.chunk_idx, c.x, c.y])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Full-text keyword/phrase search using SQLite FTS5 with BM25 relevance ranking.

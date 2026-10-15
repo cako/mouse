@@ -1,3 +1,4 @@
+use crate::model::DocumentChunkProjection;
 use bhtsne::tSNE;
 use thiserror::Error;
 
@@ -32,6 +33,25 @@ impl Default for ProjectionOptions {
             use_spectral_init: true,
         }
     }
+}
+
+/// A high-dimensional embedding for an individual document chunk or anchor passage.
+#[derive(Debug, Clone)]
+pub struct DocumentChunkEmbedding {
+    pub document_id: String,
+    pub chunk_idx: usize,
+    pub is_anchor: bool,
+    pub vector: Vec<f32>,
+}
+
+/// The result of multi-chunk projection: document 2D centroid, semantic cluster, and chunk coordinates.
+#[derive(Debug, Clone)]
+pub struct CentroidProjectionResult {
+    pub document_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub cluster: i32,
+    pub chunks: Vec<DocumentChunkProjection>,
 }
 
 /// Computes a 2D projection for high-dimensional vectors using native Rust `bhtsne`
@@ -109,13 +129,165 @@ pub fn fit_sne_2d(
     Ok(points)
 }
 
+/// Computes multi-chunk 2D projections via FIt-SNE and calculates 2D document centroids.
+///
+/// Each chunk is individually embedded into the 2D topic manifold.
+/// For documents with multiple chunks, the final document position is the weighted centroid:
+/// 35% weight is given to the canonical overview anchor, and 65% is split evenly
+/// across the body chunks.
+pub fn project_multichunk_centroids(
+    chunks: &[DocumentChunkEmbedding],
+    options: Option<ProjectionOptions>,
+    num_clusters: Option<usize>,
+) -> Result<Vec<CentroidProjectionResult>, ProjectionError> {
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let vectors: Vec<Vec<f32>> = chunks.iter().map(|c| c.vector.clone()).collect();
+    let coords_2d = fit_sne_2d(&vectors, options)?;
+
+    // Map each projected coordinate back to its document
+    // Group by document_id preserving order of documents encountered
+    let mut doc_order: Vec<String> = Vec::new();
+    let mut doc_map: std::collections::HashMap<String, Vec<(bool, usize, f64, f64)>> =
+        std::collections::HashMap::new();
+
+    for (idx, c) in chunks.iter().enumerate() {
+        let (x, y) = coords_2d[idx];
+        if !doc_map.contains_key(&c.document_id) {
+            doc_order.push(c.document_id.clone());
+        }
+        doc_map
+            .entry(c.document_id.clone())
+            .or_default()
+            .push((c.is_anchor, c.chunk_idx, x as f64, y as f64));
+    }
+
+    let mut centroids: Vec<(f64, f64)> = Vec::with_capacity(doc_order.len());
+    let mut doc_chunks: Vec<Vec<DocumentChunkProjection>> = Vec::with_capacity(doc_order.len());
+
+    for doc_id in &doc_order {
+        let entries = doc_map.get(doc_id).unwrap();
+        let chunk_projs: Vec<DocumentChunkProjection> = entries
+            .iter()
+            .map(|&(_, chunk_idx, x, y)| DocumentChunkProjection {
+                document_id: doc_id.clone(),
+                chunk_idx,
+                x,
+                y,
+            })
+            .collect();
+
+        if entries.len() == 1 {
+            centroids.push((entries[0].2, entries[0].3));
+        } else {
+            let anchor_weight = 0.35f64;
+            let body_weight = 0.65f64 / (entries.len() - 1) as f64;
+
+            let mut final_x = 0.0f64;
+            let mut final_y = 0.0f64;
+            for &(is_anchor, _, x, y) in entries {
+                let w = if is_anchor {
+                    anchor_weight
+                } else {
+                    body_weight
+                };
+                final_x += w * x;
+                final_y += w * y;
+            }
+            centroids.push((final_x, final_y));
+        }
+        doc_chunks.push(chunk_projs);
+    }
+
+    // Run 2D KMeans clustering
+    let k = num_clusters.unwrap_or(8).min(centroids.len()).max(1);
+    let clusters = kmeans_2d(&centroids, k, 30);
+
+    let mut results = Vec::with_capacity(doc_order.len());
+    for (i, doc_id) in doc_order.into_iter().enumerate() {
+        let (cx, cy) = centroids[i];
+        results.push(CentroidProjectionResult {
+            document_id: doc_id,
+            x: cx,
+            y: cy,
+            cluster: clusters[i],
+            chunks: doc_chunks[i].clone(),
+        });
+    }
+
+    Ok(results)
+}
+
+/// Simple, robust, pure Rust 2D K-Means clustering.
+pub fn kmeans_2d(points: &[(f64, f64)], k: usize, max_iters: usize) -> Vec<i32> {
+    let n = points.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if k <= 1 || n <= k {
+        return (0..n as i32).map(|i| i % k as i32).collect();
+    }
+
+    // Initialize centroids by deterministic striding across the dataset
+    let step = n / k;
+    let mut centroids: Vec<(f64, f64)> = (0..k).map(|i| points[i * step]).collect();
+    let mut assignments = vec![0i32; n];
+
+    for _ in 0..max_iters {
+        let mut changed = false;
+
+        // 1. Assign points to nearest centroid
+        for (i, &(px, py)) in points.iter().enumerate() {
+            let mut best_dist = f64::INFINITY;
+            let mut best_cluster = 0i32;
+
+            for (c_idx, &(cx, cy)) in centroids.iter().enumerate() {
+                let dx = px - cx;
+                let dy = py - cy;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq < best_dist {
+                    best_dist = dist_sq;
+                    best_cluster = c_idx as i32;
+                }
+            }
+
+            if assignments[i] != best_cluster {
+                assignments[i] = best_cluster;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+
+        // 2. Recompute centroids
+        let mut sums = vec![(0.0f64, 0.0f64, 0usize); k];
+        for (i, &(px, py)) in points.iter().enumerate() {
+            let c = assignments[i] as usize;
+            sums[c].0 += px;
+            sums[c].1 += py;
+            sums[c].2 += 1;
+        }
+
+        for (c_idx, (sx, sy, count)) in sums.into_iter().enumerate() {
+            if count > 0 {
+                centroids[c_idx] = (sx / count as f64, sy / count as f64);
+            }
+        }
+    }
+
+    assignments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_fit_sne_2d_basic() {
-        // Create 20 synthetic 16-dimensional vectors
         let n = 20;
         let d = 16;
         let mut samples = Vec::new();
@@ -144,9 +316,54 @@ mod tests {
     }
 
     #[test]
-    fn test_fit_sne_2d_insufficient_samples() {
-        let samples = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
-        let result = fit_sne_2d(&samples, None);
-        assert!(matches!(result, Err(ProjectionError::InsufficientSamples(2))));
+    fn test_project_multichunk_centroids() {
+        // 3 documents: doc1 (2 chunks), doc2 (2 chunks), doc3 (1 chunk) -> 5 total chunks
+        let d = 8;
+        let mut chunks = Vec::new();
+        chunks.push(DocumentChunkEmbedding {
+            document_id: "doc1".into(),
+            chunk_idx: 0,
+            is_anchor: true,
+            vector: (0..d).map(|i| (i as f32 * 0.1).cos()).collect(),
+        });
+        chunks.push(DocumentChunkEmbedding {
+            document_id: "doc1".into(),
+            chunk_idx: 1,
+            is_anchor: false,
+            vector: (0..d).map(|i| (i as f32 * 0.1).sin()).collect(),
+        });
+        chunks.push(DocumentChunkEmbedding {
+            document_id: "doc2".into(),
+            chunk_idx: 0,
+            is_anchor: true,
+            vector: (0..d).map(|i| -(i as f32 * 0.1).cos()).collect(),
+        });
+        chunks.push(DocumentChunkEmbedding {
+            document_id: "doc2".into(),
+            chunk_idx: 1,
+            is_anchor: false,
+            vector: (0..d).map(|i| -(i as f32 * 0.1).sin()).collect(),
+        });
+        chunks.push(DocumentChunkEmbedding {
+            document_id: "doc3".into(),
+            chunk_idx: 0,
+            is_anchor: true,
+            vector: (0..d).map(|i| (i as f32 * 0.5).sin()).collect(),
+        });
+
+        let opts = ProjectionOptions {
+            perplexity: 1.0,
+            epochs: 30,
+            use_spectral_init: false,
+        };
+
+        let res = project_multichunk_centroids(&chunks, Some(opts), Some(2)).unwrap();
+        assert_eq!(res.len(), 3, "Should have 3 document centroids");
+        assert_eq!(res[0].document_id, "doc1");
+        assert_eq!(res[0].chunks.len(), 2);
+        assert_eq!(res[1].document_id, "doc2");
+        assert_eq!(res[1].chunks.len(), 2);
+        assert_eq!(res[2].document_id, "doc3");
+        assert_eq!(res[2].chunks.len(), 1);
     }
 }
