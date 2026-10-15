@@ -470,6 +470,7 @@ fn test_get_external_landmark_references() {
         "Only the textbook is cited by >= 2 papers"
     );
     assert_eq!(landmarks[0].title, "Foundational Geophysics Textbook");
+    assert_eq!(landmarks[0].author, "Claerbout");
     assert_eq!(landmarks[0].in_degree, 2);
     assert_eq!(landmarks[0].doi.as_deref(), Some("10.1190/textbook.1985"));
     assert_eq!(landmarks[0].global_citations, Some(1250));

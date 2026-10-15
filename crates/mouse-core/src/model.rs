@@ -273,6 +273,7 @@ pub struct DocumentChunkProjection {
 pub struct ExternalLandmarkNode {
     pub key: String,
     pub title: String,
+    pub author: String,
     pub venue: Option<String>,
     pub year: Option<i32>,
     pub doi: Option<String>,

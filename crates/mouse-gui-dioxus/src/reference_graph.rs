@@ -105,7 +105,7 @@ pub fn render_landscape(
                     nodes.push(json!({
                         "id": node_id,
                         "title": l.title,
-                        "author": "External Landmark",
+                        "author": l.author,
                         "year": l.year,
                         "venue": l.venue,
                         "x": avg_x,

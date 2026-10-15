@@ -303,6 +303,15 @@ impl Database {
             [],
         );
 
+        // Auto-heal and sync "embedded" tag for all documents that have embeddings in document_embeddings
+        let _ = conn.execute(
+            "UPDATE documents 
+             SET tags = json_insert(COALESCE(tags, '[]'), '$[#]', 'embedded') 
+             WHERE id IN (SELECT document_id FROM document_embeddings) 
+               AND (tags NOT LIKE '%embedded%' AND tags NOT LIKE '%vectorized%')",
+            [],
+        );
+
         Ok(())
     }
 
@@ -1260,7 +1269,9 @@ impl Database {
                 COUNT(DISTINCT source_document_id) as in_degree,
                 GROUP_CONCAT(DISTINCT source_document_id) as citing_docs,
                 MAX(global_citations) as global_citations,
-                MAX(abstract_text) as abstract_text
+                MAX(abstract_text) as abstract_text,
+                MAX(authors_json) as authors_json,
+                MAX(raw_citation) as raw_citation
              FROM references_graph
              WHERE resolved_document_id IS NULL AND title IS NOT NULL AND TRIM(title) != ''
              GROUP BY canonical_key
@@ -1277,14 +1288,54 @@ impl Database {
             let citing_str: Option<String> = row.get(6)?;
             let global_citations: Option<i64> = row.get(7)?;
             let abstract_text: Option<String> = row.get(8)?;
+            let authors_json_str: Option<String> = row.get(9)?;
+            let raw_citation_str: Option<String> = row.get(10)?;
 
             let citing_doc_ids = citing_str
                 .map(|s| s.split(',').map(|id| id.trim().to_string()).collect())
                 .unwrap_or_default();
 
+            let mut author = String::new();
+            if let Some(ref a_str) = authors_json_str {
+                if let Ok(authors) = serde_json::from_str::<Vec<crate::model::Author>>(a_str) {
+                    let valid_authors: Vec<_> = authors
+                        .into_iter()
+                        .filter(|a| !a.last_name.trim().is_empty())
+                        .collect();
+                    if !valid_authors.is_empty() {
+                        author = match valid_authors.len() {
+                            1 => valid_authors[0].last_name.clone(),
+                            2 => format!(
+                                "{} & {}",
+                                valid_authors[0].last_name, valid_authors[1].last_name
+                            ),
+                            _ => format!("{} et al.", valid_authors[0].last_name),
+                        };
+                    }
+                }
+            }
+            if author.is_empty() {
+                if let Some(ref raw) = raw_citation_str {
+                    let clean = raw.trim().trim_start_matches(|c: char| {
+                        c == '[' || c.is_ascii_digit() || c == ']' || c == '.' || c.is_whitespace()
+                    });
+                    if let Some(comma) = clean.find(',') {
+                        let candidate = clean[..comma].trim();
+                        if !candidate.is_empty() && candidate.len() < 30 && !candidate.contains(' ')
+                        {
+                            author = candidate.to_string();
+                        }
+                    }
+                }
+            }
+            if author.is_empty() {
+                author = "Unknown".to_string();
+            }
+
             Ok(ExternalLandmarkNode {
                 key,
                 title,
+                author,
                 venue,
                 year,
                 doi,

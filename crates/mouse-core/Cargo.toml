@@ -27,6 +27,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 thiserror = "1.0"
 url = "2"
 bhtsne = "0.7.13"
+fastembed = "4.4.0"
 
 [dev-dependencies]
 tempfile = "3"
