@@ -224,6 +224,9 @@ impl MetadataEngine {
                 if references.is_empty() && !cr_meta.references.is_empty() {
                     references = cr_meta.references;
                 }
+                if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
+                    abstract_text = cr_meta.abstract_text;
+                }
 
                 resolved_via_api = true;
             }
@@ -251,6 +254,9 @@ impl MetadataEngine {
                     }
                     if !cr_meta.references.is_empty() {
                         references = cr_meta.references;
+                    }
+                    if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
+                        abstract_text = cr_meta.abstract_text;
                     }
                     resolved_via_api = true;
                 }
@@ -653,6 +659,9 @@ impl MetadataEngine {
                 if !cr_meta.author_keywords.is_empty() {
                     updated.author_keywords.extend(cr_meta.author_keywords);
                     updated.author_keywords.dedup();
+                }
+                if updated.abstract_text.is_none() && cr_meta.abstract_text.is_some() {
+                    updated.abstract_text = cr_meta.abstract_text;
                 }
                 if updated.references.is_empty() && !cr_meta.references.is_empty() {
                     updated.references = cr_meta.references;

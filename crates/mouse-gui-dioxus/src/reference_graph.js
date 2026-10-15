@@ -243,14 +243,29 @@ window.__mountReferenceGraph = function(rawData) {
             }
 
             // Node body
-            ctx.fillStyle = color;
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
-            ctx.fill();
+            if (n.is_external) {
+                ctx.fillStyle = isDark ? 'rgba(168, 85, 247, 0.22)' : 'rgba(168, 85, 247, 0.12)';
+                ctx.beginPath();
+                ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+                ctx.fill();
 
-            ctx.strokeStyle = isDark ? '#111827' : '#ffffff';
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
+                ctx.strokeStyle = '#c084fc';
+                ctx.lineWidth = 2.0;
+                ctx.setLineDash([3, 2]);
+                ctx.beginPath();
+                ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            } else {
+                ctx.fillStyle = color;
+                ctx.beginPath();
+                ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+                ctx.fill();
+
+                ctx.strokeStyle = isDark ? '#111827' : '#ffffff';
+                ctx.lineWidth = 1.5;
+                ctx.stroke();
+            }
 
             ctx.restore();
         });
@@ -442,12 +457,25 @@ window.__mountReferenceGraph = function(rawData) {
                     state.hoveredNode = found;
                     canvas.style.cursor = found ? 'pointer' : 'grab';
                     if (found && tooltip) {
+                        let badgeHtml = '';
+                        let extraInfo = '';
+                        if (found.is_external) {
+                            badgeHtml = '<div style="display:inline-block; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px; background:rgba(192,132,252,0.25); color:#c084fc; margin-bottom:6px;">👻 External Landmark</div>';
+                            if (found.global_citations) {
+                                extraInfo += `<div style="font-size:11px; color:#c084fc; margin-bottom:4px;">🌍 ${found.global_citations.toLocaleString()} global citations</div>`;
+                            }
+                            if (found.doi) {
+                                extraInfo += `<div style="font-size:10.5px; color:#94a3b8; font-family:monospace; margin-bottom:4px;">DOI: ${found.doi}</div>`;
+                            }
+                        }
                         tooltip.innerHTML = `
+                            ${badgeHtml}
                             <div class="graph-tooltip-title">${found.title}</div>
                             <div class="graph-tooltip-meta">${found.author}${found.year ? ' (' + found.year + ')' : ''} &bull; ${found.venue || 'Article'}</div>
+                            ${extraInfo}
                             <div class="graph-tooltip-citations">
                                 <span style="color:#f59e0b;">&#x2199; ${found.in_degree} library citations</span>
-                                <span style="color:#38bdf8;">&#x2197; ${found.out_degree} references</span>
+                                ${found.is_external ? '' : `<span style="color:#38bdf8;">&#x2197; ${found.out_degree} references</span>`}
                             </div>
                         `;
                         tooltip.style.left = e.clientX + 'px';

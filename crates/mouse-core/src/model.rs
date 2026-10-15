@@ -247,6 +247,10 @@ pub struct ReferenceNode {
     pub resolved_document_id: Option<String>,
     #[serde(default)]
     pub simhash: Option<u64>,
+    #[serde(default)]
+    pub abstract_text: Option<String>,
+    #[serde(default)]
+    pub global_citations: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -263,6 +267,19 @@ pub struct DocumentChunkProjection {
     pub chunk_idx: usize,
     pub x: f64,
     pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExternalLandmarkNode {
+    pub key: String,
+    pub title: String,
+    pub venue: Option<String>,
+    pub year: Option<i32>,
+    pub doi: Option<String>,
+    pub in_degree: usize,
+    pub citing_doc_ids: Vec<String>,
+    pub global_citations: Option<i64>,
+    pub abstract_text: Option<String>,
 }
 
 impl ReferenceNode {

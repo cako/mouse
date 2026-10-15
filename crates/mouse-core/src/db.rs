@@ -1,6 +1,6 @@
 use crate::model::{
     Author, Document, DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
-    FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
+    ExternalLandmarkNode, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -185,6 +185,8 @@ impl Database {
                 arxiv_id TEXT,
                 resolved_document_id TEXT,
                 simhash INTEGER,
+                abstract_text TEXT,
+                global_citations INTEGER,
                 PRIMARY KEY (source_document_id, id),
                 FOREIGN KEY(source_document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
@@ -243,6 +245,14 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE references_graph ADD COLUMN simhash INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE references_graph ADD COLUMN abstract_text TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE references_graph ADD COLUMN global_citations INTEGER",
             [],
         );
         let _ = conn.execute(
@@ -458,8 +468,8 @@ impl Database {
                 };
                 tx.execute(
                     "INSERT OR REPLACE INTO references_graph (
-                        id, source_document_id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        id, source_document_id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash, abstract_text, global_citations
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         edge_id,
                         doc.id,
@@ -473,6 +483,8 @@ impl Database {
                         r.arxiv_id,
                         r.resolved_document_id,
                         ref_simhash as i64,
+                        r.abstract_text,
+                        r.global_citations,
                     ],
                 )?;
             }
@@ -1133,7 +1145,7 @@ impl Database {
         doc_id: &str,
     ) -> Result<Vec<ReferenceNode>, DbError> {
         let mut stmt = conn.prepare(
-            "SELECT id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash
+            "SELECT id, raw_citation, title, authors_json, year, venue, venue_short, doi, arxiv_id, resolved_document_id, simhash, abstract_text, global_citations
              FROM references_graph WHERE source_document_id = ?1",
         )?;
         let rows = stmt.query_map(params![doc_id], |row| {
@@ -1154,6 +1166,8 @@ impl Database {
                 arxiv_id: row.get(8)?,
                 resolved_document_id: row.get(9)?,
                 simhash: simhash_raw.map(|h| h as u64),
+                abstract_text: row.get(11)?,
+                global_citations: row.get(12)?,
             })
         })?;
         let mut refs = Vec::new();
@@ -1227,6 +1241,65 @@ impl Database {
             }
         }
         Ok(docs)
+    }
+
+    /// Returns seminal external (non-library) papers that are cited by at least `min_in_degree` papers in the library.
+    /// Canonicalizes by DOI or normalized lowercase title.
+    pub fn get_external_landmark_references(
+        &self,
+        min_in_degree: usize,
+    ) -> Result<Vec<ExternalLandmarkNode>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT 
+                COALESCE(doi, LOWER(TRIM(title))) as canonical_key,
+                MAX(title) as title,
+                MAX(venue) as venue,
+                MAX(year) as year,
+                MAX(doi) as doi,
+                COUNT(DISTINCT source_document_id) as in_degree,
+                GROUP_CONCAT(DISTINCT source_document_id) as citing_docs,
+                MAX(global_citations) as global_citations,
+                MAX(abstract_text) as abstract_text
+             FROM references_graph
+             WHERE resolved_document_id IS NULL AND title IS NOT NULL AND TRIM(title) != ''
+             GROUP BY canonical_key
+             HAVING in_degree >= ?1
+             ORDER BY in_degree DESC",
+        )?;
+        let rows = stmt.query_map(params![min_in_degree as i64], |row| {
+            let key: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let venue: Option<String> = row.get(2)?;
+            let year: Option<i32> = row.get(3)?;
+            let doi: Option<String> = row.get(4)?;
+            let in_degree: usize = row.get(5)?;
+            let citing_str: Option<String> = row.get(6)?;
+            let global_citations: Option<i64> = row.get(7)?;
+            let abstract_text: Option<String> = row.get(8)?;
+
+            let citing_doc_ids = citing_str
+                .map(|s| s.split(',').map(|id| id.trim().to_string()).collect())
+                .unwrap_or_default();
+
+            Ok(ExternalLandmarkNode {
+                key,
+                title,
+                venue,
+                year,
+                doi,
+                in_degree,
+                citing_doc_ids,
+                global_citations,
+                abstract_text,
+            })
+        })?;
+
+        let mut landmarks = Vec::new();
+        for r in rows {
+            landmarks.push(r?);
+        }
+        Ok(landmarks)
     }
 
     /// Returns all 2D document projections for the Reference Explorer semantic graph.

@@ -93,8 +93,7 @@ pub fn fit_sne_2d(
     let sample_slices: Vec<&[f32]> = embeddings.iter().map(|v| v.as_slice()).collect();
 
     let mut tsne = tSNE::<f32, &[f32], 2>::new(&sample_slices);
-    tsne.perplexity(effective_perplexity)
-        .epochs(opts.epochs);
+    tsne.perplexity(effective_perplexity).epochs(opts.epochs);
 
     if opts.use_spectral_init && n >= 10 {
         tsne.spectral_init();
@@ -158,10 +157,12 @@ pub fn project_multichunk_centroids(
         if !doc_map.contains_key(&c.document_id) {
             doc_order.push(c.document_id.clone());
         }
-        doc_map
-            .entry(c.document_id.clone())
-            .or_default()
-            .push((c.is_anchor, c.chunk_idx, x as f64, y as f64));
+        doc_map.entry(c.document_id.clone()).or_default().push((
+            c.is_anchor,
+            c.chunk_idx,
+            x as f64,
+            y as f64,
+        ));
     }
 
     let mut centroids: Vec<(f64, f64)> = Vec::with_capacity(doc_order.len());
@@ -306,7 +307,10 @@ mod tests {
         };
 
         let result = fit_sne_2d(&samples, Some(opts));
-        assert!(result.is_ok(), "FIt-SNE should succeed on synthetic vectors");
+        assert!(
+            result.is_ok(),
+            "FIt-SNE should succeed on synthetic vectors"
+        );
         let coords = result.unwrap();
         assert_eq!(coords.len(), n);
         for (x, y) in coords {

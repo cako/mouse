@@ -32,6 +32,8 @@ pub fn mock_reference(id: impl Into<String>, title: impl Into<String>) -> Refere
         arxiv_id: None,
         resolved_document_id: None,
         simhash: None,
+        abstract_text: None,
+        global_citations: None,
     }
 }
 

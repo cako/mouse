@@ -38,6 +38,8 @@ fn test_sqlite_document_roundtrip() {
         arxiv_id: None,
         resolved_document_id: None,
         simhash: None,
+        abstract_text: None,
+        global_citations: None,
     }];
     doc.files = vec![
         mock_file("/tmp/doc1.pdf", FileRole::Canonical, 5000),
@@ -131,6 +133,8 @@ fn test_resolve_reference_edges() {
             arxiv_id: None,
             resolved_document_id: None,
             simhash: None,
+            abstract_text: None,
+            global_citations: None,
         },
         ReferenceNode {
             id: "ref_arxiv".to_string(),
@@ -144,6 +148,8 @@ fn test_resolve_reference_edges() {
             arxiv_id: Some("2101.99999".to_string()),
             resolved_document_id: None,
             simhash: None,
+            abstract_text: None,
+            global_citations: None,
         },
         ReferenceNode {
             id: "ref_simhash".to_string(),
@@ -161,6 +167,8 @@ fn test_resolve_reference_edges() {
                 Some("Curtis"),
                 Some(2018),
             )),
+            abstract_text: None,
+            global_citations: None,
         },
     ];
 
@@ -337,6 +345,8 @@ fn test_shared_reference_edges_no_collision() {
         arxiv_id: None,
         resolved_document_id: None,
         simhash: None,
+        abstract_text: None,
+        global_citations: None,
     }];
     db.upsert_document(&doc_a).unwrap();
 
@@ -353,6 +363,8 @@ fn test_shared_reference_edges_no_collision() {
         arxiv_id: None,
         resolved_document_id: None,
         simhash: None,
+        abstract_text: None,
+        global_citations: None,
     }];
     db.upsert_document(&doc_b).unwrap();
 
@@ -391,4 +403,84 @@ fn test_shared_reference_edges_no_collision() {
             .as_deref(),
         Some("target_paper")
     );
+}
+
+#[test]
+fn test_get_external_landmark_references() {
+    let db = Database::open_in_memory().unwrap();
+
+    let mut doc_1 = mock_document("doc_1", "First Paper");
+    doc_1.references = vec![
+        ReferenceNode {
+            id: "ref_landmark".to_string(),
+            raw_citation: None,
+            title: Some("Foundational Geophysics Textbook".to_string()),
+            authors: vec![mock_author("Jon", "Claerbout")],
+            year: Some(1985),
+            venue: Some("Blackwell".to_string()),
+            venue_short: None,
+            doi: Some("10.1190/textbook.1985".to_string()),
+            arxiv_id: None,
+            resolved_document_id: None,
+            simhash: None,
+            abstract_text: Some("Classic textbook on imaging.".to_string()),
+            global_citations: Some(1250),
+        },
+        ReferenceNode {
+            id: "ref_single".to_string(),
+            raw_citation: None,
+            title: Some("Niche Single Mention".to_string()),
+            authors: vec![mock_author("Jane", "Doe")],
+            year: Some(2022),
+            venue: None,
+            venue_short: None,
+            doi: None,
+            arxiv_id: None,
+            resolved_document_id: None,
+            simhash: None,
+            abstract_text: None,
+            global_citations: None,
+        },
+    ];
+    db.upsert_document(&doc_1).unwrap();
+
+    let mut doc_2 = mock_document("doc_2", "Second Paper");
+    doc_2.references = vec![ReferenceNode {
+        id: "ref_landmark_alt_id".to_string(),
+        raw_citation: None,
+        title: Some("Foundational Geophysics Textbook".to_string()),
+        authors: vec![mock_author("Jon", "Claerbout")],
+        year: Some(1985),
+        venue: Some("Blackwell".to_string()),
+        venue_short: None,
+        doi: Some("10.1190/textbook.1985".to_string()),
+        arxiv_id: None,
+        resolved_document_id: None,
+        simhash: None,
+        abstract_text: Some("Classic textbook on imaging.".to_string()),
+        global_citations: Some(1250),
+    }];
+    db.upsert_document(&doc_2).unwrap();
+
+    // Query landmarks cited by at least 2 library papers
+    let landmarks = db.get_external_landmark_references(2).unwrap();
+    assert_eq!(
+        landmarks.len(),
+        1,
+        "Only the textbook is cited by >= 2 papers"
+    );
+    assert_eq!(landmarks[0].title, "Foundational Geophysics Textbook");
+    assert_eq!(landmarks[0].in_degree, 2);
+    assert_eq!(landmarks[0].doi.as_deref(), Some("10.1190/textbook.1985"));
+    assert_eq!(landmarks[0].global_citations, Some(1250));
+    assert_eq!(
+        landmarks[0].abstract_text.as_deref(),
+        Some("Classic textbook on imaging.")
+    );
+    assert!(landmarks[0].citing_doc_ids.contains(&"doc_1".to_string()));
+    assert!(landmarks[0].citing_doc_ids.contains(&"doc_2".to_string()));
+
+    // When threshold is 3, none should be returned
+    let landmarks_3 = db.get_external_landmark_references(3).unwrap();
+    assert_eq!(landmarks_3.len(), 0);
 }

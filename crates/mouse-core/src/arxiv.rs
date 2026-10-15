@@ -380,6 +380,8 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
             arxiv_id: None,
             resolved_document_id: None,
             simhash: None,
+            abstract_text: None,
+            global_citations: None,
         });
     }
     refs

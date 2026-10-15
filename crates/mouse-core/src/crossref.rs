@@ -13,6 +13,8 @@ pub struct CrossRefMetadata {
     pub doi: Option<String>,
     pub author_keywords: Vec<String>,
     pub references: Vec<ReferenceNode>,
+    pub abstract_text: Option<String>,
+    pub global_citations: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -325,9 +327,34 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
                 arxiv_id: None,
                 resolved_document_id: None,
                 simhash: None,
+                abstract_text: None,
+                global_citations: None,
             });
         }
     }
+
+    let abstract_text = message
+        .get("abstract")
+        .and_then(|a| a.as_str())
+        .map(|s| {
+            let unescaped = crate::text_utils::unescape_html(s);
+            let cleaned = crate::text_utils::strip_html_tags(&unescaped);
+            let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Some(rest) = normalized.strip_prefix("Abstract: ") {
+                rest.to_string()
+            } else if let Some(rest) = normalized.strip_prefix("Abstract ") {
+                rest.to_string()
+            } else if let Some(rest) = normalized.strip_prefix("ABSTRACT ") {
+                rest.to_string()
+            } else {
+                normalized
+            }
+        })
+        .filter(|s| !s.is_empty());
+
+    let global_citations = message
+        .get("is-referenced-by-count")
+        .and_then(|c| c.as_i64());
 
     Ok(CrossRefMetadata {
         title,
@@ -339,6 +366,8 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
         doi,
         author_keywords,
         references,
+        abstract_text,
+        global_citations,
     })
 }
 

@@ -718,6 +718,8 @@ pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
             arxiv_id: None,
             resolved_document_id: None,
             simhash: None,
+            abstract_text: None,
+            global_citations: None,
         };
         if node.simhash.is_none() {
             node.simhash = Some(node.calculate_simhash());
@@ -806,7 +808,10 @@ mod tests {
         if let Ok(extractor) = GeminiExtractor::new() {
             match extractor.generate_embedding("Deep learning seismic inversion") {
                 Ok(vec) => assert_eq!(vec.len(), 384),
-                Err(e) if e.to_string().contains("RESOURCE_EXHAUSTED") || e.to_string().contains("429") => {
+                Err(e)
+                    if e.to_string().contains("RESOURCE_EXHAUSTED")
+                        || e.to_string().contains("429") =>
+                {
                     eprintln!("Skipping test due to Gemini API quota exhaustion: {e}");
                 }
                 Err(e) => panic!("generate embedding failed: {e}"),
@@ -827,7 +832,10 @@ mod tests {
                     assert_eq!(vectors[0].len(), 384);
                     assert_eq!(vectors[1].len(), 384);
                 }
-                Err(e) if e.to_string().contains("RESOURCE_EXHAUSTED") || e.to_string().contains("429") => {
+                Err(e)
+                    if e.to_string().contains("RESOURCE_EXHAUSTED")
+                        || e.to_string().contains("429") =>
+                {
                     eprintln!("Skipping test due to Gemini API quota exhaustion: {e}");
                 }
                 Err(e) => panic!("generate batch embeddings failed: {e}"),
