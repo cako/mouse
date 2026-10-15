@@ -11,6 +11,7 @@ pub enum DbError {
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
     Json(serde_json::Error),
+    Projection(crate::projection::ProjectionError),
 }
 
 impl std::fmt::Display for DbError {
@@ -19,6 +20,7 @@ impl std::fmt::Display for DbError {
             DbError::Sqlite(e) => write!(f, "SQLite error: {e}"),
             DbError::Io(e) => write!(f, "IO error: {e}"),
             DbError::Json(e) => write!(f, "JSON serialization error: {e}"),
+            DbError::Projection(e) => write!(f, "Projection error: {e}"),
         }
     }
 }
@@ -40,6 +42,12 @@ impl From<std::io::Error> for DbError {
 impl From<serde_json::Error> for DbError {
     fn from(e: serde_json::Error) -> Self {
         DbError::Json(e)
+    }
+}
+
+impl From<crate::projection::ProjectionError> for DbError {
+    fn from(e: crate::projection::ProjectionError) -> Self {
+        DbError::Projection(e)
     }
 }
 
@@ -1251,6 +1259,59 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Recomputes all 2D document projections using native Rust FIt-SNE (Fast Interpolation-based t-SNE)
+    /// from cached embeddings in `document_embeddings`.
+    pub fn recompute_projections_fit_sne(
+        &self,
+        options: Option<crate::projection::ProjectionOptions>,
+    ) -> Result<usize, DbError> {
+        let (doc_ids, embeddings) = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT document_id, embedding FROM document_embeddings ORDER BY document_id",
+            )?;
+            let mut ids = Vec::new();
+            let mut embs = Vec::new();
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let blob: Vec<u8> = row.get(1)?;
+                Ok((id, blob))
+            })?;
+            for row in rows {
+                let (id, blob) = row?;
+                if blob.len() % 4 == 0 && !blob.is_empty() {
+                    let floats: Vec<f32> = blob
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    ids.push(id);
+                    embs.push(floats);
+                }
+            }
+            (ids, embs)
+        };
+
+        if doc_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let coords = crate::projection::fit_sne_2d(&embeddings, options)?;
+
+        let mut projections = Vec::with_capacity(doc_ids.len());
+        for (i, id) in doc_ids.into_iter().enumerate() {
+            let (x, y) = coords[i];
+            projections.push(DocumentProjection {
+                document_id: id,
+                x: x as f64,
+                y: y as f64,
+                cluster: 0,
+            });
+        }
+
+        self.save_document_projections(&projections)?;
+        Ok(projections.len())
     }
 
     /// Full-text keyword/phrase search using SQLite FTS5 with BM25 relevance ranking.

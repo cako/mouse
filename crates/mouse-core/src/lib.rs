@@ -6,6 +6,7 @@ pub mod http_client;
 pub mod llm_extractor;
 pub mod metadata_engine;
 pub mod model;
+pub mod projection;
 pub mod publisher;
 pub mod scanner;
 pub mod simhash;
@@ -32,6 +33,7 @@ pub use model::{
     CitationStyle, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, MetadataHealth,
     ProcessingStatus, ReferenceNode, Venue,
 };
+pub use projection::{fit_sne_2d, ProjectionError, ProjectionOptions};
 pub use publisher::normalize_publisher;
 pub use scanner::{
     expand_tilde, parse_article_from_pdf_path, parse_document_from_pdf_path, LibraryScanner,
