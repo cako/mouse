@@ -104,6 +104,25 @@ window.__mountReferenceGraph = function(rawData) {
         ctx.restore();
     }
 
+    function drawRoundRect(ctx, x, y, w, h, r) {
+        if (ctx.roundRect) {
+            ctx.beginPath();
+            ctx.roundRect(x, y, w, h, r);
+        } else {
+            ctx.beginPath();
+            ctx.moveTo(x + r, y);
+            ctx.lineTo(x + w - r, y);
+            ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+            ctx.lineTo(x + w, y + h - r);
+            ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+            ctx.lineTo(x + r, y + h);
+            ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+            ctx.lineTo(x, y + r);
+            ctx.quadraticCurveTo(x, y, x + r, y);
+            ctx.closePath();
+        }
+    }
+
     function draw() {
         const parent = canvas.parentElement;
         if (!parent) return;
@@ -233,16 +252,149 @@ window.__mountReferenceGraph = function(rawData) {
             ctx.lineWidth = 1.5;
             ctx.stroke();
 
-            // Text labels for landmark nodes or selected/hovered/neighbors
-            const shouldLabel = isSelected || isHovered || isOutbound || isInbound || (state.zoom > 0.65) || (n.in_degree >= 4);
-            if (shouldLabel && alpha > 0.3) {
-                ctx.font = isSelected ? "bold 12px Inter, sans-serif" : "11px Inter, sans-serif";
+            ctx.restore();
+        });
+
+        // 3. Draw Labels (Pass 2 with Spatial Collision Avoidance & Pill Badges)
+        const labelCandidates = [];
+        nodes.forEach(n => {
+            const pos = worldToScreen(n.x, n.y);
+            if (pos.x < -120 || pos.x > width + 120 || pos.y < -120 || pos.y > height + 120) return;
+
+            const isSelected = n.id === activeSelected;
+            const isHovered = state.hoveredNode && state.hoveredNode.id === n.id;
+            const isOutbound = activeOutbound.has(n.id);
+            const isInbound = activeInbound.has(n.id);
+
+            let priority = 0;
+            if (isSelected) {
+                priority = 10000;
+            } else if (isHovered) {
+                priority = 5000;
+            } else if (isOutbound || isInbound) {
+                priority = 2000 + n.in_degree;
+            } else if (n.in_degree >= 4) {
+                priority = 500 + n.in_degree;
+            } else if (state.zoom > 0.75 && n.in_degree >= 1) {
+                priority = 100 + n.in_degree;
+            } else if (state.zoom > 1.2) {
+                priority = 50 + n.in_degree;
+            }
+
+            if (priority > 0) {
+                const baseRadius = 5.0 + 2.5 * Math.sqrt(n.in_degree);
+                const radius = (baseRadius * Math.max(0.6, Math.min(1.4, state.zoom))) + (isSelected ? 4 : 0);
+                labelCandidates.push({
+                    node: n,
+                    pos: pos,
+                    radius: radius,
+                    priority: priority,
+                    isSelected: isSelected,
+                    isHovered: isHovered,
+                    isOutbound: isOutbound,
+                    isInbound: isInbound
+                });
+            }
+        });
+
+        // Sort descending so the most prominent papers claim label space first
+        labelCandidates.sort((a, b) => b.priority - a.priority);
+
+        const placedBoxes = [];
+        const padding = 3;
+
+        labelCandidates.forEach(cand => {
+            const n = cand.node;
+            const pos = cand.pos;
+            const isSel = cand.isSelected;
+
+            let mainText = n.author + (n.year ? ` (${n.year})` : '');
+            let subText = null;
+
+            if (isSel) {
+                if (n.title) {
+                    subText = n.title.length > 50 ? n.title.substring(0, 47) + '...' : n.title;
+                }
+            } else if (state.zoom > 1.35 && n.title) {
+                subText = n.title.length > 36 ? n.title.substring(0, 33) + '...' : n.title;
+            }
+
+            ctx.font = isSel ? "bold 12px Inter, sans-serif" : "11px Inter, sans-serif";
+            const mainW = ctx.measureText(mainText).width;
+            let subW = 0;
+            if (subText) {
+                ctx.font = "10px Inter, sans-serif";
+                subW = ctx.measureText(subText).width;
+            }
+
+            const boxW = Math.max(mainW, subW) + 12;
+            const boxH = subText ? 31 : 16;
+            const boxX = pos.x - boxW / 2;
+            const boxY = pos.y + cand.radius + 4;
+
+            const box = {
+                x: boxX - padding,
+                y: boxY - padding,
+                w: boxW + (padding * 2),
+                h: boxH + (padding * 2)
+            };
+
+            // Test collision against all already placed label bounding boxes
+            if (!isSel) {
+                let collides = false;
+                for (let i = 0; i < placedBoxes.length; i++) {
+                    const b = placedBoxes[i];
+                    if (box.x < b.x + b.w && box.x + box.w > b.x &&
+                        box.y < b.y + b.h && box.y + box.h > b.y) {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides) return; // Discard to avoid overlay!
+            }
+
+            placedBoxes.push(box);
+
+            // Draw pill background
+            ctx.save();
+            drawRoundRect(ctx, boxX, boxY, boxW, boxH, 4);
+
+            if (isSel) {
+                ctx.fillStyle = isDark ? "rgba(30, 58, 138, 0.92)" : "rgba(239, 246, 255, 0.95)";
+                ctx.strokeStyle = "#3b82f6";
+                ctx.lineWidth = 1.5;
+            } else if (cand.isInbound) {
+                ctx.fillStyle = isDark ? "rgba(120, 53, 15, 0.88)" : "rgba(254, 243, 199, 0.95)";
+                ctx.strokeStyle = "#f59e0b";
+                ctx.lineWidth = 1.2;
+            } else if (cand.isOutbound) {
+                ctx.fillStyle = isDark ? "rgba(12, 74, 110, 0.88)" : "rgba(224, 242, 254, 0.95)";
+                ctx.strokeStyle = "#0284c7";
+                ctx.lineWidth = 1.2;
+            } else {
+                ctx.fillStyle = isDark ? "rgba(17, 24, 39, 0.85)" : "rgba(255, 255, 255, 0.92)";
+                ctx.strokeStyle = isDark ? "rgba(75, 85, 99, 0.45)" : "rgba(203, 213, 225, 0.85)";
+                ctx.lineWidth = 1.0;
+            }
+            ctx.fill();
+            ctx.stroke();
+
+            // Draw text
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+
+            if (subText) {
+                ctx.font = isSel ? "bold 11.5px Inter, sans-serif" : "11px Inter, sans-serif";
                 ctx.fillStyle = isDark ? "#f8fafc" : "#0f172a";
-                ctx.textAlign = "center";
-                ctx.textBaseline = "top";
-                
-                const label = n.author + (n.year ? ` (${n.year})` : '');
-                ctx.fillText(label, pos.x, pos.y + radius + 4);
+                ctx.fillText(mainText, pos.x, boxY + 9);
+
+                ctx.font = "10px Inter, sans-serif";
+                ctx.fillStyle = isDark ? "#94a3b8" : "#475569";
+                ctx.fillText(subText, pos.x, boxY + 22);
+            } else {
+                ctx.font = isSel ? "bold 11.5px Inter, sans-serif" : "11px Inter, sans-serif";
+                ctx.fillStyle = isDark ? "#f8fafc" : "#0f172a";
+                ctx.fillText(mainText, pos.x, boxY + (boxH / 2));
             }
 
             ctx.restore();
