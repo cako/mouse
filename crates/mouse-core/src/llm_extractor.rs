@@ -804,10 +804,13 @@ mod tests {
     #[test]
     fn test_gemini_embedding_live_if_key_available() {
         if let Ok(extractor) = GeminiExtractor::new() {
-            let vec = extractor
-                .generate_embedding("Deep learning seismic inversion")
-                .expect("generate embedding");
-            assert_eq!(vec.len(), 384);
+            match extractor.generate_embedding("Deep learning seismic inversion") {
+                Ok(vec) => assert_eq!(vec.len(), 384),
+                Err(e) if e.to_string().contains("RESOURCE_EXHAUSTED") || e.to_string().contains("429") => {
+                    eprintln!("Skipping test due to Gemini API quota exhaustion: {e}");
+                }
+                Err(e) => panic!("generate embedding failed: {e}"),
+            }
         }
     }
 
@@ -818,12 +821,17 @@ mod tests {
                 "Chunk 1: Seismic interferometry principles and virtual sources.",
                 "Chunk 2: Multidimensional deconvolution with point-spread functions.",
             ];
-            let vectors = extractor
-                .generate_embeddings_batch(&chunks)
-                .expect("generate batch embeddings");
-            assert_eq!(vectors.len(), 2);
-            assert_eq!(vectors[0].len(), 384);
-            assert_eq!(vectors[1].len(), 384);
+            match extractor.generate_embeddings_batch(&chunks) {
+                Ok(vectors) => {
+                    assert_eq!(vectors.len(), 2);
+                    assert_eq!(vectors[0].len(), 384);
+                    assert_eq!(vectors[1].len(), 384);
+                }
+                Err(e) if e.to_string().contains("RESOURCE_EXHAUSTED") || e.to_string().contains("429") => {
+                    eprintln!("Skipping test due to Gemini API quota exhaustion: {e}");
+                }
+                Err(e) => panic!("generate batch embeddings failed: {e}"),
+            }
         }
     }
 
