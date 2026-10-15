@@ -1,3 +1,4 @@
+mod reference_graph;
 mod styles;
 
 use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
@@ -516,6 +517,7 @@ enum ActiveResize {
 enum ViewMode {
     Table,
     Stacked,
+    ReferenceExplorer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2757,7 +2759,7 @@ fn App() -> Element {
                             }
                         }
 
-                        // Open Folder button: scans folder into DB, reloads from DB
+                        // Open Folder button: scans folder into DB with live progress, reloads from DB
                         button {
                             class: "btn",
                             onclick: {
@@ -2769,22 +2771,43 @@ fn App() -> Element {
                                     {
                                         library_path.set(folder.clone());
                                         let db_bg = db.clone();
-                                        status_msg.set(format!("Scanning {} in background...", folder.display()));
+                                        let db_ui = db.clone();
+                                        notification.set(None);
+                                        let folder_str = folder.display().to_string();
+                                        status_msg.set(format!("Searching {folder_str} for PDFs..."));
                                         spawn(async move {
-                                            let (tx, rx) = futures_channel::oneshot::channel();
+                                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                                            let folder_bg = folder.clone();
                                             std::thread::spawn(move || {
-                                                let sc = LibraryScanner::new(&folder);
+                                                let sc = LibraryScanner::new(&folder_bg);
+                                                let _ = tx.send(format!("Scanning directory {folder_str}..."));
                                                 let scanned = sc.scan();
-                                                for doc in &scanned {
+                                                let total = scanned.len();
+                                                let _ = tx.send(format!("Found {total} documents. Indexing into SQLite..."));
+                                                for (i, doc) in scanned.iter().enumerate() {
                                                     let _ = db_bg.upsert_document(doc);
+                                                    if (i + 1) % 15 == 0 || i + 1 == total {
+                                                        let _ = tx.send(format!(
+                                                            "Indexing [{}/{}] {}...",
+                                                            i + 1,
+                                                            total,
+                                                            doc.file_name
+                                                        ));
+                                                    }
                                                 }
                                                 let docs = db_bg.get_all_documents().unwrap_or_default();
-                                                let _ = tx.send(docs);
-                                            });
-                                            if let Ok(docs) = rx.await {
                                                 let count = docs.len();
-                                                documents.set(docs);
-                                                status_msg.set(format!("Loaded {count} documents from database"));
+                                                let _ = tx.send(format!("DONE:{count}"));
+                                            });
+                                            while let Some(msg) = rx.recv().await {
+                                                if let Some(count_str) = msg.strip_prefix("DONE:") {
+                                                    let docs = db_ui.get_all_documents().unwrap_or_default();
+                                                    documents.set(docs);
+                                                    status_msg.set(format!("✓ Finished indexing {count_str} documents from {}", folder.display()));
+                                                    break;
+                                                } else {
+                                                    status_msg.set(msg);
+                                                }
                                             }
                                         });
                                     }
@@ -2823,17 +2846,13 @@ fn App() -> Element {
                             },
                             "☰ Table"
                         }
+                        // "☷ Stacked" button disabled from GUI for now as requested (plumbing kept intact)
                         button {
-                            class: if *view_mode.read() == ViewMode::Stacked { "btn btn-primary" } else { "btn" },
+                            class: if *view_mode.read() == ViewMode::ReferenceExplorer { "btn btn-primary" } else { "btn" },
                             onclick: move |_| {
-                                view_mode.set(ViewMode::Stacked);
-                                scroll_start_row.set(0);
-                                let _ = document::eval(r#"
-                                    let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
-                                    if (c) c.scrollTop = 0;
-                                "#);
+                                view_mode.set(ViewMode::ReferenceExplorer);
                             },
-                            "☷ Stacked"
+                            "🕸 Reference Explorer"
                         }
 
                         // Theme toggle
@@ -3394,7 +3413,7 @@ fn App() -> Element {
                                 }
                             }
                         }
-                    } else {
+                    } else if *view_mode.read() == ViewMode::Stacked {
                         // Stacked Cards View
                         div { class: "stacked-list",
                             if card_top_spacer > 0.0 {
@@ -3552,6 +3571,14 @@ fn App() -> Element {
                                 }
                             }
                         }
+                    } else {
+                        // Reference Explorer View
+                        {reference_graph::render_reference_explorer(
+                            db.clone(),
+                            selected_id,
+                            documents,
+                            notification,
+                        )}
                     }
                 }
 

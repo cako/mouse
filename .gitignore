@@ -38,6 +38,8 @@
 !/crates/**/*.ttf
 !/crates/**/*.json
 !/crates/**/*.md
+!/crates/**/*.js
+!/crates/**/*.css
 
 # Re-ignore build artifacts, local caches, and secrets
 **/target/

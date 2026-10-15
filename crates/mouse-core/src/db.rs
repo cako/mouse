@@ -1,6 +1,6 @@
 use crate::model::{
-    Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
-    ReferenceNode,
+    Author, Document, DocumentFile, DocumentProjection, DocumentType, FileRole, FulltextFormat,
+    ProcessingStatus, ReferenceNode,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -179,6 +179,15 @@ impl Database {
                 simhash INTEGER,
                 PRIMARY KEY (source_document_id, id),
                 FOREIGN KEY(source_document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS document_projections (
+                document_id TEXT PRIMARY KEY,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                cluster INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
             CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi);
@@ -1200,6 +1209,48 @@ impl Database {
             }
         }
         Ok(docs)
+    }
+
+    /// Returns all 2D document projections for the Reference Explorer semantic graph.
+    pub fn get_document_projections(&self) -> Result<Vec<DocumentProjection>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT document_id, x, y, cluster
+             FROM document_projections",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DocumentProjection {
+                document_id: row.get::<_, String>(0)?,
+                x: row.get::<_, f64>(1)?,
+                y: row.get::<_, f64>(2)?,
+                cluster: row.get::<_, i32>(3)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Saves a batch of 2D document projections.
+    pub fn save_document_projections(
+        &self,
+        projections: &[DocumentProjection],
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO document_projections (document_id, x, y, cluster, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
+            )?;
+            for p in projections {
+                stmt.execute(params![p.document_id, p.x, p.y, p.cluster])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Full-text keyword/phrase search using SQLite FTS5 with BM25 relevance ranking.
