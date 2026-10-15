@@ -13,6 +13,7 @@ opener = "0.7"
 rfd = "0.15"
 arboard = "3.4"
 futures-channel = "0.3"
+tokio = { version = "1", features = ["time", "sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

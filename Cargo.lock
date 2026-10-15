@@ -6781,6 +6781,7 @@ dependencies = [
  "mouse-core",
  "opener",
  "rfd 0.15.4",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

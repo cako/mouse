@@ -40,6 +40,15 @@ const DEFAULT_VENUE_WIDTH: f64 = 220.0;
 const DEFAULT_SIDEBAR_WIDTH: f64 = 250.0;
 const DEFAULT_INSPECTOR_WIDTH: f64 = 390.0;
 
+// Virtual Windowing Parameters
+const TABLE_ROW_HEIGHT: f64 = 37.0;
+const TABLE_WINDOW_SIZE: usize = 35;
+const TABLE_OVERSCAN: usize = 12;
+
+const CARD_ROW_HEIGHT: f64 = 84.0;
+const CARD_WINDOW_SIZE: usize = 20;
+const CARD_OVERSCAN: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizableColumn {
     Title,
@@ -1636,9 +1645,9 @@ fn render_metadata_inspector(
         .as_ref()
         .map(|t| {
             format!(
-                "✓ Extracted ({:.1} KB, ~{} w)",
+                "✓ Extracted ({:.1} KB, ~{} words)",
                 t.len() as f64 / 1024.0,
-                t.split_whitespace().count()
+                t.len() / 6
             )
         })
         .unwrap_or_else(|| "— Not extracted".to_string());
@@ -2071,7 +2080,9 @@ fn App() -> Element {
     // Reactive State
     let mut documents = use_signal(|| db_docs);
     let mut selected_id = use_signal(|| initial_selected_id);
-    let mut search_query = use_signal(String::new);
+    let mut search_input = use_signal(String::new);
+    let mut debounced_query = use_signal(String::new);
+    let mut search_debounce_gen = use_signal(|| 0usize);
     let mut selected_author = use_signal(|| None::<String>);
     let mut selected_year = use_signal(|| None::<i32>);
     let mut selected_venue = use_signal(|| None::<String>);
@@ -2104,6 +2115,71 @@ fn App() -> Element {
     let mut active_resize = use_signal(|| None::<ActiveResize>);
     let sort_state = use_signal(|| None::<SortState>);
 
+    let mut scroll_start_row = use_signal(|| 0usize);
+
+    // Reset scroll window on filter/search/sort changes
+    use_effect(move || {
+        let _ = (
+            debounced_query.read().clone(),
+            *library_filter.read(),
+            selected_author.read().clone(),
+            *selected_year.read(),
+            selected_venue.read().clone(),
+            *sort_state.read(),
+        );
+        scroll_start_row.set(0);
+        let _ = document::eval(
+            r#"
+            let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
+            if (c) c.scrollTop = 0;
+        "#,
+        );
+    });
+
+    use_hook(|| {
+        let mut eval = document::eval(
+            r#"
+            let lastRow = -1;
+            function handleScroll(e) {
+                let el = e.target;
+                if (!el || !el.classList) return;
+                let isTable = el.classList.contains('table-container');
+                let isCards = el.classList.contains('stacked-list');
+                if (!isTable && !isCards) return;
+
+                let rowHeight = isCards ? 84.0 : 37.0;
+                let row = Math.floor(el.scrollTop / rowHeight);
+                if (el.scrollTop <= 5) {
+                    row = 0;
+                }
+                if (Math.abs(row - lastRow) >= 2 || (row === 0 && lastRow !== 0)) {
+                    lastRow = row;
+                    dioxus.send(row);
+                }
+            }
+            window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
+
+            function attachDirect() {
+                let containers = document.querySelectorAll('.table-container, .stacked-list');
+                containers.forEach(el => {
+                    if (!el.__vscroll_init) {
+                        el.__vscroll_init = true;
+                        el.addEventListener('scroll', handleScroll, { passive: true });
+                    }
+                });
+            }
+            attachDirect();
+            let observer = new MutationObserver(attachDirect);
+            observer.observe(document.body, { childList: true, subtree: true });
+        "#,
+        );
+        spawn(async move {
+            while let Ok(row) = eval.recv::<usize>().await {
+                scroll_start_row.set(row);
+            }
+        });
+    });
+
     // Cached In-Memory Search Index for Instant Filtering
     let search_index = use_memo(move || {
         let docs = documents.read();
@@ -2122,259 +2198,325 @@ fn App() -> Element {
         win.set_inner_size(LogicalSize::new(cur.width as f64, cur.height as f64));
     });
 
-    // Document counts & aggregations from DB
-    let all_docs = documents.read();
-    let enriched_count = all_docs.iter().filter(|d| d.is_enriched()).count();
-    let unprocessed_count = all_docs.iter().filter(|d| d.is_unprocessed()).count();
-    let total_duplicates: usize = all_docs.iter().map(|d| d.duplicate_count()).sum();
-    let total_duplicate_bytes: u64 = all_docs.iter().map(|d| d.duplicate_size_bytes()).sum();
-    let docs_with_duplicates: usize = all_docs.iter().filter(|d| d.has_duplicates()).count();
+    // Document counts & aggregations from DB (Memoized)
+    let doc_stats = use_memo(move || {
+        let all_docs = documents.read();
+        let enriched = all_docs.iter().filter(|d| d.is_enriched()).count();
+        let unprocessed = all_docs.iter().filter(|d| d.is_unprocessed()).count();
+        let total_dups: usize = all_docs.iter().map(|d| d.duplicate_count()).sum();
+        let total_dup_bytes: u64 = all_docs.iter().map(|d| d.duplicate_size_bytes()).sum();
+        let docs_with_dups: usize = all_docs.iter().filter(|d| d.has_duplicates()).count();
+        let metadata_ready = all_docs.iter().filter(|d| d.has_metadata()).count();
+        let fulltext_ready = all_docs.iter().filter(|d| d.has_fulltext()).count();
+        let embeddings_ready = all_docs.iter().filter(|d| d.has_embeddings()).count();
+        (
+            enriched,
+            unprocessed,
+            total_dups,
+            total_dup_bytes,
+            docs_with_dups,
+            metadata_ready,
+            fulltext_ready,
+            embeddings_ready,
+        )
+    });
 
-    // Query & Filtering
-    let q = search_query.read().trim().to_string();
-    let parsed_query = ParsedSearchQuery::parse(&q);
-    let index_map = search_index.read();
+    let (
+        enriched_count,
+        unprocessed_count,
+        total_duplicates,
+        total_duplicate_bytes,
+        docs_with_duplicates,
+        metadata_ready_count,
+        fulltext_ready_count,
+        embeddings_ready_count,
+    ) = *doc_stats.read();
+
+    // Query & Filtering (Memoized)
+    let filtered_docs = use_memo(move || {
+        let all_docs = documents.read();
+        let q = debounced_query.read().trim().to_string();
+        let parsed_query = ParsedSearchQuery::parse(&q);
+        let index_map = search_index.read();
+
+        let sel_auth = selected_author.read().clone();
+        let sel_yr = *selected_year.read();
+        let sel_ven = selected_venue.read().clone();
+        let cur_filter = *library_filter.read();
+        let starred_set = starred_ids.read().clone();
+
+        let mut list: Vec<Document> = all_docs
+            .iter()
+            .filter(|d| {
+                match cur_filter {
+                    LibraryFilter::All => {}
+                    LibraryFilter::Enriched => {
+                        if !d.is_enriched() {
+                            return false;
+                        }
+                    }
+                    LibraryFilter::Unprocessed => {
+                        if !d.is_unprocessed() {
+                            return false;
+                        }
+                    }
+                    LibraryFilter::Starred => {
+                        if !starred_set.contains(&d.id) {
+                            return false;
+                        }
+                    }
+                    LibraryFilter::Duplicates => {
+                        if !d.has_duplicates() {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(yr) = sel_yr {
+                    if d.year != Some(yr) {
+                        return false;
+                    }
+                }
+                if let Some(ref auth) = sel_auth {
+                    if !d.authors.iter().any(|a| author_matches_selection(a, auth)) {
+                        return false;
+                    }
+                }
+                if let Some(ref ven) = sel_ven {
+                    let matches_ven = d.venue_display().as_ref() == Some(ven)
+                        || d.venue.as_ref() == Some(ven)
+                        || d.venue_short.as_ref() == Some(ven);
+                    if !matches_ven {
+                        return false;
+                    }
+                }
+                if !parsed_query.is_empty() {
+                    if let Some(item) = index_map.get(&d.id) {
+                        if !item.matches(&parsed_query) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        // Column Sorting
+        if let Some(sort) = *sort_state.read() {
+            match sort.column {
+                SortColumn::Title => {
+                    list.sort_by(|a, b| {
+                        let cmp = a
+                            .title
+                            .trim()
+                            .to_lowercase()
+                            .cmp(&b.title.trim().to_lowercase());
+                        if sort.direction == SortDirection::Ascending {
+                            cmp
+                        } else {
+                            cmp.reverse()
+                        }
+                    });
+                }
+                SortColumn::Authors => {
+                    list.sort_by(|a, b| {
+                        let a_auth = a
+                            .authors
+                            .first()
+                            .map(|x| x.last_name.to_lowercase())
+                            .unwrap_or_default();
+                        let b_auth = b
+                            .authors
+                            .first()
+                            .map(|x| x.last_name.to_lowercase())
+                            .unwrap_or_default();
+                        let cmp = a_auth.cmp(&b_auth);
+                        if sort.direction == SortDirection::Ascending {
+                            cmp
+                        } else {
+                            cmp.reverse()
+                        }
+                    });
+                }
+                SortColumn::Year => {
+                    list.sort_by(|a, b| {
+                        let a_yr =
+                            a.year
+                                .unwrap_or(if sort.direction == SortDirection::Ascending {
+                                    i32::MAX
+                                } else {
+                                    i32::MIN
+                                });
+                        let b_yr =
+                            b.year
+                                .unwrap_or(if sort.direction == SortDirection::Ascending {
+                                    i32::MAX
+                                } else {
+                                    i32::MIN
+                                });
+                        let cmp = a_yr.cmp(&b_yr);
+                        if sort.direction == SortDirection::Ascending {
+                            cmp
+                        } else {
+                            cmp.reverse()
+                        }
+                    });
+                }
+                SortColumn::Venue => {
+                    list.sort_by(|a, b| {
+                        let a_ven = a
+                            .venue_display()
+                            .unwrap_or_else(|| a.venue.clone().unwrap_or_default())
+                            .to_lowercase();
+                        let b_ven = b
+                            .venue_display()
+                            .unwrap_or_else(|| b.venue.clone().unwrap_or_default())
+                            .to_lowercase();
+                        let cmp = a_ven.cmp(&b_ven);
+                        if sort.direction == SortDirection::Ascending {
+                            cmp
+                        } else {
+                            cmp.reverse()
+                        }
+                    });
+                }
+            }
+        }
+        list
+    });
+
+    // Sidebar facet counts (cascading / progressive drill-down) (Memoized)
+    let facet_counts = use_memo(move || {
+        let all_docs = documents.read();
+        let q = debounced_query.read().trim().to_string();
+        let parsed_query = ParsedSearchQuery::parse(&q);
+        let index_map = search_index.read();
+
+        let cur_filter = *library_filter.read();
+        let starred_set = starred_ids.read().clone();
+        let sel_auth = selected_author.read().clone();
+        let sel_yr = *selected_year.read();
+        let sel_ven = selected_venue.read().clone();
+
+        let mut year_counts: BTreeMap<i32, usize> = BTreeMap::new();
+        let mut author_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut venue_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        for d in all_docs.iter() {
+            let matches_lib = match cur_filter {
+                LibraryFilter::All => true,
+                LibraryFilter::Enriched => d.is_enriched(),
+                LibraryFilter::Unprocessed => d.is_unprocessed(),
+                LibraryFilter::Starred => starred_set.contains(&d.id),
+                LibraryFilter::Duplicates => d.has_duplicates(),
+            };
+            if !matches_lib {
+                continue;
+            }
+
+            if !parsed_query.is_empty() {
+                if let Some(item) = index_map.get(&d.id) {
+                    if !item.matches(&parsed_query) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+
+            let matches_yr = sel_yr.is_none() || d.year == sel_yr;
+            let matches_auth = sel_auth
+                .as_ref()
+                .map(|auth| d.authors.iter().any(|a| author_matches_selection(a, auth)))
+                .unwrap_or(true);
+            let matches_ven = sel_ven
+                .as_ref()
+                .map(|ven| {
+                    d.venue_display().as_ref() == Some(ven)
+                        || d.venue.as_ref() == Some(ven)
+                        || d.venue_short.as_ref() == Some(ven)
+                })
+                .unwrap_or(true);
+
+            if matches_auth && matches_ven {
+                if let Some(yr) = d.year {
+                    *year_counts.entry(yr).or_insert(0) += 1;
+                }
+            }
+
+            if matches_yr && matches_ven {
+                for a in &d.authors {
+                    let key = a.to_bibtex_author();
+                    if !key.trim().is_empty() {
+                        *author_counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
+
+            if matches_yr && matches_auth {
+                if let Some(v) = d.venue_display() {
+                    if !v.trim().is_empty() {
+                        *venue_counts.entry(v).or_insert(0) += 1;
+                    }
+                } else if let Some(ref v) = d.venue {
+                    if !v.trim().is_empty() {
+                        *venue_counts.entry(v.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut top_years: Vec<(i32, usize)> = year_counts.into_iter().collect();
+        top_years.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let top_years = top_years.into_iter().take(10).collect::<Vec<_>>();
+
+        let mut top_authors: Vec<(String, usize)> = author_counts.into_iter().collect();
+        top_authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_authors = top_authors.into_iter().take(12).collect::<Vec<_>>();
+
+        let mut top_venues: Vec<(String, usize)> = venue_counts.into_iter().collect();
+        top_venues.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_venues = top_venues.into_iter().take(10).collect::<Vec<_>>();
+
+        (top_years, top_authors, top_venues)
+    });
+
+    let (top_years, top_authors, top_venues) = facet_counts.read().clone();
+    let all_docs = documents.read();
+    let filtered_docs_list = filtered_docs.read();
+    let total_filtered = filtered_docs_list.len();
+
+    let cur_scroll = *scroll_start_row.read();
+
+    // Virtual Windowing for Table View (fixed 37px row height)
+    let table_start_idx = cur_scroll
+        .saturating_sub(TABLE_OVERSCAN)
+        .min(total_filtered);
+    let table_end_idx = (cur_scroll + TABLE_WINDOW_SIZE + TABLE_OVERSCAN)
+        .min(total_filtered)
+        .max(table_start_idx);
+    let table_top_spacer = (table_start_idx as f64) * TABLE_ROW_HEIGHT;
+    let table_bottom_spacer =
+        ((total_filtered.saturating_sub(table_end_idx)) as f64) * TABLE_ROW_HEIGHT;
+    let visible_table_docs = &filtered_docs_list[table_start_idx..table_end_idx];
+
+    // Virtual Windowing for Stacked Cards View (fixed 84px card pitch)
+    let card_start_idx = cur_scroll.saturating_sub(CARD_OVERSCAN).min(total_filtered);
+    let card_end_idx = (cur_scroll + CARD_WINDOW_SIZE + CARD_OVERSCAN)
+        .min(total_filtered)
+        .max(card_start_idx);
+    let card_top_spacer = (card_start_idx as f64) * CARD_ROW_HEIGHT;
+    let card_bottom_spacer =
+        ((total_filtered.saturating_sub(card_end_idx)) as f64) * CARD_ROW_HEIGHT;
+    let visible_card_docs = &filtered_docs_list[card_start_idx..card_end_idx];
 
     let sel_auth = selected_author.read().clone();
     let sel_yr = *selected_year.read();
     let sel_ven = selected_venue.read().clone();
     let cur_filter = *library_filter.read();
-    let starred_set = starred_ids.read().clone();
-
-    let mut filtered_docs: Vec<Document> = all_docs
-        .iter()
-        .filter(|d| {
-            match cur_filter {
-                LibraryFilter::All => {}
-                LibraryFilter::Enriched => {
-                    if !d.is_enriched() {
-                        return false;
-                    }
-                }
-                LibraryFilter::Unprocessed => {
-                    if !d.is_unprocessed() {
-                        return false;
-                    }
-                }
-                LibraryFilter::Starred => {
-                    if !starred_set.contains(&d.id) {
-                        return false;
-                    }
-                }
-                LibraryFilter::Duplicates => {
-                    if !d.has_duplicates() {
-                        return false;
-                    }
-                }
-            }
-            if let Some(yr) = sel_yr {
-                if d.year != Some(yr) {
-                    return false;
-                }
-            }
-            if let Some(ref auth) = sel_auth {
-                if !d.authors.iter().any(|a| author_matches_selection(a, auth)) {
-                    return false;
-                }
-            }
-            if let Some(ref ven) = sel_ven {
-                let matches_ven = d.venue_display().as_ref() == Some(ven)
-                    || d.venue.as_ref() == Some(ven)
-                    || d.venue_short.as_ref() == Some(ven);
-                if !matches_ven {
-                    return false;
-                }
-            }
-            if !parsed_query.is_empty() {
-                if let Some(item) = index_map.get(&d.id) {
-                    if !item.matches(&parsed_query) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
-
-    // Column Sorting
-    if let Some(sort) = *sort_state.read() {
-        match sort.column {
-            SortColumn::Title => {
-                filtered_docs.sort_by(|a, b| {
-                    let cmp = a
-                        .title
-                        .trim()
-                        .to_lowercase()
-                        .cmp(&b.title.trim().to_lowercase());
-                    if sort.direction == SortDirection::Ascending {
-                        cmp
-                    } else {
-                        cmp.reverse()
-                    }
-                });
-            }
-            SortColumn::Authors => {
-                filtered_docs.sort_by(|a, b| {
-                    let a_auth = a
-                        .authors
-                        .first()
-                        .map(|x| x.last_name.to_lowercase())
-                        .unwrap_or_default();
-                    let b_auth = b
-                        .authors
-                        .first()
-                        .map(|x| x.last_name.to_lowercase())
-                        .unwrap_or_default();
-                    let cmp = a_auth.cmp(&b_auth);
-                    if sort.direction == SortDirection::Ascending {
-                        cmp
-                    } else {
-                        cmp.reverse()
-                    }
-                });
-            }
-            SortColumn::Year => {
-                filtered_docs.sort_by(|a, b| {
-                    let a_yr = a
-                        .year
-                        .unwrap_or(if sort.direction == SortDirection::Ascending {
-                            i32::MAX
-                        } else {
-                            i32::MIN
-                        });
-                    let b_yr = b
-                        .year
-                        .unwrap_or(if sort.direction == SortDirection::Ascending {
-                            i32::MAX
-                        } else {
-                            i32::MIN
-                        });
-                    let cmp = a_yr.cmp(&b_yr);
-                    if sort.direction == SortDirection::Ascending {
-                        cmp
-                    } else {
-                        cmp.reverse()
-                    }
-                });
-            }
-            SortColumn::Venue => {
-                filtered_docs.sort_by(|a, b| {
-                    let a_ven = a
-                        .venue_display()
-                        .unwrap_or_else(|| a.venue.clone().unwrap_or_default())
-                        .to_lowercase();
-                    let b_ven = b
-                        .venue_display()
-                        .unwrap_or_else(|| b.venue.clone().unwrap_or_default())
-                        .to_lowercase();
-                    let cmp = a_ven.cmp(&b_ven);
-                    if sort.direction == SortDirection::Ascending {
-                        cmp
-                    } else {
-                        cmp.reverse()
-                    }
-                });
-            }
-        }
-    }
-
-    // Sidebar facet counts (cascading / progressive drill-down)
-    let mut year_counts: BTreeMap<i32, usize> = BTreeMap::new();
-    let mut author_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut venue_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-
-    for d in all_docs.iter() {
-        // Base library view filter
-        let matches_lib = match cur_filter {
-            LibraryFilter::All => true,
-            LibraryFilter::Enriched => d.is_enriched(),
-            LibraryFilter::Unprocessed => d.is_unprocessed(),
-            LibraryFilter::Starred => starred_set.contains(&d.id),
-            LibraryFilter::Duplicates => d.has_duplicates(),
-        };
-        if !matches_lib {
-            continue;
-        }
-
-        // Search query text filter
-        if !parsed_query.is_empty() {
-            if let Some(item) = index_map.get(&d.id) {
-                if !item.matches(&parsed_query) {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-        }
-
-        let matches_yr = sel_yr.is_none() || d.year == sel_yr;
-        let matches_auth = sel_auth
-            .as_ref()
-            .map(|auth| d.authors.iter().any(|a| author_matches_selection(a, auth)))
-            .unwrap_or(true);
-        let matches_ven = sel_ven
-            .as_ref()
-            .map(|ven| {
-                d.venue_display().as_ref() == Some(ven)
-                    || d.venue.as_ref() == Some(ven)
-                    || d.venue_short.as_ref() == Some(ven)
-            })
-            .unwrap_or(true);
-
-        // 1. Top Years: scoped by Author and Venue selections (omitting Year itself so user can browse/switch years)
-        if matches_auth && matches_ven {
-            if let Some(yr) = d.year {
-                *year_counts.entry(yr).or_insert(0) += 1;
-            }
-        }
-
-        // 2. Top Authors: scoped by Year and Venue selections (omitting Author itself so user can browse/switch authors)
-        if matches_yr && matches_ven {
-            for a in &d.authors {
-                let key = a.to_bibtex_author();
-                if !key.trim().is_empty() {
-                    *author_counts.entry(key).or_insert(0) += 1;
-                }
-            }
-        }
-
-        // 3. Top Venues: scoped by Year and Author selections (omitting Venue itself so user can browse/switch venues)
-        if matches_yr && matches_auth {
-            if let Some(v) = d.venue_display() {
-                if !v.trim().is_empty() {
-                    *venue_counts.entry(v).or_insert(0) += 1;
-                }
-            } else if let Some(ref v) = d.venue {
-                if !v.trim().is_empty() {
-                    *venue_counts.entry(v.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    // Top Years sorted by frequency descending
-    let mut top_years: Vec<(i32, usize)> = year_counts.into_iter().collect();
-    top_years.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-    let top_years = top_years.into_iter().take(10).collect::<Vec<_>>();
-
-    // Top Authors sorted by frequency descending
-    let mut top_authors: Vec<(String, usize)> = author_counts.into_iter().collect();
-    top_authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let top_authors = top_authors.into_iter().take(12).collect::<Vec<_>>();
-
-    // Top Venues sorted by frequency descending
-    let mut top_venues: Vec<(String, usize)> = venue_counts.into_iter().collect();
-    top_venues.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let top_venues = top_venues.into_iter().take(10).collect::<Vec<_>>();
-
-    // Pipeline metrics across entire library
-    let metadata_ready_count = all_docs.iter().filter(|d| d.has_metadata()).count();
-    let fulltext_ready_count = all_docs.iter().filter(|d| d.has_fulltext()).count();
-    let embeddings_ready_count = all_docs.iter().filter(|d| d.has_embeddings()).count();
 
     let selected_doc = selected_id
         .read()
@@ -2669,12 +2811,26 @@ fn App() -> Element {
                         // View Mode Switcher
                         button {
                             class: if *view_mode.read() == ViewMode::Table { "btn btn-primary" } else { "btn" },
-                            onclick: move |_| view_mode.set(ViewMode::Table),
+                            onclick: move |_| {
+                                view_mode.set(ViewMode::Table);
+                                scroll_start_row.set(0);
+                                let _ = document::eval(r#"
+                                    let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
+                                    if (c) c.scrollTop = 0;
+                                "#);
+                            },
                             "☰ Table"
                         }
                         button {
                             class: if *view_mode.read() == ViewMode::Stacked { "btn btn-primary" } else { "btn" },
-                            onclick: move |_| view_mode.set(ViewMode::Stacked),
+                            onclick: move |_| {
+                                view_mode.set(ViewMode::Stacked);
+                                scroll_start_row.set(0);
+                                let _ = document::eval(r#"
+                                    let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
+                                    if (c) c.scrollTop = 0;
+                                "#);
+                            },
                             "☷ Stacked"
                         }
 
@@ -2704,20 +2860,41 @@ fn App() -> Element {
                             class: "search-input",
                             r#type: "text",
                             placeholder: "Search library (e.g. title, author:bla & year:2024, venue:neurips)...",
-                            value: "{search_query.read()}",
-                            oninput: move |evt| search_query.set(evt.value()),
+                            value: "{search_input.read()}",
+                            oninput: move |evt| {
+                                let val = evt.value();
+                                search_input.set(val.clone());
+                                let next_gen = *search_debounce_gen.peek() + 1;
+                                search_debounce_gen.set(next_gen);
+                                spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                    if *search_debounce_gen.peek() == next_gen {
+                                        debounced_query.set(val);
+                                    }
+                                });
+                            },
                         }
-                        if !search_query.read().is_empty() {
+                        if !search_input.read().is_empty() {
                             button {
                                 class: "search-clear-btn",
-                                onclick: move |_| search_query.set(String::new()),
+                                onclick: move |_| {
+                                    search_input.set(String::new());
+                                    debounced_query.set(String::new());
+                                    let next_gen = *search_debounce_gen.peek() + 1;
+                                    search_debounce_gen.set(next_gen);
+                                    scroll_start_row.set(0);
+                                    let _ = document::eval(r#"
+                                        let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
+                                        if (c) c.scrollTop = 0;
+                                    "#);
+                                },
                                 "✕ Clear"
                             }
                         }
                     }
 
                     span { class: "results-count",
-                        "Showing {filtered_docs.len()} / {all_docs.len()} documents"
+                        "Showing {total_filtered} / {all_docs.len()} documents"
                     }
                     if total_duplicates > 0 {
                         button {
@@ -3052,7 +3229,19 @@ fn App() -> Element {
                                     }
                                 }
                                 tbody {
-                                    for doc in filtered_docs.iter() {
+                                    if table_top_spacer > 0.0 {
+                                        tr {
+                                            key: "table-spacer-top",
+                                            class: "virtual-spacer-row",
+                                            style: "height: {table_top_spacer:.1}px; line-height: 0; font-size: 0; border: none;",
+                                            td {
+                                                colspan: "4",
+                                                class: "virtual-spacer-cell",
+                                                style: "height: {table_top_spacer:.1}px; line-height: 0; font-size: 0; padding: 0; border: none;",
+                                            }
+                                        }
+                                    }
+                                    for doc in visible_table_docs.iter() {
                                         tr {
                                             key: "{doc.id}",
                                             class: if selected_id.read().as_ref() == Some(&doc.id) { "selected" } else { "" },
@@ -3180,13 +3369,32 @@ fn App() -> Element {
                                             }
                                         }
                                     }
+                                    if table_bottom_spacer > 0.0 {
+                                        tr {
+                                            key: "table-spacer-bottom",
+                                            class: "virtual-spacer-row",
+                                            style: "height: {table_bottom_spacer:.1}px; line-height: 0; font-size: 0; border: none;",
+                                            td {
+                                                colspan: "4",
+                                                class: "virtual-spacer-cell",
+                                                style: "height: {table_bottom_spacer:.1}px; line-height: 0; font-size: 0; padding: 0; border: none;",
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else {
                         // Stacked Cards View
                         div { class: "stacked-list",
-                            for doc in filtered_docs.iter() {
+                            if card_top_spacer > 0.0 {
+                                div {
+                                    key: "card-spacer-top",
+                                    class: "virtual-spacer-card",
+                                    style: "height: {card_top_spacer:.1}px; flex-shrink: 0;",
+                                }
+                            }
+                            for doc in visible_card_docs.iter() {
                                 div {
                                     key: "{doc.id}",
                                     class: if selected_id.read().as_ref() == Some(&doc.id) { "stacked-card selected" } else { "stacked-card" },
@@ -3324,6 +3532,13 @@ fn App() -> Element {
                                             span { style: "color: var(--accent); font-weight: 500;", "{doc.references.len()} refs" }
                                         }
                                     }
+                                }
+                            }
+                            if card_bottom_spacer > 0.0 {
+                                div {
+                                    key: "card-spacer-bottom",
+                                    class: "virtual-spacer-card",
+                                    style: "height: {card_bottom_spacer:.1}px; flex-shrink: 0;",
                                 }
                             }
                         }

@@ -589,7 +589,9 @@ async fn run_references_step(
     let all = database.get_all_documents().unwrap_or_default();
     let mut targets: Vec<Document> = all
         .into_iter()
-        .filter(|d| force || d.references.is_empty())
+        .filter(|d| {
+            force || (d.references.is_empty() && !d.tags.iter().any(|t| t == "no_references_found"))
+        })
         .collect();
 
     if let Some(lim) = limit {
@@ -654,9 +656,21 @@ async fn run_references_step(
                         total_refs_extracted += enriched.references.len();
                     } else {
                         fail_count += 1;
+                        pb.println(format!(
+                            "  {} {}: {}",
+                            "⚠️".yellow(),
+                            truncate_msg(&doc.title, 35),
+                            err_str
+                        ));
                     }
                 } else {
                     fail_count += 1;
+                    pb.println(format!(
+                        "  {} {}: {}",
+                        "⚠️".yellow(),
+                        truncate_msg(&doc.title, 35),
+                        err_str
+                    ));
                 }
             }
         }

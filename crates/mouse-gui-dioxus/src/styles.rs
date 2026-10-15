@@ -471,7 +471,6 @@ body {
   padding: 9px 12px;
   border-bottom: 1px solid var(--border);
   z-index: 10;
-  position: relative;
   box-sizing: border-box;
   user-select: none;
   cursor: pointer;
@@ -529,6 +528,9 @@ body {
 }
 
 .doc-table tr {
+  height: 37px;
+  max-height: 37px;
+  box-sizing: border-box;
   background: var(--bg-panel);
   border-bottom: 1px solid #F1F5F9;
   cursor: pointer;
@@ -548,11 +550,15 @@ body {
 }
 
 .doc-table td {
-  padding: 8px 12px;
+  height: 37px;
+  max-height: 37px;
+  padding: 6px 12px;
   font-size: 13px;
   font-weight: 400;
   vertical-align: middle;
   box-sizing: border-box;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .col-title {
@@ -827,16 +833,22 @@ body {
 }
 
 .stacked-card {
+  height: 76px;
+  min-height: 76px;
+  max-height: 76px;
+  box-sizing: border-box;
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 12px 14px;
+  padding: 10px 14px;
   cursor: pointer;
   transition: all 0.12s ease;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 5px;
   box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.02);
+  flex-shrink: 0;
 }
 
 .stacked-card:hover {
@@ -1464,5 +1476,31 @@ body {
 .btn-stage-planned {
   opacity: 0.65;
   border-style: dashed;
+}
+
+/* Virtual Windowing Spacers */
+.virtual-spacer-row {
+  pointer-events: none !important;
+  background: transparent !important;
+  border: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.virtual-spacer-cell {
+  pointer-events: none !important;
+  background: transparent !important;
+  border: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.virtual-spacer-card {
+  pointer-events: none !important;
+  background: transparent !important;
+  border: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  flex-shrink: 0;
 }
 "#;

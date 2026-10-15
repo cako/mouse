@@ -1053,6 +1053,10 @@ impl MetadataEngine {
         }
 
         if extracted_refs.is_empty() {
+            if !updated.tags.iter().any(|t| t == "no_references_found") {
+                updated.tags.push("no_references_found".to_string());
+                let _ = self.db.upsert_document(&updated);
+            }
             return Err(EngineError::Extractor(format!(
                 "Could not extract any references for \"{}\"",
                 updated.title
@@ -1072,6 +1076,7 @@ impl MetadataEngine {
         }
 
         updated.references = extracted_refs;
+        updated.tags.retain(|t| t != "no_references_found");
         if !updated.tags.iter().any(|t| t == "enriched_refs:gemini") {
             updated.tags.push("enriched_refs:gemini".to_string());
         }
