@@ -175,9 +175,9 @@ pub fn render_reference_explorer(
         "btn btn-sm"
     };
     let ghost_btn_text = if *show_ghosts.read() {
-        format!("👻 Landmarks ({ghost_count})")
+        format!("🔭 Discovery ({ghost_count})")
     } else {
-        "👻 Landmarks (Off)".to_string()
+        "🔭 Discovery (Off)".to_string()
     };
 
     rsx! {
@@ -197,7 +197,7 @@ pub fn render_reference_explorer(
                         let cur = *show_ghosts.read();
                         show_ghosts.set(!cur);
                     },
-                    title: "Toggle seminal external papers cited by >= 2 papers in your library",
+                    title: "Literature Discovery: Surface foundational external papers cited heavily by your library",
                     "{ghost_btn_text}"
                 }
                 button {
@@ -227,7 +227,7 @@ pub fn render_reference_explorer(
                 if *show_ghosts.read() {
                     div { class: "legend-item",
                         span { class: "legend-dot", style: "border: 2px dashed #c084fc; background: rgba(192, 132, 252, 0.25);" }
-                        span { "External Landmark ({ghost_count} unowned papers cited by library)" }
+                        span { "Discovered Landmark ({ghost_count} unowned works cited by library)" }
                     }
                 }
             }

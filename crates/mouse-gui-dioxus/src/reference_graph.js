@@ -460,7 +460,7 @@ window.__mountReferenceGraph = function(rawData) {
                         let badgeHtml = '';
                         let extraInfo = '';
                         if (found.is_external) {
-                            badgeHtml = '<div style="display:inline-block; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px; background:rgba(192,132,252,0.25); color:#c084fc; margin-bottom:6px;">👻 External Landmark</div>';
+                            badgeHtml = '<div style="display:inline-block; font-size:10px; font-weight:600; padding:2px 6px; border-radius:4px; background:rgba(192,132,252,0.25); color:#c084fc; margin-bottom:6px;">🔭 Literature Discovery</div>';
                             if (found.global_citations) {
                                 extraInfo += `<div style="font-size:11px; color:#c084fc; margin-bottom:4px;">🌍 ${found.global_citations.toLocaleString()} global citations</div>`;
                             }
