@@ -366,8 +366,32 @@ fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+fn strip_accents(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'ī' | 'į' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ō' | 'ő' | 'ø' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' | 'ų' => 'u',
+            'ç' | 'ć' | 'č' => 'c',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ý' | 'ÿ' => 'y',
+            'ß' => 's',
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+            'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'o',
+            'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'Ç' | 'Ć' | 'Č' => 'c',
+            'Ñ' | 'Ń' => 'n',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
 fn clean_query_val(s: &str) -> String {
-    s.trim_matches('"').trim().to_lowercase()
+    strip_accents(s.trim_matches('"').trim())
 }
 
 #[derive(Clone, PartialEq)]
@@ -418,15 +442,21 @@ impl SearchIndexItem {
             .to_lowercase();
         let filename = doc.file_name.to_lowercase();
 
+        let title_clean = strip_accents(&title);
+        let authors_clean = strip_accents(&authors);
+        let venue_clean = strip_accents(&venue);
+        let filename_clean = strip_accents(&filename);
+        let abstract_clean = strip_accents(&abstract_snippet);
+
         let all_text = format!(
-            "{title} {authors} {venue} {doi} {arxiv_id} {tags} {filename} {abstract_snippet}"
+            "{title} {title_clean} {authors} {authors_clean} {venue} {venue_clean} {doi} {arxiv_id} {tags} {filename} {filename_clean} {abstract_snippet} {abstract_clean}"
         );
 
         Self {
-            title,
-            authors,
+            title: format!("{title} {title_clean}"),
+            authors: format!("{authors} {authors_clean}"),
             year: doc.year,
-            venue,
+            venue: format!("{venue} {venue_clean}"),
             doi,
             arxiv_id,
             tags,
@@ -2081,8 +2111,7 @@ fn App() -> Element {
     let mut documents = use_signal(|| db_docs);
     let mut selected_id = use_signal(|| initial_selected_id);
     let mut search_input = use_signal(String::new);
-    let mut debounced_query = use_signal(String::new);
-    let mut search_debounce_gen = use_signal(|| 0usize);
+    let mut search_query = use_signal(String::new);
     let mut selected_author = use_signal(|| None::<String>);
     let mut selected_year = use_signal(|| None::<i32>);
     let mut selected_venue = use_signal(|| None::<String>);
@@ -2120,7 +2149,7 @@ fn App() -> Element {
     // Reset scroll window on filter/search/sort changes
     use_effect(move || {
         let _ = (
-            debounced_query.read().clone(),
+            search_query.read().clone(),
             *library_filter.read(),
             selected_author.read().clone(),
             *selected_year.read(),
@@ -2235,7 +2264,7 @@ fn App() -> Element {
     // Query & Filtering (Memoized)
     let filtered_docs = use_memo(move || {
         let all_docs = documents.read();
-        let q = debounced_query.read().trim().to_string();
+        let q = search_query.read().trim().to_string();
         let parsed_query = ParsedSearchQuery::parse(&q);
         let index_map = search_index.read();
 
@@ -2390,7 +2419,7 @@ fn App() -> Element {
     // Sidebar facet counts (cascading / progressive drill-down) (Memoized)
     let facet_counts = use_memo(move || {
         let all_docs = documents.read();
-        let q = debounced_query.read().trim().to_string();
+        let q = search_query.read().trim().to_string();
         let parsed_query = ParsedSearchQuery::parse(&q);
         let index_map = search_index.read();
 
@@ -2489,7 +2518,13 @@ fn App() -> Element {
     let filtered_docs_list = filtered_docs.read();
     let total_filtered = filtered_docs_list.len();
 
-    let cur_scroll = *scroll_start_row.read();
+    // Prevent virtual window clamp starvation when list shrinks from search
+    let raw_scroll = *scroll_start_row.read();
+    let cur_scroll = if raw_scroll >= total_filtered {
+        0
+    } else {
+        raw_scroll
+    };
 
     // Virtual Windowing for Table View (fixed 37px row height)
     let table_start_idx = cur_scroll
@@ -2864,14 +2899,12 @@ fn App() -> Element {
                             oninput: move |evt| {
                                 let val = evt.value();
                                 search_input.set(val.clone());
-                                let next_gen = *search_debounce_gen.peek() + 1;
-                                search_debounce_gen.set(next_gen);
-                                spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                                    if *search_debounce_gen.peek() == next_gen {
-                                        debounced_query.set(val);
-                                    }
-                                });
+                                search_query.set(val);
+                                scroll_start_row.set(0);
+                                let _ = document::eval(r#"
+                                    let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
+                                    if (c) c.scrollTop = 0;
+                                "#);
                             },
                         }
                         if !search_input.read().is_empty() {
@@ -2879,9 +2912,7 @@ fn App() -> Element {
                                 class: "search-clear-btn",
                                 onclick: move |_| {
                                     search_input.set(String::new());
-                                    debounced_query.set(String::new());
-                                    let next_gen = *search_debounce_gen.peek() + 1;
-                                    search_debounce_gen.set(next_gen);
+                                    search_query.set(String::new());
                                     scroll_start_row.set(0);
                                     let _ = document::eval(r#"
                                         let c = document.querySelector('.table-container') || document.querySelector('.stacked-list');
@@ -3752,5 +3783,41 @@ mod tests {
 
         let auth3 = Author::new("Yoshua", "Bengio");
         assert_eq!(format_author_bubble(&auth3), "Bengio, Y.");
+    }
+
+    #[test]
+    fn test_search_carneiro() {
+        let db = Database::open_default().unwrap();
+        let docs = db.get_all_documents().unwrap();
+        let carneiro_docs: Vec<_> = docs
+            .iter()
+            .filter(|d| {
+                d.authors
+                    .iter()
+                    .any(|a| a.last_name.to_lowercase().contains("carneiro"))
+            })
+            .collect();
+        assert_eq!(carneiro_docs.len(), 2);
+        for d in &carneiro_docs {
+            let item = SearchIndexItem::from_document(d);
+
+            // Test lowercase
+            let q1 = ParsedSearchQuery::parse("carneiro");
+            assert!(item.matches(&q1));
+
+            // Test capitalized
+            let q2 = ParsedSearchQuery::parse("Carneiro");
+            assert!(item.matches(&q2));
+
+            // Test author prefix
+            let q3 = ParsedSearchQuery::parse("author:carneiro");
+            assert!(item.matches(&q3));
+
+            // Test unaccented search for accented terms in title or author
+            let q4 = ParsedSearchQuery::parse("sismica");
+            if d.title.to_lowercase().contains("sísmica") {
+                assert!(item.matches(&q4));
+            }
+        }
     }
 }
