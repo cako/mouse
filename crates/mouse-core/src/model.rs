@@ -249,6 +249,14 @@ pub struct ReferenceNode {
     pub simhash: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DocumentProjection {
+    pub document_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub cluster: i32,
+}
+
 impl ReferenceNode {
     pub fn display_citation(&self) -> String {
         if let Some(raw) = &self.raw_citation {

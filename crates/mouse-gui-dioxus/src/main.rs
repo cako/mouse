@@ -541,39 +541,6 @@ fn copy_to_clipboard(text: &str) -> bool {
     }
 }
 
-/// Helper: Rescan folder from disk, upsert each document into SQLite DB, then reload UI strictly from DB
-fn sync_library_with_db(
-    db: &Database,
-    path: &std::path::Path,
-    mut documents: Signal<Vec<Document>>,
-    mut selected_id: Signal<Option<String>>,
-    mut rescan_feedback: Signal<Option<String>>,
-    mut status_msg: Signal<String>,
-) {
-    let sc = LibraryScanner::new(path);
-    let t0 = Instant::now();
-    let scanned = sc.scan();
-    for doc in &scanned {
-        if let Ok(Some(existing)) = db.get_document(&doc.id) {
-            if existing.is_enriched() {
-                continue;
-            }
-        }
-        let _ = db.upsert_document(doc);
-    }
-    let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-    let docs = db.get_all_documents().unwrap_or_default();
-    let count = docs.len();
-    documents.set(docs);
-    if selected_id.read().is_none() {
-        selected_id.set(documents.read().first().map(|d| d.id.clone()));
-    }
-    rescan_feedback.set(Some(format!("✓ Synced ({count} in DB)")));
-    status_msg.set(format!(
-        "Database synced {count} documents in {elapsed:.1} ms"
-    ));
-}
-
 /// Helper: Deep-parse and enrich document metadata in background thread, write to SQLite DB, then reload UI from DB
 fn enrich_document_and_sync(
     db: Database,
@@ -2127,7 +2094,6 @@ fn App() -> Element {
         )
     });
     let mut notification = use_signal(|| None::<String>);
-    let rescan_feedback = use_signal(|| None::<String>);
     let mut import_feedback = use_signal(|| None::<String>);
     let mut context_menu = use_signal(|| None::<ContextMenuState>);
     let mut confirm_delete_doc = use_signal(|| None::<Document>);
@@ -2802,29 +2768,31 @@ fn App() -> Element {
                                         .pick_folder()
                                     {
                                         library_path.set(folder.clone());
-                                        sync_library_with_db(&db, &folder, documents, selected_id, rescan_feedback, status_msg);
+                                        let db_bg = db.clone();
+                                        status_msg.set(format!("Scanning {} in background...", folder.display()));
+                                        spawn(async move {
+                                            let (tx, rx) = futures_channel::oneshot::channel();
+                                            std::thread::spawn(move || {
+                                                let sc = LibraryScanner::new(&folder);
+                                                let scanned = sc.scan();
+                                                for doc in &scanned {
+                                                    let _ = db_bg.upsert_document(doc);
+                                                }
+                                                let docs = db_bg.get_all_documents().unwrap_or_default();
+                                                let _ = tx.send(docs);
+                                            });
+                                            if let Ok(docs) = rx.await {
+                                                let count = docs.len();
+                                                documents.set(docs);
+                                                status_msg.set(format!("Loaded {count} documents from database"));
+                                            }
+                                        });
                                     }
                                 }
                             },
                             "📁 Open Folder..."
                         }
 
-                        // Rescan button: syncs disk folder to SQLite DB, reloads UI from DB
-                        button {
-                            class: if rescan_feedback.read().is_some() { "btn btn-success" } else { "btn" },
-                            onclick: {
-                                let db = db.clone();
-                                move |_| {
-                                    let p = library_path.read().clone();
-                                    sync_library_with_db(&db, &p, documents, selected_id, rescan_feedback, status_msg);
-                                }
-                            },
-                            if let Some(ref msg) = *rescan_feedback.read() {
-                                "{msg}"
-                            } else {
-                                "🔄 Sync with DB"
-                            }
-                        }
 
                         // Batch action: Enrich Next Unprocessed Document
                         if unprocessed_count > 0 {
