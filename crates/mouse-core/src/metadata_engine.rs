@@ -56,11 +56,11 @@ static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static REF_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:REFERENCES|References|BIBLIOGRAPHY|Bibliography|REFERÊNCIAS|Referências|LITERATURE CITED|Literature Cited|General References)\s*\n").unwrap()
+    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:R\s*E\s*F\s*E\s*R\s*E\s*N\s*C\s*E\s*S|B\s*I\s*B\s*L\s*I\s*O\s*G\s*R\s*A\s*P\s*H\s*Y|R\s*E\s*F\s*E\s*R\s*Ê\s*N\s*C\s*I\s*A\s*S|LITERATURE\s+CITED|General\s+References)\s*\n").unwrap()
 });
 
 static APP_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:APPENDIX|Appendix|APÊNDICE|Apêndice|ABOUT THE AUTHOR|About the Author|BIOGRAPHY|Biography|AUTHOR BIOGRAPHY)\b").unwrap()
+    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:A\s*P\s*P\s*E\s*N\s*D\s*I\s*X|A\s*P\s*Ê\s*N\s*D\s*I\s*C\s*E|ABOUT\s+THE\s+AUTHOR|BIOGRAPHY|AUTHOR\s+BIOGRAPHY)\b").unwrap()
 });
 
 pub struct MetadataEngine {
