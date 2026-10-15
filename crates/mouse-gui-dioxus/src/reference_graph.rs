@@ -2,7 +2,30 @@ use dioxus::prelude::*;
 use mouse_core::{db::Database, model::Document};
 use serde_json::json;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandscapeMode {
+    Reference,
+    Semantic,
+}
+
+#[allow(dead_code)]
 pub fn render_reference_explorer(
+    db: Database,
+    selected_id: Signal<Option<String>>,
+    documents: Signal<Vec<Document>>,
+    notification: Signal<Option<String>>,
+) -> Element {
+    render_landscape(
+        LandscapeMode::Reference,
+        db,
+        selected_id,
+        documents,
+        notification,
+    )
+}
+
+pub fn render_landscape(
+    mode: LandscapeMode,
     db: Database,
     mut selected_id: Signal<Option<String>>,
     documents: Signal<Vec<Document>>,
@@ -48,7 +71,9 @@ pub fn render_reference_explorer(
             })
         })
         .collect();
-    let mut show_ghosts = use_signal(|| false);
+
+    let mut show_ghosts = use_signal(|| true);
+    let mut show_semantic_citations = use_signal(|| false);
 
     let proj_map: std::collections::HashMap<&str, (f64, f64)> = projections
         .iter()
@@ -57,7 +82,9 @@ pub fn render_reference_explorer(
 
     let mut mut_edges = edges_json;
     let mut ghost_count = 0;
-    if *show_ghosts.read() {
+
+    // Discovery layer for Reference Landscape
+    if mode == LandscapeMode::Reference && *show_ghosts.read() {
         if let Ok(landmarks) = db.get_external_landmark_references(2) {
             ghost_count = landmarks.len();
             for l in landmarks {
@@ -103,14 +130,65 @@ pub fn render_reference_explorer(
         }
     }
 
+    // Compute cluster centroids and metadata for Semantic Landscape
+    let cluster_metadata = [
+        (0, "Data Regularization & Stacking", "#3b82f6"),
+        (1, "Reciprocity & Interferometry", "#10b981"),
+        (2, "Full Waveform Inversion & Multiples", "#8b5cf6"),
+        (3, "Rock Physics & Wavefronts", "#ec4899"),
+        (4, "Green's Functions & Marchenko", "#f97316"),
+        (5, "Kirchhoff Migration & Angle Gathers", "#06b6d4"),
+        (6, "Ultrasound & Ray Tracing", "#eab308"),
+        (7, "Neural Networks & Optimization", "#6366f1"),
+    ];
+
+    let cluster_labels_json: Vec<serde_json::Value> = cluster_metadata
+        .iter()
+        .filter_map(|&(c_id, label, color)| {
+            let mut sum_x = 0.0;
+            let mut sum_y = 0.0;
+            let mut cnt = 0;
+            for p in &projections {
+                if p.cluster == c_id {
+                    sum_x += p.x;
+                    sum_y += p.y;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                Some(json!({
+                    "cluster": c_id,
+                    "label": label,
+                    "color": color,
+                    "x": sum_x / cnt as f64,
+                    "y": sum_y / cnt as f64,
+                    "count": cnt,
+                }))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     let total_nodes = nodes.len();
     let total_edges = mut_edges.len();
     let cur_sel = selected_id.read().clone().unwrap_or_default();
 
+    let show_citations_val = match mode {
+        LandscapeMode::Reference => true,
+        LandscapeMode::Semantic => *show_semantic_citations.read(),
+    };
+
     let graph_data_json = serde_json::to_string(&json!({
+        "mode": match mode {
+            LandscapeMode::Reference => "reference",
+            LandscapeMode::Semantic => "semantic",
+        },
         "nodes": nodes,
         "edges": mut_edges,
         "selected_id": cur_sel,
+        "show_citations": show_citations_val,
+        "cluster_labels": cluster_labels_json,
     }))
     .unwrap_or_else(|_| "{}".to_string());
 
@@ -169,6 +247,7 @@ pub fn render_reference_explorer(
     let init_call = format!("window.__mountReferenceGraph('{escaped_json}');");
     let _ = document::eval(&init_call);
 
+    // Pre-compute RSX classes and labels
     let ghost_btn_class = if *show_ghosts.read() {
         "btn btn-sm btn-primary"
     } else {
@@ -180,6 +259,17 @@ pub fn render_reference_explorer(
         "🔭 Discovery (Off)".to_string()
     };
 
+    let sem_mesh_class = if *show_semantic_citations.read() {
+        "btn btn-sm btn-primary"
+    } else {
+        "btn btn-sm"
+    };
+    let sem_mesh_text = if *show_semantic_citations.read() {
+        "🔗 Citations: ON".to_string()
+    } else {
+        "🔗 Citations: OFF".to_string()
+    };
+
     rsx! {
         div { class: "reference-explorer-container",
             canvas {
@@ -187,57 +277,118 @@ pub fn render_reference_explorer(
                 class: "graph-canvas",
             }
             div { class: "graph-toolbar",
-                div { class: "graph-stats",
-                    span { class: "stat-badge", "📄 {total_nodes} Papers" }
-                    span { class: "stat-badge", "🔗 {total_edges} Citations" }
+                if mode == LandscapeMode::Reference {
+                    div { class: "graph-stats",
+                        span { class: "stat-badge", "📄 {total_nodes} Papers" }
+                        span { class: "stat-badge", "🔗 {total_edges} Citations" }
+                    }
+                    button {
+                        class: "{ghost_btn_class}",
+                        onclick: move |_| {
+                            let cur = *show_ghosts.read();
+                            show_ghosts.set(!cur);
+                        },
+                        title: "Literature Discovery: Surface foundational external papers cited heavily by your library",
+                        "{ghost_btn_text}"
+                    }
+                } else {
+                    div { class: "graph-stats",
+                        span { class: "stat-badge", "🌌 {total_nodes} Library Papers" }
+                        span { class: "stat-badge", "🏷️ 8 Clusters" }
+                    }
+                    button {
+                        class: "{sem_mesh_class}",
+                        onclick: move |_| {
+                            let cur = *show_semantic_citations.read();
+                            show_semantic_citations.set(!cur);
+                        },
+                        title: "Toggle citation link mesh overlay on semantic clusters",
+                        "{sem_mesh_text}"
+                    }
                 }
+
+                // Universal Navigation & Deep Zoom Controls
                 button {
-                    class: "{ghost_btn_class}",
+                    class: "btn btn-sm",
                     onclick: move |_| {
-                        let cur = *show_ghosts.read();
-                        show_ghosts.set(!cur);
+                        let _ = document::eval("window.__refGraph && window.__refGraph.zoomIn();");
                     },
-                    title: "Literature Discovery: Surface foundational external papers cited heavily by your library",
-                    "{ghost_btn_text}"
+                    title: "Zoom In (or scroll wheel)",
+                    "➕"
                 }
                 button {
                     class: "btn btn-sm",
                     onclick: move |_| {
-                        let _ = document::eval("window.__refGraph && window.__refGraph.resetView();");
+                        let _ = document::eval("window.__refGraph && window.__refGraph.zoomOut();");
                     },
-                    "🔄 Reset View"
+                    title: "Zoom Out (or scroll wheel)",
+                    "➖"
+                }
+                span {
+                    id: "graph-zoom-badge",
+                    class: "stat-badge",
+                    title: "Current Zoom Level",
+                    "100%"
+                }
+                button {
+                    class: "btn btn-sm",
+                    onclick: move |_| {
+                        let _ = document::eval("window.__refGraph && window.__refGraph.fitToBounds();");
+                    },
+                    title: "Fit entire landscape to screen",
+                    "🎯 Fit View"
                 }
                 button {
                     class: "btn btn-sm",
                     onclick: move |_| {
                         let _ = document::eval("window.__refGraph && window.__refGraph.focusSelected();");
                     },
-                    "🎯 Center Selected"
+                    title: "Center viewport on selected paper",
+                    "🎯 Focus Selected"
                 }
             }
-            div { class: "graph-legend",
-                div { class: "legend-item",
-                    span { class: "legend-dot", style: "background: #38bdf8;" }
-                    span { "Outbound Reference (Cited by selected)" }
-                }
-                div { class: "legend-item",
-                    span { class: "legend-dot", style: "background: #f59e0b;" }
-                    span { "Inbound Citation (Citing selected)" }
-                }
-                if *show_ghosts.read() {
+
+            // Legend Panel
+            if mode == LandscapeMode::Reference {
+                div { class: "graph-legend",
                     div { class: "legend-item",
-                        span { class: "legend-dot", style: "border: 2px dashed #c084fc; background: rgba(192, 132, 252, 0.25);" }
-                        span { "Discovered Landmark ({ghost_count} unowned works cited by library)" }
+                        span { class: "legend-dot", style: "background: #38bdf8;" }
+                        span { "Outbound Reference (Cited by selected)" }
+                    }
+                    div { class: "legend-item",
+                        span { class: "legend-dot", style: "background: #f59e0b;" }
+                        span { "Inbound Citation (Citing selected)" }
+                    }
+                    if *show_ghosts.read() {
+                        div { class: "legend-item",
+                            span { class: "legend-dot", style: "border: 2px dashed #c084fc; background: rgba(192, 132, 252, 0.25);" }
+                            span { "Discovered Landmark ({ghost_count} unowned seminal works)" }
+                        }
+                    }
+                }
+            } else {
+                div { class: "graph-legend",
+                    style: "max-height: 220px; overflow-y: auto;",
+                    div { style: "font-weight: 600; font-size: 11px; margin-bottom: 4px; color: var(--text-primary);",
+                        "Semantic Topic Clusters"
+                    }
+                    for &(c_id, label, color) in cluster_metadata.iter() {
+                        div { key: "{c_id}", class: "legend-item",
+                            span { class: "legend-dot", style: "background: {color};" }
+                            span { "{label}" }
+                        }
                     }
                 }
             }
+
             div {
                 id: "graph-tooltip",
                 class: "graph-tooltip hidden",
             }
+
             if total_nodes == 0 {
                 div { class: "graph-empty-state",
-                    h3 { style: "margin-bottom: 8px; font-weight: 600;", "Computing Embedding Projections..." }
+                    h3 { style: "margin-bottom: 8px; font-weight: 600;", "No Projections Found" }
                     p { "Semantic vector projections are currently being computed and saved in the SQLite database." }
                 }
             }

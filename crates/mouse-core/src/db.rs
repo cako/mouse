@@ -1382,14 +1382,34 @@ impl Database {
 
         let coords = crate::projection::fit_sne_2d(&embeddings, options)?;
 
+        let min_x = coords.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+        let max_x = coords.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = coords.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+        let max_y = coords.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+
+        let range_x = (max_x - min_x).max(1e-6);
+        let range_y = (max_y - min_y).max(1e-6);
+
+        let norm_points: Vec<(f64, f64)> = coords
+            .iter()
+            .map(|&(x, y)| {
+                let nx = (((x - min_x) / range_x) * 2000.0 - 1000.0) as f64;
+                let ny = (((y - min_y) / range_y) * 2000.0 - 1000.0) as f64;
+                (nx, ny)
+            })
+            .collect();
+
+        let k = 8.min(norm_points.len()).max(1);
+        let clusters = crate::projection::kmeans_2d(&norm_points, k, 30);
+
         let mut projections = Vec::with_capacity(doc_ids.len());
         for (i, id) in doc_ids.into_iter().enumerate() {
-            let (x, y) = coords[i];
+            let (x, y) = norm_points[i];
             projections.push(DocumentProjection {
                 document_id: id,
-                x: x as f64,
-                y: y as f64,
-                cluster: 0,
+                x,
+                y,
+                cluster: clusters.get(i).copied().unwrap_or(0),
             });
         }
 

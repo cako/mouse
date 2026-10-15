@@ -517,7 +517,8 @@ enum ActiveResize {
 enum ViewMode {
     Table,
     Stacked,
-    ReferenceExplorer,
+    ReferenceLandscape,
+    SemanticLandscape,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2844,15 +2845,24 @@ fn App() -> Element {
                                     if (c) c.scrollTop = 0;
                                 "#);
                             },
+                            title: "Tabular library view",
                             "☰ Table"
                         }
-                        // "☷ Stacked" button disabled from GUI for now as requested (plumbing kept intact)
                         button {
-                            class: if *view_mode.read() == ViewMode::ReferenceExplorer { "btn btn-primary" } else { "btn" },
+                            class: if *view_mode.read() == ViewMode::ReferenceLandscape { "btn btn-primary" } else { "btn" },
                             onclick: move |_| {
-                                view_mode.set(ViewMode::ReferenceExplorer);
+                                view_mode.set(ViewMode::ReferenceLandscape);
                             },
-                            "🕸 Reference Explorer"
+                            title: "Citation topology & literature discovery graph",
+                            "🌐 Reference Landscape"
+                        }
+                        button {
+                            class: if *view_mode.read() == ViewMode::SemanticLandscape { "btn btn-primary" } else { "btn" },
+                            onclick: move |_| {
+                                view_mode.set(ViewMode::SemanticLandscape);
+                            },
+                            title: "Full-text & abstract semantic clusters across your library",
+                            "🌌 Semantic Landscape"
                         }
 
                         // Theme toggle
@@ -3571,9 +3581,19 @@ fn App() -> Element {
                                 }
                             }
                         }
+                    } else if *view_mode.read() == ViewMode::ReferenceLandscape {
+                        // Reference Landscape View (Citation Topology & Literature Discovery)
+                        {reference_graph::render_landscape(
+                            reference_graph::LandscapeMode::Reference,
+                            db.clone(),
+                            selected_id,
+                            documents,
+                            notification,
+                        )}
                     } else {
-                        // Reference Explorer View
-                        {reference_graph::render_reference_explorer(
+                        // Semantic Landscape View (Full-Text & Abstract Semantic Clusters)
+                        {reference_graph::render_landscape(
+                            reference_graph::LandscapeMode::Semantic,
                             db.clone(),
                             selected_id,
                             documents,

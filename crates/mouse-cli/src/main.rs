@@ -129,6 +129,13 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
+    /// Recompute 2D FIt-SNE projections and semantic clusters using pure Rust
+    Project {
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// Display library statistics and pipeline progress
     Status {
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
@@ -374,6 +381,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
             run_embed_step(&database, &engine, force, limit).await?;
+        }
+
+        Commands::Project { db } => {
+            let database = open_db(db.as_deref())?;
+            println!(
+                "\n{} Step: Recomputing 2D FIt-SNE Projections in Pure Rust...",
+                "🗺️".cyan()
+            );
+            let count = database.recompute_projections_fit_sne(None)?;
+            println!(
+                "{} Successfully projected and clustered {} documents in SQLite",
+                "✓".green().bold(),
+                count.to_string().cyan().bold()
+            );
         }
 
         Commands::Status { db } => {
@@ -863,6 +884,23 @@ async fn run_embed_step(
             "  • Failed embeddings:  {}",
             fail_count.to_string().yellow()
         );
+    }
+
+    println!(
+        "\n{} Recomputing 2D FIt-SNE Projections in Pure Rust...",
+        "🗺️".cyan()
+    );
+    match database.recompute_projections_fit_sne(None) {
+        Ok(count) => {
+            println!(
+                "{} Recomputed 2D projections & KMeans clusters for {} documents",
+                "✓".green().bold(),
+                count.to_string().green().bold()
+            );
+        }
+        Err(e) => {
+            eprintln!("Warning: Failed to recompute projections: {e}");
+        }
     }
 
     Ok(())

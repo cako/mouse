@@ -1,4 +1,4 @@
-// Reference Explorer Canvas 2D Engine
+// Reference & Semantic Landscape Canvas 2D Engine
 window.__mountReferenceGraph = function(rawData) {
     let data = null;
     try {
@@ -20,9 +20,12 @@ window.__mountReferenceGraph = function(rawData) {
         "#f97316", "#06b6d4", "#eab308", "#6366f1"
     ];
 
+    let mode = data.mode || "reference";
     let nodes = data.nodes || [];
     let edges = data.edges || [];
     let selectedId = data.selected_id || null;
+    let showCitations = data.show_citations !== false;
+    let clusterLabels = data.cluster_labels || [];
 
     let nodeMap = new Map();
     nodes.forEach(n => nodeMap.set(n.id, n));
@@ -39,9 +42,11 @@ window.__mountReferenceGraph = function(rawData) {
 
     if (!window.__refGraphState) {
         window.__refGraphState = {
-            panX: canvas.parentElement ? canvas.parentElement.clientWidth / 2 : 500,
-            panY: canvas.parentElement ? canvas.parentElement.clientHeight / 2 : 400,
-            zoom: 0.42,
+            panX: 500,
+            panY: 400,
+            zoom: 0.35,
+            fitZoom: 0.35,
+            initialized: false,
             hoveredNode: null,
             isDragging: false,
             lastMouseX: 0,
@@ -50,6 +55,35 @@ window.__mountReferenceGraph = function(rawData) {
         };
     }
     let state = window.__refGraphState;
+
+    function fitToBounds(paddingRatio = 0.86) {
+        if (!nodes || nodes.length === 0) return;
+        const parent = canvas.parentElement;
+        const width = parent ? parent.clientWidth : 1000;
+        const height = parent ? parent.clientHeight : 700;
+
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (let i = 0; i < nodes.length; i++) {
+            const n = nodes[i];
+            if (n.x < minX) minX = n.x;
+            if (n.x > maxX) maxX = n.x;
+            if (n.y < minY) minY = n.y;
+            if (n.y > maxY) maxY = n.y;
+        }
+
+        const spanX = Math.max(30, maxX - minX);
+        const spanY = Math.max(30, maxY - minY);
+        const centerX = (minX + maxX) / 2;
+        const centerY = (minY + maxY) / 2;
+
+        const optimalZoom = Math.min((width * paddingRatio) / spanX, (height * paddingRatio) / spanY);
+        state.fitZoom = Math.max(0.04, optimalZoom);
+        state.zoom = state.fitZoom;
+        state.panX = (width / 2) - (centerX * state.zoom);
+        state.panY = (height / 2) - (centerY * state.zoom);
+        state.initialized = true;
+        draw();
+    }
 
     function resizeCanvas() {
         const parent = canvas.parentElement;
@@ -62,7 +96,12 @@ window.__mountReferenceGraph = function(rawData) {
         canvas.style.height = rect.height + 'px';
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.scale(dpr, dpr);
-        draw();
+
+        if (!state.initialized) {
+            fitToBounds(0.86);
+        } else {
+            draw();
+        }
     }
 
     function worldToScreen(wx, wy) {
@@ -72,11 +111,23 @@ window.__mountReferenceGraph = function(rawData) {
         };
     }
 
+    function getNodeRadius(n) {
+        const baseRadius = 4.5 + 2.0 * Math.sqrt(Math.min(n.in_degree || 0, 30));
+        const baseFit = state.fitZoom || 0.35;
+        const relZoom = state.zoom / baseFit;
+        const zoomScale = Math.max(0.65, Math.min(3.5, Math.pow(relZoom, 0.35)));
+        return baseRadius * zoomScale;
+    }
+
+    function getNodeHitRadius(n) {
+        return Math.max(getNodeRadius(n) + 5, 14);
+    }
+
     function drawArrow(x1, y1, x2, y2, color, width, alpha, targetRadius) {
         const dx = x2 - x1;
         const dy = y2 - y1;
         const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist < 8) return;
+        if (dist < 10) return;
 
         const trim = targetRadius + 2;
         const endX = x2 - (dx / dist) * trim;
@@ -93,7 +144,7 @@ window.__mountReferenceGraph = function(rawData) {
         ctx.lineTo(endX, endY);
         ctx.stroke();
 
-        const headLen = Math.min(9, Math.max(5, 5 * Math.sqrt(width)));
+        const headLen = Math.min(12, Math.max(5, 5.5 * Math.sqrt(width)));
         const angle = Math.atan2(dy, dx);
         ctx.beginPath();
         ctx.moveTo(endX, endY);
@@ -132,10 +183,20 @@ window.__mountReferenceGraph = function(rawData) {
         const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
         ctx.clearRect(0, 0, width, height);
 
-        // Grid dots
+        const baseFit = state.fitZoom || 0.35;
+        const relZoom = state.zoom / baseFit;
+
+        // Update zoom indicator badge in UI
+        const zoomBadge = document.getElementById('graph-zoom-badge');
+        if (zoomBadge) {
+            const pct = Math.round(relZoom * 100);
+            zoomBadge.textContent = pct + '%';
+        }
+
+        // 1. Subtle cosmic grid dots
         ctx.save();
-        ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.04)';
-        const gridSize = 80 * state.zoom;
+        ctx.fillStyle = isDark ? 'rgba(255, 255, 255, 0.05)' : 'rgba(0, 0, 0, 0.05)';
+        const gridSize = 90 * state.zoom;
         if (gridSize > 15) {
             const startX = (state.panX % gridSize);
             const startY = (state.panY % gridSize);
@@ -149,50 +210,85 @@ window.__mountReferenceGraph = function(rawData) {
         }
         ctx.restore();
 
+        // 2. Semantic Cluster Centroid Watermarks (Semantic Landscape mode)
+        if (mode === "semantic" && clusterLabels.length > 0 && relZoom < 4.2) {
+            const labelAlpha = Math.max(0, Math.min(0.85, (4.2 - relZoom) / 3.0));
+            ctx.save();
+            ctx.globalAlpha = labelAlpha;
+            clusterLabels.forEach(cl => {
+                const pos = worldToScreen(cl.x, cl.y);
+                if (pos.x < -150 || pos.x > width + 150 || pos.y < -150 || pos.y > height + 150) return;
+
+                ctx.font = "600 12px Inter, sans-serif";
+                const text = cl.label;
+                const tw = ctx.measureText(text).width;
+                const bw = tw + 22;
+                const bh = 26;
+                const bx = pos.x - bw / 2;
+                const by = pos.y - bh / 2;
+
+                ctx.fillStyle = isDark ? "rgba(30, 41, 59, 0.82)" : "rgba(241, 245, 249, 0.88)";
+                ctx.strokeStyle = cl.color || "#60a5fa";
+                ctx.lineWidth = 1.5;
+                drawRoundRect(ctx, bx, by, bw, bh, 6);
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.fillStyle = isDark ? "#f8fafc" : "#0f172a";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(text, pos.x, pos.y);
+            });
+            ctx.restore();
+        }
+
         const activeSelected = selectedId && nodeMap.has(selectedId) ? selectedId : null;
         const activeOutbound = activeSelected && outboundMap.has(activeSelected) ? outboundMap.get(activeSelected) : new Set();
         const activeInbound = activeSelected && inboundMap.has(activeSelected) ? inboundMap.get(activeSelected) : new Set();
 
-        // 1. Draw Edges
-        edges.forEach(e => {
-            const src = nodeMap.get(e.source);
-            const tgt = nodeMap.get(e.target);
-            if (!src || !tgt) return;
+        // 3. Draw Citation Edges
+        if (showCitations && edges.length > 0) {
+            const edgeWidth = Math.max(1.0, Math.min(3.2, 1.2 * Math.pow(relZoom, 0.2)));
+            edges.forEach(e => {
+                const src = nodeMap.get(e.source);
+                const tgt = nodeMap.get(e.target);
+                if (!src || !tgt) return;
 
-            const p1 = worldToScreen(src.x, src.y);
-            const p2 = worldToScreen(tgt.x, tgt.y);
-            const tgtRadius = (5.0 + 2.5 * Math.sqrt(tgt.in_degree)) * Math.max(0.6, Math.min(1.4, state.zoom));
+                const p1 = worldToScreen(src.x, src.y);
+                const p2 = worldToScreen(tgt.x, tgt.y);
+                const tgtRadius = getNodeRadius(tgt);
 
-            if (activeSelected) {
-                if (e.source === activeSelected) {
-                    // Outbound citation: Selected paper cites this target paper (Cyan)
-                    drawArrow(p1.x, p1.y, p2.x, p2.y, '#38bdf8', 2.2, 0.95, tgtRadius);
-                } else if (e.target === activeSelected) {
-                    // Inbound citation: Source paper cites the selected paper (Gold)
-                    drawArrow(p1.x, p1.y, p2.x, p2.y, '#f59e0b', 2.2, 0.95, tgtRadius);
+                if (activeSelected) {
+                    if (e.source === activeSelected) {
+                        // Outbound citation: Selected paper cites this target paper (Cyan)
+                        drawArrow(p1.x, p1.y, p2.x, p2.y, '#38bdf8', Math.max(2.2, edgeWidth * 1.5), 0.95, tgtRadius);
+                    } else if (e.target === activeSelected) {
+                        // Inbound citation: Source paper cites the selected paper (Gold)
+                        drawArrow(p1.x, p1.y, p2.x, p2.y, '#f59e0b', Math.max(2.2, edgeWidth * 1.5), 0.95, tgtRadius);
+                    } else {
+                        // Unrelated edge: faint
+                        drawArrow(p1.x, p1.y, p2.x, p2.y, isDark ? '#475569' : '#94a3b8', edgeWidth * 0.75, 0.04, tgtRadius);
+                    }
                 } else {
-                    // Unrelated edge: faint
-                    drawArrow(p1.x, p1.y, p2.x, p2.y, isDark ? '#475569' : '#94a3b8', 0.8, 0.05, tgtRadius);
+                    // No paper selected: soft citation mesh
+                    const alpha = mode === "semantic" ? 0.08 : 0.16;
+                    drawArrow(p1.x, p1.y, p2.x, p2.y, isDark ? '#64748b' : '#94a3b8', edgeWidth, alpha, tgtRadius);
                 }
-            } else {
-                // No paper selected: draw all citation links softly
-                drawArrow(p1.x, p1.y, p2.x, p2.y, isDark ? '#64748b' : '#94a3b8', 1.0, 0.16, tgtRadius);
-            }
-        });
+            });
+        }
 
-        // 2. Draw Nodes
+        // 4. Draw Nodes
         nodes.forEach(n => {
             const pos = worldToScreen(n.x, n.y);
-            if (pos.x < -50 || pos.x > width + 50 || pos.y < -50 || pos.y > height + 50) return;
+            if (pos.x < -60 || pos.x > width + 60 || pos.y < -60 || pos.y > height + 60) return;
 
-            const baseRadius = 5.0 + 2.5 * Math.sqrt(n.in_degree);
-            let radius = baseRadius * Math.max(0.6, Math.min(1.4, state.zoom));
+            let radius = getNodeRadius(n);
             const isSelected = n.id === activeSelected;
             const isHovered = state.hoveredNode && state.hoveredNode.id === n.id;
             const isOutbound = activeOutbound.has(n.id);
             const isInbound = activeInbound.has(n.id);
 
-            let alpha = 0.9;
+            let alpha = 0.92;
             if (activeSelected) {
                 if (isSelected || isOutbound || isInbound) {
                     alpha = 1.0;
@@ -206,7 +302,7 @@ window.__mountReferenceGraph = function(rawData) {
             ctx.save();
             ctx.globalAlpha = alpha;
 
-            // Halo rings for selected or neighbors
+            // Halo rings for selected, neighbors, or hover
             if (isSelected) {
                 radius += 4;
                 ctx.strokeStyle = '#60a5fa';
@@ -244,7 +340,7 @@ window.__mountReferenceGraph = function(rawData) {
 
             // Node body
             if (n.is_external) {
-                ctx.fillStyle = isDark ? 'rgba(168, 85, 247, 0.22)' : 'rgba(168, 85, 247, 0.12)';
+                ctx.fillStyle = isDark ? 'rgba(168, 85, 247, 0.25)' : 'rgba(168, 85, 247, 0.15)';
                 ctx.beginPath();
                 ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
                 ctx.fill();
@@ -270,11 +366,11 @@ window.__mountReferenceGraph = function(rawData) {
             ctx.restore();
         });
 
-        // 3. Draw Labels (Pass 2 with Spatial Collision Avoidance & Pill Badges)
+        // 5. Draw Labels with Spatial Collision Avoidance & Deep Zoom Adaptivity
         const labelCandidates = [];
         nodes.forEach(n => {
             const pos = worldToScreen(n.x, n.y);
-            if (pos.x < -120 || pos.x > width + 120 || pos.y < -120 || pos.y > height + 120) return;
+            if (pos.x < -140 || pos.x > width + 140 || pos.y < -140 || pos.y > height + 140) return;
 
             const isSelected = n.id === activeSelected;
             const isHovered = state.hoveredNode && state.hoveredNode.id === n.id;
@@ -287,18 +383,20 @@ window.__mountReferenceGraph = function(rawData) {
             } else if (isHovered) {
                 priority = 5000;
             } else if (isOutbound || isInbound) {
-                priority = 2000 + n.in_degree;
-            } else if (n.in_degree >= 4) {
-                priority = 500 + n.in_degree;
-            } else if (state.zoom > 0.75 && n.in_degree >= 1) {
-                priority = 100 + n.in_degree;
-            } else if (state.zoom > 1.2) {
-                priority = 50 + n.in_degree;
+                priority = 2000 + (n.in_degree || 0);
+            } else if (n.in_degree >= 3) {
+                priority = 600 + n.in_degree;
+            } else if (relZoom > 1.4 && n.in_degree >= 1) {
+                priority = 250 + n.in_degree;
+            } else if (relZoom > 2.5) {
+                // When zoomed in, all papers become eligible for labels
+                priority = 100 + (n.in_degree || 0);
+            } else if (relZoom > 6.0) {
+                priority = 50 + (n.in_degree || 0);
             }
 
             if (priority > 0) {
-                const baseRadius = 5.0 + 2.5 * Math.sqrt(n.in_degree);
-                const radius = (baseRadius * Math.max(0.6, Math.min(1.4, state.zoom))) + (isSelected ? 4 : 0);
+                const radius = getNodeRadius(n) + (isSelected ? 4 : 0);
                 labelCandidates.push({
                     node: n,
                     pos: pos,
@@ -312,7 +410,7 @@ window.__mountReferenceGraph = function(rawData) {
             }
         });
 
-        // Sort descending so the most prominent papers claim label space first
+        // Sort descending so prominent papers claim label space first
         labelCandidates.sort((a, b) => b.priority - a.priority);
 
         const placedBoxes = [];
@@ -326,12 +424,13 @@ window.__mountReferenceGraph = function(rawData) {
             let mainText = n.author + (n.year ? ` (${n.year})` : '');
             let subText = null;
 
-            if (isSel) {
+            if (isSel || cand.isHovered) {
                 if (n.title) {
-                    subText = n.title.length > 50 ? n.title.substring(0, 47) + '...' : n.title;
+                    subText = n.title.length > 55 ? n.title.substring(0, 52) + '...' : n.title;
                 }
-            } else if (state.zoom > 1.35 && n.title) {
-                subText = n.title.length > 36 ? n.title.substring(0, 33) + '...' : n.title;
+            } else if (relZoom > 2.0 && n.title) {
+                const maxLen = relZoom > 6.0 ? 52 : 36;
+                subText = n.title.length > maxLen ? n.title.substring(0, maxLen - 3) + '...' : n.title;
             }
 
             ctx.font = isSel ? "bold 12px Inter, sans-serif" : "11px Inter, sans-serif";
@@ -342,8 +441,8 @@ window.__mountReferenceGraph = function(rawData) {
                 subW = ctx.measureText(subText).width;
             }
 
-            const boxW = Math.max(mainW, subW) + 12;
-            const boxH = subText ? 31 : 16;
+            const boxW = Math.max(mainW, subW) + 14;
+            const boxH = subText ? 32 : 17;
             const boxX = pos.x - boxW / 2;
             const boxY = pos.y + cand.radius + 4;
 
@@ -354,7 +453,7 @@ window.__mountReferenceGraph = function(rawData) {
                 h: boxH + (padding * 2)
             };
 
-            // Test collision against all already placed label bounding boxes
+            // Spatial collision avoidance: discard if overlapping already placed label
             if (!isSel) {
                 let collides = false;
                 for (let i = 0; i < placedBoxes.length; i++) {
@@ -365,7 +464,7 @@ window.__mountReferenceGraph = function(rawData) {
                         break;
                     }
                 }
-                if (collides) return; // Discard to avoid overlay!
+                if (collides) return;
             }
 
             placedBoxes.push(box);
@@ -375,19 +474,19 @@ window.__mountReferenceGraph = function(rawData) {
             drawRoundRect(ctx, boxX, boxY, boxW, boxH, 4);
 
             if (isSel) {
-                ctx.fillStyle = isDark ? "rgba(30, 58, 138, 0.92)" : "rgba(239, 246, 255, 0.95)";
+                ctx.fillStyle = isDark ? "rgba(30, 58, 138, 0.94)" : "rgba(239, 246, 255, 0.96)";
                 ctx.strokeStyle = "#3b82f6";
                 ctx.lineWidth = 1.5;
             } else if (cand.isInbound) {
-                ctx.fillStyle = isDark ? "rgba(120, 53, 15, 0.88)" : "rgba(254, 243, 199, 0.95)";
+                ctx.fillStyle = isDark ? "rgba(120, 53, 15, 0.90)" : "rgba(254, 243, 199, 0.96)";
                 ctx.strokeStyle = "#f59e0b";
                 ctx.lineWidth = 1.2;
             } else if (cand.isOutbound) {
-                ctx.fillStyle = isDark ? "rgba(12, 74, 110, 0.88)" : "rgba(224, 242, 254, 0.95)";
+                ctx.fillStyle = isDark ? "rgba(12, 74, 110, 0.90)" : "rgba(224, 242, 254, 0.96)";
                 ctx.strokeStyle = "#0284c7";
                 ctx.lineWidth = 1.2;
             } else {
-                ctx.fillStyle = isDark ? "rgba(17, 24, 39, 0.85)" : "rgba(255, 255, 255, 0.92)";
+                ctx.fillStyle = isDark ? "rgba(17, 24, 39, 0.88)" : "rgba(255, 255, 255, 0.94)";
                 ctx.strokeStyle = isDark ? "rgba(75, 85, 99, 0.45)" : "rgba(203, 213, 225, 0.85)";
                 ctx.lineWidth = 1.0;
             }
@@ -405,7 +504,7 @@ window.__mountReferenceGraph = function(rawData) {
 
                 ctx.font = "10px Inter, sans-serif";
                 ctx.fillStyle = isDark ? "#94a3b8" : "#475569";
-                ctx.fillText(subText, pos.x, boxY + 22);
+                ctx.fillText(subText, pos.x, boxY + 23);
             } else {
                 ctx.font = isSel ? "bold 11.5px Inter, sans-serif" : "11px Inter, sans-serif";
                 ctx.fillStyle = isDark ? "#f8fafc" : "#0f172a";
@@ -445,7 +544,7 @@ window.__mountReferenceGraph = function(rawData) {
                 for (let i = nodes.length - 1; i >= 0; i--) {
                     const n = nodes[i];
                     const p = worldToScreen(n.x, n.y);
-                    const r = (5.0 + 2.5 * Math.sqrt(n.in_degree)) * state.zoom + 6;
+                    const r = getNodeHitRadius(n);
                     const distSq = (p.x - mx) * (p.x - mx) + (p.y - my) * (p.y - my);
                     if (distSq <= r * r) {
                         found = n;
@@ -503,7 +602,7 @@ window.__mountReferenceGraph = function(rawData) {
                     for (let i = nodes.length - 1; i >= 0; i--) {
                         const n = nodes[i];
                         const p = worldToScreen(n.x, n.y);
-                        const r = (5.0 + 2.5 * Math.sqrt(n.in_degree)) * state.zoom + 8;
+                        const r = getNodeHitRadius(n);
                         const distSq = (p.x - mx) * (p.x - mx) + (p.y - my) * (p.y - my);
                         if (distSq <= r * r) {
                             selectedId = n.id;
@@ -526,7 +625,7 @@ window.__mountReferenceGraph = function(rawData) {
             for (let i = nodes.length - 1; i >= 0; i--) {
                 const n = nodes[i];
                 const p = worldToScreen(n.x, n.y);
-                const r = (5.0 + 2.5 * Math.sqrt(n.in_degree)) * state.zoom + 8;
+                const r = getNodeHitRadius(n);
                 const distSq = (p.x - mx) * (p.x - mx) + (p.y - my) * (p.y - my);
                 if (distSq <= r * r) {
                     if (window.__sendGraphMsg) {
@@ -543,8 +642,10 @@ window.__mountReferenceGraph = function(rawData) {
             const mx = e.clientX - rect.left;
             const my = e.clientY - rect.top;
 
-            const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
-            const newZoom = Math.max(0.1, Math.min(4.0, state.zoom * zoomFactor));
+            const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87;
+            const minZoom = Math.max(0.03, (state.fitZoom || 0.35) * 0.2);
+            const maxZoom = 50.0;
+            const newZoom = Math.max(minZoom, Math.min(maxZoom, state.zoom * zoomFactor));
 
             state.panX = mx - (mx - state.panX) * (newZoom / state.zoom);
             state.panY = my - (my - state.panY) * (newZoom / state.zoom);
@@ -556,11 +657,32 @@ window.__mountReferenceGraph = function(rawData) {
     }
 
     window.__refGraph = {
+        fitToBounds: function() {
+            fitToBounds(0.86);
+        },
         resetView: function() {
+            fitToBounds(0.86);
+        },
+        zoomIn: function() {
             const parent = canvas.parentElement;
-            state.panX = parent ? parent.clientWidth / 2 : 500;
-            state.panY = parent ? parent.clientHeight / 2 : 400;
-            state.zoom = 0.42;
+            const cx = parent ? parent.clientWidth / 2 : 500;
+            const cy = parent ? parent.clientHeight / 2 : 400;
+            const maxZoom = 50.0;
+            const newZoom = Math.min(maxZoom, state.zoom * 1.38);
+            state.panX = cx - (cx - state.panX) * (newZoom / state.zoom);
+            state.panY = cy - (cy - state.panY) * (newZoom / state.zoom);
+            state.zoom = newZoom;
+            draw();
+        },
+        zoomOut: function() {
+            const parent = canvas.parentElement;
+            const cx = parent ? parent.clientWidth / 2 : 500;
+            const cy = parent ? parent.clientHeight / 2 : 400;
+            const minZoom = Math.max(0.03, (state.fitZoom || 0.35) * 0.2);
+            const newZoom = Math.max(minZoom, state.zoom * 0.72);
+            state.panX = cx - (cx - state.panX) * (newZoom / state.zoom);
+            state.panY = cy - (cy - state.panY) * (newZoom / state.zoom);
+            state.zoom = newZoom;
             draw();
         },
         focusSelected: function() {
@@ -569,7 +691,8 @@ window.__mountReferenceGraph = function(rawData) {
             const parent = canvas.parentElement;
             const cx = parent ? parent.clientWidth / 2 : 500;
             const cy = parent ? parent.clientHeight / 2 : 400;
-            state.zoom = 1.0;
+            const targetZoom = Math.max(state.zoom, (state.fitZoom || 0.35) * 4.5);
+            state.zoom = Math.min(50.0, targetZoom);
             state.panX = cx - (n.x * state.zoom);
             state.panY = cy - (n.y * state.zoom);
             draw();
