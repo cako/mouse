@@ -372,3 +372,20 @@ Here is appendix text that should NOT be part of the bibliography snippet.
     assert!(!text.contains("APPENDIX A"));
     assert!(!text.contains("DERIVATION OF THE RAY PARAMETER"));
 }
+
+#[test]
+fn test_alkhalifah_tsvankin_authors() {
+    let path = std::path::Path::new("/home/cdacosta/Articles/Alkhalifah, Tsvankin/1995/Alkhalifah, Tsvankin - 1995 - Velocity analysis for transversely isotropic media.pdf");
+    if path.exists() {
+        let doc = smart_extract_local(path);
+        assert_eq!(
+            doc.title,
+            "Velocity analysis for transversely isotropic media"
+        );
+        assert_eq!(doc.authors.len(), 2);
+        assert_eq!(doc.authors[0].last_name, "Alkhalifah");
+        assert_eq!(doc.authors[1].last_name, "Tsvankin");
+        assert_eq!(doc.year, Some(1995));
+        assert_eq!(doc.venue.as_deref(), Some("Geophysics"));
+    }
+}

@@ -124,10 +124,35 @@ pub fn is_plausible_title(s: &str) -> bool {
     (alphas as f64) / (non_ws as f64) >= 0.50
 }
 
-/// Checks whether an author name string is plausible (not font-encoding punctuation garbage or control characters).
+/// Checks whether an author surname string is plausible (not font-encoding punctuation garbage,
+/// control characters, mathematical equations, or sentence clauses).
 pub fn is_plausible_author_name(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() || contains_unprintable_or_control(trimmed) {
+        return false;
+    }
+    // Reject sentence-ending punctuation or clause delimiters in surnames
+    if trimmed.contains([
+        ';', '?', '!', ':', '"', '(', ')', '[', ']', '{', '}', '→', '=', '+', '$', '<', '>', '/',
+        '\\',
+    ]) {
+        return false;
+    }
+    // A surname must not contain a period unless it is a recognized generational suffix/abbrev (e.g. "Jr.", "Sr.", "St.")
+    if trimmed.contains('.')
+        && !trimmed.ends_with("Jr.")
+        && !trimmed.ends_with("Sr.")
+        && !trimmed.starts_with("St.")
+    {
+        return false;
+    }
+    // Surnames in academic literature have at most 3 words (e.g. "da Costa Filho", "van der Werff")
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    // Reject if any word contains digits
+    if words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit())) {
         return false;
     }
     let alphas = trimmed.chars().filter(|c| c.is_alphabetic()).count();
@@ -139,7 +164,49 @@ pub fn is_plausible_author_name(s: &str) -> bool {
         return false;
     }
     // Reject strings dominated by symbols/punctuation
-    (alphas as f64) / (non_ws as f64) >= 0.55
+    (alphas as f64) / (non_ws as f64) >= 0.70
+}
+
+/// Checks whether an author given/first name string is plausible.
+pub fn is_plausible_first_name(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if contains_unprintable_or_control(trimmed) {
+        return false;
+    }
+    // Reject clause delimiters and math symbols
+    if trimmed.contains([
+        ';', '?', '!', ':', '"', '(', ')', '[', ']', '{', '}', '→', '=', '+', '$', '<', '>', '/',
+        '\\',
+    ]) {
+        return false;
+    }
+    // Given names can have initials ending in '.' (e.g. "A." or "Wm."),
+    // but a period after a word of length > 2 (e.g. "methods.", "valid.") is sentence punctuation!
+    for word in trimmed.split_whitespace() {
+        if let Some(stem) = word.strip_suffix('.') {
+            if stem.len() > 2 {
+                return false;
+            }
+        }
+    }
+    // Given names have at most 4 words (e.g. "Carlos Alberto da Costa")
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() > 4 {
+        return false;
+    }
+    // Reject if any word contains digits
+    if words.iter().any(|w| w.chars().any(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    let alphas = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+    let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws > 0 && (alphas as f64) / (non_ws as f64) < 0.60 {
+        return false;
+    }
+    true
 }
 
 /// Cleans an author name token (e.g. `first_name` or `last_name`), stripping

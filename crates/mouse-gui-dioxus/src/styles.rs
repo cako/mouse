@@ -1509,6 +1509,8 @@ body {
   position: relative;
   width: 100%;
   height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
   background: var(--bg-app);
   display: flex;
@@ -1518,6 +1520,8 @@ body {
 .graph-canvas {
   width: 100%;
   height: 100%;
+  flex: 1;
+  min-height: 0;
   display: block;
   cursor: grab;
 }
@@ -1564,16 +1568,17 @@ body {
   left: 16px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 12px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
   z-index: 10;
   font-size: 11.5px;
   color: var(--text-secondary);
-  pointer-events: none;
+  pointer-events: auto;
+  max-width: 320px;
 }
 
 .legend-item {
@@ -1582,11 +1587,45 @@ body {
   gap: 6px;
 }
 
+.legend-item.clickable {
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 5px;
+  transition: all 0.12s ease;
+  user-select: none;
+}
+
+.legend-item.clickable:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.legend-item.clickable.active {
+  background: rgba(59, 130, 246, 0.18);
+  border: 1px solid #3b82f6;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.legend-label {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.legend-count {
+  font-size: 10px;
+  opacity: 0.65;
+  margin-left: 4px;
+}
+
 .legend-dot {
   width: 10px;
   height: 10px;
   border-radius: 50%;
   display: inline-block;
+  flex-shrink: 0;
 }
 
 .graph-tooltip {

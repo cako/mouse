@@ -112,6 +112,26 @@ impl Author {
     pub fn as_str(&self) -> &str {
         self.display_name()
     }
+
+    /// Verifies whether this author object represents a plausible human/academic name,
+    /// rejecting sentence fragments, affiliation lines, and corrupt text.
+    pub fn is_plausible(&self) -> bool {
+        let last = self.last_name.trim();
+        if last.is_empty() || last.eq_ignore_ascii_case("unknown") {
+            return false;
+        }
+        if !crate::text_utils::is_plausible_author_name(last) {
+            return false;
+        }
+        if !crate::text_utils::is_plausible_first_name(&self.first_name) {
+            return false;
+        }
+        let total_words = self.full_name().split_whitespace().count();
+        if total_words > 5 {
+            return false;
+        }
+        true
+    }
 }
 
 impl std::fmt::Display for Author {
@@ -707,6 +727,9 @@ impl Document {
 
     /// Checks if bibliographic metadata has been extracted or enriched
     pub fn has_metadata(&self) -> bool {
+        if self.needs_attention() {
+            return false;
+        }
         self.tags.iter().any(|t| {
             t == "extracted:local"
                 || t == "stage1:completed"
@@ -717,6 +740,21 @@ impl Document {
                 || t == "stage2:gemini"
         }) || self.is_enriched()
             || self.pdftotext_content.is_some()
+    }
+
+    /// Evaluates if a document needs parsing attention (missing identifiers, unknown or implausible authors, or missing title)
+    pub fn needs_attention(&self) -> bool {
+        self.title.is_empty()
+            || self.title == "Untitled"
+            || self.authors.is_empty()
+            || self.authors.iter().any(|a| !a.is_plausible())
+            || (!self.is_enriched()
+                && !self
+                    .tags
+                    .iter()
+                    .any(|t| t == "stage2:gemini" || t == "enriched_by:gemini")
+                && self.doi.is_none()
+                && self.arxiv_id.is_none())
     }
 
     /// Label describing the origin and status of bibliographic metadata

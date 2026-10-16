@@ -42,6 +42,7 @@ pub fn render_landscape(
     let mut show_ghosts = use_signal(|| true);
     let mut min_citations = use_signal(|| 1usize);
     let mut show_semantic_citations = use_signal(|| false);
+    let mut selected_cluster = use_signal(|| None::<i64>);
 
     let cluster_metadata = [
         (0, "Data Regularization & Stacking", "#3b82f6"),
@@ -53,8 +54,6 @@ pub fn render_landscape(
         (6, "Ultrasound & Ray Tracing", "#eab308"),
         (7, "Neural Networks & Optimization", "#6366f1"),
     ];
-
-    let mut cluster_labels_json = Vec::new();
 
     let mut edges_json: Vec<serde_json::Value> = edges
         .iter()
@@ -112,7 +111,6 @@ pub fn render_landscape(
                 ghost_count = landmarks.len();
                 for l in landmarks {
                     let node_id = format!("ext:{}", l.key);
-                    // Use true FastEmbed coordinates from ref_projections!
                     let (x, y, cluster) = if let Some(p) = ref_proj_map.get(node_id.as_str()) {
                         (p.x, p.y, p.cluster)
                     } else {
@@ -171,20 +169,32 @@ pub fn render_landscape(
                 }));
             }
         }
+    }
 
-        cluster_labels_json = cluster_metadata
-            .iter()
-            .filter_map(|&(c_id, label, color)| {
-                let mut sum_x = 0.0;
-                let mut sum_y = 0.0;
-                let mut cnt = 0;
-                for p in &projections {
-                    if p.cluster == c_id {
-                        sum_x += p.x;
-                        sum_y += p.y;
-                        cnt += 1;
-                    }
-                }
+    // Compute cluster counts and screen centroids across all active landscape nodes
+    let mut cluster_counts: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::new();
+    let mut cluster_sums: std::collections::HashMap<i64, (f64, f64, usize)> =
+        std::collections::HashMap::new();
+
+    for n in &nodes {
+        if let Some(c_id) = n.get("cluster").and_then(|c| c.as_i64()) {
+            if (0..8).contains(&c_id) {
+                let x = n.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = n.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let entry = cluster_sums.entry(c_id).or_insert((0.0, 0.0, 0));
+                entry.0 += x;
+                entry.1 += y;
+                entry.2 += 1;
+                *cluster_counts.entry(c_id).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let cluster_labels_json: Vec<serde_json::Value> = cluster_metadata
+        .iter()
+        .filter_map(|&(c_id, label, color)| {
+            if let Some(&(sum_x, sum_y, cnt)) = cluster_sums.get(&(c_id as i64)) {
                 if cnt > 0 {
                     Some(json!({
                         "cluster": c_id,
@@ -197,9 +207,11 @@ pub fn render_landscape(
                 } else {
                     None
                 }
-            })
-            .collect();
-    }
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let total_nodes = nodes.len();
     let total_edges = edges_json.len();
@@ -218,6 +230,7 @@ pub fn render_landscape(
         "nodes": nodes,
         "edges": edges_json,
         "selected_id": cur_sel,
+        "selected_cluster": *selected_cluster.read(),
         "show_citations": show_citations_val,
         "cluster_labels": cluster_labels_json,
     }))
@@ -245,6 +258,19 @@ pub fn render_landscape(
                         let title_part = id.trim_start_matches("ext:");
                         notification.set(Some(format!("Selected Reference: {title_part}")));
                     }
+                } else if let Some(c_str) = msg.strip_prefix("SELECT_CLUSTER:") {
+                    if let Ok(c_id) = c_str.parse::<i64>() {
+                        selected_cluster.set(Some(c_id));
+                        if let Some(&(_, label, _)) =
+                            cluster_metadata.iter().find(|(id, _, _)| *id == c_id)
+                        {
+                            notification.set(Some(format!("Focused Group: {label}")));
+                        }
+                    }
+                } else if msg == "CLEAR_CLUSTER" {
+                    selected_cluster.set(None);
+                } else if msg == "DESELECT" {
+                    selected_id.set(None);
                 } else if let Some(id) = msg.strip_prefix("OPEN:") {
                     if id.starts_with("ext:") {
                         notification.set(Some(
@@ -261,20 +287,18 @@ pub fn render_landscape(
                             }
                         }
                     }
+                } else if let Some(err) = msg.strip_prefix("ERROR:") {
+                    eprintln!("[Landscape JS ERROR] {err}");
+                } else if let Some(log) = msg.strip_prefix("LOG:") {
+                    eprintln!("[Landscape JS LOG] {log}");
                 }
             }
         });
     });
 
-    // Provide graph data and initialize engine
-    let escaped_json = graph_data_json
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace('\n', " ");
-
     let script = include_str!("reference_graph.js");
     let _ = document::eval(script);
-    let init_call = format!("window.__mountReferenceGraph('{escaped_json}');");
+    let init_call = format!("window.__mountReferenceGraph({});", graph_data_json);
     let _ = document::eval(&init_call);
 
     // Pre-compute RSX classes and labels
@@ -359,6 +383,22 @@ pub fn render_landscape(
                     }
                 }
 
+                // Active Cluster Filter Clear Badge
+                if let Some(active_c) = *selected_cluster.read() {
+                    if let Some(&(_, label, color)) = cluster_metadata.iter().find(|(id, _, _)| *id == active_c) {
+                        button {
+                            class: "btn btn-sm btn-primary",
+                            style: "border-color: {color};",
+                            onclick: move |_| {
+                                selected_cluster.set(None);
+                                let _ = document::eval("window.__refGraph && window.__refGraph.clearClusterFocus();");
+                            },
+                            title: "Click to reset cluster filter and show all groups",
+                            "🏷️ {label} ✕"
+                        }
+                    }
+                }
+
                 // Universal Navigation & Deep Zoom Controls
                 button {
                     class: "btn btn-sm",
@@ -402,7 +442,7 @@ pub fn render_landscape(
 
             // Legend Panel
             if mode == LandscapeMode::Reference {
-                div { class: "graph-legend",
+                div { class: "graph-legend", style: "max-height: 260px; overflow-y: auto;",
                     div { class: "legend-item",
                         span { class: "legend-dot", style: "background: #38bdf8;" }
                         span { "Outbound Reference (Cited by selected)" }
@@ -417,17 +457,95 @@ pub fn render_landscape(
                             span { "Discovered Landmark ({ghost_count} unowned seminal works)" }
                         }
                     }
+                    div { style: "height: 1px; background: var(--border); margin: 3px 0;" }
+                    div { style: "display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px;",
+                        span { style: "font-weight: 600; font-size: 11px; color: var(--text-primary);", "Topic Groups" }
+                        if selected_cluster.read().is_some() {
+                            button {
+                                class: "btn btn-xs",
+                                style: "font-size: 10px; padding: 1px 6px;",
+                                onclick: move |_| {
+                                    selected_cluster.set(None);
+                                    let _ = document::eval("window.__refGraph && window.__refGraph.clearClusterFocus();");
+                                },
+                                "Show All"
+                            }
+                        }
+                    }
+                    for &(c_id, label, color) in cluster_metadata.iter() {
+                        {
+                            let is_active = *selected_cluster.read() == Some(c_id);
+                            let item_class = if is_active { "legend-item clickable active" } else { "legend-item clickable" };
+                            let cnt = cluster_counts.get(&c_id).copied().unwrap_or(0);
+                            rsx! {
+                                div {
+                                    key: "{c_id}",
+                                    class: "{item_class}",
+                                    onclick: move |_| {
+                                        let cur = *selected_cluster.read();
+                                        if cur == Some(c_id) {
+                                            selected_cluster.set(None);
+                                            let _ = document::eval("window.__refGraph && window.__refGraph.clearClusterFocus();");
+                                        } else {
+                                            selected_cluster.set(Some(c_id));
+                                            let js = format!("window.__refGraph && window.__refGraph.focusCluster({c_id});");
+                                            let _ = document::eval(&js);
+                                        }
+                                    },
+                                    span { class: "legend-dot", style: "background: {color};" }
+                                    span { class: "legend-label", "{label}" }
+                                    if cnt > 0 {
+                                        span { class: "legend-count", "({cnt})" }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
                 div { class: "graph-legend",
-                    style: "max-height: 220px; overflow-y: auto;",
-                    div { style: "font-weight: 600; font-size: 11px; margin-bottom: 4px; color: var(--text-primary);",
-                        "Semantic Topic Clusters"
+                    style: "max-height: 260px; overflow-y: auto;",
+                    div { style: "display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;",
+                        span { style: "font-weight: 600; font-size: 11px; color: var(--text-primary);", "Semantic Topic Groups" }
+                        if selected_cluster.read().is_some() {
+                            button {
+                                class: "btn btn-xs",
+                                style: "font-size: 10px; padding: 1px 6px;",
+                                onclick: move |_| {
+                                    selected_cluster.set(None);
+                                    let _ = document::eval("window.__refGraph && window.__refGraph.clearClusterFocus();");
+                                },
+                                "Show All"
+                            }
+                        }
                     }
                     for &(c_id, label, color) in cluster_metadata.iter() {
-                        div { key: "{c_id}", class: "legend-item",
-                            span { class: "legend-dot", style: "background: {color};" }
-                            span { "{label}" }
+                        {
+                            let is_active = *selected_cluster.read() == Some(c_id);
+                            let item_class = if is_active { "legend-item clickable active" } else { "legend-item clickable" };
+                            let cnt = cluster_counts.get(&c_id).copied().unwrap_or(0);
+                            rsx! {
+                                div {
+                                    key: "{c_id}",
+                                    class: "{item_class}",
+                                    onclick: move |_| {
+                                        let cur = *selected_cluster.read();
+                                        if cur == Some(c_id) {
+                                            selected_cluster.set(None);
+                                            let _ = document::eval("window.__refGraph && window.__refGraph.clearClusterFocus();");
+                                        } else {
+                                            selected_cluster.set(Some(c_id));
+                                            let js = format!("window.__refGraph && window.__refGraph.focusCluster({c_id});");
+                                            let _ = document::eval(&js);
+                                        }
+                                    },
+                                    span { class: "legend-dot", style: "background: {color};" }
+                                    span { class: "legend-label", "{label}" }
+                                    if cnt > 0 {
+                                        span { class: "legend-count", "({cnt})" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

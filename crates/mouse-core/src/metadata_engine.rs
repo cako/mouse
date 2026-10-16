@@ -51,10 +51,6 @@ static ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
 static PII_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bPII:?\s*([S0-9][0-9A-Za-z\(\)\-]{10,25})").unwrap());
 
-static MENDELEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?P<authors>.+?)\s*-\s*(?P<year>\d{4})\s*-\s*(?P<title>.+)$").unwrap()
-});
-
 static REF_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:R\s*E\s*F\s*E\s*R\s*E\s*N\s*C\s*E\s*S|B\s*I\s*B\s*L\s*I\s*O\s*G\s*R\s*A\s*P\s*H\s*Y|R\s*E\s*F\s*E\s*R\s*Ê\s*N\s*C\s*I\s*A\s*S|LITERATURE\s+CITED|General\s+References)\s*\n").unwrap()
 });
@@ -126,26 +122,29 @@ impl MetadataEngine {
         let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
         let doi = extract_doi_from_context(&file_name, &header_text, Some(&raw_pdf_info));
 
-        // Parse Mendeley filename heuristics if available
-        let mendeley_parsed = MENDELEY_RE.captures(&stem).map(|caps| {
-            let authors_raw = caps
-                .name("authors")
-                .map(|m| m.as_str())
-                .unwrap_or("Unknown");
-            let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
-            let title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
-            (authors_raw.to_string(), year, clean_title(title))
-        });
-
-        let mut enriched_title = embedded_title;
-        let mut enriched_authors = embedded_authors;
-        let mut enriched_pub_date = embedded_year.map(|y| y.to_string());
-        let mut enriched_year = embedded_year;
-        let mut enriched_venue = None;
-        let mut enriched_publisher = None;
+        let mut enriched_title =
+            embedded_title.filter(|t| crate::text_utils::is_plausible_title(t));
+        let mut enriched_authors: Vec<Author> = embedded_authors
+            .into_iter()
+            .filter(|a| a.is_plausible())
+            .collect();
+        let mut enriched_year = extract_year_from_header_text(&header_text).or(embedded_year);
+        let mut enriched_pub_date = enriched_year.map(|y| y.to_string());
+        let mut enriched_venue = crate::publisher::detect_venue_in_text(&header_text);
+        let mut enriched_publisher = crate::publisher::detect_publisher_in_text(&header_text);
         let mut enriched_keywords = embedded_keywords;
         let mut enriched_doi = doi.clone();
         let mut enriched_arxiv = arxiv_id.clone();
+
+        if enriched_title.is_none() && !header_text.trim().is_empty() {
+            enriched_title = extract_candidate_title_from_text(&header_text);
+        }
+        if enriched_authors.is_empty() && !header_text.trim().is_empty() {
+            let candidates = extract_candidate_authors_from_text(&header_text);
+            if !candidates.is_empty() && candidates.iter().all(|a| a.is_plausible()) {
+                enriched_authors = candidates;
+            }
+        }
 
         // Fallback to identifiers already recorded in DB if text extraction missed them
         let id_candidate = format!("{:016x}", compute_path_hash(path));
@@ -232,43 +231,54 @@ impl MetadataEngine {
             }
         }
 
-        // Branch C: Bibliographic search on CrossRef if title/author parsed from Mendeley
+        // Branch C: Bibliographic search on CrossRef using content title and authors
         if !resolved_via_api {
-            if let Some((author_raw, year_opt, title_cand)) = &mendeley_parsed {
-                tracing::info!("Searching CrossRef for bibliographic query: {}", title_cand);
-                let first_author_raw = author_raw.split(',').next().unwrap_or(author_raw).trim();
-                let first_author = crate::text_utils::clean_author_token(first_author_raw);
-                if let Ok(Some(cr_meta)) = self
-                    .crossref
-                    .search_bibliographic(title_cand, &first_author)
-                {
-                    enriched_title = Some(clean_title(&cr_meta.title));
-                    enriched_authors = cr_meta.authors;
-                    enriched_pub_date = cr_meta.publication_date;
-                    enriched_year = cr_meta.year.or(*year_opt);
-                    enriched_venue = cr_meta.venue;
-                    enriched_publisher = cr_meta.publisher;
-                    enriched_doi = cr_meta.doi;
-                    if !cr_meta.author_keywords.is_empty() {
-                        enriched_keywords = cr_meta.author_keywords;
+            if let (Some(ref t), Some(first_author)) = (&enriched_title, enriched_authors.first()) {
+                if crate::text_utils::is_plausible_title(t) && first_author.is_plausible() {
+                    let author_last =
+                        crate::text_utils::clean_author_token(&first_author.last_name);
+                    if !author_last.is_empty() {
+                        tracing::info!(
+                            "Searching CrossRef for bibliographic query: {} ({})",
+                            t,
+                            author_last
+                        );
+                        if let Ok(Some(cr_meta)) =
+                            self.crossref.search_bibliographic(t, &author_last)
+                        {
+                            enriched_title = Some(clean_title(&cr_meta.title));
+                            enriched_authors = cr_meta.authors;
+                            enriched_pub_date = cr_meta.publication_date;
+                            enriched_year = cr_meta.year.or(enriched_year);
+                            enriched_venue = cr_meta.venue;
+                            enriched_publisher = cr_meta.publisher;
+                            enriched_doi = cr_meta.doi;
+                            if !cr_meta.author_keywords.is_empty() {
+                                enriched_keywords = cr_meta.author_keywords;
+                            }
+                            if !cr_meta.references.is_empty() {
+                                references = cr_meta.references;
+                            }
+                            if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
+                                abstract_text = cr_meta.abstract_text;
+                            }
+                            resolved_via_api = true;
+                        }
                     }
-                    if !cr_meta.references.is_empty() {
-                        references = cr_meta.references;
-                    }
-                    if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
-                        abstract_text = cr_meta.abstract_text;
-                    }
-                    resolved_via_api = true;
                 }
             }
         }
 
-        // Step 4: Fallback to LLM Agent (Gemini Flash) if API resolution failed or metadata has gaps
+        // Step 4: Fallback to LLM Agent (Gemini Flash) if API resolution failed or metadata has gaps / missing DOI
         let needs_llm_fallback = !resolved_via_api
+            || enriched_doi.is_none()
             || enriched_authors.is_empty()
+            || enriched_authors.iter().any(|a| !a.is_plausible())
+            || enriched_title.is_none()
             || enriched_venue.is_none()
             || enriched_publisher.is_none();
 
+        let mut enriched_by_gemini = false;
         if needs_llm_fallback {
             if let Some(ref llm) = self.llm {
                 tracing::info!("Invoking Gemini Flash LLM metadata extraction fallback...");
@@ -277,8 +287,9 @@ impl MetadataEngine {
                     header_text, references_text
                 );
                 if let Ok(llm_meta) = llm.extract(&snippet) {
+                    enriched_by_gemini = true;
                     if enriched_title.is_none() || enriched_title.as_deref() == Some("Untitled") {
-                        enriched_title = Some(llm_meta.title);
+                        enriched_title = Some(clean_title(&llm_meta.title));
                     }
                     if !llm_meta.authors.is_empty() {
                         enriched_authors = llm_meta.authors;
@@ -295,10 +306,10 @@ impl MetadataEngine {
                     if enriched_publisher.is_none() {
                         enriched_publisher = llm_meta.publisher;
                     }
-                    if enriched_doi.is_none() {
+                    if enriched_doi.is_none() && llm_meta.doi.is_some() {
                         enriched_doi = llm_meta.doi;
                     }
-                    if enriched_arxiv.is_none() {
+                    if enriched_arxiv.is_none() && llm_meta.arxiv_id.is_some() {
                         enriched_arxiv = llm_meta.arxiv_id;
                     }
                     if enriched_keywords.is_empty() {
@@ -306,6 +317,36 @@ impl MetadataEngine {
                     }
                     if references.is_empty() && !llm_meta.references.is_empty() {
                         references = llm_meta.references;
+                    }
+
+                    // If Gemini discovered a DOI, attempt CrossRef verification
+                    if !resolved_via_api {
+                        if let Some(ref d) = enriched_doi {
+                            if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
+                                if !cr_meta.title.is_empty() {
+                                    enriched_title = Some(clean_title(&cr_meta.title));
+                                }
+                                if !cr_meta.authors.is_empty() {
+                                    enriched_authors = cr_meta.authors;
+                                }
+                                if cr_meta.publication_date.is_some() {
+                                    enriched_pub_date = cr_meta.publication_date;
+                                }
+                                if cr_meta.year.is_some() {
+                                    enriched_year = cr_meta.year;
+                                }
+                                if cr_meta.venue.is_some() {
+                                    enriched_venue = cr_meta.venue;
+                                }
+                                if cr_meta.publisher.is_some() {
+                                    enriched_publisher = cr_meta.publisher;
+                                }
+                                if references.is_empty() && !cr_meta.references.is_empty() {
+                                    references = cr_meta.references;
+                                }
+                                resolved_via_api = true;
+                            }
+                        }
                     }
                 }
             }
@@ -327,23 +368,13 @@ impl MetadataEngine {
         }
 
         // Final fallbacks for title and author if completely missing
-        let final_title = enriched_title.unwrap_or_else(|| {
-            mendeley_parsed
-                .as_ref()
-                .map(|(_, _, t)| t.clone())
-                .unwrap_or_else(|| clean_title(&stem))
-        });
+        let final_title = enriched_title.unwrap_or_else(|| clean_title(&stem));
 
         if enriched_authors.is_empty() {
-            if let Some((author_raw, _, _)) = &mendeley_parsed {
-                enriched_authors = crate::scanner::parse_authors_string(author_raw);
-            } else {
-                enriched_authors = vec![Author::new("", "Unknown")];
-            }
+            enriched_authors = vec![Author::new("", "Unknown")];
         }
 
-        let final_year =
-            enriched_year.or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y));
+        let final_year = enriched_year;
 
         // Normalize venue into long title, short title, and publisher
         let mut final_venue = enriched_venue;
@@ -370,11 +401,7 @@ impl MetadataEngine {
         let is_thesis = final_venue
             .as_deref()
             .map(crate::venue::is_thesis_venue)
-            .unwrap_or(false)
-            || mendeley_parsed
-                .as_ref()
-                .map(|(_, _, t)| crate::venue::is_thesis_venue(t))
-                .unwrap_or(false);
+            .unwrap_or(false);
         if is_thesis && enriched_authors.len() > 1 {
             enriched_authors.truncate(1);
         }
@@ -399,6 +426,22 @@ impl MetadataEngine {
         ));
 
         let id = format!("{:016x}", compute_path_hash(path));
+
+        let mut tags = Vec::new();
+        if enriched_by_gemini {
+            tags.push("enriched_by:gemini".to_string());
+            tags.push("stage2:gemini".to_string());
+        }
+        if resolved_via_api {
+            tags.push("enriched_by:api".to_string());
+            tags.push("stage2:api".to_string());
+        }
+
+        let processing_status = if resolved_via_api || enriched_by_gemini {
+            ProcessingStatus::Enriched
+        } else {
+            ProcessingStatus::Parsed
+        };
 
         let doc = Document {
             id,
@@ -435,11 +478,11 @@ impl MetadataEngine {
             decompiled_content: None,
             references,
             files,
-            tags: Vec::new(),
+            tags,
             file_size_bytes,
             duplicate_paths: Vec::new(),
             simhash,
-            processing_status: ProcessingStatus::Enriched,
+            processing_status,
             document_type: DocumentType::Document,
         };
 
@@ -507,13 +550,10 @@ impl MetadataEngine {
             }
         }
 
-        if updated.authors.is_empty()
-            || updated.authors[0].last_name == "Unknown"
-            || !crate::text_utils::is_plausible_author_name(&updated.authors[0].last_name)
-        {
+        if updated.authors.is_empty() || updated.authors.iter().any(|a| !a.is_plausible()) {
             let valid_emb: Vec<Author> = embedded_authors
                 .into_iter()
-                .filter(|a| crate::text_utils::is_plausible_author_name(&a.last_name))
+                .filter(|a| a.is_plausible())
                 .collect();
             if !valid_emb.is_empty() {
                 updated.authors = valid_emb;
@@ -584,7 +624,18 @@ impl MetadataEngine {
 
     /// Stage 2a Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID,
     /// including downloading arXiv LaTeX (.tex) fulltext if available.
+    /// Stage 2a Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID,
+    /// including downloading arXiv LaTeX (.tex) fulltext if available. If identifiers are unresolved,
+    /// routes to Gemini Flash LLM for comprehensive extraction.
     pub fn populate_from_identifiers(&self, doc: &Document) -> Result<Document, EngineError> {
+        self.populate_from_identifiers_internal(doc, true)
+    }
+
+    fn populate_from_identifiers_internal(
+        &self,
+        doc: &Document,
+        allow_llm: bool,
+    ) -> Result<Document, EngineError> {
         let mut updated = doc.clone();
         let mut resolved = false;
 
@@ -670,83 +721,70 @@ impl MetadataEngine {
             }
         }
 
-        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef bibliographic search
+        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef bibliographic search using content title and authors
         if !resolved {
-            let stem = updated
-                .file_name
-                .strip_suffix(".pdf")
-                .unwrap_or(&updated.file_name);
-            let mendeley_author = MENDELEY_RE.captures(stem).and_then(|caps| {
-                caps.name("authors").map(|m| {
-                    let raw = m.as_str();
-                    let first = raw.split(',').next().unwrap_or(raw).trim();
-                    crate::text_utils::clean_author_token(first)
-                })
-            });
-            let mendeley_title = MENDELEY_RE
-                .captures(stem)
-                .and_then(|caps| caps.name("title").map(|m| clean_title(m.as_str())));
+            let first_author = updated
+                .authors
+                .first()
+                .filter(|a| a.is_plausible())
+                .map(|a| crate::text_utils::clean_author_token(&a.last_name));
 
-            let search_author = mendeley_author
-                .as_deref()
-                .filter(|a| !a.is_empty() && *a != "Unknown")
-                .or_else(|| {
-                    updated
-                        .authors
-                        .first()
-                        .map(|a| a.last_name.as_str())
-                        .filter(|l| !l.is_empty() && *l != "Unknown")
-                })
-                .unwrap_or("");
-
-            let search_title = mendeley_title
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&updated.title);
-
-            if !search_title.is_empty() && search_title != "Untitled" && !search_author.is_empty() {
-                tracing::info!(
-                    "Searching CrossRef for: {} ({})",
-                    search_title,
-                    search_author
-                );
-                if let Ok(Some(cr_meta)) = self
-                    .crossref
-                    .search_bibliographic(search_title, search_author)
+            if let Some(author_last) = first_author {
+                if !updated.title.is_empty()
+                    && updated.title != "Untitled"
+                    && crate::text_utils::is_plausible_title(&updated.title)
+                    && !author_last.is_empty()
                 {
-                    updated.title = clean_title(&cr_meta.title);
-                    if !cr_meta.authors.is_empty() {
-                        updated.authors = cr_meta.authors;
+                    tracing::info!(
+                        "Searching CrossRef for: {} ({})",
+                        updated.title,
+                        author_last
+                    );
+                    if let Ok(Some(cr_meta)) = self
+                        .crossref
+                        .search_bibliographic(&updated.title, &author_last)
+                    {
+                        updated.title = clean_title(&cr_meta.title);
+                        if !cr_meta.authors.is_empty() {
+                            updated.authors = cr_meta.authors;
+                        }
+                        if cr_meta.publication_date.is_some() {
+                            updated.publication_date = cr_meta.publication_date;
+                        }
+                        if cr_meta.year.is_some() {
+                            updated.year = cr_meta.year;
+                        }
+                        if cr_meta.venue.is_some() {
+                            updated.venue = cr_meta.venue;
+                        }
+                        if cr_meta.publisher.is_some() {
+                            updated.publisher = cr_meta.publisher;
+                        }
+                        if cr_meta.doi.is_some() {
+                            updated.doi = cr_meta.doi;
+                        }
+                        if !cr_meta.author_keywords.is_empty() {
+                            updated.author_keywords = cr_meta.author_keywords;
+                        }
+                        if updated.references.is_empty() && !cr_meta.references.is_empty() {
+                            updated.references = cr_meta.references;
+                        }
+                        resolved = true;
                     }
-                    if cr_meta.publication_date.is_some() {
-                        updated.publication_date = cr_meta.publication_date;
-                    }
-                    if cr_meta.year.is_some() {
-                        updated.year = cr_meta.year;
-                    }
-                    if cr_meta.venue.is_some() {
-                        updated.venue = cr_meta.venue;
-                    }
-                    if cr_meta.publisher.is_some() {
-                        updated.publisher = cr_meta.publisher;
-                    }
-                    if cr_meta.doi.is_some() {
-                        updated.doi = cr_meta.doi;
-                    }
-                    if !cr_meta.author_keywords.is_empty() {
-                        updated.author_keywords = cr_meta.author_keywords;
-                    }
-                    if updated.references.is_empty() && !cr_meta.references.is_empty() {
-                        updated.references = cr_meta.references;
-                    }
-                    resolved = true;
                 }
             }
         }
 
+        // 4. Fallback to Gemini Flash LLM if allowed and still unresolved
+        if !resolved && allow_llm && self.llm.is_some() {
+            tracing::info!("Identifiers unresolved; routing document to Gemini Flash...");
+            return self.extract_with_llm(&updated);
+        }
+
         if !resolved {
             return Err(EngineError::Extractor(
-                "Could not resolve metadata via DOI or arXiv APIs. Please check identifiers or use Gemini LLM extraction.".to_string(),
+                "Could not resolve metadata via DOI, arXiv, CrossRef search, or Gemini LLM."
+                    .to_string(),
             ));
         }
 
@@ -915,7 +953,7 @@ impl MetadataEngine {
             || updated.arxiv_id.is_some()
             || (!updated.title.is_empty() && updated.title != "Untitled")
         {
-            if let Ok(enriched_doc) = self.populate_from_identifiers(&updated) {
+            if let Ok(enriched_doc) = self.populate_from_identifiers_internal(&updated, false) {
                 return Ok(enriched_doc);
             }
         }
@@ -2210,16 +2248,8 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
         }
 
         let parsed = crate::scanner::parse_authors_string(line);
-        let valid_parsed: Vec<Author> = parsed
-            .into_iter()
-            .filter(|a| {
-                !a.last_name.is_empty()
-                    && a.last_name != "Unknown"
-                    && crate::text_utils::is_plausible_author_name(&a.last_name)
-            })
-            .collect();
-        if !valid_parsed.is_empty() {
-            return valid_parsed;
+        if !parsed.is_empty() && parsed.iter().all(|a| a.is_plausible()) {
+            return parsed;
         }
     }
     Vec::new()
@@ -2278,17 +2308,6 @@ pub fn smart_extract_local(path: &Path) -> Document {
     let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
     let doi = extract_doi_from_context(&file_name, &header_text, Some(&raw_pdf_info));
 
-    // 4. Mendeley filename conventions (kept as pure fallback if PDF metadata/text are empty)
-    let mendeley_parsed = MENDELEY_RE.captures(&stem).map(|caps| {
-        let authors_raw = caps
-            .name("authors")
-            .map(|m| m.as_str())
-            .unwrap_or("Unknown");
-        let year: Option<i32> = caps.name("year").and_then(|m| m.as_str().parse().ok());
-        let title = caps.name("title").map(|m| m.as_str()).unwrap_or(&stem);
-        (authors_raw.to_string(), year, clean_title(title))
-    });
-
     // Title: Priority 1 embedded PDF title, Priority 2 PDF header text candidate, Priority 3 fallback
     let mut title = embedded_title.filter(|t| crate::text_utils::is_plausible_title(t));
 
@@ -2298,14 +2317,6 @@ pub fn smart_extract_local(path: &Path) -> Document {
 
     let final_title = if let Some(t) = title {
         t
-    } else if let Some((_, _, ref t)) = mendeley_parsed {
-        if t.to_lowercase().starts_with("unknown - unknown")
-            || crate::model::is_raw_hash_filename(&file_name)
-        {
-            clean_title(&stem)
-        } else {
-            t.clone()
-        }
     } else if let Some(ref aid) = arxiv_id {
         if stem.to_lowercase().contains(aid) {
             format!("arXiv:{aid}")
@@ -2332,7 +2343,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
             && last != "ghostscript"
             && last != "microsoft"
             && first != "microsoft"
-            && crate::text_utils::is_plausible_author_name(&a.last_name)
+            && a.is_plausible()
     };
 
     // Authors: Priority 1 embedded PDF authors, Priority 2 PDF header text candidates, Priority 3 fallback
@@ -2348,16 +2359,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
             .collect();
     }
 
-    let mut has_et_al = false;
-    if authors.is_empty() {
-        if let Some((ref a_raw, _, _)) = mendeley_parsed {
-            authors = crate::scanner::parse_authors_string(a_raw)
-                .into_iter()
-                .filter(is_valid_author)
-                .collect();
-            has_et_al = a_raw.to_lowercase().contains("et al");
-        }
-    }
+    let has_et_al = false;
 
     if authors.is_empty() || (authors.len() == 1 && authors[0].last_name == "Unknown") {
         if let Some(ref aid) = arxiv_id {
@@ -2371,10 +2373,8 @@ pub fn smart_extract_local(path: &Path) -> Document {
         authors = vec![Author::new("", "Unknown")];
     }
 
-    // Year: Priority 1 header text regex (actual publication date on document), Priority 2 filename, Priority 3 PDF creation date
-    let year = extract_year_from_header_text(&header_text)
-        .or_else(|| mendeley_parsed.as_ref().and_then(|(_, y, _)| *y))
-        .or(embedded_year);
+    // Year: Priority 1 header text regex (actual publication date on document), Priority 2 PDF creation date
+    let year = extract_year_from_header_text(&header_text).or(embedded_year);
     let pub_date = year.map(|y| y.to_string());
 
     let publisher = crate::publisher::detect_publisher_in_text(&header_text);
