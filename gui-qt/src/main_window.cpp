@@ -3,6 +3,7 @@
 #include "paper_details_widget.hpp"
 #include "paper_table_model.hpp"
 #include "pdf_thumbnail_widget.hpp"
+#include "pdf_viewer_tab.hpp"
 #include "theme.hpp"
 
 #include <QActionGroup>
@@ -82,6 +83,17 @@ constexpr std::array<int, 4> kPersistentColumns{{
     return title.left(77) + QStringLiteral("...");
 }
 
+[[nodiscard]] QString format_tab_title(const QString& title) {
+    const QString clean = title.simplified();
+    if (clean.isEmpty()) {
+        return QStringLiteral("PDF");
+    }
+    if (clean.size() <= 28) {
+        return clean;
+    }
+    return clean.left(25) + QStringLiteral("...");
+}
+
 }  // namespace
 
 MainWindow::MainWindow(std::filesystem::path db_path,
@@ -106,15 +118,20 @@ void MainWindow::setup_ui() {
     const double app_pt = QApplication::font().pointSizeF();
     base_font_pt_ = (app_pt > 0.0) ? app_pt : 10.0;
 
-    auto* central = new QWidget(this);
-    auto* layout = new QVBoxLayout(central);
+    workspace_tabs_ = new QTabWidget(this);
+    workspace_tabs_->setTabsClosable(true);
+    workspace_tabs_->setDocumentMode(true);
+    setCentralWidget(workspace_tabs_);
+
+    library_page_ = new QWidget(workspace_tabs_);
+    auto* layout = new QVBoxLayout(library_page_);
     layout->setContentsMargins(8, 8, 8, 4);
     layout->setSpacing(6);
 
     auto* search_row = new QHBoxLayout();
     search_row->setSpacing(4);
 
-    search_edit_ = new QLineEdit(central);
+    search_edit_ = new QLineEdit(library_page_);
     search_edit_->setClearButtonEnabled(true);
     search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
     search_edit_->installEventFilter(this);
@@ -134,7 +151,7 @@ void MainWindow::setup_ui() {
 
     for (std::size_t i = 0; i < kScopes.size(); ++i) {
         const auto& scope = kScopes[i];
-        auto* btn = new QToolButton(central);
+        auto* btn = new QToolButton(library_page_);
         btn->setText(QString::fromLatin1(scope.label));
         btn->setToolTip(QStringLiteral("Search %1 (Click: solo, Ctrl+Click: toggle, %2)")
                             .arg(scope.label, scope.shortcut_hint));
@@ -152,7 +169,7 @@ void MainWindow::setup_ui() {
     }
     sync_scope_buttons();
 
-    relation_banner_ = new QFrame(central);
+    relation_banner_ = new QFrame(library_page_);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
     auto* banner_layout = new QHBoxLayout(relation_banner_);
     banner_layout->setContentsMargins(10, 4, 6, 4);
@@ -171,7 +188,7 @@ void MainWindow::setup_ui() {
     banner_layout->addWidget(relation_clear_btn_);
     relation_banner_->hide();
 
-    main_splitter_ = new QSplitter(Qt::Horizontal, central);
+    main_splitter_ = new QSplitter(Qt::Horizontal, library_page_);
 
     model_ = new PaperTableModel(this);
 
@@ -227,7 +244,11 @@ void MainWindow::setup_ui() {
     layout->addLayout(search_row);
     layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
-    setCentralWidget(central);
+
+    workspace_tabs_->addTab(library_page_, QStringLiteral("Library"));
+    workspace_tabs_->tabBar()->setTabButton(0, QTabBar::RightSide, nullptr);
+    workspace_tabs_->tabBar()->setTabButton(0, QTabBar::LeftSide, nullptr);
+    connect(workspace_tabs_, &QTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
 
     search_timer_ = new QTimer(this);
     search_timer_->setSingleShot(true);
@@ -309,6 +330,17 @@ void MainWindow::setup_menu_bar() {
     QAction* open_act = file_menu_->addAction(QStringLiteral("Open Selected PDF"));
     connect(open_act, &QAction::triggered, this, &MainWindow::open_selected_paper);
 
+    QAction* open_ext_act =
+        file_menu_->addAction(QStringLiteral("Open Selected in External Viewer"));
+    connect(open_ext_act, &QAction::triggered, this,
+            [this]() { open_paper_external(selected_row()); });
+
+    QAction* close_tab_act = file_menu_->addAction(QStringLiteral("Close Current Tab"));
+    close_tab_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
+    connect(close_tab_act, &QAction::triggered, this, &MainWindow::close_current_tab);
+
+    file_menu_->addSeparator();
+
     QAction* reload_act = file_menu_->addAction(QStringLiteral("Reload Database"));
     reload_act->setShortcuts(
         {QKeySequence(QStringLiteral("Ctrl+R")), QKeySequence(Qt::Key_F5)});
@@ -347,6 +379,34 @@ void MainWindow::setup_menu_bar() {
 
         const ThemeMode mode = kThemes[i].mode;
         connect(act, &QAction::triggered, this, [this, mode]() { set_theme_mode(mode); });
+    }
+
+    settings_menu_->addSeparator();
+
+    QAction* open_mode_hdr = settings_menu_->addAction(QStringLiteral("PDF Open Default"));
+    open_mode_hdr->setEnabled(false);
+
+    auto* open_mode_group = new QActionGroup(settings_menu_);
+    open_mode_group->setExclusive(true);
+
+    struct OpenModeDef {
+        PdfOpenMode mode;
+        const char* label;
+    };
+    constexpr std::array<OpenModeDef, 2> kOpenModes{{
+        {PdfOpenMode::InApp, "Open in New Tab (In-App)"},
+        {PdfOpenMode::External, "Open in External Viewer"},
+    }};
+
+    for (std::size_t i = 0; i < kOpenModes.size(); ++i) {
+        QAction* act = settings_menu_->addAction(QString::fromLatin1(kOpenModes[i].label));
+        act->setCheckable(true);
+        act->setChecked(settings_.pdf_open_mode == kOpenModes[i].mode);
+        open_mode_group->addAction(act);
+        pdf_open_actions_[i] = act;
+
+        const PdfOpenMode mode = kOpenModes[i].mode;
+        connect(act, &QAction::triggered, this, [this, mode]() { set_pdf_open_mode(mode); });
     }
 
     settings_menu_->addSeparator();
@@ -391,12 +451,27 @@ void MainWindow::setup_menu_bar() {
 void MainWindow::setup_shortcuts() {
     auto* focus_search = new QShortcut(QKeySequence(QStringLiteral("Ctrl+F")), this);
     connect(focus_search, &QShortcut::activated, this, [this]() {
+        if (workspace_tabs_->currentIndex() > 0) {
+            if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
+                pdf_tab->open_find_bar();
+                return;
+            }
+        }
+        workspace_tabs_->setCurrentIndex(0);
         search_edit_->setFocus();
         search_edit_->selectAll();
     });
 
     auto* esc_shortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(esc_shortcut, &QShortcut::activated, this, [this]() {
+        if (workspace_tabs_->currentIndex() > 0) {
+            if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
+                if (pdf_tab->is_find_bar_visible()) {
+                    pdf_tab->close_find_bar();
+                }
+            }
+            return;
+        }
         if (relation_mode_ != RelationMode::None) {
             clear_relation_mode();
         }
@@ -426,6 +501,7 @@ void MainWindow::setup_shortcuts() {
         auto* shortcut = new QShortcut(QKeySequence(QString::fromLatin1(sc.seq)), this);
         const SearchField target = sc.fields;
         connect(shortcut, &QShortcut::activated, this, [this, target]() {
+            workspace_tabs_->setCurrentIndex(0);
             set_search_fields(target);
             search_edit_->setFocus();
         });
@@ -482,6 +558,20 @@ void MainWindow::set_theme_mode(ThemeMode mode) {
         QStringLiteral("Theme: %1").arg(theme_mode_to_string(mode)), 2000);
 }
 
+void MainWindow::set_pdf_open_mode(PdfOpenMode mode) {
+    settings_.pdf_open_mode = mode;
+    const std::size_t idx = (mode == PdfOpenMode::InApp) ? 0 : 1;
+    if (pdf_open_actions_[idx] != nullptr) {
+        pdf_open_actions_[idx]->setChecked(true);
+    }
+    persist_settings();
+    statusBar()->showMessage(
+        QStringLiteral("PDF double-click default: %1")
+            .arg(mode == PdfOpenMode::InApp ? QStringLiteral("New Tab (In-App)")
+                                            : QStringLiteral("External Viewer")),
+        2500);
+}
+
 void MainWindow::set_zoom_level(int level, bool show_status) {
     const int clamped =
         std::clamp(level, AppSettings::kMinZoomLevel, AppSettings::kMaxZoomLevel);
@@ -495,10 +585,26 @@ void MainWindow::set_zoom_level(int level, bool show_status) {
 }
 
 void MainWindow::adjust_zoom(int delta_steps) {
+    if (workspace_tabs_ != nullptr && workspace_tabs_->currentIndex() > 0) {
+        if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
+            if (delta_steps > 0) {
+                pdf_tab->zoom_in();
+            } else if (delta_steps < 0) {
+                pdf_tab->zoom_out();
+            }
+            return;
+        }
+    }
     set_zoom_level(settings_.zoom_level + delta_steps, true);
 }
 
 void MainWindow::reset_zoom() {
+    if (workspace_tabs_ != nullptr && workspace_tabs_->currentIndex() > 0) {
+        if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
+            pdf_tab->reset_zoom();
+            return;
+        }
+    }
     set_zoom_level(AppSettings::kFactoryZoomLevel, true);
 }
 
@@ -521,6 +627,15 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (zoom_spin_ != nullptr) {
         zoom_spin_->setFont(zoomed);
+    }
+    if (workspace_tabs_ != nullptr) {
+        workspace_tabs_->setFont(zoomed);
+        workspace_tabs_->tabBar()->setFont(zoomed);
+        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+            if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
+                pdf_tab->apply_ui_font(zoomed);
+            }
+        }
     }
     search_edit_->setFont(zoomed);
     if (relation_label_ != nullptr) {
@@ -915,6 +1030,14 @@ void MainWindow::open_selected_paper() {
 }
 
 void MainWindow::open_paper_row(int row) {
+    if (settings_.pdf_open_mode == PdfOpenMode::InApp) {
+        open_paper_in_tab(row);
+    } else {
+        open_paper_external(row);
+    }
+}
+
+void MainWindow::open_paper_in_tab(int row) {
     const Paper* paper = model_->paper_at(row);
     if (paper == nullptr) {
         return;
@@ -926,9 +1049,61 @@ void MainWindow::open_paper_row(int row) {
         return;
     }
 
+    for (int i = 1; i < workspace_tabs_->count(); ++i) {
+        if (auto* existing = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
+            if (existing->doc_id() == paper->id) {
+                workspace_tabs_->setCurrentIndex(i);
+                return;
+            }
+        }
+    }
+
+    auto* tab = new PdfViewerTab(paper->id, paper->title, paper->file_path, workspace_tabs_);
+    tab->apply_ui_font(font());
+    connect(tab, &PdfViewerTab::open_external_requested, this, &MainWindow::open_path_external);
+    connect(tab, &PdfViewerTab::status_message, this,
+            [this](const QString& msg) { statusBar()->showMessage(msg, 4000); });
+
+    const int tab_idx = workspace_tabs_->addTab(tab, format_tab_title(paper->title));
+    workspace_tabs_->setTabToolTip(tab_idx, paper->title);
+    workspace_tabs_->setCurrentIndex(tab_idx);
+}
+
+void MainWindow::open_paper_external(int row) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr) {
+        return;
+    }
+    open_path_external(paper->file_path);
+}
+
+void MainWindow::open_path_external(const QString& raw_path) {
+    const QString resolved = expand_home_path(raw_path);
+    if (resolved.isEmpty() || !QFileInfo::exists(resolved)) {
+        statusBar()->showMessage(QStringLiteral("File not found: %1").arg(resolved), 5000);
+        return;
+    }
+
     if (!QDesktopServices::openUrl(QUrl::fromLocalFile(resolved))) {
         statusBar()->showMessage(QStringLiteral("Failed to launch viewer for: %1").arg(resolved),
                                  5000);
+    }
+}
+
+void MainWindow::close_current_tab() {
+    if (workspace_tabs_ != nullptr && workspace_tabs_->currentIndex() > 0) {
+        close_tab(workspace_tabs_->currentIndex());
+    }
+}
+
+void MainWindow::close_tab(int index) {
+    if (workspace_tabs_ == nullptr || index <= 0 || index >= workspace_tabs_->count()) {
+        return;
+    }
+    QWidget* w = workspace_tabs_->widget(index);
+    workspace_tabs_->removeTab(index);
+    if (w != nullptr) {
+        w->deleteLater();
     }
 }
 
@@ -954,7 +1129,8 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     }
 
     QMenu menu(this);
-    QAction* open_action = menu.addAction(QStringLiteral("Open PDF"));
+    QAction* open_tab_action = menu.addAction(QStringLiteral("Open in New Tab"));
+    QAction* open_ext_action = menu.addAction(QStringLiteral("Open in External Viewer"));
     QAction* copy_path_action = menu.addAction(QStringLiteral("Copy File Path"));
     QAction* copy_title_action = menu.addAction(QStringLiteral("Copy Title"));
     menu.addSeparator();
@@ -967,8 +1143,10 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     cited_by_action->setEnabled(cited_by_count > 0);
 
     QAction* chosen = menu.exec(table_view_->viewport()->mapToGlobal(pos));
-    if (chosen == open_action) {
-        open_paper_row(row);
+    if (chosen == open_tab_action) {
+        open_paper_in_tab(row);
+    } else if (chosen == open_ext_action) {
+        open_paper_external(row);
     } else if (chosen == copy_path_action) {
         QApplication::clipboard()->setText(expand_home_path(paper->file_path));
         statusBar()->showMessage(QStringLiteral("Copied file path"), 2000);

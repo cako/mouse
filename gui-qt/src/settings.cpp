@@ -87,6 +87,24 @@ ThemeMode theme_mode_from_string(const QString& str) noexcept {
     return ThemeMode::System;
 }
 
+QString pdf_open_mode_to_string(PdfOpenMode mode) {
+    switch (mode) {
+        case PdfOpenMode::InApp:
+            return QStringLiteral("in_app");
+        case PdfOpenMode::External:
+            return QStringLiteral("external");
+    }
+    return QStringLiteral("in_app");
+}
+
+PdfOpenMode pdf_open_mode_from_string(const QString& str) noexcept {
+    const QString lower = str.trimmed().toLower();
+    if (lower == QStringLiteral("external")) {
+        return PdfOpenMode::External;
+    }
+    return PdfOpenMode::InApp;
+}
+
 AppSettings load_settings(const std::filesystem::path& path) {
     AppSettings settings;
     const QString qpath = QString::fromStdString(path.string());
@@ -104,6 +122,11 @@ AppSettings load_settings(const std::filesystem::path& path) {
     const QJsonObject obj = doc.object();
     if (obj.contains(QStringLiteral("theme")) && obj.value(QStringLiteral("theme")).isString()) {
         settings.theme = theme_mode_from_string(obj.value(QStringLiteral("theme")).toString());
+    }
+    if (obj.contains(QStringLiteral("pdf_open_mode")) &&
+        obj.value(QStringLiteral("pdf_open_mode")).isString()) {
+        settings.pdf_open_mode =
+            pdf_open_mode_from_string(obj.value(QStringLiteral("pdf_open_mode")).toString());
     }
     if (obj.contains(QStringLiteral("zoom_level")) &&
         obj.value(QStringLiteral("zoom_level")).isDouble()) {
@@ -156,6 +179,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
 
     QJsonObject obj;
     obj.insert(QStringLiteral("theme"), theme_mode_to_string(settings.theme));
+    obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
     obj.insert(QStringLiteral("zoom_level"),
                std::clamp(settings.zoom_level, AppSettings::kMinZoomLevel,
                           AppSettings::kMaxZoomLevel));

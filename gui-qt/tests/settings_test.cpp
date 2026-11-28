@@ -28,6 +28,7 @@ struct TempDir {
 void test_factory_defaults() {
     const mouse::AppSettings defaults;
     assert(defaults.theme == mouse::ThemeMode::System);
+    assert(defaults.pdf_open_mode == mouse::PdfOpenMode::InApp);
     assert(defaults.zoom_level == 0);
     assert(mouse::AppSettings::kFactoryZoomLevel == 0);
 }
@@ -46,19 +47,25 @@ void test_round_trip_and_clamping() {
 
     mouse::AppSettings s;
     s.theme = mouse::ThemeMode::Dark;
+    s.pdf_open_mode = mouse::PdfOpenMode::External;
     s.zoom_level = 3;
     assert(mouse::save_settings(cfg_path, s));
 
     const auto loaded = mouse::load_settings(cfg_path);
     assert(loaded.theme == mouse::ThemeMode::Dark);
+    assert(loaded.pdf_open_mode == mouse::PdfOpenMode::External);
     assert(loaded.zoom_level == 3);
 
     s.theme = mouse::ThemeMode::Light;
+    s.pdf_open_mode = mouse::PdfOpenMode::InApp;
     s.zoom_level = 999;
     assert(mouse::save_settings(cfg_path, s));
     const auto clamped_high = mouse::load_settings(cfg_path);
     assert(clamped_high.theme == mouse::ThemeMode::Light);
+    assert(clamped_high.pdf_open_mode == mouse::PdfOpenMode::InApp);
     assert(clamped_high.zoom_level == mouse::AppSettings::kMaxZoomLevel);
+
+    assert(mouse::pdf_open_mode_from_string("unknown") == mouse::PdfOpenMode::InApp);
 
     s.theme = mouse::ThemeMode::System;
     s.zoom_level = -999;

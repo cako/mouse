@@ -50,6 +50,8 @@ private slots:
     void run_query();
     void reload_database();
     void open_selected_paper();
+    void close_current_tab();
+    void close_tab(int index);
     void show_context_menu(const QPoint& pos);
 
 private:
@@ -72,6 +74,7 @@ private:
     void set_search_fields(SearchField fields);
     void sync_scope_buttons();
     void set_theme_mode(ThemeMode mode);
+    void set_pdf_open_mode(PdfOpenMode mode);
     void set_zoom_level(int level, bool show_status);
     void adjust_zoom(int delta_steps);
     void reset_zoom();
@@ -93,6 +96,9 @@ private:
                                 const QString& banner_text,
                                 const QString& status_text);
     void open_paper_row(int row);
+    void open_paper_in_tab(int row);
+    void open_paper_external(int row);
+    void open_path_external(const QString& raw_path);
     [[nodiscard]] int selected_row() const;
 
     std::filesystem::path db_path_;
@@ -106,6 +112,8 @@ private:
     double base_font_pt_ = 10.0;
     bool restoring_layout_ = true;
 
+    QTabWidget* workspace_tabs_ = nullptr;
+    QWidget* library_page_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
     std::array<ScopeButton, 4> scope_buttons_{};
     QFrame* relation_banner_ = nullptr;
@@ -114,6 +122,7 @@ private:
     QMenu* file_menu_ = nullptr;
     QMenu* settings_menu_ = nullptr;
     std::array<QAction*, 3> theme_actions_{};
+    std::array<QAction*, 2> pdf_open_actions_{};
     QLabel* zoom_menu_label_ = nullptr;
     QSpinBox* zoom_spin_ = nullptr;
     QSplitter* main_splitter_ = nullptr;
