@@ -48,13 +48,33 @@ void test_round_trip_and_clamping() {
     mouse::AppSettings s;
     s.theme = mouse::ThemeMode::Dark;
     s.pdf_open_mode = mouse::PdfOpenMode::External;
+    s.pdf_color_mode = mouse::PdfColorMode::Sepia;
+    s.pdf_outline_visible = true;
     s.zoom_level = 3;
+    s.pdf_positions["doc_a"] = mouse::PdfReadingState{12, mouse::PdfZoomMode::FitContent, 1.45};
+    s.pdf_positions["doc_b"] = mouse::PdfReadingState{-5, mouse::PdfZoomMode::Custom, 9.5};
+    s.open_pdf_tabs = {
+        {QStringLiteral("doc_a"), QStringLiteral("Paper A"), QStringLiteral("~/Articles/a.pdf")},
+    };
+    s.active_tab_index = 1;
     assert(mouse::save_settings(cfg_path, s));
 
     const auto loaded = mouse::load_settings(cfg_path);
     assert(loaded.theme == mouse::ThemeMode::Dark);
     assert(loaded.pdf_open_mode == mouse::PdfOpenMode::External);
+    assert(loaded.pdf_color_mode == mouse::PdfColorMode::Sepia);
+    assert(loaded.pdf_outline_visible);
     assert(loaded.zoom_level == 3);
+    assert(loaded.pdf_positions.at("doc_a").page == 12);
+    assert(loaded.pdf_positions.at("doc_a").zoom_mode == mouse::PdfZoomMode::FitContent);
+    assert(loaded.pdf_positions.at("doc_a").zoom_factor > 1.44);
+    assert(loaded.pdf_positions.at("doc_b").page == 1);
+    assert(loaded.pdf_positions.at("doc_b").zoom_factor == 4.0);
+    assert(loaded.open_pdf_tabs.size() == 1);
+    assert(loaded.open_pdf_tabs[0].doc_id == QStringLiteral("doc_a"));
+    assert(loaded.active_tab_index == 1);
+    assert(mouse::pdf_color_mode_from_string("dark") == mouse::PdfColorMode::Dark);
+    assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitWidth);
 
     s.theme = mouse::ThemeMode::Light;
     s.pdf_open_mode = mouse::PdfOpenMode::InApp;

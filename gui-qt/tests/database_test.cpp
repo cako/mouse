@@ -162,6 +162,29 @@ void test_open_missing_db() {
     assert(!res.has_value());
 }
 
+void test_classify_enrichment_status() {
+    using mouse::Database;
+    using mouse::EnrichmentStatus;
+
+    assert(Database::classify_enrichment_status("", "") == EnrichmentStatus::Enriched);
+    assert(Database::classify_enrichment_status("Enriched", "[]") == EnrichmentStatus::Enriched);
+    assert(Database::classify_enrichment_status(
+               "Parsed", R"(["extracted:local","enriched_by:api"])") == EnrichmentStatus::Enriched);
+    assert(Database::classify_enrichment_status(
+               "Parsed", R"(["enriched_by:gemini","stage2:gemini"])") == EnrichmentStatus::Enriched);
+    assert(Database::classify_enrichment_status(
+               "Parsed", R"(["stage2:api"])") == EnrichmentStatus::Enriched);
+    assert(Database::classify_enrichment_status(
+               "Parsed", R"(["enrich:api_attempted","enrich:gemini_attempted"])") ==
+           EnrichmentStatus::Unresolved);
+    assert(Database::classify_enrichment_status(
+               "Parsed", R"(["extracted:local","stage1:completed","enrich:gemini_attempted"])") ==
+           EnrichmentStatus::Unresolved);
+    assert(Database::classify_enrichment_status(
+               "Parsed", R"(["extracted:local","stage1:completed"])") ==
+           EnrichmentStatus::Pending);
+}
+
 void test_list_and_search_wal_db() {
     TempDir dir;
     const auto db_path = dir.path / "test_mouse.db";
@@ -182,6 +205,9 @@ void test_list_and_search_wal_db() {
             year INTEGER,
             venue TEXT,
             venue_short TEXT,
+            journal TEXT,
+            volume TEXT,
+            pages TEXT,
             publisher TEXT,
             doi TEXT,
             arxiv_id TEXT,
@@ -189,6 +215,8 @@ void test_list_and_search_wal_db() {
             fulltext_content TEXT,
             pdftotext_content TEXT,
             file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            processing_status TEXT NOT NULL DEFAULT 'Enriched',
+            tags TEXT,
             document_type TEXT NOT NULL DEFAULT 'document'
         );
         CREATE TABLE document_authors (
@@ -206,6 +234,13 @@ void test_list_and_search_wal_db() {
         CREATE TABLE references_graph (
             id TEXT NOT NULL,
             source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            title TEXT,
+            authors_json TEXT,
+            year INTEGER,
+            venue TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
             resolved_document_id TEXT,
             PRIMARY KEY (source_document_id, id)
         );
@@ -224,23 +259,23 @@ void test_list_and_search_wal_db() {
         );
 
         INSERT INTO documents (id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short,
-                               publisher, doi, arxiv_id, abstract_text, fulltext_content, pdftotext_content,
-                               file_size_bytes, document_type)
+                               journal, volume, pages, publisher, doi, arxiv_id, abstract_text, fulltext_content, pdftotext_content,
+                               file_size_bytes, processing_status, tags, document_type)
         VALUES
             ('doc1', '/tmp/a.pdf', 'a.pdf', 'AlphaTitleOnly Migration', 1, '2022-05-01', 2022, 'Geophysics', '',
-             'SEG', '10.1190/geo2022-0001', '2205.00001',
-             'AbstractOnlyKeyword reflection study', 'FulltextOnlyKeyword appendix derivation', 'FulltextOnlyKeyword',
-             2097152, 'journal-article'),
+             'Geophysics', '87', 'S1-S12', 'SEG', '10.1190/geo2022-0001', '2205.00001',
+             'AbstractOnlyKeyword reflection study', 'FulltextOnlyKeyword <appendix> derivation in seismology', 'FulltextOnlyKeyword',
+             2097152, 'Enriched', '["extracted:local","enriched_by:api"]', 'journal-article'),
             ('doc2', '/tmp/b.pdf', 'b.pdf', 'Beta Migrating Solver', 0, '2025-01-10', 2025, 'International Conference', 'ICML',
-             NULL, NULL, NULL,
+             NULL, NULL, NULL, NULL, NULL, NULL,
              'Optimization methods', 'Gradient descent steps', 'Gradient descent steps',
-             102400, 'proceedings-article'),
+             102400, 'Parsed', '["enrich:api_attempted","enrich:gemini_attempted"]', 'proceedings-article'),
             ('doc3', '/tmp/c.pdf', 'c.pdf', 'Full Waveform Inversion', 0, NULL, 2024, 'IEEE', '',
-             NULL, NULL, NULL,
-             '', '', '', 0, 'document'),
+             NULL, NULL, NULL, NULL, NULL, NULL,
+             '', '', '', 0, 'Parsed', '["extracted:local","stage1:completed"]', 'document'),
             ('doc4', '/tmp/d.pdf', 'd.pdf', 'Full Waveforms Study', 0, NULL, NULL, NULL, NULL,
-             NULL, NULL, NULL,
-             NULL, NULL, NULL, 0, 'document');
+             NULL, NULL, NULL, NULL, NULL, NULL,
+             NULL, NULL, NULL, 0, 'Enriched', '["enriched_by:gemini"]', 'document');
 
         INSERT INTO document_authors (document_id, position, first_name, last_name)
         VALUES
@@ -252,19 +287,24 @@ void test_list_and_search_wal_db() {
         INSERT INTO document_keywords (document_id, keyword)
         VALUES
             ('doc1', 'seismic'),
-            ('doc1', 'migration');
+            ('doc1', 'migration'),
+            ('doc1', 'Seismic');
 
-        INSERT INTO references_graph (id, source_document_id, resolved_document_id)
+        INSERT INTO references_graph (id, source_document_id, raw_citation, title, authors_json, year, venue, doi, arxiv_id, resolved_document_id)
         VALUES
-            ('doc1:r1', 'doc1', 'doc2'),
-            ('doc1:r2', 'doc1', 'doc2'),
-            ('doc1:r3', 'doc1', NULL),
-            ('doc1:r4', 'doc1', 'external_only_id');
+            ('doc1:r1', 'doc1', 'Chang (2025) Beta Migrating Solver', 'Beta Migrating Solver', '[{"first_name":"Wei","last_name":"Chang"}]', 2025, 'ICML', '', '', 'doc2'),
+            ('doc1:r2', 'doc1', 'Chang (2025) Beta Migrating Solver dup', 'Beta Migrating Solver', '[{"first_name":"Wei","last_name":"Chang"}]', 2025, 'ICML', '', '', 'doc2'),
+            ('doc1:r3', 'doc1', 'Claerbout (1985) Imaging the Earth Interior', 'Imaging the Earth Interior', '[{"first_name":"Jon","last_name":"Claerbout"}]', 1985, 'Blackwell', '10.1000/earth1985', '', NULL),
+            ('doc1:r4', 'doc1', 'External resolved ref', 'External Paper Title', '[{"first_name":"E","last_name":"Xternal"}]', 2020, 'External', '', '2001.00001', 'external_only_id'),
+            ('doc3:r1', 'doc3', 'Claerbout (1985)', 'Imaging the Earth Interior', '[]', 1985, 'Blackwell', '10.1000/earth1985', '', NULL),
+            ('doc3:r2', 'doc3', 'Chang (2025)', 'Beta Migrating Solver', '[]', 2025, 'ICML', '', '', 'doc2'),
+            ('doc3:r3', 'doc3', 'Smith et al (2022)', 'AlphaTitleOnly Migration', '[]', 2022, 'Geophysics', '', '', 'doc1'),
+            ('doc4:r1', 'doc4', 'Claerbout (1985)', 'Imaging the Earth Interior', '[]', 1985, 'Blackwell', '10.1000/earth1985', '', NULL);
 
         INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
         VALUES
             ('doc1', 'AlphaTitleOnly Migration', 'Smith et al.', 'AbstractOnlyKeyword reflection study',
-             'FulltextOnlyKeyword appendix derivation', ''),
+             'FulltextOnlyKeyword <appendix> derivation in seismology', ''),
             ('doc2', 'Beta Migrating Solver', 'Wei Chang', 'Optimization methods',
              'Gradient descent steps', ''),
             ('doc3', 'Full Waveform Inversion', 'Ada Lovelace', '', '', ''),
@@ -375,8 +415,20 @@ void test_list_and_search_wal_db() {
     assert((*d1)->abstract_text == "AbstractOnlyKeyword reflection study");
     assert((*d1)->file_size_bytes == 2097152);
     assert((*d1)->in_library_references_count == 1);
-    assert((*d1)->in_library_cited_by_count == 0);
+    assert((*d1)->in_library_cited_by_count == 1);
     assert((*d1)->has_embedding);
+    assert((*d1)->enrichment_status == mouse::EnrichmentStatus::Enriched);
+
+    assert((*all)[0].id == "doc2");
+    assert((*all)[0].enrichment_status == mouse::EnrichmentStatus::Unresolved);
+    assert((*all)[1].id == "doc3");
+    assert((*all)[1].enrichment_status == mouse::EnrichmentStatus::Pending);
+    assert((*all)[2].id == "doc1");
+    assert((*all)[2].enrichment_status == mouse::EnrichmentStatus::Enriched);
+
+    const auto d2 = opened->get_paper_details("doc2");
+    assert(d2.has_value() && d2->has_value());
+    assert((*d2)->enrichment_status == mouse::EnrichmentStatus::Unresolved);
 
     const auto missing = opened->get_paper_details("nonexistent_id");
     assert(missing.has_value() && !missing->has_value());
@@ -389,8 +441,9 @@ void test_list_and_search_wal_db() {
 
     const auto cited_doc2 = opened->find_cited_by_in_library("doc2");
     assert(cited_doc2.has_value());
-    assert(cited_doc2->size() == 1);
-    assert((*cited_doc2)[0].id == "doc1");
+    assert(cited_doc2->size() == 2);
+    assert((*cited_doc2)[0].id == "doc3");
+    assert((*cited_doc2)[1].id == "doc1");
 
     // Embedding similarity ranking (excludes anchor, ranks doc2 > doc3, un-embedded doc4 last)
     const auto sim_doc1 = opened->find_similar("doc1");
@@ -406,12 +459,309 @@ void test_list_and_search_wal_db() {
     assert(sim_doc1->papers[2].id == "doc4");
     assert(!sim_doc1->papers[2].similarity.has_value());
 
-    // Un-embedded paper falls back to FTS5 title similarity
+    // Un-embedded paper falls back to FTS5 title+abstract similarity with calibrated scores
     const auto sim_doc4 = opened->find_similar("doc4");
     assert(sim_doc4.has_value());
     assert(!sim_doc4->used_embeddings);
     assert(!sim_doc4->papers.empty());
     assert(sim_doc4->papers[0].id == "doc3");
+    assert(sim_doc4->papers[0].similarity.has_value());
+    assert(*sim_doc4->papers[0].similarity > 0.0 && *sim_doc4->papers[0].similarity <= 1.0);
+
+    // Keyword search prefix + deduplicated keyword_list + structured authors in PaperDetails
+    assert((*d1)->has_et_al);
+    assert((*d1)->authors.size() == 2);
+    assert((*d1)->authors[0].display_name() == "John Smith");
+    assert((*d1)->keyword_list.size() == 2);
+    assert((*d1)->keywords == "seismic, migration");
+    assert((*d1)->journal == "Geophysics");
+    assert((*d1)->volume == "87");
+    assert((*d1)->pages == "S1-S12");
+    assert((*d1)->total_references_count == 4);
+
+    const auto by_kw = opened->search("keyword:\"seismic\"");
+    assert(by_kw.has_value() && by_kw->size() == 1 && (*by_kw)[0].id == "doc1");
+
+    // Full reference list (in-library ordered first, authors parsed from JSON)
+    const auto all_refs = opened->get_paper_references("doc1");
+    assert(all_refs.has_value());
+    assert(all_refs->size() == 4);
+    assert((*all_refs)[0].resolved_document_id == "doc2");
+    assert((*all_refs)[1].resolved_document_id == "doc2");
+    assert((*all_refs)[0].authors_display == "Wei Chang");
+    assert((*all_refs)[2].resolved_document_id.isEmpty());
+
+    // Multi-paper centroid similarity excludes both seeds and ranks doc2 highest
+    // Centroid of doc1 (1,0) and doc3 (0.2, 0.98) normalized points closest to doc2 (0.8, 0.6).
+    const auto sim_multi = opened->find_similar_multi({"doc1", "doc3"});
+    assert(sim_multi.has_value());
+    assert(sim_multi->used_embeddings);
+    assert(sim_multi->used_seed_count == 2);
+    assert(sim_multi->papers.size() == 2);
+    assert(sim_multi->papers[0].id == "doc2");
+    assert(sim_multi->papers[1].id == "doc4");
+
+    // Bibliographic coupling: doc1 shares 2 refs with doc3 (Claerbout DOI + doc2) and 1 with doc4
+    const auto coupled = opened->find_bibliographic_coupling("doc1");
+    assert(coupled.has_value());
+    assert(coupled->size() == 2);
+    assert((*coupled)[0].id == "doc3");
+    assert((*coupled)[0].shared_count == 2);
+    assert((*coupled)[1].id == "doc4");
+    assert((*coupled)[1].shared_count == 1);
+
+    // Co-citation: doc3 cites both doc1 and doc2 -> co-cited for doc1 contains doc2
+    const auto cocited = opened->find_co_cited("doc1");
+    assert(cocited.has_value());
+    assert(cocited->size() == 1);
+    assert((*cocited)[0].id == "doc2");
+    assert((*cocited)[0].shared_count == 1);
+
+    // Search snippets (direct match + HTML escaping + stemmed FTS fallback)
+    const auto direct_snips =
+        opened->get_search_snippets("doc1", "appendix", mouse::SearchField::Text);
+    assert(!direct_snips.empty());
+    assert(direct_snips[0].field == "Text");
+    assert(direct_snips[0].search_term == "appendix");
+    assert(direct_snips[0].html.contains("&lt;<b>appendix</b>&gt;"));
+
+    const auto stemmed_snips =
+        opened->get_search_snippets("doc1", "seismologies", mouse::SearchField::Text);
+    assert(!stemmed_snips.empty());
+    assert(stemmed_snips[0].html.contains("<b>seismology</b>"));
+}
+
+void test_mean_centered_anisotropic_similarity() {
+    TempDir dir;
+    const auto db_path = dir.path / "anisotropic.db";
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE TABLE document_embeddings (
+            document_id TEXT PRIMARY KEY,
+            embedding BLOB NOT NULL
+        );
+    )sql");
+
+    auto insert_doc_vec = [&](const char* id, const char* title, std::array<float, 4> vec) {
+        sqlite3_stmt* s1 = nullptr;
+        assert(sqlite3_prepare_v2(
+                   db.get(),
+                   "INSERT INTO documents (id, file_path, file_name, title, year) "
+                   "VALUES (?1, '/tmp/x.pdf', 'x.pdf', ?2, 2024)",
+                   -1, &s1, nullptr) == SQLITE_OK);
+        mouse::StmtPtr g1(s1);
+        assert(sqlite3_bind_text(s1, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(s1, 2, title, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_step(s1) == SQLITE_DONE);
+        insert_embedding(db.get(), id, vec);
+    };
+
+    // 14 papers all sharing a strong anisotropic common component [0.92, ...]
+    // Topic A shares +dim1, Topic B has +dim2, Topic C has +dim3.
+    insert_doc_vec("a0", "Anchor Topic A", {0.92f, 0.30f, 0.00f, 0.00f});
+    insert_doc_vec("a1", "Close Topic A1", {0.92f, 0.28f, 0.02f, 0.00f});
+    insert_doc_vec("a2", "Close Topic A2", {0.92f, 0.25f, -0.02f, 0.00f});
+    for (int i = 0; i < 6; ++i) {
+        const std::string id = "b" + std::to_string(i);
+        insert_doc_vec(id.c_str(), "Unrelated Topic B", {0.92f, -0.15f, 0.28f, 0.00f});
+    }
+    for (int i = 0; i < 5; ++i) {
+        const std::string id = "c" + std::to_string(i);
+        insert_doc_vec(id.c_str(), "Unrelated Topic C", {0.92f, -0.15f, 0.00f, 0.28f});
+    }
+    db.reset();
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    const auto sim = opened->find_similar("a0");
+    assert(sim.has_value());
+    assert(sim->used_embeddings);
+    assert(sim->scored_count == 13);
+    assert(sim->unembedded_count == 0);
+    assert(sim->papers[0].id == "a1" || sim->papers[0].id == "a2");
+    assert(sim->papers[0].similarity.has_value() && *sim->papers[0].similarity > 0.70);
+    assert(sim->papers[0].raw_similarity.has_value() && *sim->papers[0].raw_similarity > 0.90);
+    assert(sim->papers[0].z_score.has_value() && *sim->papers[0].z_score > 1.5);
+
+    // Unrelated Topic B/C papers collapse to 0% centered score despite high raw cosine (> 0.80).
+    const auto& last = sim->papers.back();
+    assert(last.raw_similarity.has_value() && *last.raw_similarity > 0.80);
+    assert(last.similarity.has_value() && *last.similarity == 0.0);
+}
+
+void test_doi_and_crossref_writes() {
+    TempDir dir;
+    const auto db_path = dir.path / "write_test.db";
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            volume TEXT,
+            pages TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            pdftotext_content TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            tags TEXT,
+            document_type TEXT NOT NULL DEFAULT 'document',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            title TEXT,
+            authors_json TEXT,
+            year INTEGER,
+            venue TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id)
+        );
+        CREATE TABLE document_embeddings (
+            document_id TEXT PRIMARY KEY,
+            embedding BLOB NOT NULL
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, year, doi, abstract_text,
+                               fulltext_content, processing_status, tags)
+        VALUES
+            ('target', '/tmp/hm.pdf', 'hm.pdf', 'Old Unresolved Title', 1997, NULL, '',
+             'optimal control history matching fulltext', 'Parsed',
+             '["extracted:local","enrich:api_attempted","enrich:gemini_attempted"]'),
+            ('other_lib', '/tmp/other.pdf', 'other.pdf', 'Resolved Target Paper', 2010,
+             '10.1000/in-library', '', '', 'Enriched', '["enriched_by:api"]');
+
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        VALUES
+            ('target', 'Old Unresolved Title', '', '', 'optimal control history matching fulltext', '[]'),
+            ('other_lib', 'Resolved Target Paper', '', '', '', '[]');
+    )sql");
+    db.reset();
+
+    const auto doi_res =
+        mouse::Database::update_document_doi(db_path, "target", "10.2118/4627-PA");
+    assert(doi_res.has_value());
+
+    mouse::CrossRefWork work;
+    work.doi = QStringLiteral("10.2118/4627-PA");
+    work.title = QStringLiteral("History Matching by Use of Optimal Theory");
+    work.year = 1975;
+    work.publication_date = QStringLiteral("1975-02-01");
+    work.venue = QStringLiteral("Society of Petroleum Engineers Journal");
+    work.venue_short = QStringLiteral("SPE J.");
+    work.publisher = QStringLiteral("SPE");
+    work.volume = QStringLiteral("15");
+    work.pages = QStringLiteral("74-86");
+    work.document_type = QStringLiteral("journal_article");
+    work.abstract_text = QStringLiteral("CrossRef abstract text.");
+    work.authors = {
+        {QStringLiteral("Guy"), QStringLiteral("Chavent")},
+        {QStringLiteral("Marcel"), QStringLiteral("Dupuy")},
+    };
+    mouse::PaperReference r1;
+    r1.id = QStringLiteral("cr:0");
+    r1.title = QStringLiteral("Resolved Target Paper");
+    r1.authors_display = QStringLiteral("Author");
+    r1.year = 2010;
+    r1.venue = QStringLiteral("Geophysics");
+    r1.doi = QStringLiteral("10.1000/in-library");
+    r1.raw_citation = QStringLiteral("Author (2010) Resolved Target Paper");
+    work.references.push_back(std::move(r1));
+
+    const auto apply_res =
+        mouse::Database::apply_crossref_metadata(db_path, "target", work, true, true);
+    assert(apply_res.has_value());
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    const auto det = opened->get_paper_details("target");
+    assert(det.has_value() && det->has_value());
+    assert((*det)->enrichment_status == mouse::EnrichmentStatus::Enriched);
+    assert((*det)->doi == QStringLiteral("10.2118/4627-PA"));
+    assert((*det)->title == QStringLiteral("History Matching by Use of Optimal Theory"));
+    assert((*det)->year == 1975);
+    assert((*det)->authors.size() == 2);
+    assert((*det)->in_library_references_count == 1);
+    assert((*det)->total_references_count == 1);
+
+    const auto refs = opened->get_paper_references("target");
+    assert(refs.has_value() && refs->size() == 1);
+    assert((*refs)[0].resolved_document_id == QStringLiteral("other_lib"));
+
+    // Verify FTS5 index synced cleanly AND original fulltext_content was preserved.
+    const auto by_auth = opened->search("Chavent", mouse::SearchField::Author);
+    assert(by_auth.has_value() && by_auth->size() == 1 && (*by_auth)[0].id == "target");
+    const auto by_ft = opened->search("matching", mouse::SearchField::Text);
+    assert(by_ft.has_value() && by_ft->size() == 1 && (*by_ft)[0].id == "target");
 }
 
 }  // namespace
@@ -423,7 +773,10 @@ int main() {
     test_build_fts_query();
     test_parse_search_input();
     test_open_missing_db();
+    test_classify_enrichment_status();
     test_list_and_search_wal_db();
+    test_mean_centered_anisotropic_similarity();
+    test_doi_and_crossref_writes();
     std::cout << "All mouse_qt_tests passed.\n";
     return 0;
 }

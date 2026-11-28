@@ -16,6 +16,10 @@ namespace {
 constexpr int kMinWindowWidth = 480;
 constexpr int kMinWindowHeight = 320;
 constexpr std::size_t kMaxSavedSizes = 16;
+constexpr std::size_t kMaxSavedPositions = 500;
+constexpr std::size_t kMaxSavedTabs = 20;
+constexpr double kMinPdfZoomFactor = 0.25;
+constexpr double kMaxPdfZoomFactor = 4.0;
 
 [[nodiscard]] std::vector<int> read_int_array(const QJsonObject& obj,
                                               const char* key,
@@ -105,6 +109,52 @@ PdfOpenMode pdf_open_mode_from_string(const QString& str) noexcept {
     return PdfOpenMode::InApp;
 }
 
+QString pdf_color_mode_to_string(PdfColorMode mode) {
+    switch (mode) {
+        case PdfColorMode::Normal:
+            return QStringLiteral("normal");
+        case PdfColorMode::Sepia:
+            return QStringLiteral("sepia");
+        case PdfColorMode::Dark:
+            return QStringLiteral("dark");
+    }
+    return QStringLiteral("normal");
+}
+
+PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept {
+    const QString lower = str.trimmed().toLower();
+    if (lower == QStringLiteral("sepia")) {
+        return PdfColorMode::Sepia;
+    }
+    if (lower == QStringLiteral("dark")) {
+        return PdfColorMode::Dark;
+    }
+    return PdfColorMode::Normal;
+}
+
+QString pdf_zoom_mode_to_string(PdfZoomMode mode) {
+    switch (mode) {
+        case PdfZoomMode::FitWidth:
+            return QStringLiteral("fit_width");
+        case PdfZoomMode::FitContent:
+            return QStringLiteral("fit_content");
+        case PdfZoomMode::Custom:
+            return QStringLiteral("custom");
+    }
+    return QStringLiteral("fit_width");
+}
+
+PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept {
+    const QString lower = str.trimmed().toLower();
+    if (lower == QStringLiteral("fit_content")) {
+        return PdfZoomMode::FitContent;
+    }
+    if (lower == QStringLiteral("custom")) {
+        return PdfZoomMode::Custom;
+    }
+    return PdfZoomMode::FitWidth;
+}
+
 AppSettings load_settings(const std::filesystem::path& path) {
     AppSettings settings;
     const QString qpath = QString::fromStdString(path.string());
@@ -127,6 +177,14 @@ AppSettings load_settings(const std::filesystem::path& path) {
         obj.value(QStringLiteral("pdf_open_mode")).isString()) {
         settings.pdf_open_mode =
             pdf_open_mode_from_string(obj.value(QStringLiteral("pdf_open_mode")).toString());
+    }
+    if (obj.contains(QStringLiteral("pdf_color_mode")) &&
+        obj.value(QStringLiteral("pdf_color_mode")).isString()) {
+        settings.pdf_color_mode =
+            pdf_color_mode_from_string(obj.value(QStringLiteral("pdf_color_mode")).toString());
+    }
+    if (obj.value(QStringLiteral("pdf_outline_visible")).isBool()) {
+        settings.pdf_outline_visible = obj.value(QStringLiteral("pdf_outline_visible")).toBool();
     }
     if (obj.contains(QStringLiteral("zoom_level")) &&
         obj.value(QStringLiteral("zoom_level")).isDouble()) {
@@ -162,6 +220,61 @@ AppSettings load_settings(const std::filesystem::path& path) {
     settings.main_splitter = read_int_array(obj, "main_splitter", kMaxSavedSizes);
     settings.right_splitter = read_int_array(obj, "right_splitter", kMaxSavedSizes);
 
+    if (obj.value(QStringLiteral("pdf_positions")).isObject()) {
+        const QJsonObject pos_obj = obj.value(QStringLiteral("pdf_positions")).toObject();
+        for (auto it = pos_obj.begin(); it != pos_obj.end(); ++it) {
+            if (settings.pdf_positions.size() >= kMaxSavedPositions) {
+                break;
+            }
+            if (it.key().isEmpty() || !it.value().isObject()) {
+                continue;
+            }
+            const QJsonObject st_obj = it.value().toObject();
+            PdfReadingState state;
+            if (st_obj.value(QStringLiteral("page")).isDouble()) {
+                state.page = std::max(1, st_obj.value(QStringLiteral("page")).toInt(1));
+            }
+            if (st_obj.value(QStringLiteral("zoom_mode")).isString()) {
+                state.zoom_mode =
+                    pdf_zoom_mode_from_string(st_obj.value(QStringLiteral("zoom_mode")).toString());
+            }
+            if (st_obj.value(QStringLiteral("zoom_factor")).isDouble()) {
+                state.zoom_factor = std::clamp(
+                    st_obj.value(QStringLiteral("zoom_factor")).toDouble(1.0),
+                    kMinPdfZoomFactor, kMaxPdfZoomFactor);
+            }
+            settings.pdf_positions.emplace(it.key().toUtf8().toStdString(), state);
+        }
+    }
+
+    if (obj.value(QStringLiteral("open_pdf_tabs")).isArray()) {
+        const QJsonArray tabs_arr = obj.value(QStringLiteral("open_pdf_tabs")).toArray();
+        for (const QJsonValue& val : tabs_arr) {
+            if (settings.open_pdf_tabs.size() >= kMaxSavedTabs) {
+                break;
+            }
+            if (!val.isObject()) {
+                continue;
+            }
+            const QJsonObject tobj = val.toObject();
+            const QString doc_id = tobj.value(QStringLiteral("doc_id")).toString();
+            const QString file_path = tobj.value(QStringLiteral("file_path")).toString();
+            if (doc_id.isEmpty() || file_path.isEmpty()) {
+                continue;
+            }
+            SavedPdfTab tab;
+            tab.doc_id = doc_id;
+            tab.title = tobj.value(QStringLiteral("title")).toString();
+            tab.file_path = file_path;
+            settings.open_pdf_tabs.push_back(std::move(tab));
+        }
+    }
+
+    if (obj.value(QStringLiteral("active_tab_index")).isDouble()) {
+        settings.active_tab_index =
+            std::max(0, obj.value(QStringLiteral("active_tab_index")).toInt(0));
+    }
+
     return settings;
 }
 
@@ -180,6 +293,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     QJsonObject obj;
     obj.insert(QStringLiteral("theme"), theme_mode_to_string(settings.theme));
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
+    obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
+    obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);
     obj.insert(QStringLiteral("zoom_level"),
                std::clamp(settings.zoom_level, AppSettings::kMinZoomLevel,
                           AppSettings::kMaxZoomLevel));
@@ -205,6 +320,54 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     write_int_array(obj, "column_widths", settings.column_widths);
     write_int_array(obj, "main_splitter", settings.main_splitter);
     write_int_array(obj, "right_splitter", settings.right_splitter);
+
+    if (!settings.pdf_positions.empty()) {
+        QJsonObject pos_obj;
+        std::size_t count = 0;
+        for (const auto& [doc_id, st] : settings.pdf_positions) {
+            if (count >= kMaxSavedPositions) {
+                break;
+            }
+            if (doc_id.empty()) {
+                continue;
+            }
+            QJsonObject st_obj;
+            st_obj.insert(QStringLiteral("page"), std::max(1, st.page));
+            st_obj.insert(QStringLiteral("zoom_mode"), pdf_zoom_mode_to_string(st.zoom_mode));
+            st_obj.insert(QStringLiteral("zoom_factor"),
+                          std::clamp(st.zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
+            pos_obj.insert(QString::fromUtf8(doc_id.data(), static_cast<int>(doc_id.size())),
+                           st_obj);
+            ++count;
+        }
+        if (!pos_obj.isEmpty()) {
+            obj.insert(QStringLiteral("pdf_positions"), pos_obj);
+        }
+    }
+
+    if (!settings.open_pdf_tabs.empty()) {
+        QJsonArray tabs_arr;
+        for (const SavedPdfTab& tab : settings.open_pdf_tabs) {
+            if (static_cast<std::size_t>(tabs_arr.size()) >= kMaxSavedTabs) {
+                break;
+            }
+            if (tab.doc_id.isEmpty() || tab.file_path.isEmpty()) {
+                continue;
+            }
+            QJsonObject tobj;
+            tobj.insert(QStringLiteral("doc_id"), tab.doc_id);
+            tobj.insert(QStringLiteral("title"), tab.title);
+            tobj.insert(QStringLiteral("file_path"), tab.file_path);
+            tabs_arr.append(tobj);
+        }
+        if (!tabs_arr.isEmpty()) {
+            obj.insert(QStringLiteral("open_pdf_tabs"), tabs_arr);
+        }
+    }
+
+    if (settings.active_tab_index > 0) {
+        obj.insert(QStringLiteral("active_tab_index"), settings.active_tab_index);
+    }
 
     const QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Indented);
     return file.write(json) == json.size();

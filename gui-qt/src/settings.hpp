@@ -3,6 +3,8 @@
 #include <QString>
 #include <filesystem>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mouse {
@@ -16,6 +18,30 @@ enum class ThemeMode {
 enum class PdfOpenMode {
     InApp,
     External,
+};
+
+enum class PdfColorMode {
+    Normal,
+    Sepia,
+    Dark,
+};
+
+enum class PdfZoomMode {
+    FitWidth,
+    FitContent,
+    Custom,
+};
+
+struct PdfReadingState {
+    int page = 1;
+    PdfZoomMode zoom_mode = PdfZoomMode::FitWidth;
+    double zoom_factor = 1.0;
+};
+
+struct SavedPdfTab {
+    QString doc_id;
+    QString title;
+    QString file_path;
 };
 
 struct WindowGeometry {
@@ -33,11 +59,16 @@ struct AppSettings {
 
     ThemeMode theme = ThemeMode::System;
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
+    PdfColorMode pdf_color_mode = PdfColorMode::Normal;
+    bool pdf_outline_visible = false;
     int zoom_level = kFactoryZoomLevel;
     WindowGeometry window;
     std::vector<int> column_widths;
     std::vector<int> main_splitter;
     std::vector<int> right_splitter;
+    std::unordered_map<std::string, PdfReadingState> pdf_positions;
+    std::vector<SavedPdfTab> open_pdf_tabs;
+    int active_tab_index = 0;
 };
 
 [[nodiscard]] std::filesystem::path default_settings_path();
@@ -45,6 +76,10 @@ struct AppSettings {
 [[nodiscard]] ThemeMode theme_mode_from_string(const QString& str) noexcept;
 [[nodiscard]] QString pdf_open_mode_to_string(PdfOpenMode mode);
 [[nodiscard]] PdfOpenMode pdf_open_mode_from_string(const QString& str) noexcept;
+[[nodiscard]] QString pdf_color_mode_to_string(PdfColorMode mode);
+[[nodiscard]] PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept;
+[[nodiscard]] QString pdf_zoom_mode_to_string(PdfZoomMode mode);
+[[nodiscard]] PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept;
 [[nodiscard]] AppSettings load_settings(const std::filesystem::path& path);
 [[nodiscard]] bool save_settings(const std::filesystem::path& path, const AppSettings& settings);
 

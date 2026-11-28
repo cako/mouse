@@ -3,8 +3,31 @@
 #include <QString>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace mouse {
+
+/// Individual author name belonging to a paper.
+struct AuthorName {
+    QString first_name;
+    QString last_name;
+
+    [[nodiscard]] QString display_name() const {
+        const QString f = first_name.trimmed();
+        const QString l = last_name.trimmed();
+        if (!f.isEmpty() && !l.isEmpty()) {
+            return f + QLatin1Char(' ') + l;
+        }
+        return l.isEmpty() ? f : l;
+    }
+};
+
+/// Pipeline resolution state derived from `processing_status` and `tags`.
+enum class EnrichmentStatus : std::uint8_t {
+    Enriched,
+    Unresolved,
+    Pending,
+};
 
 /// Minimal read-only paper metadata displayed in the table view.
 struct Paper {
@@ -15,6 +38,30 @@ struct Paper {
     QString file_path;
     std::optional<int> year;
     std::optional<double> similarity;
+    std::optional<double> raw_similarity;
+    std::optional<double> z_score;
+    std::optional<int> shared_count;
+    EnrichmentStatus enrichment_status = EnrichmentStatus::Enriched;
+};
+
+/// Single bibliographic reference cited by a paper.
+struct PaperReference {
+    QString id;
+    QString raw_citation;
+    QString title;
+    QString authors_display;
+    std::optional<int> year;
+    QString venue;
+    QString doi;
+    QString arxiv_id;
+    QString resolved_document_id;
+};
+
+/// Context snippet extracted from abstract or fulltext for active search hits.
+struct TextSnippet {
+    QString field;
+    QString html;
+    QString search_term;
 };
 
 /// Full bibliographic and file metadata displayed in the Details tab.
@@ -23,21 +70,29 @@ struct PaperDetails {
     QString title;
     QString document_type;
     QString full_authors;
+    std::vector<AuthorName> authors;
+    bool has_et_al = false;
     std::optional<int> year;
     QString publication_date;
     QString venue;
     QString venue_short;
+    QString journal;
+    QString volume;
+    QString pages;
     QString publisher;
     QString doi;
     QString arxiv_id;
     QString keywords;
+    std::vector<QString> keyword_list;
     QString abstract_text;
     QString file_name;
     QString file_path;
     std::int64_t file_size_bytes = 0;
+    int total_references_count = 0;
     int in_library_references_count = 0;
     int in_library_cited_by_count = 0;
     bool has_embedding = false;
+    EnrichmentStatus enrichment_status = EnrichmentStatus::Enriched;
 };
 
 }  // namespace mouse

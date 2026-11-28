@@ -2,6 +2,7 @@
 #include "main_window.hpp"
 #include "settings.hpp"
 #include "theme.hpp"
+#include "url_opener.hpp"
 
 #include <QApplication>
 #include <QCommandLineOption>
@@ -12,6 +13,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Mouse"));
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    mouse::QuietUrlOpener::install(&app);
 
     mouse::init_theme_system(app);
 

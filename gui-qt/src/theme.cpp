@@ -118,6 +118,24 @@ void apply_dark_theme(QApplication& app) {
             image: none;
             width: 0px;
         }
+        QToolButton#unresolvedButton {
+            background-color: #1B1917;
+            color: #9B9284;
+            border: 1px solid #2D2A26;
+            border-radius: 5px;
+            padding: 4px 10px;
+        }
+        QToolButton#unresolvedButton:hover {
+            background-color: #25221E;
+            color: #E6DFD3;
+            border-color: #474038;
+        }
+        QToolButton#unresolvedButton:checked {
+            background-color: #3B2A14;
+            color: #F5B041;
+            border: 1px solid #D97706;
+            font-weight: 600;
+        }
 
         QTableView {
             background-color: #1B1917;
@@ -211,6 +229,21 @@ void apply_dark_theme(QApplication& app) {
             font-weight: 700;
             letter-spacing: 0.6px;
         }
+        QLabel#detailsUnresolvedBadge {
+            background-color: #3B2A14;
+            color: #F5B041;
+            border: 1px solid #B4690E;
+            border-radius: 4px;
+            padding: 1px 7px;
+            font-weight: 600;
+        }
+        QLabel#detailsPendingBadge {
+            background-color: #24221F;
+            color: #9B9284;
+            border: 1px solid #3A3631;
+            border-radius: 4px;
+            padding: 1px 7px;
+        }
         QLabel#detailsTitleLabel,
         QLabel#detailsValueLabel,
         QLabel#detailsAbstractText,
@@ -226,6 +259,34 @@ void apply_dark_theme(QApplication& app) {
             background-color: transparent;
             color: #C86D44;
             font-weight: 600;
+        }
+        QLabel#detailsSnippetLabel {
+            background-color: #201E1B;
+            color: #E6DFD3;
+            border: 1px solid #2D2A26;
+            border-radius: 4px;
+            padding: 5px 8px;
+        }
+
+        QTreeView, QTreeWidget {
+            background-color: #1B1917;
+            alternate-background-color: #201E1B;
+            color: #E6DFD3;
+            border: 1px solid #2D2A26;
+            border-radius: 5px;
+            selection-background-color: #3A261E;
+            selection-color: #F4ECE2;
+            outline: none;
+        }
+        QTreeView::item, QTreeWidget::item {
+            padding: 3px 6px;
+        }
+        QTreeView::item:hover, QTreeWidget::item:hover {
+            background-color: #26231F;
+        }
+        QTreeView::item:selected, QTreeWidget::item:selected {
+            background-color: #3A261E;
+            color: #F4ECE2;
         }
 
         QPushButton#detailsActionButton {
@@ -244,6 +305,27 @@ void apply_dark_theme(QApplication& app) {
             color: #F4ECE2;
         }
         QPushButton#detailsActionButton:disabled {
+            background-color: #191715;
+            color: #5C564D;
+            border-color: #25221E;
+        }
+        QToolButton#detailsIconButton {
+            background-color: #24211D;
+            color: #E6DFD3;
+            border: 1px solid #38332D;
+            border-radius: 4px;
+            padding: 2px;
+        }
+        QToolButton#detailsIconButton:hover {
+            background-color: #302B26;
+            border-color: #C86D44;
+        }
+        QToolButton#detailsIconButton:checked {
+            background-color: #3B2A14;
+            color: #F5B041;
+            border: 1px solid #D97706;
+        }
+        QToolButton#detailsIconButton:disabled {
             background-color: #191715;
             color: #5C564D;
             border-color: #25221E;
@@ -458,6 +540,24 @@ void apply_light_theme(QApplication& app) {
             image: none;
             width: 0px;
         }
+        QToolButton#unresolvedButton {
+            background-color: #FFFFFF;
+            color: #5F6368;
+            border: 1px solid #DADCE0;
+            border-radius: 8px;
+            padding: 4px 12px;
+        }
+        QToolButton#unresolvedButton:hover {
+            background-color: #F1F3F4;
+            color: #1F1F1F;
+            border-color: #BDC1C6;
+        }
+        QToolButton#unresolvedButton:checked {
+            background-color: #FEF3C7;
+            color: #B45309;
+            border: 1px solid #D97706;
+            font-weight: 600;
+        }
 
         QTableView {
             background-color: #FFFFFF;
@@ -551,6 +651,21 @@ void apply_light_theme(QApplication& app) {
             font-weight: 700;
             letter-spacing: 0.6px;
         }
+        QLabel#detailsUnresolvedBadge {
+            background-color: #FEF3C7;
+            color: #B45309;
+            border: 1px solid #F59E0B;
+            border-radius: 6px;
+            padding: 1px 8px;
+            font-weight: 600;
+        }
+        QLabel#detailsPendingBadge {
+            background-color: #F1F3F4;
+            color: #5F6368;
+            border: 1px solid #DADCE0;
+            border-radius: 6px;
+            padding: 1px 8px;
+        }
         QLabel#detailsTitleLabel,
         QLabel#detailsValueLabel,
         QLabel#detailsAbstractText,
@@ -566,6 +681,34 @@ void apply_light_theme(QApplication& app) {
             background-color: transparent;
             color: #1A73E8;
             font-weight: 600;
+        }
+        QLabel#detailsSnippetLabel {
+            background-color: #F8F9FA;
+            color: #1F1F1F;
+            border: 1px solid #DADCE0;
+            border-radius: 6px;
+            padding: 6px 8px;
+        }
+
+        QTreeView, QTreeWidget {
+            background-color: #FFFFFF;
+            alternate-background-color: #F8F9FA;
+            color: #1F1F1F;
+            border: 1px solid #DADCE0;
+            border-radius: 8px;
+            selection-background-color: #E8F0FE;
+            selection-color: #174EA6;
+            outline: none;
+        }
+        QTreeView::item, QTreeWidget::item {
+            padding: 3px 6px;
+        }
+        QTreeView::item:hover, QTreeWidget::item:hover {
+            background-color: #F1F3F4;
+        }
+        QTreeView::item:selected, QTreeWidget::item:selected {
+            background-color: #E8F0FE;
+            color: #174EA6;
         }
 
         QPushButton#detailsActionButton {
@@ -584,6 +727,27 @@ void apply_light_theme(QApplication& app) {
             color: #174EA6;
         }
         QPushButton#detailsActionButton:disabled {
+            background-color: #F8F9FA;
+            color: #9AA0A6;
+            border-color: #E8EAED;
+        }
+        QToolButton#detailsIconButton {
+            background-color: #FFFFFF;
+            color: #1F1F1F;
+            border: 1px solid #DADCE0;
+            border-radius: 5px;
+            padding: 2px;
+        }
+        QToolButton#detailsIconButton:hover {
+            background-color: #F1F3F4;
+            border-color: #1A73E8;
+        }
+        QToolButton#detailsIconButton:checked {
+            background-color: #FEF3C7;
+            color: #B45309;
+            border: 1px solid #D97706;
+        }
+        QToolButton#detailsIconButton:disabled {
             background-color: #F8F9FA;
             color: #9AA0A6;
             border-color: #E8EAED;

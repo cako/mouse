@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crossref.hpp"
 #include "paper.hpp"
 
 #include <cstdint>
@@ -20,8 +21,9 @@ enum class SearchField : std::uint8_t {
     Title         = 1u << 1,
     Abstract      = 1u << 2,
     Text          = 1u << 3,
+    Keyword       = 1u << 4,
     DefaultFields = (1u << 0) | (1u << 1),
-    All           = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3),
+    All           = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4),
 };
 
 [[nodiscard]] constexpr SearchField operator|(SearchField a, SearchField b) noexcept {
@@ -69,6 +71,9 @@ struct SearchTerm {
 struct SimilarityResult {
     std::vector<Paper> papers;
     bool used_embeddings = false;
+    int used_seed_count = 0;
+    int scored_count = 0;
+    int unembedded_count = 0;
 };
 
 struct SqliteCloser {
@@ -116,6 +121,11 @@ public:
     /// Case-insensitive Unicode whole-word/phrase boundary match.
     [[nodiscard]] static bool exact_word_match(std::string_view haystack, std::string_view needle);
 
+    /// Maps `processing_status` and JSON `tags` to `EnrichmentStatus`.
+    [[nodiscard]] static EnrichmentStatus classify_enrichment_status(
+        std::string_view processing_status,
+        std::string_view tags_json) noexcept;
+
     /// Converts user input into an FTS5 query (exact `"tok"` vs prefix `"tok"*`), optionally scoped.
     [[nodiscard]] static std::string build_fts_query(std::string_view raw_input,
                                                      SearchField fields = SearchField::All);
@@ -133,6 +143,10 @@ public:
     [[nodiscard]] std::expected<std::optional<PaperDetails>, std::string> get_paper_details(
         std::string_view id) const;
 
+    /// Fetches all parsed references for `doc_id` (both in-library and external).
+    [[nodiscard]] std::expected<std::vector<PaperReference>, std::string> get_paper_references(
+        std::string_view doc_id) const;
+
     /// Finds distinct papers in the library cited by `doc_id`.
     [[nodiscard]] std::expected<std::vector<Paper>, std::string> find_references_in_library(
         std::string_view doc_id) const;
@@ -141,12 +155,54 @@ public:
     [[nodiscard]] std::expected<std::vector<Paper>, std::string> find_cited_by_in_library(
         std::string_view doc_id) const;
 
+    /// Ranks library papers sharing outgoing references with `doc_id` (bibliographic coupling).
+    [[nodiscard]] std::expected<std::vector<Paper>, std::string> find_bibliographic_coupling(
+        std::string_view doc_id,
+        int limit = 200) const;
+
+    /// Ranks library papers frequently cited alongside `doc_id` (co-citation).
+    [[nodiscard]] std::expected<std::vector<Paper>, std::string> find_co_cited(
+        std::string_view doc_id,
+        int limit = 200) const;
+
     /// Ranks other library papers by embedding cosine similarity (or FTS5 title fallback).
     [[nodiscard]] std::expected<SimilarityResult, std::string> find_similar(
         std::string_view doc_id) const;
 
+    /// Ranks other library papers by cosine similarity to the centroid of `doc_ids`.
+    [[nodiscard]] std::expected<SimilarityResult, std::string> find_similar_multi(
+        const std::vector<std::string>& doc_ids) const;
+
+    /// Extracts highlighted context snippets for `doc_id` across active Text/Abstract scopes.
+    [[nodiscard]] std::vector<TextSnippet> get_search_snippets(
+        std::string_view doc_id,
+        std::string_view raw_query,
+        SearchField fields,
+        int max_snippets = 3) const;
+
+    /// Atomically updates a document's DOI on a short-lived read-write connection.
+    [[nodiscard]] static std::expected<void, std::string> update_document_doi(
+        const std::filesystem::path& db_path,
+        std::string_view doc_id,
+        std::string_view normalized_doi);
+
+    /// Atomically applies fetched CrossRef metadata (and optional references/abstract) to `doc_id`.
+    [[nodiscard]] static std::expected<void, std::string> apply_crossref_metadata(
+        const std::filesystem::path& db_path,
+        std::string_view doc_id,
+        const CrossRefWork& work,
+        bool replace_references,
+        bool overwrite_abstract);
+
 private:
-    explicit Database(SqlitePtr db) noexcept : db_(std::move(db)) {}
+    explicit Database(SqlitePtr db, bool has_enrichment_cols) noexcept
+        : db_(std::move(db)), has_enrichment_cols_(has_enrichment_cols) {}
+
+    void attach_enrichment_status(std::vector<Paper>& papers) const;
+
+    [[nodiscard]] std::expected<std::vector<Paper>, std::string> search_keywords_only(
+        const std::vector<SearchTerm>& terms,
+        int limit) const;
 
     [[nodiscard]] std::expected<std::vector<Paper>, std::string> search_fts_only(
         const std::vector<SearchTerm>& terms,
@@ -164,6 +220,7 @@ private:
         int limit) const;
 
     SqlitePtr db_;
+    bool has_enrichment_cols_ = false;
 };
 
 }  // namespace mouse
