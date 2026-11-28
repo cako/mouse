@@ -1673,6 +1673,8 @@ impl MouseApp {
                                 let badge_text = match f.role {
                                     FileRole::Canonical => "Main PDF",
                                     FileRole::Supplementary => "Supplementary",
+                                    FileRole::Preprint => "Preprint",
+                                    FileRole::Presentation => "Presentation",
                                     FileRole::DecompiledTex => "LaTeX Source",
                                     FileRole::ExtractedTxt => "Text",
                                     FileRole::Duplicate => "Duplicate",

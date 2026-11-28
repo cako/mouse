@@ -485,3 +485,131 @@ fn test_get_external_landmark_references() {
     let landmarks_3 = db.get_external_landmark_references(3).unwrap();
     assert_eq!(landmarks_3.len(), 0);
 }
+
+#[test]
+fn test_file_roles_preprint_and_presentation_sqlite_roundtrip() {
+    let db = Database::open_in_memory().unwrap();
+    let mut doc = mock_document("doc_roles", "Paper with Attachments");
+    doc.files = vec![
+        mock_file("/tmp/main.pdf", FileRole::Canonical, 4096),
+        mock_file("/tmp/supp.pdf", FileRole::Supplementary, 1024),
+        mock_file("/tmp/arxiv_v2.pdf", FileRole::Preprint, 3500),
+        mock_file("/tmp/slides.pdf", FileRole::Presentation, 2048),
+    ];
+    db.upsert_document(&doc).unwrap();
+
+    let loaded = db.get_document("doc_roles").unwrap().unwrap();
+    assert_eq!(loaded.files.len(), 4);
+    assert_eq!(loaded.preprint_files().len(), 1);
+    assert_eq!(loaded.presentation_files().len(), 1);
+    assert_eq!(loaded.supplementary_files().len(), 1);
+}
+
+#[test]
+fn test_find_duplicates_persists_and_preserves_dismissed_status() {
+    let db = Database::open_in_memory().unwrap();
+
+    let mut d1 = mock_document("dup_a", "Marchenko Imaging");
+    d1.doi = Some("10.1190/geo2020-0010.1".into());
+    d1.venue = Some("Geophysics".into());
+
+    let mut d2 = mock_document("dup_b", "Marchenko Imaging (Copy)");
+    d2.doi = Some("10.1190/geo2020-0010.1".into());
+    d2.venue = Some("Geophysics".into());
+
+    db.upsert_document(&d1).unwrap();
+    db.upsert_document(&d2).unwrap();
+
+    let pending = db.find_duplicates().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, crate::duplicates::DuplicateKind::SameDoi);
+    assert_eq!(
+        pending[0].status,
+        crate::duplicates::DuplicateStatus::Pending
+    );
+
+    // Dismiss the pair and verify re-running find_duplicates preserves the dismissal
+    assert!(db
+        .update_duplicate_candidate_status(
+            "dup_b",
+            "dup_a",
+            crate::duplicates::DuplicateStatus::Dismissed
+        )
+        .unwrap());
+
+    let pending_after = db.find_duplicates().unwrap();
+    assert!(pending_after.is_empty());
+
+    let all_candidates = db.get_duplicate_candidates(None).unwrap();
+    assert_eq!(all_candidates.len(), 1);
+    assert_eq!(
+        all_candidates[0].status,
+        crate::duplicates::DuplicateStatus::Dismissed
+    );
+}
+
+#[test]
+fn test_merge_preprint_into_published_preserves_arxiv_and_rewires_refs() {
+    let db = Database::open_in_memory().unwrap();
+
+    let mut preprint = mock_document("pre_1", "Elastic Wavefield Focusing");
+    preprint.file_path = PathBuf::from("/tmp/2001.01234.pdf");
+    preprint.file_name = "2001.01234.pdf".into();
+    preprint.arxiv_id = Some("2001.01234".into());
+    preprint.venue = Some("arXiv".into());
+    preprint.tex_content = Some("\\section{Intro} LaTeX source".into());
+    preprint.abstract_text = Some("Preprint abstract text.".into());
+    preprint.file_size_bytes = 2500;
+    preprint.document_type = DocumentType::Preprint;
+
+    let mut published = mock_document("pub_1", "Elastic Wavefield Focusing");
+    published.file_path = PathBuf::from("/tmp/Ravasi - 2021 - Elastic Wavefield Focusing.pdf");
+    published.file_name = "Ravasi - 2021 - Elastic Wavefield Focusing.pdf".into();
+    published.doi = Some("10.1190/geo2020-0500.1".into());
+    published.venue = Some("Geophysics".into());
+    published.year = Some(2021);
+    published.file_size_bytes = 5000;
+    published.document_type = DocumentType::JournalArticle;
+
+    let mut citing = mock_document("citing_1", "Downstream Paper");
+    citing.references = vec![ReferenceNode {
+        id: "r1".into(),
+        raw_citation: Some("Ravasi 2021".into()),
+        title: Some("Elastic Wavefield Focusing".into()),
+        authors: vec![mock_author("Matteo", "Ravasi")],
+        year: Some(2021),
+        venue: None,
+        venue_short: None,
+        doi: None,
+        arxiv_id: Some("2001.01234".into()),
+        resolved_document_id: Some("pre_1".into()),
+        simhash: None,
+        abstract_text: None,
+        global_citations: None,
+    }];
+
+    db.upsert_document(&preprint).unwrap();
+    db.upsert_document(&published).unwrap();
+    db.upsert_document(&citing).unwrap();
+
+    let merged = db.merge_preprint_into_published("pub_1", "pre_1").unwrap();
+    assert_eq!(merged.arxiv_id.as_deref(), Some("2001.01234"));
+    assert_eq!(
+        merged.tex_content.as_deref(),
+        Some("\\section{Intro} LaTeX source")
+    );
+    assert_eq!(merged.document_type, DocumentType::JournalArticle);
+    assert_eq!(merged.preprint_files().len(), 1);
+    assert_eq!(
+        merged.preprint_files()[0].path,
+        PathBuf::from("/tmp/2001.01234.pdf")
+    );
+
+    // Preprint row is deleted and citation graph edge is rewired to pub_1
+    assert!(db.get_document("pre_1").unwrap().is_none());
+    let loaded_citing = db.get_document("citing_1").unwrap().unwrap();
+    assert_eq!(
+        loaded_citing.references[0].resolved_document_id.as_deref(),
+        Some("pub_1")
+    );
+}

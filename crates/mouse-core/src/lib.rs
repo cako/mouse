@@ -2,6 +2,7 @@ pub mod arxiv;
 pub mod bibtex;
 pub mod crossref;
 pub mod db;
+pub mod duplicates;
 pub mod http_client;
 pub mod llm_extractor;
 pub mod local_embeddings;
@@ -26,13 +27,18 @@ pub use text_utils::{
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
 pub use db::Database;
+pub use duplicates::{
+    find_duplicate_candidates, DuplicateCandidate, DuplicateKind, DuplicateStatus,
+};
 pub use http_client::{create_blocking_http_client, run_blocking_safe};
 pub use metadata_engine::{compute_path_hash, smart_extract_local, EngineError, MetadataEngine};
 
 pub use model::{
-    is_better_canonical, normalize_arxiv_id, normalize_doi, normalize_title, Article, Author,
-    CitationStyle, Document, DocumentChunkProjection, DocumentFile, DocumentProjection,
-    DocumentType, ExternalLandmarkNode, FileRole, FulltextFormat, MetadataHealth, ProcessingStatus,
+    check_pdf_file_health, is_better_canonical, is_preprint_doi, is_preprint_path,
+    is_presentation_path, is_supplementary_path, is_valid_pdf_file, normalize_arxiv_id,
+    normalize_doi, normalize_title, Article, Author, CitationStyle, Document,
+    DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
+    ExternalLandmarkNode, FileRole, FulltextFormat, MetadataHealth, ProcessingStatus,
     ReferenceNode, ReferenceProjection, Venue,
 };
 pub use projection::{

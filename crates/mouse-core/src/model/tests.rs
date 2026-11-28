@@ -1,5 +1,6 @@
 use super::*;
-use crate::test_utils::{mock_author, mock_document};
+use crate::test_utils::{mock_author, mock_document, mock_file};
+use std::path::Path;
 
 #[test]
 fn test_author_parsing_standard() {
@@ -325,6 +326,130 @@ fn test_document_type_from_str() {
     assert_eq!(DocumentType::from("book"), DocumentType::Book);
     assert_eq!(DocumentType::from("preprint"), DocumentType::Preprint);
     assert_eq!(DocumentType::from("unknown_type"), DocumentType::Document);
+}
+
+#[test]
+fn test_file_role_preprint_and_presentation_accessors() {
+    assert_eq!(FileRole::from("Preprint"), FileRole::Preprint);
+    assert_eq!(FileRole::from("Presentation"), FileRole::Presentation);
+    assert_eq!(FileRole::Preprint.as_str(), "Preprint");
+    assert_eq!(FileRole::Presentation.as_str(), "Presentation");
+
+    let mut doc = mock_document("roles", "Multi-File Paper");
+    doc.files = vec![
+        mock_file("/tmp/main.pdf", FileRole::Canonical, 1000),
+        mock_file("/tmp/supp.pdf", FileRole::Supplementary, 500),
+        mock_file("/tmp/arxiv.pdf", FileRole::Preprint, 900),
+        mock_file("/tmp/slides.pdf", FileRole::Presentation, 800),
+    ];
+
+    assert_eq!(doc.supplementary_files().len(), 1);
+    assert_eq!(doc.preprint_files().len(), 1);
+    assert_eq!(doc.presentation_files().len(), 1);
+    assert_eq!(
+        doc.preprint_files()[0].path,
+        PathBuf::from("/tmp/arxiv.pdf")
+    );
+    assert_eq!(
+        doc.presentation_files()[0].path,
+        PathBuf::from("/tmp/slides.pdf")
+    );
+}
+
+#[test]
+fn test_is_better_canonical_prefers_healthy_over_corrupted_mendeley_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken_path = dir.path().join("Paper.pdf");
+    let healthy_path = dir.path().join("Paper (2).pdf");
+
+    // Empty / HTML paywall broken file
+    std::fs::write(&broken_path, b"<html>403 Forbidden</html>").unwrap();
+    // Valid PDF header >= 32 bytes
+    std::fs::write(
+        &healthy_path,
+        b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+    )
+    .unwrap();
+
+    let mut broken = mock_document("broken", "Healthy Paper");
+    broken.file_path = broken_path;
+    broken.file_name = "Paper.pdf".into();
+    broken.file_size_bytes = 26;
+    broken.processing_status = ProcessingStatus::Enriched;
+
+    let mut healthy = mock_document("healthy", "Healthy Paper");
+    healthy.file_path = healthy_path;
+    healthy.file_name = "Paper (2).pdf".into();
+    healthy.file_size_bytes = 47;
+    healthy.processing_status = ProcessingStatus::Parsed;
+
+    assert!(broken.is_corrupted());
+    assert!(!healthy.is_corrupted());
+    assert!(is_better_canonical(&healthy, &broken));
+    assert!(!is_better_canonical(&broken, &healthy));
+}
+
+#[test]
+fn test_is_same_article_preprint_doi_and_exclusions() {
+    // 1. Preprint DOI (bioRxiv) vs Published DOI (Nature) should match
+    let mut biorxiv = mock_document("bio1", "Spatial Transcriptomics Atlas");
+    biorxiv.doi = Some("10.1101/2021.05.01.442000".into());
+    biorxiv.venue = Some("bioRxiv".into());
+    biorxiv.year = Some(2021);
+    biorxiv.authors = vec![mock_author("Jane", "Doe")];
+
+    let mut nature = mock_document("nat1", "Spatial Transcriptomics Atlas");
+    nature.doi = Some("10.1038/s41586-022-00001-1".into());
+    nature.venue = Some("Nature".into());
+    nature.year = Some(2022);
+    nature.authors = vec![mock_author("Jane", "Doe")];
+
+    assert!(biorxiv.is_same_article(&nature));
+    assert!(nature.is_same_article(&biorxiv));
+
+    // 2. Published JournalArticle with arxiv_id still infers JournalArticle
+    let mut published_with_arxiv = mock_document("pub_ax", "Elastic Marchenko Focusing");
+    published_with_arxiv.venue = Some("Geophysics".into());
+    published_with_arxiv.doi = Some("10.1190/geo2020-0500.1".into());
+    published_with_arxiv.arxiv_id = Some("2001.01234".into());
+    assert_eq!(
+        published_with_arxiv.doc_type(),
+        DocumentType::JournalArticle
+    );
+    assert!(!published_with_arxiv.is_preprint());
+
+    // 3. Conference vs Full Journal Paper must NOT be merged
+    let mut conf = mock_document("conf1", "Least-Squares Reverse Time Migration");
+    conf.venue = Some("SEG Technical Program Expanded Abstracts".into());
+    conf.year = Some(2016);
+    conf.authors = vec![mock_author("Carlos", "da Costa")];
+
+    let mut journal = mock_document("jour1", "Least-Squares Reverse Time Migration");
+    journal.venue = Some("Geophysics".into());
+    journal.year = Some(2017);
+    journal.authors = vec![mock_author("Carlos", "da Costa")];
+
+    assert_eq!(conf.doc_type(), DocumentType::ConferenceProceedings);
+    assert_eq!(journal.doc_type(), DocumentType::JournalArticle);
+    assert!(!conf.is_same_article(&journal));
+    assert!(!journal.is_same_article(&conf));
+
+    // 4. Presentation & Supplementary paths must NOT match main paper
+    let mut slides = journal.clone();
+    slides.id = "slides1".into();
+    slides.file_path = PathBuf::from("/tmp/talk_slides.pdf");
+    slides.file_name = "talk_slides.pdf".into();
+    slides.document_type = DocumentType::Presentation;
+    assert!(!slides.is_same_article(&journal));
+
+    let mut supp = journal.clone();
+    supp.id = "supp1".into();
+    supp.file_path = PathBuf::from("/tmp/Paper_Supplementary_Material.pdf");
+    supp.file_name = "Paper_Supplementary_Material.pdf".into();
+    assert!(!supp.is_same_article(&journal));
+    assert!(!is_supplementary_path(Path::new(
+        "/tmp/Seismic_Inversion.pdf"
+    )));
 }
 
 #[test]

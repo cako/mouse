@@ -1,3 +1,4 @@
+use crate::duplicates::{normalize_pair, DuplicateCandidate, DuplicateKind, DuplicateStatus};
 use crate::model::{
     Author, Document, DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
     ExternalLandmarkNode, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
@@ -356,6 +357,27 @@ impl Database {
             [],
         );
 
+        let _ = conn.execute(
+            "CREATE TABLE IF NOT EXISTS duplicate_candidates (
+                doc_id_a TEXT NOT NULL,
+                doc_id_b TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Pending',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (doc_id_a, doc_id_b),
+                FOREIGN KEY(doc_id_a) REFERENCES documents(id) ON DELETE CASCADE,
+                FOREIGN KEY(doc_id_b) REFERENCES documents(id) ON DELETE CASCADE
+            )",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dup_candidates_status ON duplicate_candidates(status)",
+            [],
+        );
+
         Ok(())
     }
 
@@ -492,13 +514,7 @@ impl Database {
             params![doc.id],
         )?;
         for file in &doc.files {
-            let role_str = match file.role {
-                FileRole::Canonical => "Canonical",
-                FileRole::Supplementary => "Supplementary",
-                FileRole::DecompiledTex => "DecompiledTex",
-                FileRole::ExtractedTxt => "ExtractedTxt",
-                FileRole::Duplicate => "Duplicate",
-            };
+            let role_str = file.role.as_str();
             tx.execute(
                 "INSERT INTO document_files (document_id, file_path, role, file_size_bytes) VALUES (?1, ?2, ?3, ?4)",
                 params![doc.id, file.path.to_string_lossy(), role_str, file.file_size_bytes as i64],
@@ -1372,13 +1388,7 @@ impl Database {
         )?;
         let rows = stmt.query_map(params![doc_id], |row| {
             let role_str: String = row.get(1)?;
-            let role = match role_str.as_str() {
-                "Canonical" => FileRole::Canonical,
-                "Supplementary" => FileRole::Supplementary,
-                "DecompiledTex" => FileRole::DecompiledTex,
-                "ExtractedTxt" => FileRole::ExtractedTxt,
-                _ => FileRole::Duplicate,
-            };
+            let role = FileRole::from(role_str.as_str());
             let size: i64 = row.get(2)?;
             Ok(DocumentFile {
                 path: PathBuf::from(row.get::<_, String>(0)?),
@@ -2304,6 +2314,218 @@ impl Database {
         }
 
         Ok(docs)
+    }
+
+    /// Upserts a duplicate candidate pair, preserving existing `Merged` or `Dismissed` decisions.
+    pub fn upsert_duplicate_candidate(
+        &self,
+        candidate: &DuplicateCandidate,
+    ) -> Result<(), DbError> {
+        let (id_a, id_b) = normalize_pair(candidate.doc_id_a.clone(), candidate.doc_id_b.clone());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO duplicate_candidates (doc_id_a, doc_id_b, kind, confidence, reason, status, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP)
+             ON CONFLICT(doc_id_a, doc_id_b) DO UPDATE SET
+                kind = excluded.kind,
+                confidence = excluded.confidence,
+                reason = excluded.reason,
+                updated_at = CURRENT_TIMESTAMP
+             WHERE duplicate_candidates.status = 'Pending'",
+            params![
+                id_a,
+                id_b,
+                candidate.kind.as_str(),
+                candidate.confidence,
+                candidate.reason,
+                candidate.status.as_str(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists persisted duplicate candidates, optionally filtered by review status.
+    pub fn get_duplicate_candidates(
+        &self,
+        status_filter: Option<DuplicateStatus>,
+    ) -> Result<Vec<DuplicateCandidate>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut results = Vec::new();
+        if let Some(status) = status_filter {
+            let mut stmt = conn.prepare(
+                "SELECT doc_id_a, doc_id_b, kind, confidence, reason, status
+                 FROM duplicate_candidates
+                 WHERE status = ?1
+                 ORDER BY confidence DESC, doc_id_a ASC, doc_id_b ASC",
+            )?;
+            let rows = stmt.query_map(params![status.as_str()], |row| {
+                let kind_str: String = row.get(2)?;
+                let status_str: String = row.get(5)?;
+                Ok(DuplicateCandidate {
+                    doc_id_a: row.get(0)?,
+                    doc_id_b: row.get(1)?,
+                    kind: DuplicateKind::from(kind_str.as_str()),
+                    confidence: row.get(3)?,
+                    reason: row.get(4)?,
+                    status: DuplicateStatus::from(status_str.as_str()),
+                })
+            })?;
+            for r in rows {
+                results.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT doc_id_a, doc_id_b, kind, confidence, reason, status
+                 FROM duplicate_candidates
+                 ORDER BY confidence DESC, doc_id_a ASC, doc_id_b ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let kind_str: String = row.get(2)?;
+                let status_str: String = row.get(5)?;
+                Ok(DuplicateCandidate {
+                    doc_id_a: row.get(0)?,
+                    doc_id_b: row.get(1)?,
+                    kind: DuplicateKind::from(kind_str.as_str()),
+                    confidence: row.get(3)?,
+                    reason: row.get(4)?,
+                    status: DuplicateStatus::from(status_str.as_str()),
+                })
+            })?;
+            for r in rows {
+                results.push(r?);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Updates the workflow status (`Pending`, `Merged`, `Dismissed`) for a duplicate candidate pair.
+    pub fn update_duplicate_candidate_status(
+        &self,
+        doc_id_a: &str,
+        doc_id_b: &str,
+        status: DuplicateStatus,
+    ) -> Result<bool, DbError> {
+        let (id_a, id_b) = normalize_pair(doc_id_a.to_string(), doc_id_b.to_string());
+        let conn = self.conn.lock().unwrap();
+        let rows = conn.execute(
+            "UPDATE duplicate_candidates
+             SET status = ?3, updated_at = CURRENT_TIMESTAMP
+             WHERE doc_id_a = ?1 AND doc_id_b = ?2",
+            params![id_a, id_b, status.as_str()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Scans all documents in the database for potential duplicates, persists them in
+    /// `duplicate_candidates` (preserving already-reviewed decisions), and returns pending candidates.
+    pub fn find_duplicates(&self) -> Result<Vec<DuplicateCandidate>, DbError> {
+        let docs = self.get_all_documents()?;
+        let candidates = crate::duplicates::find_duplicate_candidates(&docs);
+        for candidate in &candidates {
+            self.upsert_duplicate_candidate(candidate)?;
+        }
+        self.get_duplicate_candidates(Some(DuplicateStatus::Pending))
+    }
+
+    /// Merges a preprint document into its published counterpart: preserves `arxiv_id`, `tex_content`,
+    /// and `abstract_text` if missing, attaches the preprint file with `FileRole::Preprint`,
+    /// rewires `references_graph`, and deletes the duplicate preprint row.
+    pub fn merge_preprint_into_published(
+        &self,
+        published_doc_id: &str,
+        preprint_doc_id: &str,
+    ) -> Result<Document, DbError> {
+        let mut published = self.get_document(published_doc_id)?.ok_or_else(|| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Published document not found: {published_doc_id}"),
+            ))
+        })?;
+        let preprint = self.get_document(preprint_doc_id)?.ok_or_else(|| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Preprint document not found: {preprint_doc_id}"),
+            ))
+        })?;
+
+        if published.arxiv_id.is_none() {
+            published.arxiv_id = preprint.arxiv_id.clone();
+        }
+        if published.tex_content.is_none() && preprint.tex_content.is_some() {
+            published.tex_content = preprint.tex_content.clone();
+            if published.fulltext_format == FulltextFormat::None {
+                published.fulltext_format = FulltextFormat::Tex;
+                if published.fulltext_content.is_none() {
+                    published.fulltext_content = preprint.tex_content.clone();
+                }
+            }
+        }
+        if published.abstract_text.is_none() && preprint.abstract_text.is_some() {
+            published.abstract_text = preprint.abstract_text.clone();
+        }
+
+        // Ensure canonical file entry exists on published document
+        if !published.files.iter().any(|f| f.path == published.file_path) {
+            published.files.insert(
+                0,
+                DocumentFile {
+                    path: published.file_path.clone(),
+                    role: FileRole::Canonical,
+                    file_size_bytes: published.file_size_bytes,
+                },
+            );
+        }
+
+        // Attach preprint's main file as FileRole::Preprint
+        if preprint.file_path != published.file_path
+            && !published.files.iter().any(|f| f.path == preprint.file_path)
+        {
+            published.files.push(DocumentFile {
+                path: preprint.file_path.clone(),
+                role: FileRole::Preprint,
+                file_size_bytes: preprint.file_size_bytes,
+            });
+        }
+
+        // Carry over any non-duplicate supplementary / presentation / preprint files
+        for f in &preprint.files {
+            if f.path != published.file_path
+                && !published.files.iter().any(|pf| pf.path == f.path)
+                && matches!(
+                    f.role,
+                    FileRole::Supplementary | FileRole::Presentation | FileRole::Preprint
+                )
+            {
+                published.files.push(f.clone());
+            }
+        }
+
+        // Ensure published document_type is not downgraded to Preprint
+        if published.document_type == DocumentType::Document {
+            let inferred = published.infer_document_type();
+            if inferred != DocumentType::Preprint {
+                published.document_type = inferred;
+            }
+        } else if published.document_type == DocumentType::Preprint && !published.is_preprint() {
+            published.document_type = DocumentType::Document;
+            published.document_type = published.infer_document_type();
+        }
+
+        self.upsert_document(&published)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE references_graph
+                 SET resolved_document_id = ?1
+                 WHERE resolved_document_id = ?2",
+                params![published_doc_id, preprint_doc_id],
+            )?;
+        }
+
+        self.delete_document(preprint_doc_id)?;
+
+        Ok(published)
     }
 
     /// Deletes a document by ID and removes its entry from the FTS5 fulltext index.

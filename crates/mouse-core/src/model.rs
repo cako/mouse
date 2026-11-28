@@ -189,9 +189,39 @@ impl PartialEq<String> for Author {
 pub enum FileRole {
     Canonical,
     Supplementary,
+    Preprint,
+    Presentation,
     DecompiledTex,
     ExtractedTxt,
     Duplicate,
+}
+
+impl FileRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FileRole::Canonical => "Canonical",
+            FileRole::Supplementary => "Supplementary",
+            FileRole::Preprint => "Preprint",
+            FileRole::Presentation => "Presentation",
+            FileRole::DecompiledTex => "DecompiledTex",
+            FileRole::ExtractedTxt => "ExtractedTxt",
+            FileRole::Duplicate => "Duplicate",
+        }
+    }
+}
+
+impl From<&str> for FileRole {
+    fn from(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "canonical" => FileRole::Canonical,
+            "supplementary" => FileRole::Supplementary,
+            "preprint" => FileRole::Preprint,
+            "presentation" => FileRole::Presentation,
+            "decompiledtex" | "decompiled_tex" => FileRole::DecompiledTex,
+            "extractedtxt" | "extracted_txt" => FileRole::ExtractedTxt,
+            _ => FileRole::Duplicate,
+        }
+    }
 }
 
 impl std::fmt::Display for FileRole {
@@ -199,6 +229,8 @@ impl std::fmt::Display for FileRole {
         match self {
             FileRole::Canonical => write!(f, "Canonical"),
             FileRole::Supplementary => write!(f, "Supplementary"),
+            FileRole::Preprint => write!(f, "Preprint"),
+            FileRole::Presentation => write!(f, "Presentation"),
             FileRole::DecompiledTex => write!(f, "LaTeX Source"),
             FileRole::ExtractedTxt => write!(f, "Extracted Text"),
             FileRole::Duplicate => write!(f, "Duplicate"),
@@ -956,11 +988,6 @@ impl Document {
 
     /// Infers document type based on metadata fields, venue, journal, and title.
     pub fn infer_document_type(&self) -> DocumentType {
-        fn contains_word(text: &str, target: &str) -> bool {
-            text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '\'')
-                .any(|w| w.eq_ignore_ascii_case(target))
-        }
-
         let venue_lower = self.venue.as_deref().unwrap_or("").to_lowercase();
         let journal_lower = self.journal.as_deref().unwrap_or("").to_lowercase();
         let publisher_lower = self.publisher.as_deref().unwrap_or("").to_lowercase();
@@ -1001,23 +1028,7 @@ impl Document {
         }
 
         // 4. Conference Proceedings
-        if venue_lower.contains("proceeding")
-            || venue_lower.contains("conference")
-            || venue_lower.contains("proc.")
-            || venue_lower.contains("symposium")
-            || venue_lower.contains("workshop")
-            || venue_lower.contains("congress")
-            || venue_lower.contains("iclr")
-            || venue_lower.contains("neurips")
-            || venue_lower.contains("icml")
-            || venue_lower.contains("cvpr")
-            || venue_lower.contains("eccv")
-            || venue_lower.contains("iccv")
-            || venue_lower.contains("acl")
-            || venue_lower.contains("emnlp")
-            || venue_lower.contains("extended abstract")
-            || venue_lower.contains("expanded abstract")
-        {
+        if is_conference_venue(&venue_lower) || is_conference_venue(&journal_lower) {
             return DocumentType::ConferenceProceedings;
         }
 
@@ -1048,27 +1059,22 @@ impl Document {
         }
 
         // 6. Preprint (arXiv, bioRxiv, medRxiv, EarthArXiv, ChemRxiv, SSRN, TechRxiv, etc.)
-        let is_preprint = |s: &str| {
-            contains_word(s, "preprint")
-                || contains_word(s, "preprints")
-                || contains_word(s, "eprint")
-                || s.contains("arxiv")
-                || s.contains("biorxiv")
-                || s.contains("medrxiv")
-                || s.contains("chemrxiv")
-                || s.contains("eartharxiv")
-                || s.contains("techrxiv")
-                || s.contains("ssrn")
-                || s.contains("research square")
-                || s.contains("osf preprints")
-                || s.contains("preprints.org")
-        };
-        if self.arxiv_id.is_some()
-            || is_preprint(&venue_lower)
-            || is_preprint(&journal_lower)
-            || is_preprint(&publisher_lower)
-            || is_preprint(&title_lower)
-            || self.tags.iter().any(|t| is_preprint(&t.to_lowercase()))
+        let has_non_preprint_venue = (!venue_lower.is_empty() && !is_preprint_text(&venue_lower))
+            || (!journal_lower.is_empty() && !is_preprint_text(&journal_lower));
+        let has_non_preprint_doi = self
+            .doi
+            .as_deref()
+            .map(|d| !normalize_doi(d).is_empty() && !is_preprint_doi(d))
+            .unwrap_or(false);
+        let has_preprint_doi = self.doi.as_deref().is_some_and(is_preprint_doi);
+
+        if is_preprint_text(&venue_lower)
+            || is_preprint_text(&journal_lower)
+            || is_preprint_text(&publisher_lower)
+            || is_preprint_text(&title_lower)
+            || self.tags.iter().any(|t| is_preprint_text(t))
+            || has_preprint_doi
+            || (self.arxiv_id.is_some() && !has_non_preprint_venue && !has_non_preprint_doi)
         {
             return DocumentType::Preprint;
         }
@@ -1084,6 +1090,40 @@ impl Document {
         } else {
             DocumentType::Document
         }
+    }
+
+    /// Returns true if this document is a preprint (arXiv, bioRxiv, EarthArXiv, etc.)
+    /// rather than a formally published venue version.
+    pub fn is_preprint(&self) -> bool {
+        if self.doc_type() == DocumentType::Preprint {
+            return true;
+        }
+        let has_non_preprint_venue = self
+            .venue
+            .as_deref()
+            .map(|v| !v.trim().is_empty() && !is_preprint_text(v))
+            .unwrap_or(false)
+            || self
+                .journal
+                .as_deref()
+                .map(|j| !j.trim().is_empty() && !is_preprint_text(j))
+                .unwrap_or(false);
+        !has_non_preprint_venue && self.doi.as_deref().is_some_and(is_preprint_doi)
+    }
+
+    /// Returns true if the canonical file is missing its PDF header, empty, or tagged as corrupted.
+    pub fn is_corrupted(&self) -> bool {
+        if self
+            .tags
+            .iter()
+            .any(|t| t == "file:corrupted" || t == "corrupted")
+        {
+            return true;
+        }
+        if check_pdf_file_health(&self.file_path) == Some(false) {
+            return true;
+        }
+        self.file_size_bytes == 0
     }
 
     /// Returns the effective document type, using the explicit type if set,
@@ -1311,6 +1351,22 @@ impl Document {
         self.files
             .iter()
             .filter(|f| f.role == FileRole::Supplementary)
+            .collect()
+    }
+
+    /// Returns associated preprint files
+    pub fn preprint_files(&self) -> Vec<&DocumentFile> {
+        self.files
+            .iter()
+            .filter(|f| f.role == FileRole::Preprint)
+            .collect()
+    }
+
+    /// Returns associated presentation files (slides, talks, posters)
+    pub fn presentation_files(&self) -> Vec<&DocumentFile> {
+        self.files
+            .iter()
+            .filter(|f| f.role == FileRole::Presentation)
             .collect()
     }
 
@@ -1597,6 +1653,34 @@ impl Document {
             return true;
         }
 
+        // Attachment / Presentation guard: never treat slides or supplementary files as duplicates of main papers
+        let self_type = self.doc_type();
+        let other_type = other.doc_type();
+        if (self_type == DocumentType::Presentation) != (other_type == DocumentType::Presentation) {
+            return false;
+        }
+        if is_supplementary_path(&self.file_path) != is_supplementary_path(&other.file_path) {
+            return false;
+        }
+
+        // Conference proceedings vs full journal paper are distinct citable publications unless sharing an identical DOI
+        let same_doi = match (&self.doi, &other.doi) {
+            (Some(a), Some(b)) => {
+                let ca = normalize_doi(a);
+                let cb = normalize_doi(b);
+                !ca.is_empty() && ca == cb
+            }
+            _ => false,
+        };
+        if !same_doi
+            && ((self_type == DocumentType::ConferenceProceedings
+                && other_type == DocumentType::JournalArticle)
+                || (self_type == DocumentType::JournalArticle
+                    && other_type == DocumentType::ConferenceProceedings))
+        {
+            return false;
+        }
+
         // 1. Authoritative DOI equivalence
         if let (Some(doi_a), Some(doi_b)) = (&self.doi, &other.doi) {
             let clean_a = normalize_doi(doi_a);
@@ -1614,8 +1698,8 @@ impl Document {
                         }
                     }
                     return true;
-                } else {
-                    // Different valid DOIs denote distinct published articles
+                } else if !is_preprint_doi(&clean_a) && !is_preprint_doi(&clean_b) {
+                    // Different valid non-preprint DOIs denote distinct published articles
                     return false;
                 }
             }
@@ -1885,8 +1969,163 @@ pub fn is_raw_hash_filename(file_name: &str) -> bool {
     false
 }
 
+/// Checks whether a PDF file on disk exists and is healthy (`>= 32` bytes and contains `%PDF-` header).
+/// Returns `None` if the path does not exist on disk (e.g. synthetic test fixtures).
+pub fn check_pdf_file_health(path: &std::path::Path) -> Option<bool> {
+    if !path.exists() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < 32 {
+        return Some(false);
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 1024];
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    Some(buf[..n].windows(5).any(|w| w == b"%PDF-"))
+}
+
+/// Returns `true` if `path` exists on disk as a healthy PDF file.
+pub fn is_valid_pdf_file(path: &std::path::Path) -> bool {
+    check_pdf_file_health(path).unwrap_or(false)
+}
+
+/// Returns `true` if a DOI belongs to a known preprint server (arXiv, bioRxiv, EarthArXiv, etc.).
+pub fn is_preprint_doi(doi: &str) -> bool {
+    let clean = normalize_doi(doi);
+    const PREPRINT_PREFIXES: &[&str] = &[
+        "10.48550/arxiv",
+        "10.1101/",
+        "10.31223/",
+        "10.26434/",
+        "10.36227/techrxiv",
+        "10.2139/ssrn",
+        "10.21203/",
+        "10.31219/",
+        "10.20944/preprints",
+        "10.22541/au.",
+        "10.1002/essoar",
+        "10.31224/",
+    ];
+    PREPRINT_PREFIXES.iter().any(|p| clean.starts_with(p))
+}
+
+fn contains_word_ci(text: &str, target: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '\'')
+        .any(|w| w.eq_ignore_ascii_case(target))
+}
+
+/// Returns `true` if text indicates a preprint repository or preprint status.
+pub fn is_preprint_text(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    contains_word_ci(&lower, "preprint")
+        || contains_word_ci(&lower, "preprints")
+        || contains_word_ci(&lower, "eprint")
+        || lower.contains("arxiv")
+        || lower.contains("biorxiv")
+        || lower.contains("medrxiv")
+        || lower.contains("chemrxiv")
+        || lower.contains("eartharxiv")
+        || lower.contains("techrxiv")
+        || lower.contains("ssrn")
+        || lower.contains("research square")
+        || lower.contains("osf preprints")
+        || lower.contains("preprints.org")
+}
+
+/// Returns `true` if a file path looks like supplementary material or an appendix.
+pub fn is_supplementary_path(path: &std::path::Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_lowercase();
+    if lower.contains("supplement") || lower.contains("appendix") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "supp" | "supporting" | "material" | "materials" | "si" | "s1" | "sm"
+            )
+        })
+}
+
+/// Returns `true` if a file path looks like a presentation, slide deck, talk, or poster.
+pub fn is_presentation_path(path: &std::path::Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(ext.to_lowercase().as_str(), "pptx" | "ppt" | "key" | "odp") {
+            return true;
+        }
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if crate::taxonomy::Taxonomy::global().is_presentation_text(stem) {
+        return true;
+    }
+    let lower = stem.to_lowercase();
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "slides" | "slide" | "presentation" | "talk" | "poster" | "keynote" | "deck"
+            )
+        })
+}
+
+/// Returns `true` if a file path looks like a preprint copy (e.g. arXiv ID filename or preprint server label).
+pub fn is_preprint_path(path: &std::path::Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if is_preprint_text(stem) {
+        return true;
+    }
+    static RAW_ARXIV_STEM_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\d{4}\.\d{4,5}(?:v\d+)?$").unwrap());
+    RAW_ARXIV_STEM_RE.is_match(stem.trim())
+}
+
+/// Returns `true` if a venue string denotes a conference, symposium, workshop, or expanded abstract.
+pub fn is_conference_venue(venue: &str) -> bool {
+    let low = venue.to_lowercase();
+    low.contains("proceeding")
+        || low.contains("conference")
+        || low.contains("proc.")
+        || low.contains("symposium")
+        || low.contains("workshop")
+        || low.contains("congress")
+        || low.contains("iclr")
+        || low.contains("neurips")
+        || low.contains("icml")
+        || low.contains("cvpr")
+        || low.contains("eccv")
+        || low.contains("iccv")
+        || low.contains("acl")
+        || low.contains("emnlp")
+        || low.contains("extended abstract")
+        || low.contains("expanded abstract")
+        || low.contains("annual meeting")
+        || low.contains("annual international meeting")
+        || low.contains("technical program")
+        || low.contains("eage conference")
+        || low.contains("eage annual")
+        || low.contains("seg annual")
+        || low.contains("seg international exposition")
+}
+
 /// Determines which document should be chosen as the primary canonical document when duplicates are merged.
 pub fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
+    // 0. Always prefer a healthy, non-corrupted PDF over a 0-byte / truncated / HTML-error file
+    let cand_corrupted = candidate.is_corrupted();
+    let exist_corrupted = existing.is_corrupted();
+    if cand_corrupted != exist_corrupted {
+        return !cand_corrupted;
+    }
+
     // 1. Prefer enriched / parsed status over unprocessed
     let cand_status = match candidate.processing_status {
         ProcessingStatus::Enriched => 3,
@@ -1953,6 +2192,13 @@ pub fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
         return false;
     }
 
+    // Prefer published venue documents over preprints when merging versions
+    let cand_preprint = candidate.is_preprint();
+    let exist_preprint = existing.is_preprint();
+    if cand_preprint != exist_preprint {
+        return !cand_preprint;
+    }
+
     // 5. Prefer document with more metadata fields (DOI, venue, abstract, fulltext)
     let cand_score = (candidate.doi.is_some() as i32 * 2)
         + (candidate.venue.is_some() as i32 * 2)
@@ -1975,7 +2221,7 @@ pub fn is_better_canonical(candidate: &Document, existing: &Document) -> bool {
     candidate.file_path.to_string_lossy().len() < existing.file_path.to_string_lossy().len()
 }
 
-fn has_conflicting_parts(a: &str, b: &str) -> bool {
+pub(crate) fn has_conflicting_parts(a: &str, b: &str) -> bool {
     let a_lower = a.to_lowercase();
     let b_lower = b.to_lowercase();
     let part_pairs = [
@@ -2032,7 +2278,7 @@ fn check_authors_compatibility(a_authors: &[Author], b_authors: &[Author]) -> bo
     false
 }
 
-fn check_title_similarity(t1: &str, t2: &str) -> bool {
+pub(crate) fn check_title_similarity(t1: &str, t2: &str) -> bool {
     if t1 == t2 && !t1.is_empty() {
         return true;
     }
@@ -2168,6 +2414,22 @@ fn check_venues_compatibility(v1: Option<&str>, v2: Option<&str>) -> bool {
     let is_major1 = is_mutually_exclusive_journal(&low1);
     let is_major2 = is_mutually_exclusive_journal(&low2);
     if is_major1 && is_major2 && low1 != low2 {
+        return false;
+    }
+
+    let is_conf1 = is_conference_venue(&low1);
+    let is_conf2 = is_conference_venue(&low2);
+    let is_jour1 = !is_conf1
+        && (is_major1
+            || low1.contains("journal")
+            || low1.contains("transactions")
+            || low1.contains("letters"));
+    let is_jour2 = !is_conf2
+        && (is_major2
+            || low2.contains("journal")
+            || low2.contains("transactions")
+            || low2.contains("letters"));
+    if (is_conf1 && is_jour2) || (is_jour1 && is_conf2) {
         return false;
     }
 

@@ -1209,7 +1209,7 @@ pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
     chunks
 }
 
-/// Detects canonical file and any supplementary files in the same directory
+/// Detects canonical file and any supplementary, presentation, or preprint sibling files in the same directory
 fn detect_document_files(canonical_path: &Path, file_size_bytes: u64) -> Vec<DocumentFile> {
     let mut files = vec![DocumentFile {
         path: canonical_path.to_path_buf(),
@@ -1222,28 +1222,34 @@ fn detect_document_files(canonical_path: &Path, file_size_bytes: u64) -> Vec<Doc
         canonical_path.file_stem().and_then(|s| s.to_str()),
     ) {
         if let Ok(entries) = std::fs::read_dir(parent) {
+            let stem_lower = stem.to_lowercase();
             for entry in entries.flatten() {
                 let candidate = entry.path();
-                if candidate == canonical_path {
+                if candidate == canonical_path || !candidate.is_file() {
                     continue;
                 }
-                if let Some(cand_stem) = candidate.file_stem().and_then(|s| s.to_str()) {
-                    let cand_lower = cand_stem.to_lowercase();
-                    let stem_lower = stem.to_lowercase();
-                    if cand_lower.starts_with(&stem_lower) {
-                        let is_supp = cand_lower.contains("supp")
-                            || cand_lower.contains("appendix")
-                            || cand_lower.contains("si")
-                            || cand_lower.contains("material");
-                        if is_supp {
-                            let size = std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0);
-                            files.push(DocumentFile {
-                                path: candidate,
-                                role: FileRole::Supplementary,
-                                file_size_bytes: size,
-                            });
-                        }
-                    }
+                let Some(cand_stem) = candidate.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !cand_stem.to_lowercase().starts_with(&stem_lower) {
+                    continue;
+                }
+                let role = if crate::model::is_supplementary_path(&candidate) {
+                    Some(FileRole::Supplementary)
+                } else if crate::model::is_presentation_path(&candidate) {
+                    Some(FileRole::Presentation)
+                } else if crate::model::is_preprint_path(&candidate) {
+                    Some(FileRole::Preprint)
+                } else {
+                    None
+                };
+                if let Some(role) = role {
+                    let size = std::fs::metadata(&candidate).map(|m| m.len()).unwrap_or(0);
+                    files.push(DocumentFile {
+                        path: candidate,
+                        role,
+                        file_size_bytes: size,
+                    });
                 }
             }
         }
@@ -2294,15 +2300,25 @@ pub fn smart_extract_local(path: &Path) -> Document {
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_default();
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let is_corrupted = path.exists() && !crate::model::is_valid_pdf_file(path);
 
     let files = detect_document_files(path, file_size_bytes);
 
-    // 1. Embedded PDF metadata
-    let (embedded_title, embedded_authors, embedded_keywords, embedded_year, raw_pdf_info) =
-        extract_pdf_embedded_info(path);
-
-    // 2. Header text from first 2 pages
-    let (header_text, _pages) = extract_pdf_header_text(path);
+    // 1. Embedded PDF metadata & 2. Header text from first 2 pages
+    let (
+        (embedded_title, embedded_authors, embedded_keywords, embedded_year, raw_pdf_info),
+        (header_text, _pages),
+    ) = if is_corrupted {
+        (
+            (None, Vec::new(), Vec::new(), None, String::new()),
+            (String::new(), 0),
+        )
+    } else {
+        (
+            extract_pdf_embedded_info(path),
+            extract_pdf_header_text(path),
+        )
+    };
 
     // 3. Scan for explicit identifiers (DOI, arXiv ID)
     let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
@@ -2397,6 +2413,11 @@ pub fn smart_extract_local(path: &Path) -> Document {
         year,
     ));
 
+    let mut tags = Vec::new();
+    if is_corrupted {
+        tags.push("file:corrupted".to_string());
+    }
+
     let mut doc = Document {
         id,
         file_path: path.to_path_buf(),
@@ -2428,7 +2449,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
         decompiled_content: None,
         references: Vec::new(),
         files,
-        tags: Vec::new(),
+        tags,
         file_size_bytes,
         duplicate_paths: Vec::new(),
         simhash,
