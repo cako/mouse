@@ -41,8 +41,20 @@
 !/crates/**/*.js
 !/crates/**/*.css
 
+# Explicitly allow Qt C++ GUI source tree
+!/gui-qt/
+/gui-qt/**
+!/gui-qt/**/
+!/gui-qt/**/CMakeLists.txt
+!/gui-qt/**/*.hpp
+!/gui-qt/**/*.h
+!/gui-qt/**/*.cpp
+!/gui-qt/**/*.md
+!/gui-qt/**/*.json
+
 # Re-ignore build artifacts, local caches, and secrets
 **/target/
+gui-qt/build/
 **/.env
 **/.env*
 !**/.env.example

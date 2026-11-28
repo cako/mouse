@@ -1,0 +1,57 @@
+cmake_minimum_required(VERSION 3.24)
+project(mouse-qt VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(MOUSE_ENABLE_SANITIZERS "Enable ASan/UBSan in debug builds" OFF)
+
+find_package(Qt6 REQUIRED COMPONENTS Core Widgets)
+find_package(SQLite3 REQUIRED)
+
+function(mouse_configure_warnings target_name)
+    target_compile_options(${target_name} PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wshadow
+    )
+    if(MOUSE_ENABLE_SANITIZERS)
+        target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+add_library(mouse_qt_core STATIC
+    src/paper.hpp
+    src/database.hpp
+    src/database.cpp
+)
+target_include_directories(mouse_qt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(mouse_qt_core PUBLIC Qt6::Core SQLite::SQLite3)
+mouse_configure_warnings(mouse_qt_core)
+
+add_executable(mouse-qt
+    src/main.cpp
+    src/main_window.hpp
+    src/main_window.cpp
+    src/paper_details_widget.hpp
+    src/paper_details_widget.cpp
+    src/paper_table_model.hpp
+    src/paper_table_model.cpp
+    src/pdf_thumbnail_widget.hpp
+    src/pdf_thumbnail_widget.cpp
+)
+target_link_libraries(mouse-qt PRIVATE mouse_qt_core Qt6::Widgets)
+mouse_configure_warnings(mouse-qt)
+
+enable_testing()
+add_executable(mouse_qt_tests
+    tests/database_test.cpp
+)
+target_link_libraries(mouse_qt_tests PRIVATE mouse_qt_core)
+mouse_configure_warnings(mouse_qt_tests)
+add_test(NAME database_test COMMAND mouse_qt_tests)
