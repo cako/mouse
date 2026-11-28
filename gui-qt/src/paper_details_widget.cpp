@@ -27,10 +27,23 @@ namespace {
 }
 
 [[nodiscard]] QString format_doc_type(const QString& raw_type) {
-    if (raw_type.isEmpty()) {
-        return QStringLiteral("DOCUMENT");
+    QString out = raw_type;
+    out.replace(QLatin1Char('_'), QLatin1Char(' '));
+    out.replace(QLatin1Char('-'), QLatin1Char(' '));
+    out = out.simplified().toLower();
+    if (out.isEmpty()) {
+        return QStringLiteral("Document");
     }
-    return raw_type.trimmed().toUpper();
+    bool start_of_word = true;
+    for (QChar& ch : out) {
+        if (ch.isSpace()) {
+            start_of_word = true;
+        } else if (start_of_word) {
+            ch = ch.toUpper();
+            start_of_word = false;
+        }
+    }
+    return out;
 }
 
 [[nodiscard]] QString format_file_size(std::int64_t bytes) {
@@ -132,6 +145,32 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     actions_row->addStretch(1);
     body->addLayout(actions_row);
 
+    auto* relations_row = new QHBoxLayout();
+    relations_row->setContentsMargins(0, 0, 0, 2);
+    relations_row->setSpacing(6);
+
+    similar_btn_ = new QPushButton(QStringLiteral("Similar"), details_body_);
+    references_btn_ = new QPushButton(QStringLiteral("References (0)"), details_body_);
+    cited_by_btn_ = new QPushButton(QStringLiteral("Cited By (0)"), details_body_);
+
+    similar_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    references_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    cited_by_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+
+    similar_btn_->setFocusPolicy(Qt::NoFocus);
+    references_btn_->setFocusPolicy(Qt::NoFocus);
+    cited_by_btn_->setFocusPolicy(Qt::NoFocus);
+
+    similar_btn_->setToolTip(QStringLiteral("Rank all library papers by similarity"));
+    references_btn_->setToolTip(QStringLiteral("Papers in your library cited by this paper"));
+    cited_by_btn_->setToolTip(QStringLiteral("Papers in your library that cite this paper"));
+
+    relations_row->addWidget(similar_btn_);
+    relations_row->addWidget(references_btn_);
+    relations_row->addWidget(cited_by_btn_);
+    relations_row->addStretch(1);
+    body->addLayout(relations_row);
+
     abstract_heading_ = new QLabel(QStringLiteral("Abstract"), details_body_);
     abstract_heading_->setObjectName(QStringLiteral("detailsAbstractHeading"));
     abstract_val_ = make_value_label(details_body_);
@@ -144,6 +183,10 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     setWidget(content_widget_);
 
     connect(open_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::open_pdf_requested);
+    connect(similar_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::find_similar_requested);
+    connect(references_btn_, &QPushButton::clicked, this,
+            &PaperDetailsWidget::find_references_requested);
+    connect(cited_by_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::find_cited_by_requested);
     connect(reveal_btn_, &QPushButton::clicked, this, [this]() {
         const QString resolved = expand_home_path(current_file_path_);
         const QFileInfo info(resolved);
@@ -229,6 +272,14 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
     reveal_btn_->setEnabled(has_file);
     copy_path_btn_->setEnabled(has_file);
 
+    similar_btn_->setEnabled(true);
+    references_btn_->setText(
+        QStringLiteral("References (%1)").arg(details.in_library_references_count));
+    references_btn_->setEnabled(details.in_library_references_count > 0);
+    cited_by_btn_->setText(
+        QStringLiteral("Cited By (%1)").arg(details.in_library_cited_by_count));
+    cited_by_btn_->setEnabled(details.in_library_cited_by_count > 0);
+
     const QString abs_clean = details.abstract_text.trimmed();
     const bool has_abs = !abs_clean.isEmpty();
     abstract_heading_->setVisible(has_abs);
@@ -268,12 +319,10 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
     bold_font.setBold(true);
     abstract_heading_->setFont(bold_font);
 
-    QFont small_font = base_font;
-    if (base_font.pointSizeF() > 7.0) {
-        small_font.setPointSizeF(base_font.pointSizeF() - 1.5);
-    }
-    small_font.setBold(true);
-    type_label_->setFont(small_font);
+    QFont type_font = base_font;
+    type_font.setBold(true);
+    type_font.setCapitalization(QFont::SmallCaps);
+    type_label_->setFont(type_font);
 }
 
 void PaperDetailsWidget::add_meta_row(const QString& label_text, QLabel* field_label) {

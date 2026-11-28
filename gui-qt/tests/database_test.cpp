@@ -1,7 +1,9 @@
 #include "database.hpp"
 
+#include <array>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <sqlite3.h>
@@ -34,6 +36,18 @@ void exec_sql(sqlite3* db, const char* sql) {
         sqlite3_free(err);
         assert(false);
     }
+}
+
+void insert_embedding(sqlite3* db, const char* doc_id, std::array<float, 4> vec) {
+    sqlite3_stmt* stmt = nullptr;
+    assert(sqlite3_prepare_v2(
+               db, "INSERT INTO document_embeddings (document_id, embedding) VALUES (?1, ?2)", -1,
+               &stmt, nullptr) == SQLITE_OK);
+    mouse::StmtPtr guard(stmt);
+    assert(sqlite3_bind_text(stmt, 1, doc_id, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_blob(stmt, 2, vec.data(), static_cast<int>(sizeof(vec)),
+                             SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
 }
 
 void test_search_fields_label() {
@@ -189,6 +203,16 @@ void test_list_and_search_wal_db() {
             document_id TEXT NOT NULL,
             keyword TEXT NOT NULL
         );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id)
+        );
+        CREATE TABLE document_embeddings (
+            document_id TEXT PRIMARY KEY,
+            embedding BLOB NOT NULL
+        );
         CREATE VIRTUAL TABLE documents_fts USING fts5(
             id UNINDEXED,
             title,
@@ -230,6 +254,13 @@ void test_list_and_search_wal_db() {
             ('doc1', 'seismic'),
             ('doc1', 'migration');
 
+        INSERT INTO references_graph (id, source_document_id, resolved_document_id)
+        VALUES
+            ('doc1:r1', 'doc1', 'doc2'),
+            ('doc1:r2', 'doc1', 'doc2'),
+            ('doc1:r3', 'doc1', NULL),
+            ('doc1:r4', 'doc1', 'external_only_id');
+
         INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
         VALUES
             ('doc1', 'AlphaTitleOnly Migration', 'Smith et al.', 'AbstractOnlyKeyword reflection study',
@@ -239,6 +270,10 @@ void test_list_and_search_wal_db() {
             ('doc3', 'Full Waveform Inversion', 'Ada Lovelace', '', '', ''),
             ('doc4', 'Full Waveforms Study', '', '', '', '');
     )sql");
+
+    insert_embedding(db.get(), "doc1", {1.0f, 0.0f, 0.0f, 0.0f});
+    insert_embedding(db.get(), "doc2", {0.8f, 0.6f, 0.0f, 0.0f});
+    insert_embedding(db.get(), "doc3", {0.2f, 0.98f, 0.0f, 0.0f});
     db.reset();
 
     auto opened = mouse::Database::open_readonly(db_path);
@@ -339,9 +374,44 @@ void test_list_and_search_wal_db() {
     assert((*d1)->keywords == "seismic, migration");
     assert((*d1)->abstract_text == "AbstractOnlyKeyword reflection study");
     assert((*d1)->file_size_bytes == 2097152);
+    assert((*d1)->in_library_references_count == 1);
+    assert((*d1)->in_library_cited_by_count == 0);
+    assert((*d1)->has_embedding);
 
     const auto missing = opened->get_paper_details("nonexistent_id");
     assert(missing.has_value() && !missing->has_value());
+
+    // Citation graph lookup in library (deduplicated)
+    const auto refs_doc1 = opened->find_references_in_library("doc1");
+    assert(refs_doc1.has_value());
+    assert(refs_doc1->size() == 1);
+    assert((*refs_doc1)[0].id == "doc2");
+
+    const auto cited_doc2 = opened->find_cited_by_in_library("doc2");
+    assert(cited_doc2.has_value());
+    assert(cited_doc2->size() == 1);
+    assert((*cited_doc2)[0].id == "doc1");
+
+    // Embedding similarity ranking (excludes anchor, ranks doc2 > doc3, un-embedded doc4 last)
+    const auto sim_doc1 = opened->find_similar("doc1");
+    assert(sim_doc1.has_value());
+    assert(sim_doc1->used_embeddings);
+    assert(sim_doc1->papers.size() == 3);
+    assert(sim_doc1->papers[0].id == "doc2");
+    assert(sim_doc1->papers[0].similarity.has_value());
+    assert(std::abs(*sim_doc1->papers[0].similarity - 0.8) < 1e-4);
+    assert(sim_doc1->papers[1].id == "doc3");
+    assert(sim_doc1->papers[1].similarity.has_value());
+    assert(*sim_doc1->papers[0].similarity > *sim_doc1->papers[1].similarity);
+    assert(sim_doc1->papers[2].id == "doc4");
+    assert(!sim_doc1->papers[2].similarity.has_value());
+
+    // Un-embedded paper falls back to FTS5 title similarity
+    const auto sim_doc4 = opened->find_similar("doc4");
+    assert(sim_doc4.has_value());
+    assert(!sim_doc4->used_embeddings);
+    assert(!sim_doc4->papers.empty());
+    assert(sim_doc4->papers[0].id == "doc3");
 }
 
 }  // namespace

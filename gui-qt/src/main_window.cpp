@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFontMetrics>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QItemSelectionModel>
@@ -22,6 +23,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMoveEvent>
+#include <QPushButton>
 #include <QResizeEvent>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -42,6 +44,13 @@
 namespace mouse {
 
 namespace {
+
+constexpr std::array<int, 4> kPersistentColumns{{
+    PaperTableModel::ColYear,
+    PaperTableModel::ColTitle,
+    PaperTableModel::ColAuthors,
+    PaperTableModel::ColVenue,
+}};
 
 [[nodiscard]] QString expand_home_path(const QString& raw_path) {
     if (raw_path.startsWith(QStringLiteral("~/"))) {
@@ -66,6 +75,13 @@ namespace {
     return QString::number(zoom_level);
 }
 
+[[nodiscard]] QString truncate_for_banner(const QString& title) {
+    if (title.size() <= 80) {
+        return title;
+    }
+    return title.left(77) + QStringLiteral("...");
+}
+
 }  // namespace
 
 MainWindow::MainWindow(std::filesystem::path db_path,
@@ -75,7 +91,7 @@ MainWindow::MainWindow(std::filesystem::path db_path,
     : QMainWindow(parent),
       db_path_(std::move(db_path)),
       settings_path_(std::move(settings_path)),
-      settings_(settings) {
+      settings_(std::move(settings)) {
     setup_ui();
     setup_menu_bar();
     setup_shortcuts();
@@ -136,6 +152,25 @@ void MainWindow::setup_ui() {
     }
     sync_scope_buttons();
 
+    relation_banner_ = new QFrame(central);
+    relation_banner_->setObjectName(QStringLiteral("relationBanner"));
+    auto* banner_layout = new QHBoxLayout(relation_banner_);
+    banner_layout->setContentsMargins(10, 4, 6, 4);
+    banner_layout->setSpacing(8);
+
+    relation_label_ = new QLabel(relation_banner_);
+    relation_label_->setObjectName(QStringLiteral("relationBannerLabel"));
+    relation_label_->setWordWrap(false);
+
+    relation_clear_btn_ = new QPushButton(QStringLiteral("Clear (Esc)"), relation_banner_);
+    relation_clear_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    relation_clear_btn_->setFocusPolicy(Qt::NoFocus);
+    connect(relation_clear_btn_, &QPushButton::clicked, this, &MainWindow::clear_relation_mode);
+
+    banner_layout->addWidget(relation_label_, 1);
+    banner_layout->addWidget(relation_clear_btn_);
+    relation_banner_->hide();
+
     main_splitter_ = new QSplitter(Qt::Horizontal, central);
 
     model_ = new PaperTableModel(this);
@@ -155,11 +190,14 @@ void MainWindow::setup_ui() {
     table_view_->installEventFilter(this);
 
     auto* header = table_view_->horizontalHeader();
+    header->setSectionResizeMode(PaperTableModel::ColSimilarity, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColYear, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColTitle, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColAuthors, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColVenue, QHeaderView::Interactive);
     header->setStretchLastSection(true);
+    table_view_->setColumnWidth(PaperTableModel::ColSimilarity, 76);
+    table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     table_view_->setColumnWidth(PaperTableModel::ColYear, 72);
     table_view_->setColumnWidth(PaperTableModel::ColTitle, 440);
     table_view_->setColumnWidth(PaperTableModel::ColAuthors, 180);
@@ -187,6 +225,7 @@ void MainWindow::setup_ui() {
     main_splitter_->setSizes({860, 410});
 
     layout->addLayout(search_row);
+    layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
     setCentralWidget(central);
 
@@ -203,16 +242,36 @@ void MainWindow::setup_ui() {
     });
 
     connect(header, &QHeaderView::sectionResized, this,
-            [this](int, int, int) { schedule_layout_save(); });
+            [this](int logical_index, int, int) {
+                if (logical_index != PaperTableModel::ColSimilarity) {
+                    schedule_layout_save();
+                }
+            });
     connect(main_splitter_, &QSplitter::splitterMoved, this,
             [this](int, int) { schedule_layout_save(); });
     connect(right_splitter_, &QSplitter::splitterMoved, this,
             [this](int, int) { schedule_layout_save(); });
 
-    connect(search_edit_, &QLineEdit::textChanged, this, [this]() { search_timer_->start(); });
+    connect(search_edit_, &QLineEdit::textEdited, this, [this](const QString&) {
+        if (relation_mode_ != RelationMode::None) {
+            relation_mode_ = RelationMode::None;
+            relation_anchor_id_.clear();
+            relation_anchor_title_.clear();
+            relation_banner_->hide();
+            table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
+        }
+        search_timer_->start();
+    });
     connect(search_timer_, &QTimer::timeout, this, &MainWindow::run_query);
     connect(search_edit_, &QLineEdit::returnPressed, this, [this]() {
         search_timer_->stop();
+        if (relation_mode_ != RelationMode::None) {
+            relation_mode_ = RelationMode::None;
+            relation_anchor_id_.clear();
+            relation_anchor_title_.clear();
+            relation_banner_->hide();
+            table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
+        }
         run_query();
         if (model_->rowCount() > 0) {
             table_view_->setFocus();
@@ -228,6 +287,12 @@ void MainWindow::setup_ui() {
             &MainWindow::open_selected_paper);
     connect(details_widget_, &PaperDetailsWidget::open_pdf_requested, this,
             &MainWindow::open_selected_paper);
+    connect(details_widget_, &PaperDetailsWidget::find_similar_requested, this,
+            [this]() { show_similar_for_row(selected_row()); });
+    connect(details_widget_, &PaperDetailsWidget::find_references_requested, this,
+            [this]() { show_references_for_row(selected_row()); });
+    connect(details_widget_, &PaperDetailsWidget::find_cited_by_requested, this,
+            [this]() { show_cited_by_for_row(selected_row()); });
     connect(details_widget_, &PaperDetailsWidget::status_message, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 2500); });
     connect(table_view_, &QTableView::customContextMenuRequested, this,
@@ -330,6 +395,13 @@ void MainWindow::setup_shortcuts() {
         search_edit_->selectAll();
     });
 
+    auto* esc_shortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    connect(esc_shortcut, &QShortcut::activated, this, [this]() {
+        if (relation_mode_ != RelationMode::None) {
+            clear_relation_mode();
+        }
+    });
+
     auto* open_settings = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma), this);
     connect(open_settings, &QShortcut::activated, this, [this]() {
         if (settings_menu_ != nullptr) {
@@ -379,7 +451,7 @@ void MainWindow::set_search_fields(SearchField fields) {
     current_fields_ = any(fields) ? fields : SearchField::DefaultFields;
     sync_scope_buttons();
     search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
-    if (!search_edit_->text().trimmed().isEmpty()) {
+    if (relation_mode_ == RelationMode::None && !search_edit_->text().trimmed().isEmpty()) {
         search_timer_->stop();
         run_query();
     }
@@ -451,6 +523,12 @@ void MainWindow::apply_zoom(bool show_status) {
         zoom_spin_->setFont(zoomed);
     }
     search_edit_->setFont(zoomed);
+    if (relation_label_ != nullptr) {
+        relation_label_->setFont(zoomed);
+    }
+    if (relation_clear_btn_ != nullptr) {
+        relation_clear_btn_->setFont(zoomed);
+    }
     table_view_->setFont(zoomed);
     table_view_->horizontalHeader()->setFont(zoomed);
     statusBar()->setFont(zoomed);
@@ -466,6 +544,10 @@ void MainWindow::apply_zoom(bool show_status) {
 
     const QFontMetrics fm(zoomed);
     table_view_->verticalHeader()->setDefaultSectionSize(std::max(20, fm.height() + 10));
+    const int min_sim_w = std::max(72, fm.horizontalAdvance(QStringLiteral("100.0%")) + 22);
+    if (table_view_->columnWidth(PaperTableModel::ColSimilarity) < min_sim_w) {
+        table_view_->setColumnWidth(PaperTableModel::ColSimilarity, min_sim_w);
+    }
     const int min_year_w = std::max(56, fm.horizontalAdvance(QStringLiteral("2025")) + 24);
     if (table_view_->columnWidth(PaperTableModel::ColYear) < min_year_w) {
         table_view_->setColumnWidth(PaperTableModel::ColYear, min_year_w);
@@ -490,10 +572,10 @@ void MainWindow::restore_layout() {
         move(*settings_.window.x, *settings_.window.y);
     }
 
-    if (settings_.column_widths.size() == static_cast<std::size_t>(PaperTableModel::ColCount)) {
-        for (int col = 0; col < PaperTableModel::ColCount; ++col) {
-            table_view_->setColumnWidth(
-                col, std::max(32, settings_.column_widths[static_cast<std::size_t>(col)]));
+    if (settings_.column_widths.size() == kPersistentColumns.size()) {
+        for (std::size_t i = 0; i < kPersistentColumns.size(); ++i) {
+            table_view_->setColumnWidth(kPersistentColumns[i],
+                                        std::max(32, settings_.column_widths[i]));
         }
     }
 
@@ -533,8 +615,8 @@ void MainWindow::capture_layout_into_settings() {
     }
 
     settings_.column_widths.clear();
-    settings_.column_widths.reserve(PaperTableModel::ColCount);
-    for (int col = 0; col < PaperTableModel::ColCount; ++col) {
+    settings_.column_widths.reserve(kPersistentColumns.size());
+    for (int col : kPersistentColumns) {
         settings_.column_widths.push_back(std::max(32, table_view_->columnWidth(col)));
     }
 
@@ -599,6 +681,138 @@ void MainWindow::update_inspector_for_row(int row) {
     }
 }
 
+void MainWindow::show_similar_for_row(int row) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr || !db_) {
+        return;
+    }
+
+    const QString anchor_id = paper->id;
+    const QString anchor_title = paper->title;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = db_->find_similar(anchor_id.toUtf8().toStdString());
+    const auto t1 = std::chrono::steady_clock::now();
+    if (!res) {
+        statusBar()->showMessage(QString::fromStdString(res.error()), 4000);
+        return;
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const QString mode_tag = res->used_embeddings ? QStringLiteral("cosine embeddings")
+                                                  : QStringLiteral("title lexical fallback");
+    const QString banner = QStringLiteral("Similar to: %1 (%2)")
+                               .arg(truncate_for_banner(anchor_title), mode_tag);
+    const QString status = QStringLiteral("%1 papers ranked by %2  |  %3 ms  |  %4")
+                               .arg(res->papers.size())
+                               .arg(mode_tag)
+                               .arg(elapsed_ms, 0, 'f', 1)
+                               .arg(QString::fromStdString(db_path_.string()));
+
+    apply_relation_results(RelationMode::Similar, anchor_id, anchor_title, std::move(res->papers),
+                           res->used_embeddings, banner, status);
+}
+
+void MainWindow::show_references_for_row(int row) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr || !db_) {
+        return;
+    }
+
+    const QString anchor_id = paper->id;
+    const QString anchor_title = paper->title;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = db_->find_references_in_library(anchor_id.toUtf8().toStdString());
+    const auto t1 = std::chrono::steady_clock::now();
+    if (!res) {
+        statusBar()->showMessage(QString::fromStdString(res.error()), 4000);
+        return;
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const QString banner =
+        QStringLiteral("References in library (%1): %2")
+            .arg(res->size())
+            .arg(truncate_for_banner(anchor_title));
+    const QString status = QStringLiteral("%1 references in library  |  %2 ms  |  %3")
+                               .arg(res->size())
+                               .arg(elapsed_ms, 0, 'f', 1)
+                               .arg(QString::fromStdString(db_path_.string()));
+
+    apply_relation_results(RelationMode::References, anchor_id, anchor_title, std::move(*res),
+                           false, banner, status);
+}
+
+void MainWindow::show_cited_by_for_row(int row) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr || !db_) {
+        return;
+    }
+
+    const QString anchor_id = paper->id;
+    const QString anchor_title = paper->title;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = db_->find_cited_by_in_library(anchor_id.toUtf8().toStdString());
+    const auto t1 = std::chrono::steady_clock::now();
+    if (!res) {
+        statusBar()->showMessage(QString::fromStdString(res.error()), 4000);
+        return;
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const QString banner =
+        QStringLiteral("Cited by in library (%1): %2")
+            .arg(res->size())
+            .arg(truncate_for_banner(anchor_title));
+    const QString status = QStringLiteral("%1 citing papers in library  |  %2 ms  |  %3")
+                               .arg(res->size())
+                               .arg(elapsed_ms, 0, 'f', 1)
+                               .arg(QString::fromStdString(db_path_.string()));
+
+    apply_relation_results(RelationMode::CitedBy, anchor_id, anchor_title, std::move(*res), false,
+                           banner, status);
+}
+
+void MainWindow::apply_relation_results(RelationMode mode,
+                                        const QString& anchor_id,
+                                        const QString& anchor_title,
+                                        std::vector<Paper> papers,
+                                        bool show_similarity_col,
+                                        const QString& banner_text,
+                                        const QString& status_text) {
+    relation_mode_ = mode;
+    relation_anchor_id_ = anchor_id;
+    relation_anchor_title_ = anchor_title;
+
+    relation_label_->setText(banner_text);
+    relation_banner_->show();
+    table_view_->setColumnHidden(PaperTableModel::ColSimilarity, !show_similarity_col);
+    table_view_->horizontalHeader()->setSortIndicatorShown(false);
+
+    const auto count = papers.size();
+    model_->set_papers(std::move(papers));
+    if (count > 0) {
+        table_view_->selectRow(0);
+        update_inspector_for_row(0);
+    } else {
+        details_widget_->clear();
+        thumbnail_widget_->clear();
+    }
+
+    statusBar()->showMessage(status_text);
+}
+
+void MainWindow::clear_relation_mode() {
+    relation_mode_ = RelationMode::None;
+    relation_anchor_id_.clear();
+    relation_anchor_title_.clear();
+    relation_banner_->hide();
+    table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
+    run_query();
+}
+
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
     if (event->type() == QEvent::KeyPress) {
         const auto* key_event = static_cast<const QKeyEvent*>(event);
@@ -631,6 +845,11 @@ void MainWindow::reload_database() {
     }
 
     db_ = std::move(*opened);
+    relation_mode_ = RelationMode::None;
+    relation_anchor_id_.clear();
+    relation_anchor_title_.clear();
+    relation_banner_->hide();
+    table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     run_query();
 }
 
@@ -656,6 +875,7 @@ void MainWindow::run_query() {
 
     // Preserve FTS5 BM25 ranking during active search; allow manual header sorting anytime.
     table_view_->horizontalHeader()->setSortIndicatorShown(false);
+    table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     model_->set_papers(std::move(*res));
     if (count > 0) {
         table_view_->selectRow(0);
@@ -723,10 +943,28 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         return;
     }
 
+    int refs_count = 0;
+    int cited_by_count = 0;
+    if (db_) {
+        auto details_res = db_->get_paper_details(paper->id.toUtf8().toStdString());
+        if (details_res && details_res->has_value()) {
+            refs_count = (*details_res)->in_library_references_count;
+            cited_by_count = (*details_res)->in_library_cited_by_count;
+        }
+    }
+
     QMenu menu(this);
     QAction* open_action = menu.addAction(QStringLiteral("Open PDF"));
     QAction* copy_path_action = menu.addAction(QStringLiteral("Copy File Path"));
     QAction* copy_title_action = menu.addAction(QStringLiteral("Copy Title"));
+    menu.addSeparator();
+    QAction* similar_action = menu.addAction(QStringLiteral("Find Similar Papers"));
+    QAction* refs_action =
+        menu.addAction(QStringLiteral("References in Library (%1)").arg(refs_count));
+    refs_action->setEnabled(refs_count > 0);
+    QAction* cited_by_action =
+        menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
+    cited_by_action->setEnabled(cited_by_count > 0);
 
     QAction* chosen = menu.exec(table_view_->viewport()->mapToGlobal(pos));
     if (chosen == open_action) {
@@ -737,6 +975,12 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     } else if (chosen == copy_title_action) {
         QApplication::clipboard()->setText(paper->title);
         statusBar()->showMessage(QStringLiteral("Copied title"), 2000);
+    } else if (chosen == similar_action) {
+        show_similar_for_row(row);
+    } else if (chosen == refs_action) {
+        show_references_for_row(row);
+    } else if (chosen == cited_by_action) {
+        show_cited_by_for_row(row);
     }
 }
 

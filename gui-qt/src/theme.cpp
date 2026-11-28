@@ -254,6 +254,16 @@ void apply_dark_theme(QApplication& app) {
             border: 1px solid #2D2A26;
             border-radius: 5px;
         }
+        QFrame#relationBanner {
+            background-color: #231D19;
+            border: 1px solid #474038;
+            border-left: 3px solid #C86D44;
+            border-radius: 5px;
+        }
+        QLabel#relationBannerLabel {
+            background-color: transparent;
+            color: #F4ECE2;
+        }
         QLabel#pdfThumbnailImage {
             background-color: transparent;
             color: #8C8376;
@@ -583,6 +593,16 @@ void apply_light_theme(QApplication& app) {
             background-color: #EEF0F3;
             border: 1px solid #DADCE0;
             border-radius: 8px;
+        }
+        QFrame#relationBanner {
+            background-color: #E8F0FE;
+            border: 1px solid #D2E3FC;
+            border-left: 3px solid #1A73E8;
+            border-radius: 8px;
+        }
+        QLabel#relationBannerLabel {
+            background-color: transparent;
+            color: #174EA6;
         }
         QLabel#pdfThumbnailImage {
             background-color: transparent;

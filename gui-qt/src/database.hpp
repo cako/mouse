@@ -66,6 +66,11 @@ struct SearchTerm {
     bool exact = false;
 };
 
+struct SimilarityResult {
+    std::vector<Paper> papers;
+    bool used_embeddings = false;
+};
+
 struct SqliteCloser {
     void operator()(sqlite3* db) const noexcept {
         if (db != nullptr) {
@@ -127,6 +132,18 @@ public:
     /// Fetches rich metadata for a single document by ID for the Details inspector.
     [[nodiscard]] std::expected<std::optional<PaperDetails>, std::string> get_paper_details(
         std::string_view id) const;
+
+    /// Finds distinct papers in the library cited by `doc_id`.
+    [[nodiscard]] std::expected<std::vector<Paper>, std::string> find_references_in_library(
+        std::string_view doc_id) const;
+
+    /// Finds distinct papers in the library that cite `doc_id`.
+    [[nodiscard]] std::expected<std::vector<Paper>, std::string> find_cited_by_in_library(
+        std::string_view doc_id) const;
+
+    /// Ranks other library papers by embedding cosine similarity (or FTS5 title fallback).
+    [[nodiscard]] std::expected<SimilarityResult, std::string> find_similar(
+        std::string_view doc_id) const;
 
 private:
     explicit Database(SqlitePtr db) noexcept : db_(std::move(db)) {}

@@ -13,7 +13,8 @@ class PaperTableModel final : public QAbstractTableModel {
 
 public:
     enum Column {
-        ColYear = 0,
+        ColSimilarity = 0,
+        ColYear,
         ColTitle,
         ColAuthors,
         ColVenue,

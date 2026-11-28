@@ -14,6 +14,7 @@ struct Paper {
     QString venue;
     QString file_path;
     std::optional<int> year;
+    std::optional<double> similarity;
 };
 
 /// Full bibliographic and file metadata displayed in the Details tab.
@@ -34,6 +35,9 @@ struct PaperDetails {
     QString file_name;
     QString file_path;
     std::int64_t file_size_bytes = 0;
+    int in_library_references_count = 0;
+    int in_library_cited_by_count = 0;
+    bool has_embedding = false;
 };
 
 }  // namespace mouse

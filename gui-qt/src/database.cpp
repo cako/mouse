@@ -1,9 +1,13 @@
 #include "database.hpp"
 
 #include <QString>
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <unordered_map>
 
 namespace mouse {
 
@@ -39,7 +43,7 @@ JOIN documents d ON fts.id = d.id
 WHERE documents_fts MATCH ?
 )sql";
 
-constexpr std::string_view kGetPaperDetailsSql = R"sql(
+constexpr std::string_view kGetPaperDetailsBasicSql = R"sql(
 SELECT d.id,
        d.title,
        COALESCE(d.document_type, 'document'),
@@ -61,6 +65,69 @@ SELECT d.id,
                  FROM document_keywords k WHERE k.document_id = d.id), '')
 FROM documents d
 WHERE d.id = ?1
+)sql";
+
+constexpr std::string_view kGetPaperDetailsFullSql = R"sql(
+SELECT d.id,
+       d.title,
+       COALESCE(d.document_type, 'document'),
+       d.year,
+       COALESCE(d.publication_date, ''),
+       COALESCE(d.venue, ''),
+       COALESCE(d.venue_short, ''),
+       COALESCE(d.publisher, ''),
+       COALESCE(d.doi, ''),
+       COALESCE(d.arxiv_id, ''),
+       COALESCE(d.abstract_text, ''),
+       COALESCE(d.file_name, ''),
+       d.file_path,
+       COALESCE(d.file_size_bytes, 0),
+       d.has_et_al,
+       COALESCE((SELECT GROUP_CONCAT(TRIM(a.first_name || ' ' || a.last_name), ', ' ORDER BY a.position)
+                 FROM document_authors a WHERE a.document_id = d.id), ''),
+       COALESCE((SELECT GROUP_CONCAT(k.keyword, ', ')
+                 FROM document_keywords k WHERE k.document_id = d.id), ''),
+       (SELECT COUNT(DISTINCT r.resolved_document_id)
+        FROM references_graph r
+        JOIN documents t ON t.id = r.resolved_document_id
+        WHERE r.source_document_id = d.id AND r.resolved_document_id != d.id),
+       (SELECT COUNT(DISTINCT r.source_document_id)
+        FROM references_graph r
+        JOIN documents s ON s.id = r.source_document_id
+        WHERE r.resolved_document_id = d.id AND r.source_document_id != d.id),
+       EXISTS (SELECT 1 FROM document_embeddings e WHERE e.document_id = d.id)
+FROM documents d
+WHERE d.id = ?1
+)sql";
+
+constexpr std::string_view kFindReferencesSql = R"sql(
+SELECT DISTINCT d.id,
+                d.title,
+                d.year,
+                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+                d.file_path,
+                d.has_et_al,
+                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                          FROM document_authors a WHERE a.document_id = d.id), '')
+FROM documents d
+JOIN references_graph r ON r.resolved_document_id = d.id
+WHERE r.source_document_id = ?1 AND d.id != ?1
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
+)sql";
+
+constexpr std::string_view kFindCitedBySql = R"sql(
+SELECT DISTINCT d.id,
+                d.title,
+                d.year,
+                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+                d.file_path,
+                d.has_et_al,
+                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                          FROM document_authors a WHERE a.document_id = d.id), '')
+FROM documents d
+JOIN references_graph r ON r.source_document_id = d.id
+WHERE r.resolved_document_id = ?1 AND d.id != ?1
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
 )sql";
 
 [[nodiscard]] bool is_ascii_space(char ch) noexcept {
@@ -266,6 +333,59 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
 [[nodiscard]] bool bind_utf8(sqlite3_stmt* stmt, int index, std::string_view value) {
     return sqlite3_bind_text(stmt, index, value.data(), static_cast<int>(value.size()),
                              SQLITE_TRANSIENT) == SQLITE_OK;
+}
+
+[[nodiscard]] bool table_exists(sqlite3* db, std::string_view name) {
+    auto stmt_res = prepare_stmt(
+        db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1");
+    if (!stmt_res) {
+        return false;
+    }
+    sqlite3_stmt* stmt = stmt_res->get();
+    if (!bind_utf8(stmt, 1, name)) {
+        return false;
+    }
+    return sqlite3_step(stmt) == SQLITE_ROW;
+}
+
+[[nodiscard]] bool is_stopword(std::string_view tok) noexcept {
+    constexpr std::array<std::string_view, 24> kStops{{
+        "the", "and", "for", "with", "from", "using", "via", "into",
+        "that", "this", "are", "was", "were", "can", "not", "all",
+        "our", "its", "their", "based", "study", "analysis", "new", "method",
+    }};
+    for (std::string_view s : kStops) {
+        if (tok == s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::vector<std::string> extract_title_keywords(std::string_view title) {
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&]() {
+        if (cur.size() >= 3 && !is_stopword(cur) &&
+            std::find(out.begin(), out.end(), cur) == out.end()) {
+            out.push_back(cur);
+        }
+        cur.clear();
+    };
+    for (unsigned char ch : title) {
+        if (std::isalnum(ch) != 0) {
+            cur.push_back(static_cast<char>(std::tolower(ch)));
+        } else {
+            flush();
+            if (out.size() >= 12) {
+                break;
+            }
+        }
+    }
+    if (out.size() < 12) {
+        flush();
+    }
+    return out;
 }
 
 }  // namespace
@@ -474,7 +594,12 @@ std::expected<std::vector<Paper>, std::string> Database::search(std::string_view
 
 std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_details(
     std::string_view id) const {
-    auto stmt_res = prepare_stmt(db_.get(), kGetPaperDetailsSql);
+    const bool has_relations =
+        table_exists(db_.get(), "references_graph") &&
+        table_exists(db_.get(), "document_embeddings");
+    const std::string_view sql = has_relations ? kGetPaperDetailsFullSql : kGetPaperDetailsBasicSql;
+
+    auto stmt_res = prepare_stmt(db_.get(), sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
@@ -518,7 +643,185 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
     }
     details.keywords = column_qstring(stmt, 16);
 
+    if (has_relations) {
+        details.in_library_references_count = sqlite3_column_int(stmt, 17);
+        details.in_library_cited_by_count = sqlite3_column_int(stmt, 18);
+        details.has_embedding = sqlite3_column_int(stmt, 19) != 0;
+    }
+
     return std::optional<PaperDetails>{std::move(details)};
+}
+
+std::expected<std::vector<Paper>, std::string> Database::find_references_in_library(
+    std::string_view doc_id) const {
+    if (!table_exists(db_.get(), "references_graph")) {
+        return std::vector<Paper>{};
+    }
+    auto stmt_res = prepare_stmt(db_.get(), kFindReferencesSql);
+    if (!stmt_res) {
+        return std::unexpected(stmt_res.error());
+    }
+    if (!bind_utf8(stmt_res->get(), 1, doc_id)) {
+        return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db_.get()));
+    }
+    return collect_papers(db_.get(), stmt_res->get());
+}
+
+std::expected<std::vector<Paper>, std::string> Database::find_cited_by_in_library(
+    std::string_view doc_id) const {
+    if (!table_exists(db_.get(), "references_graph")) {
+        return std::vector<Paper>{};
+    }
+    auto stmt_res = prepare_stmt(db_.get(), kFindCitedBySql);
+    if (!stmt_res) {
+        return std::unexpected(stmt_res.error());
+    }
+    if (!bind_utf8(stmt_res->get(), 1, doc_id)) {
+        return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db_.get()));
+    }
+    return collect_papers(db_.get(), stmt_res->get());
+}
+
+std::expected<SimilarityResult, std::string> Database::find_similar(std::string_view doc_id) const {
+    if (table_exists(db_.get(), "document_embeddings")) {
+        struct EmbVec {
+            std::vector<float> values;
+            double norm = 0.0;
+        };
+
+        auto emb_stmt = prepare_stmt(db_.get(), "SELECT document_id, embedding FROM document_embeddings");
+        if (emb_stmt) {
+            std::unordered_map<std::string, EmbVec> embeddings;
+            sqlite3_stmt* raw = emb_stmt->get();
+            while (sqlite3_step(raw) == SQLITE_ROW) {
+                const unsigned char* id_ptr = sqlite3_column_text(raw, 0);
+                const void* blob = sqlite3_column_blob(raw, 1);
+                const int bytes = sqlite3_column_bytes(raw, 1);
+                if (id_ptr == nullptr || blob == nullptr || bytes < 4 || (bytes % 4) != 0) {
+                    continue;
+                }
+                const int id_bytes = sqlite3_column_bytes(raw, 0);
+                std::string key(reinterpret_cast<const char*>(id_ptr),
+                                static_cast<std::size_t>(id_bytes));
+
+                const std::size_t dims = static_cast<std::size_t>(bytes) / sizeof(float);
+                EmbVec entry;
+                entry.values.resize(dims);
+                std::memcpy(entry.values.data(), blob, static_cast<std::size_t>(bytes));
+
+                double sum_sq = 0.0;
+                for (float v : entry.values) {
+                    const double dv = static_cast<double>(v);
+                    sum_sq += dv * dv;
+                }
+                entry.norm = std::sqrt(sum_sq);
+                if (entry.norm > 0.0) {
+                    embeddings.emplace(std::move(key), std::move(entry));
+                }
+            }
+
+            const auto target_it = embeddings.find(std::string(doc_id));
+            if (target_it != embeddings.end()) {
+                const EmbVec& target = target_it->second;
+                const std::size_t dims = target.values.size();
+
+                auto all_res = list_all();
+                if (!all_res) {
+                    return std::unexpected(all_res.error());
+                }
+
+                std::vector<Paper> ranked;
+                ranked.reserve(all_res->size());
+                for (Paper& p : *all_res) {
+                    const std::string pid = p.id.toUtf8().toStdString();
+                    if (pid == doc_id) {
+                        continue;
+                    }
+                    const auto it = embeddings.find(pid);
+                    if (it != embeddings.end() && it->second.values.size() == dims) {
+                        double dot = 0.0;
+                        const auto& other = it->second;
+                        for (std::size_t i = 0; i < dims; ++i) {
+                            dot += static_cast<double>(target.values[i]) *
+                                   static_cast<double>(other.values[i]);
+                        }
+                        p.similarity = dot / (target.norm * other.norm);
+                    }
+                    ranked.push_back(std::move(p));
+                }
+
+                std::ranges::stable_sort(ranked, [](const Paper& a, const Paper& b) {
+                    if (a.similarity.has_value() != b.similarity.has_value()) {
+                        return a.similarity.has_value();
+                    }
+                    if (a.similarity.has_value()) {
+                        return *a.similarity > *b.similarity;
+                    }
+                    return false;
+                });
+
+                return SimilarityResult{std::move(ranked), true};
+            }
+        }
+    }
+
+    // Lexical FTS5 fallback when no embedding exists for `doc_id`.
+    auto title_stmt = prepare_stmt(db_.get(), "SELECT title FROM documents WHERE id = ?1 LIMIT 1");
+    if (!title_stmt) {
+        return std::unexpected(title_stmt.error());
+    }
+    if (!bind_utf8(title_stmt->get(), 1, doc_id)) {
+        return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db_.get()));
+    }
+    if (sqlite3_step(title_stmt->get()) != SQLITE_ROW) {
+        return SimilarityResult{{}, false};
+    }
+
+    const QString title_q = column_qstring(title_stmt->get(), 0);
+    const std::vector<std::string> keywords = extract_title_keywords(title_q.toUtf8().toStdString());
+    if (keywords.empty()) {
+        return SimilarityResult{{}, false};
+    }
+
+    std::string fts_or;
+    for (const std::string& kw : keywords) {
+        if (!fts_or.empty()) {
+            fts_or.append(" OR ");
+        }
+        fts_or.append("title : \"");
+        fts_or.append(kw);
+        fts_or.append("\"*");
+    }
+
+    constexpr std::string_view kLexicalSimilarSql = R"sql(
+SELECT d.id,
+       d.title,
+       d.year,
+       COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+       d.file_path,
+       d.has_et_al,
+       COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                        FROM document_authors a WHERE a.document_id = d.id), ''),
+                fts.authors, '')
+FROM documents_fts fts
+JOIN documents d ON fts.id = d.id
+WHERE documents_fts MATCH ?1 AND d.id != ?2
+ORDER BY bm25(documents_fts)
+LIMIT 500
+)sql";
+
+    auto lex_stmt = prepare_stmt(db_.get(), kLexicalSimilarSql);
+    if (!lex_stmt) {
+        return SimilarityResult{{}, false};
+    }
+    if (!bind_utf8(lex_stmt->get(), 1, fts_or) || !bind_utf8(lex_stmt->get(), 2, doc_id)) {
+        return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db_.get()));
+    }
+    auto papers = collect_papers(db_.get(), lex_stmt->get());
+    if (!papers) {
+        return std::unexpected(papers.error());
+    }
+    return SimilarityResult{std::move(*papers), false};
 }
 
 std::expected<std::vector<Paper>, std::string> Database::search_fts_only(

@@ -10,10 +10,12 @@
 
 class QAction;
 class QCloseEvent;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QMenu;
 class QMoveEvent;
+class QPushButton;
 class QResizeEvent;
 class QSpinBox;
 class QSplitter;
@@ -51,6 +53,13 @@ private slots:
     void show_context_menu(const QPoint& pos);
 
 private:
+    enum class RelationMode {
+        None,
+        Similar,
+        References,
+        CitedBy,
+    };
+
     struct ScopeButton {
         SearchField field = SearchField::None;
         QToolButton* button = nullptr;
@@ -72,6 +81,17 @@ private:
     void capture_layout_into_settings();
     void persist_settings();
     void update_inspector_for_row(int row);
+    void show_similar_for_row(int row);
+    void show_references_for_row(int row);
+    void show_cited_by_for_row(int row);
+    void clear_relation_mode();
+    void apply_relation_results(RelationMode mode,
+                                const QString& anchor_id,
+                                const QString& anchor_title,
+                                std::vector<Paper> papers,
+                                bool show_similarity_col,
+                                const QString& banner_text,
+                                const QString& status_text);
     void open_paper_row(int row);
     [[nodiscard]] int selected_row() const;
 
@@ -80,11 +100,17 @@ private:
     AppSettings settings_;
     std::optional<Database> db_;
     SearchField current_fields_ = SearchField::DefaultFields;
+    RelationMode relation_mode_ = RelationMode::None;
+    QString relation_anchor_id_;
+    QString relation_anchor_title_;
     double base_font_pt_ = 10.0;
     bool restoring_layout_ = true;
 
     QLineEdit* search_edit_ = nullptr;
     std::array<ScopeButton, 4> scope_buttons_{};
+    QFrame* relation_banner_ = nullptr;
+    QLabel* relation_label_ = nullptr;
+    QPushButton* relation_clear_btn_ = nullptr;
     QMenu* file_menu_ = nullptr;
     QMenu* settings_menu_ = nullptr;
     std::array<QAction*, 3> theme_actions_{};

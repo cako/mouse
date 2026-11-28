@@ -44,6 +44,12 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
 
     if (role == Qt::DisplayRole) {
         switch (index.column()) {
+            case ColSimilarity:
+                if (paper->similarity.has_value()) {
+                    const double pct = std::clamp(*paper->similarity, 0.0, 1.0) * 100.0;
+                    return QStringLiteral("%1%").arg(pct, 0, 'f', 1);
+                }
+                return QStringLiteral("-");
             case ColYear:
                 return paper->year ? QString::number(*paper->year) : QStringLiteral("-");
             case ColTitle:
@@ -57,8 +63,13 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
         }
     }
 
-    if (role == Qt::TextAlignmentRole && index.column() == ColYear) {
-        return static_cast<int>(Qt::AlignCenter);
+    if (role == Qt::TextAlignmentRole) {
+        if (index.column() == ColSimilarity) {
+            return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
+        }
+        if (index.column() == ColYear) {
+            return static_cast<int>(Qt::AlignCenter);
+        }
     }
 
     if (role == Qt::ToolTipRole) {
@@ -73,6 +84,8 @@ QVariant PaperTableModel::headerData(int section, Qt::Orientation orientation, i
         return {};
     }
     switch (section) {
+        case ColSimilarity:
+            return QStringLiteral("Sim");
         case ColYear:
             return QStringLiteral("Year");
         case ColTitle:
@@ -95,6 +108,16 @@ void PaperTableModel::sort(int column, Qt::SortOrder order) {
     const bool asc = (order == Qt::AscendingOrder);
 
     std::ranges::stable_sort(papers_, [column, asc](const Paper& a, const Paper& b) {
+        if (column == ColSimilarity) {
+            if (a.similarity.has_value() != b.similarity.has_value()) {
+                return a.similarity.has_value();
+            }
+            if (!a.similarity.has_value()) {
+                return false;
+            }
+            return asc ? (*a.similarity < *b.similarity) : (*a.similarity > *b.similarity);
+        }
+
         int cmp = 0;
         switch (column) {
             case ColYear: {

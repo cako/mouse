@@ -26,6 +26,9 @@ public:
 
 signals:
     void open_pdf_requested();
+    void find_similar_requested();
+    void find_references_requested();
+    void find_cited_by_requested();
     void status_message(const QString& msg);
 
 private:
@@ -53,6 +56,9 @@ private:
     QPushButton* open_btn_ = nullptr;
     QPushButton* reveal_btn_ = nullptr;
     QPushButton* copy_path_btn_ = nullptr;
+    QPushButton* similar_btn_ = nullptr;
+    QPushButton* references_btn_ = nullptr;
+    QPushButton* cited_by_btn_ = nullptr;
 
     QLabel* abstract_heading_ = nullptr;
     QLabel* abstract_val_ = nullptr;
