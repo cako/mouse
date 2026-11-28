@@ -733,6 +733,89 @@ impl Database {
         }
     }
 
+    /// Lightweight check for `ingest`: returns `Some(true)` if `id` already exists in `documents`
+    /// with usable metadata and `file_path` is already recorded (as `file_path` or in `duplicate_paths`),
+    /// avoiding loading fulltext blobs, keywords, files, and references.
+    pub fn has_ingested_metadata_at_path(
+        &self,
+        id: &str,
+        file_path: &std::path::Path,
+    ) -> Result<Option<bool>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let row_opt = conn
+            .query_row(
+                "SELECT file_path, title, doi, arxiv_id, tags, duplicate_paths, processing_status,
+                        pdftotext_content IS NOT NULL
+                 FROM documents WHERE id = ?1",
+                params![id],
+                |row| {
+                    let stored_path: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let doi: Option<String> = row.get(2)?;
+                    let arxiv_id: Option<String> = row.get(3)?;
+                    let tags_json: Option<String> = row.get(4)?;
+                    let dup_json: Option<String> = row.get(5)?;
+                    let proc_status_str: Option<String> = row.get(6).ok();
+                    let has_pdftotext: bool = row.get(7)?;
+                    Ok((
+                        stored_path,
+                        title,
+                        doi,
+                        arxiv_id,
+                        tags_json,
+                        dup_json,
+                        proc_status_str,
+                        has_pdftotext,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            stored_path,
+            title,
+            doi,
+            arxiv_id,
+            tags_json,
+            dup_json,
+            proc_status_str,
+            has_pdftotext,
+        )) = row_opt
+        else {
+            return Ok(None);
+        };
+
+        let duplicate_paths: Vec<PathBuf> = dup_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let path_recorded = PathBuf::from(stored_path) == file_path
+            || duplicate_paths.iter().any(|p| p == file_path);
+        if !path_recorded {
+            return Ok(Some(false));
+        }
+
+        let mut doc = Document::default();
+        doc.id = id.to_string();
+        doc.title = title;
+        doc.doi = doi;
+        doc.arxiv_id = arxiv_id;
+        doc.tags = tags_json
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        doc.processing_status = proc_status_str
+            .as_deref()
+            .map(ProcessingStatus::from)
+            .unwrap_or(ProcessingStatus::Unprocessed);
+        doc.pdftotext_content = if has_pdftotext {
+            Some(String::new())
+        } else {
+            None
+        };
+        doc.authors = self.fetch_authors_for_doc(&conn, id)?;
+
+        Ok(Some(doc.has_metadata()))
+    }
+
     fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
         let fulltext_fmt_str: String = row.get(17)?;
         let tags_json: Option<String> = row.get(18)?;
@@ -1124,6 +1207,124 @@ impl Database {
         Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash)
     }
 
+    /// Reparses references in `references_graph` that have unstructured `raw_citation`
+    /// but incomplete/raw metadata (e.g. empty authors_json or title equals raw_citation),
+    /// updates their structured metadata (title, authors_json, year, venue, doi, arxiv_id, simhash),
+    /// and resolves newly matchable edges.
+    pub fn reparse_unstructured_references(&self) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let candidates: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i32>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, source_document_id, raw_citation, title, authors_json, year, venue, doi, arxiv_id
+                 FROM references_graph
+                 WHERE raw_citation IS NOT NULL AND TRIM(raw_citation) != ''
+                   AND (authors_json IS NULL OR authors_json = '[]' OR title IS NULL OR title = '' OR title = raw_citation)",
+            )?;
+
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+
+        let mut updated_count = 0;
+        for (
+            edge_id,
+            _doc_id,
+            raw_cit,
+            cur_title,
+            cur_authors_json,
+            cur_year,
+            cur_venue,
+            cur_doi,
+            cur_arxiv,
+        ) in candidates
+        {
+            let parsed = crate::citation_parser::parse_citation_string(&raw_cit);
+
+            let new_title = match (cur_title, parsed.title) {
+                (Some(ct), Some(pt)) if ct == raw_cit => Some(pt),
+                (Some(ct), _) if ct != raw_cit && !ct.trim().is_empty() => Some(ct),
+                (_, pt) => pt,
+            };
+
+            let cur_has_authors = cur_authors_json
+                .as_deref()
+                .map(|s| s != "[]" && !s.is_empty())
+                .unwrap_or(false);
+            let (new_authors, new_authors_json) = if cur_has_authors {
+                let parsed_authors: Vec<crate::model::Author> =
+                    serde_json::from_str(&cur_authors_json.unwrap()).unwrap_or_default();
+                let json =
+                    serde_json::to_string(&parsed_authors).unwrap_or_else(|_| "[]".to_string());
+                (parsed_authors, json)
+            } else {
+                let json =
+                    serde_json::to_string(&parsed.authors).unwrap_or_else(|_| "[]".to_string());
+                (parsed.authors, json)
+            };
+
+            let new_year = cur_year.or(parsed.year);
+            let new_venue = cur_venue.or(parsed.venue);
+            let new_doi = cur_doi.or(parsed.doi);
+            let new_arxiv = cur_arxiv.or(parsed.arxiv_id);
+
+            let title_str = new_title.as_deref().unwrap_or(&raw_cit);
+            let first_author = new_authors.first().map(|a| a.last_name.as_str());
+            let simhash = crate::simhash::compute_paper_simhash(title_str, first_author, new_year);
+
+            tx.execute(
+                "UPDATE references_graph
+                 SET title = ?1, authors_json = ?2, year = ?3, venue = ?4, doi = ?5, arxiv_id = ?6, simhash = ?7
+                 WHERE id = ?8",
+                params![
+                    new_title,
+                    new_authors_json,
+                    new_year,
+                    new_venue,
+                    new_doi,
+                    new_arxiv,
+                    simhash as i64,
+                    edge_id,
+                ],
+            )?;
+            updated_count += 1;
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        // Run edge resolution
+        let _ = self.resolve_reference_edges();
+
+        Ok(updated_count)
+    }
+
     fn fetch_authors_for_doc(
         &self,
         conn: &Connection,
@@ -1322,13 +1523,30 @@ impl Database {
         }
         if author.is_empty() {
             if let Some(raw) = raw_citation_str {
-                let clean = raw.trim().trim_start_matches(|c: char| {
-                    c == '[' || c.is_ascii_digit() || c == ']' || c == '.' || c.is_whitespace()
-                });
-                if let Some(comma) = clean.find(',') {
-                    let candidate = clean[..comma].trim();
-                    if !candidate.is_empty() && candidate.len() < 30 && !candidate.contains(' ') {
-                        author = candidate.to_string();
+                let parsed = crate::citation_parser::parse_citation_string(raw);
+                let valid_authors: Vec<_> = parsed
+                    .authors
+                    .into_iter()
+                    .filter(|a| !a.last_name.trim().is_empty())
+                    .collect();
+                if !valid_authors.is_empty() {
+                    author = match valid_authors.len() {
+                        1 => valid_authors[0].last_name.clone(),
+                        2 => format!(
+                            "{} & {}",
+                            valid_authors[0].last_name, valid_authors[1].last_name
+                        ),
+                        _ => format!("{} et al.", valid_authors[0].last_name),
+                    };
+                } else {
+                    let clean = raw.trim().trim_start_matches(|c: char| {
+                        c == '[' || c.is_ascii_digit() || c == ']' || c == '.' || c.is_whitespace()
+                    });
+                    if let Some(comma) = clean.find(',') {
+                        let candidate = clean[..comma].trim();
+                        if !candidate.is_empty() && candidate.len() < 30 {
+                            author = candidate.to_string();
+                        }
                     }
                 }
             }

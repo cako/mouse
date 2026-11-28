@@ -77,6 +77,19 @@ impl Author {
                 let last_token = *parts.last().unwrap();
                 let is_suffix = is_generational_suffix(last_token);
 
+                // Check if last_token is uppercase initials (e.g. "Bellman RE" -> last="Bellman", first="RE")
+                let is_initials = !is_suffix
+                    && last_token.len() <= 5
+                    && last_token
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c == '.' || c == '-');
+
+                if is_initials {
+                    let first = last_token;
+                    let last = parts[..parts.len() - 1].join(" ");
+                    return Self::new(first, last);
+                }
+
                 let mut surname_start_idx = if is_suffix && parts.len() >= 3 {
                     parts.len() - 2
                 } else {
@@ -520,7 +533,7 @@ impl From<&str> for DocumentType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Document {
     pub id: String,
     pub file_path: PathBuf,

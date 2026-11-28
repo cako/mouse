@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use colored::*;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use mouse_core::{
     expand_tilde, smart_extract_local, Database, Document, FulltextFormat, MetadataEngine,
 };
@@ -64,6 +64,10 @@ enum Commands {
         #[arg(short, long)]
         limit: Option<usize>,
 
+        /// Optional specific document ID or search substring to enrich
+        #[arg(short, long)]
+        id: Option<String>,
+
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
@@ -74,6 +78,10 @@ enum Commands {
         /// Force re-extracting references even if document already has references
         #[arg(short, long)]
         force: bool,
+
+        /// Reparse existing unstructured citations to recover missing structured titles, authors, and resolve edges
+        #[arg(long)]
+        reparse: bool,
 
         /// Maximum number of documents to process
         #[arg(short, long)]
@@ -93,6 +101,10 @@ enum Commands {
         /// Maximum number of documents to process
         #[arg(short, long)]
         limit: Option<usize>,
+
+        /// Optional specific document ID or search substring to extract with Gemini
+        #[arg(short, long)]
+        id: Option<String>,
 
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
@@ -159,8 +171,11 @@ fn open_db(custom_path: Option<&Path>) -> Result<Database, Box<dyn std::error::E
 
 fn progress_bar_style() -> ProgressStyle {
     ProgressStyle::default_bar()
-        .template("{spinner:.green} [{elapsed_precise}] [{bar:38.cyan/blue}] {pos}/{len} ({percent}%) {per_sec} ETA: {eta} | {msg}")
+        .template("{spinner:.green} [{elapsed_precise}] [{bar:38.cyan/blue}] {pos}/{len} ({percent}%) {rate} ETA: {eta}\n  {wide_msg:.dim}")
         .unwrap()
+        .with_key("rate", |state: &ProgressState, w: &mut dyn std::fmt::Write| {
+            let _ = write!(w, "{:.1}/s", state.per_sec());
+        })
         .progress_chars("━╸─")
 }
 
@@ -249,66 +264,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            // Step 2: Ingestion & local metadata extraction
+            // Step 2: Check which PDFs need ingestion (Progress Bar 1)
             let start = Instant::now();
             let total = pdf_files.len();
-            let pb = ProgressBar::new(total as u64);
-            pb.set_style(progress_bar_style());
+            let check_pb = ProgressBar::new(total as u64);
+            check_pb.set_style(progress_bar_style());
 
-            let mut ingested_count = 0;
             let mut skipped_count = 0;
-            let mut newly_extracted_docs: Vec<Document> = Vec::new();
+            let mut pending_files: Vec<(PathBuf, String)> = Vec::new();
 
             for file in pdf_files {
                 let stem = file
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                pb.set_message(truncate_msg(&stem, 40));
+                check_pb.set_message(format!("Checking: {stem}"));
 
                 let canonical_file = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
                 let path_hash = mouse_core::compute_path_hash(&canonical_file);
                 let doc_id = format!("{:016x}", path_hash);
 
-                // Extract metadata candidate from PDF
-                let parsed = smart_extract_local(&file);
-
-                // Authoritatively check existing in DB by canonical doc_id or same article equivalence
-                let existing = database
-                    .get_document(&doc_id)
-                    .ok()
-                    .flatten()
-                    .or_else(|| database.find_same_article(&parsed).ok().flatten());
-                if let Some(mut existing_doc) = existing {
-                    if existing_doc.file_path != file
-                        && !existing_doc.duplicate_paths.iter().any(|p| p == &file)
-                    {
-                        existing_doc.duplicate_paths.push(file.clone());
-                        let _ = database.upsert_document(&existing_doc);
-                    }
-                    if !force && existing_doc.has_metadata() {
-                        skipped_count += 1;
-                        pb.inc(1);
-                        newly_extracted_docs.push(existing_doc);
-                        continue;
-                    }
+                if !force
+                    && matches!(
+                        database.has_ingested_metadata_at_path(&doc_id, &file),
+                        Ok(Some(true))
+                    )
+                {
+                    skipped_count += 1;
+                } else {
+                    pending_files.push((file, doc_id));
                 }
-                match engine.extract_local_info_and_fulltext(&parsed) {
-                    Ok(extracted) => {
-                        ingested_count += 1;
-                        newly_extracted_docs.push(extracted);
-                    }
-                    Err(e) => {
-                        // Fallback save parsed
-                        let _ = database.upsert_document(&parsed);
-                        newly_extracted_docs.push(parsed);
-                        tracing::warn!("Local fulltext extract warning for {:?}: {e}", file);
-                    }
-                }
-                pb.inc(1);
+                check_pb.inc(1);
             }
 
-            pb.finish_with_message("Ingestion completed");
+            check_pb.finish_and_clear();
+            println!(
+                "{} Checked {} PDFs ({} already in DB, {} to ingest)",
+                "✓".green().bold(),
+                total,
+                skipped_count.to_string().dimmed(),
+                pending_files.len().to_string().cyan().bold()
+            );
+
+            // Step 3: Ingest new/incomplete PDFs (Progress Bar 2)
+            let mut ingested_count = 0;
+            if !pending_files.is_empty() {
+                let pb = ProgressBar::new(pending_files.len() as u64);
+                pb.set_style(progress_bar_style());
+
+                for (file, doc_id) in pending_files {
+                    let stem = file
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    pb.set_message(stem);
+
+                    let mut existing = database.get_document(&doc_id).ok().flatten();
+                    let parsed = if existing
+                        .as_ref()
+                        .is_some_and(|doc| !force && doc.has_metadata())
+                    {
+                        None
+                    } else {
+                        let candidate = smart_extract_local(&file);
+                        if existing.is_none() {
+                            existing = database.find_same_article(&candidate).ok().flatten();
+                        }
+                        Some(candidate)
+                    };
+
+                    if let Some(mut existing_doc) = existing {
+                        if existing_doc.file_path != file
+                            && !existing_doc.duplicate_paths.iter().any(|p| p == &file)
+                        {
+                            existing_doc.duplicate_paths.push(file.clone());
+                            let _ = database.upsert_document(&existing_doc);
+                        }
+                        if !force && existing_doc.has_metadata() {
+                            skipped_count += 1;
+                            pb.inc(1);
+                            continue;
+                        }
+                    }
+
+                    let parsed = parsed.unwrap_or_else(|| smart_extract_local(&file));
+                    match engine.extract_local_info_and_fulltext(&parsed) {
+                        Ok(_) => {
+                            ingested_count += 1;
+                        }
+                        Err(e) => {
+                            // Fallback save parsed
+                            let _ = database.upsert_document(&parsed);
+                            tracing::warn!("Local fulltext extract warning for {:?}: {e}", file);
+                        }
+                    }
+                    pb.inc(1);
+                }
+
+                pb.finish_and_clear();
+            }
 
             println!(
                 "\n{} Ingestion Finished in {:.2}s:",
@@ -338,8 +392,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "\n{} Running complete downstream pipeline (--all)...",
                     "→".cyan().bold()
                 );
-                run_enrich_step(&database, &engine, force, limit).await?;
-                run_references_step(&database, &engine, force, limit).await?;
+                run_enrich_step(&database, &engine, force, limit, None).await?;
+                run_references_step(&database, &engine, force, limit, true).await?;
                 run_fulltext_step(&database, &engine, force, limit).await?;
                 run_embed_step(&database, &engine, force, limit).await?;
             }
@@ -350,29 +404,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             references,
             force,
             limit,
+            id,
             db,
         } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_enrich_step(&database, &engine, force, limit).await?;
+            run_enrich_step(&database, &engine, force, limit, id.as_deref()).await?;
             if gemini {
-                run_gemini_step(&database, &engine, force, limit).await?;
+                run_gemini_step(&database, &engine, force, limit, id.as_deref()).await?;
             }
             if references {
-                run_references_step(&database, &engine, force, limit).await?;
+                run_references_step(&database, &engine, force, limit, false).await?;
             }
         }
 
-        Commands::References { force, limit, db } => {
+        Commands::References {
+            force,
+            reparse,
+            limit,
+            db,
+        } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_references_step(&database, &engine, force, limit).await?;
+            run_references_step(&database, &engine, force, limit, reparse).await?;
         }
 
-        Commands::Gemini { force, limit, db } => {
+        Commands::Gemini {
+            force,
+            limit,
+            id,
+            db,
+        } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_gemini_step(&database, &engine, force, limit).await?;
+            run_gemini_step(&database, &engine, force, limit, id.as_deref()).await?;
         }
 
         Commands::Fulltext { force, limit, db } => {
@@ -427,25 +492,41 @@ async fn run_enrich_step(
     engine: &Arc<MetadataEngine>,
     force: bool,
     limit: Option<usize>,
+    specific_id: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "\n{} Step: Online Enrichment (CrossRef DOI & arXiv API)",
         "🌐".cyan()
     );
     let all = database.get_all_documents().unwrap_or_default();
-    let mut targets: Vec<Document> = all
-        .into_iter()
-        .filter(|d| {
-            let needs_venue = d.venue.is_none() || d.venue.as_deref() == Some("");
-            let needs_id = (d.doi.is_none() || d.doi.as_deref() == Some(""))
-                && (d.arxiv_id.is_none() || d.arxiv_id.as_deref() == Some(""))
-                && !d.title.is_empty()
-                && d.title != "Untitled";
-            let needs_enrich = (d.arxiv_id.is_some() || d.doi.is_some()) && !d.is_enriched();
-            let needs_refs = (d.doi.is_some() || d.arxiv_id.is_some()) && d.references.is_empty();
-            force || needs_enrich || needs_venue || needs_id || needs_refs
-        })
-        .collect();
+    let mut targets: Vec<Document> = if let Some(target_id) = specific_id {
+        all.into_iter()
+            .filter(|d| {
+                d.id == target_id
+                    || d.file_name.contains(target_id)
+                    || d.file_path.to_string_lossy().contains(target_id)
+            })
+            .collect()
+    } else {
+        all.into_iter()
+            .filter(|d| {
+                let needs_venue = d.venue.is_none() || d.venue.as_deref() == Some("");
+                let needs_id = (d.doi.is_none() || d.doi.as_deref() == Some(""))
+                    && (d.arxiv_id.is_none() || d.arxiv_id.as_deref() == Some(""))
+                    && !d.title.is_empty()
+                    && d.title != "Untitled";
+                let needs_enrich = (d.arxiv_id.is_some() || d.doi.is_some()) && !d.is_enriched();
+                let needs_refs =
+                    (d.doi.is_some() || d.arxiv_id.is_some()) && d.references.is_empty();
+                force
+                    || needs_enrich
+                    || needs_venue
+                    || needs_id
+                    || needs_refs
+                    || d.needs_attention()
+            })
+            .collect()
+    };
 
     if let Some(lim) = limit {
         targets.truncate(lim);
@@ -477,9 +558,15 @@ async fn run_enrich_step(
             .as_deref()
             .or(doc.arxiv_id.as_deref())
             .unwrap_or(&doc.title);
-        pb.set_message(truncate_msg(label, 40));
+        pb.set_message(label.to_string());
 
-        match engine.populate_from_identifiers(&doc) {
+        let result = if (force || doc.needs_attention()) && doc.file_path.exists() {
+            engine.process_document(&doc.file_path)
+        } else {
+            engine.populate_from_identifiers(&doc)
+        };
+
+        match result {
             Ok(_) => {
                 success_count += 1;
             }
@@ -516,16 +603,26 @@ async fn run_gemini_step(
     engine: &Arc<MetadataEngine>,
     force: bool,
     limit: Option<usize>,
+    specific_id: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "\n{} Step: Gemini LLM Extraction (Front Matter, Abstract, References)",
         "✨".magenta()
     );
     let all = database.get_all_documents().unwrap_or_default();
-    let mut targets: Vec<Document> = all
-        .into_iter()
-        .filter(|d| !d.is_enriched() || force)
-        .collect();
+    let mut targets: Vec<Document> = if let Some(target_id) = specific_id {
+        all.into_iter()
+            .filter(|d| {
+                d.id == target_id
+                    || d.file_name.contains(target_id)
+                    || d.file_path.to_string_lossy().contains(target_id)
+            })
+            .collect()
+    } else {
+        all.into_iter()
+            .filter(|d| !d.is_enriched() || force || d.needs_attention())
+            .collect()
+    };
 
     if let Some(lim) = limit {
         targets.truncate(lim);
@@ -552,7 +649,7 @@ async fn run_gemini_step(
     let mut fail_count = 0;
 
     for doc in targets {
-        pb.set_message(truncate_msg(&doc.title, 40));
+        pb.set_message(doc.title.clone());
 
         // Sleep 1.5 seconds between requests to politely respect Gemini API limits
         tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
@@ -618,7 +715,21 @@ async fn run_references_step(
     engine: &Arc<MetadataEngine>,
     force: bool,
     limit: Option<usize>,
+    reparse: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if reparse {
+        println!(
+            "\n{} Step: Reparsing Unstructured Citations & Re-resolving Graph",
+            "🔄".cyan()
+        );
+        let updated = database.reparse_unstructured_references()?;
+        println!(
+            "{} Reparsed and updated {} citation references in reference graph.",
+            "✓".green().bold(),
+            updated.to_string().cyan().bold()
+        );
+    }
+
     println!(
         "\n{} Step: Smart Reference Extraction (Text Locator & Gemini OCR)",
         "📚".cyan()
@@ -657,7 +768,7 @@ async fn run_references_step(
     let mut total_refs_extracted = 0;
 
     for doc in targets {
-        pb.set_message(truncate_msg(&doc.title, 40));
+        pb.set_message(doc.title.clone());
 
         // Sleep 1.0 second between LLM requests to politely respect Gemini API limits
         tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
@@ -715,7 +826,7 @@ async fn run_references_step(
     }
 
     pb.finish_with_message("Reference extraction completed");
-    let _ = database.resolve_reference_edges();
+    let _ = database.reparse_unstructured_references();
 
     println!(
         "{} Smart Reference Extraction Finished in {:.2}s:",
@@ -782,7 +893,7 @@ async fn run_fulltext_step(
     let mut fail_count = 0;
 
     for doc in targets {
-        pb.set_message(truncate_msg(&doc.title, 40));
+        pb.set_message(doc.title.clone());
 
         // For arXiv papers, try to fetch LaTeX source
         if doc.is_arxiv() {
@@ -871,7 +982,7 @@ async fn run_embed_step(
     let mut fail_count = 0;
 
     for doc in targets {
-        pb.set_message(truncate_msg(&doc.title, 40));
+        pb.set_message(doc.title.clone());
 
         match engine.generate_and_store_embedding(&doc) {
             Ok(_) => {
