@@ -57,6 +57,7 @@ pub fn mock_document(id: impl Into<String>, title: impl Into<String>) -> Documen
         publisher: None,
         doi: None,
         arxiv_id: None,
+        isbn: None,
         journal: None,
         volume: None,
         pages: None,

@@ -1,9 +1,11 @@
 use crate::arxiv::ArxivClient;
 use crate::crossref::CrossRefClient;
 use crate::db::Database;
+use crate::isbn::IsbnClient;
 use crate::llm_extractor::GeminiExtractor;
 use crate::model::{
     Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
+    ReferenceNode,
 };
 use crate::publisher::normalize_publisher;
 use regex::Regex;
@@ -62,8 +64,33 @@ static APP_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct MetadataEngine {
     crossref: CrossRefClient,
     arxiv: ArxivClient,
+    isbn_client: IsbnClient,
     llm: Option<GeminiExtractor>,
     db: Database,
+}
+
+/// Result of online metadata enrichment, reporting the updated document and which sources succeeded.
+#[derive(Debug, Clone)]
+pub struct EnrichmentReport {
+    pub document: Document,
+    pub sources: Vec<String>,
+}
+
+/// Applies fetched arXiv LaTeX source (`.tex`) onto `doc`, replacing any local
+/// `pdftotext_content` and setting `fulltext_format` to `FulltextFormat::Tex`.
+pub(crate) fn apply_arxiv_tex_fulltext(
+    doc: &mut Document,
+    tex: String,
+    bbl_refs: Vec<ReferenceNode>,
+) {
+    doc.tex_content = Some(tex.clone());
+    doc.fulltext_content = Some(tex);
+    doc.fulltext_format = FulltextFormat::Tex;
+    doc.pdftotext_content = None;
+    doc.tags.retain(|t| t != "arxiv:no_tex");
+    if doc.references.is_empty() && !bbl_refs.is_empty() {
+        doc.references = bbl_refs;
+    }
 }
 
 impl MetadataEngine {
@@ -72,6 +99,7 @@ impl MetadataEngine {
         Self {
             crossref: CrossRefClient::new(),
             arxiv: ArxivClient::new(),
+            isbn_client: IsbnClient::new(),
             llm,
             db,
         }
@@ -146,14 +174,16 @@ impl MetadataEngine {
             }
         }
 
-        // Fallback to identifiers already recorded in DB if text extraction missed them
+        // Fallback to identifiers already recorded in DB if text extraction missed them and doc is healthy
         let id_candidate = format!("{:016x}", compute_path_hash(path));
         if let Ok(Some(existing_doc)) = self.db.get_document(&id_candidate) {
-            if enriched_arxiv.is_none() && existing_doc.arxiv_id.is_some() {
-                enriched_arxiv = existing_doc.arxiv_id;
-            }
-            if enriched_doi.is_none() && existing_doc.doi.is_some() {
-                enriched_doi = existing_doc.doi;
+            if !existing_doc.needs_attention() {
+                if enriched_arxiv.is_none() && existing_doc.arxiv_id.is_some() {
+                    enriched_arxiv = existing_doc.arxiv_id;
+                }
+                if enriched_doi.is_none() && existing_doc.doi.is_some() {
+                    enriched_doi = existing_doc.doi;
+                }
             }
         }
 
@@ -195,75 +225,96 @@ impl MetadataEngine {
         if let Some(ref d) = enriched_doi {
             tracing::info!("Resolving via CrossRef DOI: {}", d);
             if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
-                if enriched_title.is_none() || !resolved_via_api {
-                    enriched_title = Some(clean_title(&cr_meta.title));
-                }
-                if !cr_meta.authors.is_empty() && (!resolved_via_api || enriched_authors.is_empty())
-                {
-                    enriched_authors = cr_meta.authors;
-                }
-                if cr_meta.publication_date.is_some()
-                    && (!resolved_via_api || enriched_pub_date.is_none())
-                {
-                    enriched_pub_date = cr_meta.publication_date;
-                }
-                if cr_meta.year.is_some() && (!resolved_via_api || enriched_year.is_none()) {
-                    enriched_year = cr_meta.year;
-                }
-                if cr_meta.venue.is_some() && (!resolved_via_api || enriched_venue.is_none()) {
-                    enriched_venue = cr_meta.venue;
-                }
-                if cr_meta.publisher.is_some() {
-                    enriched_publisher = cr_meta.publisher;
-                }
-                if !cr_meta.author_keywords.is_empty() {
-                    enriched_keywords.extend(cr_meta.author_keywords);
-                    enriched_keywords.dedup();
-                }
-                if references.is_empty() && !cr_meta.references.is_empty() {
-                    references = cr_meta.references;
-                }
-                if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
-                    abstract_text = cr_meta.abstract_text;
-                }
+                let title_compatible = if let Some(ref local_t) = enriched_title {
+                    let norm_local: String = local_t
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    let norm_cr: String = cr_meta
+                        .title
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    norm_local == norm_cr
+                        || norm_local.contains(&norm_cr)
+                        || norm_cr.contains(&norm_local)
+                } else {
+                    true
+                };
 
-                resolved_via_api = true;
+                if title_compatible {
+                    if enriched_title.is_none() || !resolved_via_api {
+                        enriched_title = Some(clean_title(&cr_meta.title));
+                    }
+                    if !cr_meta.authors.is_empty()
+                        && (!resolved_via_api || enriched_authors.is_empty())
+                    {
+                        enriched_authors = cr_meta.authors;
+                    }
+                    if cr_meta.publication_date.is_some()
+                        && (!resolved_via_api || enriched_pub_date.is_none())
+                    {
+                        enriched_pub_date = cr_meta.publication_date;
+                    }
+                    if cr_meta.year.is_some() && (!resolved_via_api || enriched_year.is_none()) {
+                        enriched_year = cr_meta.year;
+                    }
+                    if cr_meta.venue.is_some() && (!resolved_via_api || enriched_venue.is_none()) {
+                        enriched_venue = cr_meta.venue;
+                    }
+                    if cr_meta.publisher.is_some() {
+                        enriched_publisher = cr_meta.publisher;
+                    }
+                    if !cr_meta.author_keywords.is_empty() {
+                        enriched_keywords.extend(cr_meta.author_keywords);
+                        enriched_keywords.dedup();
+                    }
+                    if references.is_empty() && !cr_meta.references.is_empty() {
+                        references = cr_meta.references;
+                    }
+                    if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
+                        abstract_text = cr_meta.abstract_text;
+                    }
+
+                    resolved_via_api = true;
+                }
             }
         }
 
         // Branch C: Bibliographic search on CrossRef using content title and authors
         if !resolved_via_api {
-            if let (Some(ref t), Some(first_author)) = (&enriched_title, enriched_authors.first()) {
-                if crate::text_utils::is_plausible_title(t) && first_author.is_plausible() {
-                    let author_last =
-                        crate::text_utils::clean_author_token(&first_author.last_name);
-                    if !author_last.is_empty() {
-                        tracing::info!(
-                            "Searching CrossRef for bibliographic query: {} ({})",
-                            t,
-                            author_last
-                        );
-                        if let Ok(Some(cr_meta)) =
-                            self.crossref.search_bibliographic(t, &author_last)
-                        {
-                            enriched_title = Some(clean_title(&cr_meta.title));
-                            enriched_authors = cr_meta.authors;
-                            enriched_pub_date = cr_meta.publication_date;
-                            enriched_year = cr_meta.year.or(enriched_year);
-                            enriched_venue = cr_meta.venue;
-                            enriched_publisher = cr_meta.publisher;
-                            enriched_doi = cr_meta.doi;
-                            if !cr_meta.author_keywords.is_empty() {
-                                enriched_keywords = cr_meta.author_keywords;
-                            }
-                            if !cr_meta.references.is_empty() {
-                                references = cr_meta.references;
-                            }
-                            if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
-                                abstract_text = cr_meta.abstract_text;
-                            }
-                            resolved_via_api = true;
+            if let Some(ref t) = enriched_title {
+                if crate::text_utils::is_plausible_title(t) {
+                    let author_last = enriched_authors
+                        .first()
+                        .filter(|a| a.is_plausible())
+                        .map(|a| crate::text_utils::clean_author_token(&a.last_name))
+                        .unwrap_or_default();
+                    tracing::info!(
+                        "Searching CrossRef for bibliographic query: {} ({})",
+                        t,
+                        author_last
+                    );
+                    if let Ok(Some(cr_meta)) = self.crossref.search_bibliographic(t, &author_last) {
+                        enriched_title = Some(clean_title(&cr_meta.title));
+                        enriched_authors = cr_meta.authors;
+                        enriched_pub_date = cr_meta.publication_date;
+                        enriched_year = cr_meta.year.or(enriched_year);
+                        enriched_venue = cr_meta.venue;
+                        enriched_publisher = cr_meta.publisher;
+                        enriched_doi = cr_meta.doi;
+                        if !cr_meta.author_keywords.is_empty() {
+                            enriched_keywords = cr_meta.author_keywords;
                         }
+                        if !cr_meta.references.is_empty() {
+                            references = cr_meta.references;
+                        }
+                        if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
+                            abstract_text = cr_meta.abstract_text;
+                        }
+                        resolved_via_api = true;
                     }
                 }
             }
@@ -443,6 +494,14 @@ impl MetadataEngine {
             ProcessingStatus::Parsed
         };
 
+        let isbn = extract_isbn_from_context(
+            path,
+            &file_name,
+            &header_text,
+            Some(&raw_pdf_info),
+            Some(total_pages),
+        );
+
         let doc = Document {
             id,
             file_path: path.to_path_buf(),
@@ -458,6 +517,7 @@ impl MetadataEngine {
             publisher: final_publisher,
             doi: enriched_doi,
             arxiv_id: enriched_arxiv,
+            isbn,
             journal: None,
             volume: None,
             pages: None,
@@ -523,9 +583,16 @@ impl MetadataEngine {
         // 2. Header text from first 2 pages
         let (header_text, _pages) = extract_pdf_header_text(path);
 
-        // 3. Scan for explicit identifiers (DOI, arXiv ID)
+        // 3. Scan for explicit identifiers (DOI, arXiv ID, ISBN)
         let arxiv_id = extract_arxiv_id_from_context(&updated.file_name, &header_text);
         let doi = extract_doi_from_context(&updated.file_name, &header_text, Some(&raw_pdf_info));
+        let isbn = extract_isbn_from_context(
+            path,
+            &updated.file_name,
+            &header_text,
+            Some(&raw_pdf_info),
+            None,
+        );
 
         if updated.doi.is_none() && doi.is_some() {
             updated.doi = doi;
@@ -533,6 +600,20 @@ impl MetadataEngine {
         if updated.arxiv_id.is_none() && arxiv_id.is_some() {
             updated.arxiv_id = arxiv_id;
         }
+        if updated.isbn.is_none() && isbn.is_some() {
+            updated.isbn = isbn;
+        }
+
+        let is_book_hint = is_likely_book_path(path) || updated.isbn.is_some();
+        let (fn_title, fn_authors) = if is_book_hint {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            parse_book_filename_fallback(&stem)
+        } else {
+            (None, Vec::new())
+        };
 
         if updated.title.is_empty()
             || updated.title == "Untitled"
@@ -545,8 +626,12 @@ impl MetadataEngine {
         {
             if let Some(ref t) = embedded_title.filter(|t| is_valid_embedded_title(t)) {
                 updated.title = clean_title(t);
+            } else if let (Some(ref bt), true) = (&fn_title, !fn_authors.is_empty()) {
+                updated.title = bt.clone();
             } else if let Some(t) = extract_candidate_title_from_text(&header_text) {
                 updated.title = t;
+            } else if let Some(ref bt) = fn_title {
+                updated.title = bt.clone();
             }
         }
 
@@ -555,12 +640,16 @@ impl MetadataEngine {
                 .into_iter()
                 .filter(|a| a.is_plausible())
                 .collect();
-            if !valid_emb.is_empty() {
+            if !fn_authors.is_empty() && fn_authors.len() > valid_emb.len() {
+                updated.authors = fn_authors;
+            } else if !valid_emb.is_empty() {
                 updated.authors = valid_emb;
             } else {
                 let valid_text = extract_candidate_authors_from_text(&header_text);
                 if !valid_text.is_empty() {
                     updated.authors = valid_text;
+                } else if !fn_authors.is_empty() {
+                    updated.authors = fn_authors;
                 }
             }
         }
@@ -588,13 +677,26 @@ impl MetadataEngine {
             updated.author_keywords.dedup();
         }
 
-        // 4. Full text extraction via pdftotext
-        let (fulltext, fmt) = extract_fulltext(path);
+        // 4. Full text extraction (ToC + Index for books to avoid huge blobs; full body for papers)
+        let (fulltext, fmt, used_toc_index) = if updated.doc_type() == DocumentType::Book {
+            if let Some(book_ft) = extract_book_toc_and_index(path) {
+                (Some(book_ft), FulltextFormat::Txt, true)
+            } else {
+                let (ft, f) = extract_fulltext(path);
+                (ft, f, false)
+            }
+        } else {
+            let (ft, f) = extract_fulltext(path);
+            (ft, f, false)
+        };
         if let Some(text) = fulltext {
             updated.pdftotext_content = Some(text.clone());
             if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
                 updated.fulltext_content = Some(text);
                 updated.fulltext_format = fmt;
+            }
+            if used_toc_index && !updated.tags.iter().any(|t| t == "fulltext:toc_index") {
+                updated.tags.push("fulltext:toc_index".to_string());
             }
         }
         if updated.tex_content.is_some() {
@@ -623,24 +725,37 @@ impl MetadataEngine {
     }
 
     /// Stage 2a Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID,
-    /// including downloading arXiv LaTeX (.tex) fulltext if available.
-    /// Stage 2a Action: Populates and enriches document fields using CrossRef / arXiv APIs based on DOI or arXiv ID,
     /// including downloading arXiv LaTeX (.tex) fulltext if available. If identifiers are unresolved,
     /// routes to Gemini Flash LLM for comprehensive extraction.
     pub fn populate_from_identifiers(&self, doc: &Document) -> Result<Document, EngineError> {
-        self.populate_from_identifiers_internal(doc, true)
+        self.enrich_from_online_sources(doc, true)
+            .map(|report| report.document)
     }
 
-    fn populate_from_identifiers_internal(
+    /// Enriches `doc` from online sources (arXiv API/source, CrossRef DOI/search, and optionally Gemini LLM),
+    /// returning the updated document along with the list of sources that supplied data.
+    /// Persists `"enrich:api_attempted"` / `"enrich:gemini_attempted"` tags on unresolved documents so
+    /// interrupted runs resume cleanly without re-querying already-processed items.
+    pub fn enrich_from_online_sources(
         &self,
         doc: &Document,
         allow_llm: bool,
-    ) -> Result<Document, EngineError> {
+    ) -> Result<EnrichmentReport, EngineError> {
+        self.enrich_from_online_sources_inner(doc, allow_llm, true)
+    }
+
+    fn enrich_from_online_sources_inner(
+        &self,
+        doc: &Document,
+        allow_llm: bool,
+        persist_failure: bool,
+    ) -> Result<EnrichmentReport, EngineError> {
         let mut updated = doc.clone();
         let mut resolved = false;
+        let mut sources: Vec<String> = Vec::new();
 
         // 1. Try arXiv if arxiv_id is present
-        if let Some(ref aid) = updated.arxiv_id {
+        if let Some(ref aid) = updated.arxiv_id.clone() {
             tracing::info!("Populating from arXiv API: {}", aid);
             if let Ok(arxiv_meta) = self.arxiv.fetch(aid) {
                 updated.title = clean_title(&arxiv_meta.title);
@@ -669,20 +784,19 @@ impl MetadataEngine {
                     updated.references = arxiv_meta.references;
                 }
                 if let Some(tex) = arxiv_meta.tex_source {
-                    updated.tex_content = Some(tex.clone());
-                    updated.fulltext_content = Some(tex.clone());
-                    updated.text_content = Some(tex);
-                    updated.fulltext_format = FulltextFormat::Tex;
+                    apply_arxiv_tex_fulltext(&mut updated, tex, Vec::new());
+                    sources.push("arXiv .tex".to_string());
                 }
                 if updated.doi.is_none() && arxiv_meta.doi.is_some() {
                     updated.doi = arxiv_meta.doi;
                 }
+                sources.push("arXiv API".to_string());
                 resolved = true;
             }
         }
 
         // 2. Try CrossRef if doi is present (or found from arXiv)
-        if let Some(ref d) = updated.doi {
+        if let Some(ref d) = updated.doi.clone() {
             tracing::info!("Populating from CrossRef DOI: {}", d);
             if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
                 if !resolved || updated.title.is_empty() || updated.title == "Untitled" {
@@ -717,71 +831,154 @@ impl MetadataEngine {
                 if updated.references.is_empty() && !cr_meta.references.is_empty() {
                     updated.references = cr_meta.references;
                 }
+                sources.push("CrossRef (DOI)".to_string());
                 resolved = true;
+            }
+        }
+
+        // 2b. Try ISBN lookup (CrossRef ISBN -> Open Library -> Google Books) when unresolved and ISBN is present
+        if !resolved {
+            if let Some(ref isbn) = updated.isbn.clone() {
+                tracing::info!("Populating from ISBN: {}", isbn);
+                if let Ok(book_meta) = self.isbn_client.fetch_by_isbn(isbn) {
+                    if !book_meta.title.is_empty() && book_meta.title != "Untitled" {
+                        updated.title = clean_title(&book_meta.title);
+                    }
+                    if !book_meta.authors.is_empty() {
+                        updated.authors = book_meta.authors;
+                    }
+                    if book_meta.publication_date.is_some() {
+                        updated.publication_date = book_meta.publication_date;
+                    }
+                    if book_meta.year.is_some() {
+                        updated.year = book_meta.year;
+                    }
+                    if book_meta.publisher.is_some() {
+                        updated.publisher = book_meta.publisher;
+                    }
+                    if updated.doi.is_none() && book_meta.doi.is_some() {
+                        updated.doi = book_meta.doi;
+                    }
+                    if updated.abstract_text.is_none() && book_meta.abstract_text.is_some() {
+                        updated.abstract_text = book_meta.abstract_text;
+                    }
+                    if !book_meta.subjects.is_empty() {
+                        updated.author_keywords.extend(book_meta.subjects);
+                        updated.author_keywords.dedup();
+                    }
+                    if updated.document_type != DocumentType::BookChapter {
+                        updated.document_type = DocumentType::Book;
+                    }
+                    sources.push(book_meta.source);
+                    resolved = true;
+                }
             }
         }
 
         // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef bibliographic search using content title and authors
         if !resolved {
-            let first_author = updated
+            let author_last = updated
                 .authors
                 .first()
                 .filter(|a| a.is_plausible())
-                .map(|a| crate::text_utils::clean_author_token(&a.last_name));
+                .map(|a| crate::text_utils::clean_author_token(&a.last_name))
+                .unwrap_or_default();
 
-            if let Some(author_last) = first_author {
-                if !updated.title.is_empty()
-                    && updated.title != "Untitled"
-                    && crate::text_utils::is_plausible_title(&updated.title)
-                    && !author_last.is_empty()
-                {
-                    tracing::info!(
-                        "Searching CrossRef for: {} ({})",
-                        updated.title,
-                        author_last
-                    );
-                    if let Ok(Some(cr_meta)) = self
-                        .crossref
+            if !updated.title.is_empty()
+                && updated.title != "Untitled"
+                && crate::text_utils::is_plausible_title(&updated.title)
+            {
+                tracing::info!(
+                    "Searching CrossRef for: {} ({})",
+                    updated.title,
+                    author_last
+                );
+                let cr_res = if updated.document_type == DocumentType::Book {
+                    self.crossref.search_book(&updated.title, &author_last)
+                } else {
+                    self.crossref
                         .search_bibliographic(&updated.title, &author_last)
-                    {
-                        updated.title = clean_title(&cr_meta.title);
-                        if !cr_meta.authors.is_empty() {
-                            updated.authors = cr_meta.authors;
-                        }
-                        if cr_meta.publication_date.is_some() {
-                            updated.publication_date = cr_meta.publication_date;
-                        }
-                        if cr_meta.year.is_some() {
-                            updated.year = cr_meta.year;
-                        }
-                        if cr_meta.venue.is_some() {
-                            updated.venue = cr_meta.venue;
-                        }
-                        if cr_meta.publisher.is_some() {
-                            updated.publisher = cr_meta.publisher;
-                        }
-                        if cr_meta.doi.is_some() {
-                            updated.doi = cr_meta.doi;
-                        }
-                        if !cr_meta.author_keywords.is_empty() {
-                            updated.author_keywords = cr_meta.author_keywords;
-                        }
-                        if updated.references.is_empty() && !cr_meta.references.is_empty() {
-                            updated.references = cr_meta.references;
-                        }
-                        resolved = true;
+                };
+                if let Ok(Some(cr_meta)) = cr_res {
+                    updated.title = clean_title(&cr_meta.title);
+                    if !cr_meta.authors.is_empty() {
+                        updated.authors = cr_meta.authors;
                     }
+                    if cr_meta.publication_date.is_some() {
+                        updated.publication_date = cr_meta.publication_date;
+                    }
+                    if cr_meta.year.is_some() {
+                        updated.year = cr_meta.year;
+                    }
+                    if cr_meta.venue.is_some() {
+                        updated.venue = cr_meta.venue;
+                    }
+                    if cr_meta.publisher.is_some() {
+                        updated.publisher = cr_meta.publisher;
+                    }
+                    if cr_meta.doi.is_some() {
+                        updated.doi = cr_meta.doi;
+                    }
+                    if !cr_meta.author_keywords.is_empty() {
+                        updated.author_keywords = cr_meta.author_keywords;
+                    }
+                    if updated.references.is_empty() && !cr_meta.references.is_empty() {
+                        updated.references = cr_meta.references;
+                    }
+                    sources.push("CrossRef (search)".to_string());
+                    resolved = true;
                 }
             }
         }
 
         // 4. Fallback to Gemini Flash LLM if allowed and still unresolved
+        let is_transient_err = |err: &EngineError| {
+            let s = err.to_string();
+            s.contains("429")
+                || s.contains("ResourceExhausted")
+                || s.contains("503")
+                || s.contains("timeout")
+                || s.contains("timed out")
+                || s.contains("Network")
+        };
+
         if !resolved && allow_llm && self.llm.is_some() {
             tracing::info!("Identifiers unresolved; routing document to Gemini Flash...");
-            return self.extract_with_llm(&updated);
+            match self.extract_with_llm(&updated) {
+                Ok(gemini_doc) => {
+                    return Ok(EnrichmentReport {
+                        document: gemini_doc,
+                        sources: vec!["Gemini LLM".to_string()],
+                    });
+                }
+                Err(e) => {
+                    if persist_failure && !is_transient_err(&e) {
+                        if !updated.tags.iter().any(|t| t == "enrich:api_attempted") {
+                            updated.tags.push("enrich:api_attempted".to_string());
+                        }
+                        if !updated.tags.iter().any(|t| t == "enrich:gemini_attempted") {
+                            updated.tags.push("enrich:gemini_attempted".to_string());
+                        }
+                        let _ = self.db.upsert_document(&updated);
+                    }
+                    return Err(e);
+                }
+            }
         }
 
         if !resolved {
+            if persist_failure {
+                if !updated.tags.iter().any(|t| t == "enrich:api_attempted") {
+                    updated.tags.push("enrich:api_attempted".to_string());
+                }
+                if allow_llm
+                    && self.llm.is_some()
+                    && !updated.tags.iter().any(|t| t == "enrich:gemini_attempted")
+                {
+                    updated.tags.push("enrich:gemini_attempted".to_string());
+                }
+                let _ = self.db.upsert_document(&updated);
+            }
             return Err(EngineError::Extractor(
                 "Could not resolve metadata via DOI, arXiv, CrossRef search, or Gemini LLM."
                     .to_string(),
@@ -826,6 +1023,9 @@ impl MetadataEngine {
             updated.year,
         ));
         updated.processing_status = ProcessingStatus::Enriched;
+        updated
+            .tags
+            .retain(|t| t != "enrich:api_attempted" && t != "enrich:gemini_attempted");
 
         if !updated.tags.iter().any(|t| t == "enriched_by:api") {
             updated.tags.push("enriched_by:api".to_string());
@@ -837,10 +1037,14 @@ impl MetadataEngine {
         self.db.upsert_document(&updated)?;
         let _ = self.db.resolve_reference_edges_for_doc(&updated.id);
 
-        Ok(updated)
+        Ok(EnrichmentReport {
+            document: updated,
+            sources,
+        })
     }
 
-    /// Fetches the original LaTeX source (.tex) from arXiv and updates database
+    /// Fetches the original LaTeX source (.tex) directly from arXiv (using local cache),
+    /// replaces any local `pdftotext_content`, and updates the database.
     pub fn fetch_arxiv_source_tex(&self, doc: &Document) -> Result<Document, EngineError> {
         let aid = doc.arxiv_id.as_deref().ok_or_else(|| {
             EngineError::Extractor(
@@ -848,31 +1052,40 @@ impl MetadataEngine {
             )
         })?;
 
-        let arxiv_meta = self.arxiv.fetch(aid).map_err(|e| {
-            EngineError::Extractor(format!("Failed to fetch arXiv record for {aid}: {e}"))
-        })?;
-
-        let tex = arxiv_meta.tex_source.ok_or_else(|| {
-            EngineError::Extractor(format!("arXiv does not provide LaTeX source for {aid}"))
-        })?;
-
+        let (tex_opt, bbl_refs) = self.arxiv.download_latex_source(aid);
         let mut updated = doc.clone();
-        updated.tex_content = Some(tex.clone());
-        updated.fulltext_content = Some(tex);
-        updated.fulltext_format = FulltextFormat::Tex;
-        self.db.upsert_document(&updated)?;
 
-        Ok(updated)
+        if let Some(tex) = tex_opt {
+            apply_arxiv_tex_fulltext(&mut updated, tex, bbl_refs);
+            self.db.upsert_document(&updated)?;
+            Ok(updated)
+        } else {
+            if !updated.tags.iter().any(|t| t == "arxiv:no_tex") {
+                updated.tags.push("arxiv:no_tex".to_string());
+                let _ = self.db.upsert_document(&updated);
+            }
+            Err(EngineError::Extractor(format!(
+                "arXiv does not provide LaTeX source for {aid}"
+            )))
+        }
     }
 
-    /// Extracts plain text fulltext using pdftotext and updates database
+    /// Extracts plain text fulltext using pdftotext/djvutxt (or ToC + Index for Books) and updates database
     pub fn extract_pdftotext_only(&self, doc: &Document) -> Result<Document, EngineError> {
-        let (text_opt, fmt) = extract_fulltext(&doc.file_path);
+        let is_book = doc.doc_type() == DocumentType::Book;
+        let (text_opt, fmt, used_toc_index) = if is_book {
+            if let Some(book_ft) = extract_book_toc_and_index(&doc.file_path) {
+                (Some(book_ft), FulltextFormat::Txt, true)
+            } else {
+                let (t, f) = extract_fulltext(&doc.file_path);
+                (t, f, false)
+            }
+        } else {
+            let (t, f) = extract_fulltext(&doc.file_path);
+            (t, f, false)
+        };
         let text = text_opt.ok_or_else(|| {
-            EngineError::Extractor(format!(
-                "Failed to extract pdftotext from {}",
-                doc.file_name
-            ))
+            EngineError::Extractor(format!("Failed to extract text from {}", doc.file_name))
         })?;
 
         let mut updated = doc.clone();
@@ -880,6 +1093,9 @@ impl MetadataEngine {
         if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
             updated.fulltext_content = Some(text);
             updated.fulltext_format = fmt;
+        }
+        if used_toc_index && !updated.tags.iter().any(|t| t == "fulltext:toc_index") {
+            updated.tags.push("fulltext:toc_index".to_string());
         }
         self.db.upsert_document(&updated)?;
 
@@ -893,23 +1109,34 @@ impl MetadataEngine {
             EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
         })?;
 
-        let (header_text, total_pages) = extract_pdf_header_text(&doc.file_path);
-        let fulltext_ref = doc
-            .fulltext_content
-            .as_deref()
-            .or(doc.pdftotext_content.as_deref());
-        let references_text = locate_and_extract_references_text(&doc.file_path, fulltext_ref)
-            .unwrap_or_else(|| {
+        let is_book = doc.doc_type() == DocumentType::Book;
+        let (header_text, total_pages) = if is_book {
+            let pages_cnt = get_pdf_page_count(&doc.file_path).unwrap_or(6);
+            let front = extract_pages_text(&doc.file_path, 1, 6.min(pages_cnt.max(1)))
+                .unwrap_or_else(|| extract_pdf_header_text(&doc.file_path).0);
+            (truncate_utf8_chars(&front, 10_000).to_string(), pages_cnt)
+        } else {
+            extract_pdf_header_text(&doc.file_path)
+        };
+        let references_text = if is_book {
+            String::new()
+        } else {
+            let fulltext_ref = doc
+                .fulltext_content
+                .as_deref()
+                .or(doc.pdftotext_content.as_deref());
+            locate_and_extract_references_text(&doc.file_path, fulltext_ref).unwrap_or_else(|| {
                 if total_pages > 1 {
                     extract_pdf_tail_text(&doc.file_path, total_pages)
                 } else {
                     String::new()
                 }
-            });
+            })
+        };
 
         let snippet = format!(
-            "FRONT MATTER / HEADER TEXT:\n{}\n\nBIBLIOGRAPHY / REFERENCES SECTION:\n{}",
-            header_text, references_text
+            "FILENAME: {}\n\nFRONT MATTER / HEADER TEXT:\n{}\n\nBIBLIOGRAPHY / REFERENCES SECTION:\n{}",
+            doc.file_name, header_text, references_text
         );
 
         let llm_meta = llm
@@ -947,14 +1174,17 @@ impl MetadataEngine {
         if !llm_meta.references.is_empty() {
             updated.references = llm_meta.references;
         }
+        if updated.isbn.is_some() && updated.document_type != DocumentType::BookChapter {
+            updated.document_type = DocumentType::Book;
+        }
 
         // Attempt official resolution: if an identifier was found, or via CrossRef bibliographic search by title & author
         if updated.doi.is_some()
             || updated.arxiv_id.is_some()
             || (!updated.title.is_empty() && updated.title != "Untitled")
         {
-            if let Ok(enriched_doc) = self.populate_from_identifiers_internal(&updated, false) {
-                return Ok(enriched_doc);
+            if let Ok(report) = self.enrich_from_online_sources_inner(&updated, false, false) {
+                return Ok(report.document);
             }
         }
 
@@ -995,6 +1225,9 @@ impl MetadataEngine {
             updated.year,
         ));
         updated.processing_status = ProcessingStatus::Enriched;
+        updated
+            .tags
+            .retain(|t| t != "enrich:api_attempted" && t != "enrich:gemini_attempted");
 
         if !updated.tags.iter().any(|t| t == "enriched_by:gemini") {
             updated.tags.push("enriched_by:gemini".to_string());
@@ -1310,36 +1543,18 @@ pub fn is_usable_extracted_text(text: &str) -> bool {
     })
 }
 
-/// Fallback OCR for page 1 using pdftoppm piped directly into tesseract stdin/stdout (zero temp files)
-pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
-    let mut ppm_child = std::process::Command::new("pdftoppm")
-        .arg("-png")
-        .arg("-r")
-        .arg("150")
-        .arg("-f")
-        .arg("1")
-        .arg("-l")
-        .arg("1")
-        .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let ppm_out = ppm_child.stdout.take()?;
-
+/// Pipe an image stdout stream into `tesseract stdin stdout` and return recognized text.
+fn run_tesseract_on_stream(image_stdout: std::process::ChildStdout) -> Option<String> {
     let tess_child = std::process::Command::new("tesseract")
         .arg("stdin")
         .arg("stdout")
-        .stdin(ppm_out)
+        .stdin(image_stdout)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
 
     let tess_out = tess_child.wait_with_output().ok()?;
-    let _ = ppm_child.wait();
-
     if tess_out.status.success() {
         let text = String::from_utf8_lossy(&tess_out.stdout).to_string();
         if !text.trim().is_empty() {
@@ -1349,24 +1564,85 @@ pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
     None
 }
 
-/// Extract text from first 2 pages using pdftotext, falling back to page 1 OCR if text is empty or corrupted
+/// Fallback OCR for page 1 using pdftoppm (or ddjvu for DjVu) piped directly into tesseract stdin/stdout (zero temp files)
+pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
+    let mut img_child = if crate::scanner::is_djvu_path(path) {
+        std::process::Command::new("ddjvu")
+            .arg("-format=ppm")
+            .arg("-scale=150")
+            .arg("-page=1")
+            .arg(path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?
+    } else {
+        std::process::Command::new("pdftoppm")
+            .arg("-png")
+            .arg("-r")
+            .arg("150")
+            .arg("-f")
+            .arg("1")
+            .arg("-l")
+            .arg("1")
+            .arg(path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?
+    };
+
+    let img_out = img_child.stdout.take()?;
+    let ocr_text = run_tesseract_on_stream(img_out);
+    let _ = img_child.wait();
+    ocr_text
+}
+
+/// Extract plain text for an inclusive 1-based page range from a PDF (`pdftotext`) or DjVu (`djvutxt`).
+fn extract_pages_text(path: &Path, start_page: usize, end_page: usize) -> Option<String> {
+    let start = start_page.max(1);
+    if end_page < start {
+        return None;
+    }
+
+    let output = if crate::scanner::is_djvu_path(path) {
+        let page_spec = if start == end_page {
+            start.to_string()
+        } else {
+            format!("{start}-{end_page}")
+        };
+        std::process::Command::new("djvutxt")
+            .arg(format!("-page={page_spec}"))
+            .arg(path)
+            .output()
+            .ok()?
+    } else {
+        std::process::Command::new("pdftotext")
+            .arg("-f")
+            .arg(start.to_string())
+            .arg("-l")
+            .arg(end_page.to_string())
+            .arg(path)
+            .arg("-")
+            .output()
+            .ok()?
+    };
+
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract text from first 2 pages using pdftotext/djvutxt, falling back to page 1 OCR if text is empty or corrupted
 pub fn extract_pdf_header_text(path: &Path) -> (String, usize) {
     let total_pages = get_pdf_page_count(path).unwrap_or(1);
-    let output = std::process::Command::new("pdftotext")
-        .arg("-f")
-        .arg("1")
-        .arg("-l")
-        .arg("2")
-        .arg(path)
-        .arg("-")
-        .output();
+    let end_page = total_pages.min(2).max(1);
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            if is_usable_extracted_text(&text) {
-                return (text, total_pages);
-            }
+    if let Some(text) = extract_pages_text(path, 1, end_page) {
+        if is_usable_extracted_text(&text) {
+            return (text, total_pages);
         }
     }
 
@@ -1381,22 +1657,9 @@ pub fn extract_pdf_header_text(path: &Path) -> (String, usize) {
 
 /// Extract references section from tail pages
 pub fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
-    let start_page = if total_pages > 4 { total_pages - 3 } else { 1 };
-    let output = std::process::Command::new("pdftotext")
-        .arg("-f")
-        .arg(start_page.to_string())
-        .arg("-l")
-        .arg(total_pages.to_string())
-        .arg(path)
-        .arg("-")
-        .output();
-
-    if let Ok(out) = output {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).to_string();
-        }
-    }
-    String::new()
+    let end_page = total_pages.max(1);
+    let start_page = if end_page > 4 { end_page - 3 } else { 1 };
+    extract_pages_text(path, start_page, end_page).unwrap_or_default()
 }
 
 /// Smart reference locator that finds and isolates the bibliography/references section from a PDF.
@@ -1427,44 +1690,17 @@ pub fn locate_and_extract_references_text(path: &Path, fulltext: Option<&str>) -
             let check_limit = check_start.saturating_sub(25).max(min_page);
 
             for page in (check_limit..=check_start).rev() {
-                let page_out = std::process::Command::new("pdftotext")
-                    .arg("-f")
-                    .arg(page.to_string())
-                    .arg("-l")
-                    .arg(page.to_string())
-                    .arg(path)
-                    .arg("-")
-                    .output()
-                    .ok();
-
-                if let Some(out) = page_out {
-                    if out.status.success() {
-                        let page_text = String::from_utf8_lossy(&out.stdout);
-                        let wrapped = format!("\n{page_text}\n");
-                        if REF_SECTION_RE.is_match(&wrapped) {
-                            // Found bibliography starting on `page`! Extract from `page` up to `page + 10`
-                            let end_page = total_pages.min(page + 10);
-                            let combined_out = std::process::Command::new("pdftotext")
-                                .arg("-f")
-                                .arg(page.to_string())
-                                .arg("-l")
-                                .arg(end_page.to_string())
-                                .arg(path)
-                                .arg("-")
-                                .output()
-                                .ok();
-
-                            if let Some(c_out) = combined_out {
-                                if c_out.status.success() {
-                                    let combined_text =
-                                        String::from_utf8_lossy(&c_out.stdout).to_string();
-                                    if is_usable_extracted_text(&combined_text) {
-                                        return Some(
-                                            extract_references_snippet_from_text(&combined_text)
-                                                .unwrap_or(combined_text),
-                                        );
-                                    }
-                                }
+                if let Some(page_text) = extract_pages_text(path, page, page) {
+                    let wrapped = format!("\n{page_text}\n");
+                    if REF_SECTION_RE.is_match(&wrapped) {
+                        // Found bibliography starting on `page`! Extract from `page` up to `page + 10`
+                        let end_page = total_pages.min(page + 10);
+                        if let Some(combined_text) = extract_pages_text(path, page, end_page) {
+                            if is_usable_extracted_text(&combined_text) {
+                                return Some(
+                                    extract_references_snippet_from_text(&combined_text)
+                                        .unwrap_or(combined_text),
+                                );
                             }
                         }
                     }
@@ -1501,9 +1737,13 @@ pub fn extract_references_snippet_from_text(text: &str) -> Option<String> {
 
     // Check where the references end (e.g. an Appendix or Author Biography)
     let cutoff = if remaining.len() > 100 {
+        let mut offset = 100;
+        while offset < remaining.len() && !remaining.is_char_boundary(offset) {
+            offset += 1;
+        }
         APP_SECTION_RE
-            .find(&remaining[100..])
-            .map(|m| 100 + m.start())
+            .find(&remaining[offset..])
+            .map(|m| offset + m.start())
             .unwrap_or(remaining.len())
     } else {
         remaining.len()
@@ -1517,8 +1757,72 @@ pub fn extract_references_snippet_from_text(text: &str) -> Option<String> {
     }
 }
 
-/// Renders PDF pages into PNG image bytes (150 DPI) using pdftoppm.
+/// Render a single DjVu page (1-based) to PNG bytes by piping `ddjvu` PPM output into a PNG encoder.
+fn render_djvu_page_to_png(path: &Path, page: usize) -> Option<Vec<u8>> {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let converters: &[(&str, &[&str])] = &[
+        ("pnmtopng", &[]),
+        ("magick", &["ppm:-", "png:-"]),
+        ("convert", &["ppm:-", "png:-"]),
+    ];
+
+    for (bin, args) in converters {
+        let Ok(mut ddjvu_child) = std::process::Command::new("ddjvu")
+            .arg("-format=ppm")
+            .arg("-scale=150")
+            .arg(format!("-page={page}"))
+            .arg(path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return None;
+        };
+
+        let Some(ddjvu_out) = ddjvu_child.stdout.take() else {
+            let _ = ddjvu_child.wait();
+            return None;
+        };
+
+        let conv_child = std::process::Command::new(bin)
+            .args(*args)
+            .stdin(ddjvu_out)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+
+        let Ok(conv_child) = conv_child else {
+            let _ = ddjvu_child.wait();
+            continue;
+        };
+
+        let conv_out = conv_child.wait_with_output().ok();
+        let ddjvu_status = ddjvu_child.wait().ok();
+
+        if ddjvu_status.is_some_and(|s| s.success()) {
+            if let Some(out) = conv_out {
+                if out.status.success() && out.stdout.starts_with(PNG_SIG) {
+                    return Some(out.stdout);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Renders PDF (or DjVu) pages into PNG image bytes (150 DPI) using pdftoppm or ddjvu.
 pub fn render_pdf_pages_to_png(path: &Path, start_page: usize, end_page: usize) -> Vec<Vec<u8>> {
+    if crate::scanner::is_djvu_path(path) {
+        let start = start_page.max(1);
+        if end_page < start {
+            return Vec::new();
+        }
+        return (start..=end_page)
+            .filter_map(|p| render_djvu_page_to_png(path, p))
+            .collect();
+    }
+
     let temp_dir = std::env::temp_dir().join(format!("mouse_ocr_{:016x}", compute_path_hash(path)));
     let _ = std::fs::create_dir_all(&temp_dir);
     let output_prefix = temp_dir.join("page");
@@ -1556,8 +1860,20 @@ pub fn render_pdf_pages_to_png(path: &Path, start_page: usize, end_page: usize) 
     images
 }
 
-/// Extract fulltext content, trying pure-Rust pdf_oxide first with pdftotext fallback
+/// Extract fulltext content: uses `djvutxt` for DjVu files, or pure-Rust `pdf_oxide` with `pdftotext` fallback for PDFs.
 pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
+    if crate::scanner::is_djvu_path(path) {
+        if let Ok(out) = std::process::Command::new("djvutxt").arg(path).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).to_string();
+                if !text.trim().is_empty() {
+                    return (Some(text), FulltextFormat::Txt);
+                }
+            }
+        }
+        return (None, FulltextFormat::None);
+    }
+
     // Pure Rust pdf_oxide attempt
     if let Ok(doc) = pdf_oxide::PdfDocument::open(path) {
         if let Ok(page_count) = doc.page_count() {
@@ -1589,6 +1905,362 @@ pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
     (None, FulltextFormat::None)
 }
 
+fn truncate_utf8_chars(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_likely_book_path(path: &Path) -> bool {
+    if path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("books"))
+    }) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|f| f.to_str())
+        .and_then(crate::isbn::extract_isbn_from_filename)
+        .is_some()
+}
+
+pub(crate) fn parse_book_filename_fallback(stem: &str) -> (Option<String>, Vec<Author>) {
+    let mut cleaned = stem.trim().trim_end_matches('-').trim().to_string();
+    if let Some(idx) = cleaned.rfind(" - ") {
+        let tail = cleaned[idx + 3..].trim();
+        if tail.is_empty()
+            || tail.eq_ignore_ascii_case("free")
+            || tail.eq_ignore_ascii_case("noisbn")
+            || crate::isbn::normalize_isbn(tail).is_some()
+        {
+            cleaned = cleaned[..idx].trim().to_string();
+        }
+    }
+
+    let parts: Vec<&str> = cleaned.split(" - ").collect();
+    let (lhs_opt, rhs_opt): (Option<&str>, Option<String>) =
+        if parts.len() >= 3 && crate::isbn::normalize_isbn(parts[1].trim()).is_some() {
+            (Some(parts[0].trim()), Some(parts[2..].join(" - ")))
+        } else if let Some((lhs, rhs)) = cleaned.split_once(" - ") {
+            (Some(lhs.trim()), Some(rhs.trim().to_string()))
+        } else {
+            (None, None)
+        };
+
+    if let (Some(lhs_trim), Some(rhs_trim)) = (lhs_opt, rhs_opt) {
+        let looks_like_authors = lhs_trim.contains(';')
+            || lhs_trim.contains(',')
+            || lhs_trim.split_whitespace().count() <= 4;
+        if looks_like_authors && !rhs_trim.trim().is_empty() {
+            let authors: Vec<Author> = lhs_trim
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Author::parse)
+                .filter(|a| a.is_plausible())
+                .collect();
+            if !authors.is_empty() {
+                return (Some(clean_title(rhs_trim.trim())), authors);
+            }
+        }
+    }
+
+    (Some(clean_title(&cleaned)), Vec::new())
+}
+
+pub(crate) fn extract_toc_snippet_from_text(text: &str) -> Option<String> {
+    static TOC_HEADING_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?im)^\s*(?:table\s+of\s+)?contents\b").unwrap());
+    let m = TOC_HEADING_RE.find(text)?;
+    let snippet = truncate_utf8_chars(&text[m.start()..], 25_000).trim();
+    if snippet.len() >= 40 {
+        Some(snippet.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_index_snippet_from_text(text: &str) -> Option<String> {
+    static INDEX_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)^\s*(?:subject\s+|author\s+and\s+subject\s+|general\s+)?index\b").unwrap()
+    });
+    let m = INDEX_HEADING_RE.find(text)?;
+    let snippet = truncate_utf8_chars(&text[m.start()..], 45_000).trim();
+    if snippet.len() >= 40 {
+        Some(snippet.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_djvu_outline_titles(path: &Path) -> Option<String> {
+    let out = std::process::Command::new("djvused")
+        .arg("-e")
+        .arg("print-outline")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    static OUTLINE_TITLE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\(\s*"([^"\n]{2,200})""#).unwrap());
+    let titles: Vec<&str> = OUTLINE_TITLE_RE
+        .captures_iter(&raw)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().trim()))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if titles.is_empty() {
+        return None;
+    }
+    let joined = titles.join("\n");
+    Some(truncate_utf8_chars(&joined, 25_000).to_string())
+}
+
+/// Extracts compact Table of Contents and Subject Index text for books (PDF and DjVu),
+/// avoiding storing multi-megabyte full textbook bodies.
+pub fn extract_book_toc_and_index(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let total_pages = get_pdf_page_count(path).unwrap_or(40).max(1);
+    let front_end = 25.min(total_pages);
+    let back_start = total_pages.saturating_sub(29).max(1);
+
+    let toc = if crate::scanner::is_djvu_path(path) {
+        extract_djvu_outline_titles(path).or_else(|| {
+            extract_pages_text(path, 1, front_end).and_then(|t| extract_toc_snippet_from_text(&t))
+        })
+    } else {
+        extract_pages_text(path, 1, front_end).and_then(|t| extract_toc_snippet_from_text(&t))
+    };
+
+    let index = extract_pages_text(path, back_start, total_pages)
+        .and_then(|t| extract_index_snippet_from_text(&t));
+
+    let mut sections = Vec::new();
+    if let Some(ref t) = toc {
+        sections.push(format!("=== TABLE OF CONTENTS ===\n{t}"));
+    }
+    if let Some(ref idx) = index {
+        sections.push(format!("=== INDEX ===\n{idx}"));
+    }
+
+    if !sections.is_empty() {
+        return Some(sections.join("\n\n"));
+    }
+
+    // Fallback: front matter (1..=15) + back pages when neither Contents nor Index headings matched
+    let mut fallback = String::new();
+    if let Some(front) = extract_pages_text(path, 1, 15.min(total_pages)) {
+        let trimmed = front.trim();
+        if !trimmed.is_empty() {
+            fallback.push_str(truncate_utf8_chars(trimmed, 25_000));
+        }
+    }
+    if total_pages > 15 {
+        let tail_start = total_pages.saturating_sub(4).max(16);
+        if let Some(back) = extract_pages_text(path, tail_start, total_pages) {
+            let trimmed = back.trim();
+            if !trimmed.is_empty() {
+                if !fallback.is_empty() {
+                    fallback.push_str("\n\n");
+                }
+                fallback.push_str(truncate_utf8_chars(trimmed, 15_000));
+            }
+        }
+    }
+
+    if fallback.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_chars(&fallback, 40_000).to_string())
+    }
+}
+
+fn extract_isbn_from_context(
+    path: &Path,
+    file_name: &str,
+    header_text: &str,
+    raw_pdf_info: Option<&str>,
+    total_pages_hint: Option<usize>,
+) -> Option<String> {
+    if let Some(isbn) = crate::isbn::extract_isbn_from_filename(file_name) {
+        return Some(isbn);
+    }
+    if let Some(isbn) = crate::isbn::extract_isbn_from_text(header_text) {
+        return Some(isbn);
+    }
+    if let Some(raw) = raw_pdf_info {
+        if let Some(isbn) = crate::isbn::extract_isbn_from_text(raw) {
+            return Some(isbn);
+        }
+    }
+    if path.exists() {
+        let should_scan_front = is_likely_book_path(path)
+            || total_pages_hint
+                .or_else(|| get_pdf_page_count(path))
+                .is_some_and(|p| p >= 40);
+        if should_scan_front {
+            let end_page = total_pages_hint
+                .or_else(|| get_pdf_page_count(path))
+                .map(|p| p.min(10))
+                .unwrap_or(10);
+            if let Some(front_text) = extract_pages_text(path, 1, end_page) {
+                if let Some(isbn) = crate::isbn::extract_isbn_from_text(&front_text) {
+                    return Some(isbn);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn unescape_djvused_value(raw_val: &str) -> String {
+    let trimmed = raw_val.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n' | 'r' | 't') => out.push(' '),
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parses `djvused -u -e 'print-meta'` key-value lines into `(title, authors, keywords, year)`.
+pub fn parse_djvu_metadata(raw: &str) -> (Option<String>, Vec<Author>, Vec<String>, Option<i32>) {
+    static YR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+
+    let mut title = None;
+    let mut primary_authors = Vec::new();
+    let mut creator_authors = Vec::new();
+    let mut keywords = Vec::new();
+    let mut explicit_year = None;
+    let mut fallback_year = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(sep_idx) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let key = trimmed[..sep_idx].trim().to_ascii_lowercase();
+        let val = unescape_djvused_value(&trimmed[sep_idx..]);
+        let val_trimmed = val.trim();
+        if val_trimmed.is_empty() {
+            continue;
+        }
+
+        match key.as_str() {
+            "title" => {
+                let candidate = val_trimmed.split('|').next().unwrap_or(val_trimmed).trim();
+                if is_valid_embedded_title(candidate) {
+                    title = Some(clean_title(candidate));
+                }
+            }
+            "author" | "authors" => {
+                let parsed = crate::scanner::parse_authors_string(val_trimmed);
+                if !parsed.is_empty() {
+                    primary_authors = parsed;
+                }
+            }
+            "creator" => {
+                if creator_authors.is_empty() {
+                    let parsed = crate::scanner::parse_authors_string(val_trimmed);
+                    if !parsed.is_empty() {
+                        creator_authors = parsed;
+                    }
+                }
+            }
+            "keywords" => {
+                for kw in val_trimmed
+                    .split([',', ';'])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !keywords.contains(&kw) {
+                        keywords.push(kw);
+                    }
+                }
+            }
+            "year" => {
+                if let Some(c) = YR_RE.captures(val_trimmed) {
+                    explicit_year = c[1].parse().ok();
+                }
+            }
+            "date" | "creationdate" | "moddate" => {
+                if fallback_year.is_none() {
+                    if let Some(c) = YR_RE.captures(val_trimmed) {
+                        fallback_year = c[1].parse().ok();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let authors = if !primary_authors.is_empty() {
+        primary_authors
+    } else {
+        creator_authors
+    };
+    let year = explicit_year.or(fallback_year);
+    (title, authors, keywords, year)
+}
+
+fn extract_djvu_embedded_info(
+    path: &Path,
+) -> (
+    Option<String>,
+    Vec<Author>,
+    Vec<String>,
+    Option<i32>,
+    String,
+) {
+    let mut raw_info = String::new();
+    for script in ["select-shared-ant; print-meta", "select 1; print-meta"] {
+        if let Ok(out) = std::process::Command::new("djvused")
+            .arg("-u")
+            .arg("-e")
+            .arg(script)
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).to_string();
+                if !text.trim().is_empty() {
+                    raw_info = text;
+                    break;
+                }
+            }
+        }
+    }
+
+    let (title, authors, keywords, year) = parse_djvu_metadata(&raw_info);
+    (title, authors, keywords, year, raw_info)
+}
+
 pub fn extract_pdf_embedded_info(
     path: &Path,
 ) -> (
@@ -1598,6 +2270,10 @@ pub fn extract_pdf_embedded_info(
     Option<i32>,
     String,
 ) {
+    if crate::scanner::is_djvu_path(path) {
+        return extract_djvu_embedded_info(path);
+    }
+
     let output = std::process::Command::new("pdfinfo")
         .arg(path)
         .output()
@@ -1651,6 +2327,24 @@ pub fn extract_pdf_embedded_info(
 }
 
 pub fn get_pdf_page_count(path: &Path) -> Option<usize> {
+    if crate::scanner::is_djvu_path(path) {
+        let output = std::process::Command::new("djvused")
+            .arg("-u")
+            .arg("-e")
+            .arg("n")
+            .arg(path)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let count = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()?;
+            return (count > 0).then_some(count);
+        }
+        return None;
+    }
+
     let output = std::process::Command::new("pdfinfo")
         .arg(path)
         .output()
@@ -1712,7 +2406,7 @@ pub fn extract_doi_from_context(
 }
 
 pub fn extract_arxiv_id_from_context(file_name: &str, text: &str) -> Option<String> {
-    let stem = file_name.strip_suffix(".pdf").unwrap_or(file_name);
+    let stem = crate::scanner::strip_document_extension(file_name);
     static FILENAME_ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(?:arxiv[._-]?)?([a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?|\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap()
     });
@@ -1803,7 +2497,7 @@ pub fn is_valid_embedded_title(t: &str) -> bool {
         return false;
     }
     let bad_exts = [
-        ".pdf", ".dvi", ".tex", ".indb", ".indd", ".doc", ".docx", ".ps", ".eps",
+        ".pdf", ".djvu", ".djv", ".dvi", ".tex", ".indb", ".indd", ".doc", ".docx", ".ps", ".eps",
     ];
     if bad_exts.iter().any(|ext| lower.ends_with(ext)) {
         return false;
@@ -2221,6 +2915,10 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
             if is_header_or_skip_line(line) {
                 continue;
             }
+            if title_lines_seen == 0 {
+                title_lines_seen = 1;
+                continue;
+            }
             if is_author_or_stop_line(line) {
                 past_title = true;
             } else {
@@ -2307,7 +3005,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
     // 1. Embedded PDF metadata & 2. Header text from first 2 pages
     let (
         (embedded_title, embedded_authors, embedded_keywords, embedded_year, raw_pdf_info),
-        (header_text, _pages),
+        (header_text, pages),
     ) = if is_corrupted {
         (
             (None, Vec::new(), Vec::new(), None, String::new()),
@@ -2320,12 +3018,34 @@ pub fn smart_extract_local(path: &Path) -> Document {
         )
     };
 
-    // 3. Scan for explicit identifiers (DOI, arXiv ID)
+    // 3. Scan for explicit identifiers (DOI, arXiv ID, ISBN)
     let arxiv_id = extract_arxiv_id_from_context(&file_name, &header_text);
     let doi = extract_doi_from_context(&file_name, &header_text, Some(&raw_pdf_info));
+    let isbn = if is_corrupted {
+        crate::isbn::extract_isbn_from_filename(&file_name)
+    } else {
+        extract_isbn_from_context(
+            path,
+            &file_name,
+            &header_text,
+            Some(&raw_pdf_info),
+            if pages > 0 { Some(pages) } else { None },
+        )
+    };
+    let is_book_hint = is_likely_book_path(path) || isbn.is_some();
+    let (fn_book_title, fn_book_authors) = if is_book_hint {
+        parse_book_filename_fallback(&stem)
+    } else {
+        (None, Vec::new())
+    };
 
-    // Title: Priority 1 embedded PDF title, Priority 2 PDF header text candidate, Priority 3 fallback
+    // Title: Priority 1 embedded PDF title, Priority 2 structured book filename (when book hint + authors),
+    // Priority 3 PDF header text candidate, Priority 4 fallback
     let mut title = embedded_title.filter(|t| crate::text_utils::is_plausible_title(t));
+
+    if title.is_none() && fn_book_title.is_some() && !fn_book_authors.is_empty() {
+        title = fn_book_title.clone();
+    }
 
     if title.is_none() && !header_text.trim().is_empty() {
         title = extract_candidate_title_from_text(&header_text);
@@ -2339,6 +3059,8 @@ pub fn smart_extract_local(path: &Path) -> Document {
         } else {
             clean_title(&stem)
         }
+    } else if let Some(bt) = fn_book_title {
+        bt
     } else {
         clean_title(&stem)
     };
@@ -2362,11 +3084,16 @@ pub fn smart_extract_local(path: &Path) -> Document {
             && a.is_plausible()
     };
 
-    // Authors: Priority 1 embedded PDF authors, Priority 2 PDF header text candidates, Priority 3 fallback
+    // Authors: Priority 1 embedded PDF authors (or structured book filename authors when richer),
+    // Priority 2 PDF header text candidates, Priority 3 fallback
     let mut authors: Vec<Author> = embedded_authors
         .into_iter()
         .filter(is_valid_author)
         .collect();
+
+    if !fn_book_authors.is_empty() && fn_book_authors.len() > authors.len() {
+        authors = fn_book_authors.clone();
+    }
 
     if authors.is_empty() && !header_text.trim().is_empty() {
         authors = extract_candidate_authors_from_text(&header_text)
@@ -2385,6 +3112,10 @@ pub fn smart_extract_local(path: &Path) -> Document {
         }
     }
 
+    if authors.is_empty() && !fn_book_authors.is_empty() {
+        authors = fn_book_authors;
+    }
+
     if authors.is_empty() {
         authors = vec![Author::new("", "Unknown")];
     }
@@ -2399,8 +3130,9 @@ pub fn smart_extract_local(path: &Path) -> Document {
     let id = format!("{:016x}", compute_path_hash(path));
     let has_doi = doi.is_some();
     let has_arxiv = arxiv_id.is_some();
+    let has_isbn = isbn.is_some();
 
-    let processing_status = if has_doi || has_arxiv || !header_text.trim().is_empty() {
+    let processing_status = if has_doi || has_arxiv || has_isbn || !header_text.trim().is_empty() {
         ProcessingStatus::Parsed
     } else {
         ProcessingStatus::Unprocessed
@@ -2433,6 +3165,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
         publisher,
         doi,
         arxiv_id,
+        isbn,
         journal: None,
         volume: None,
         pages: None,

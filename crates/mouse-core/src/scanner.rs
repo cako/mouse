@@ -72,7 +72,7 @@ impl LibraryScanner {
         &self.root_path
     }
 
-    /// Scan a single arbitrary PDF file anywhere on the system.
+    /// Scan a single arbitrary supported document file (PDF or DjVu) anywhere on the system.
     pub fn scan_single_file(path: impl AsRef<Path>) -> Option<Document> {
         let p = path.as_ref();
         let expanded = expand_tilde(p);
@@ -83,7 +83,8 @@ impl LibraryScanner {
         }
     }
 
-    /// Recursively scan the root path for `.pdf` files, deduplicating copies by metadata fingerprint and content hash.
+    /// Recursively scan the root path for supported document files (`.pdf`, `.djvu`, `.djv`),
+    /// deduplicating copies by metadata fingerprint and content hash.
     pub fn scan(&self) -> Vec<Document> {
         self.scan_with_limit(None)
     }
@@ -120,65 +121,60 @@ impl LibraryScanner {
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
-            if path.is_file() {
-                if let Some(ext) = path.extension() {
-                    if ext.eq_ignore_ascii_case("pdf") {
-                        if let Some(doc) = parse_document_from_pdf_path(path) {
-                            let fp = doc.fingerprint();
-                            let content_fp = quick_file_fingerprint(path);
+            if path.is_file() && is_supported_document_path(path) {
+                if let Some(doc) = parse_document_from_pdf_path(path) {
+                    let fp = doc.fingerprint();
+                    let content_fp = quick_file_fingerprint(path);
 
-                            // Check if this document already exists by metadata fingerprint, content hash, or authoritative same-article matching
-                            let existing_idx = meta_map
-                                .get(&fp)
-                                .copied()
-                                .or_else(|| content_fp.and_then(|h| content_map.get(&h).copied()))
-                                .or_else(|| {
-                                    documents
-                                        .iter()
-                                        .position(|existing| existing.is_same_article(&doc))
-                                });
+                    // Check if this document already exists by metadata fingerprint, content hash, or authoritative same-article matching
+                    let existing_idx = meta_map
+                        .get(&fp)
+                        .copied()
+                        .or_else(|| content_fp.and_then(|h| content_map.get(&h).copied()))
+                        .or_else(|| {
+                            documents
+                                .iter()
+                                .position(|existing| existing.is_same_article(&doc))
+                        });
 
-                            if let Some(idx) = existing_idx {
-                                let existing = &mut documents[idx];
-                                if is_better_canonical(&doc, existing) {
-                                    let mut new_canonical = doc;
-                                    new_canonical
-                                        .duplicate_paths
-                                        .push(existing.file_path.clone());
-                                    new_canonical
-                                        .duplicate_paths
-                                        .append(&mut existing.duplicate_paths);
-                                    new_canonical
-                                        .duplicate_paths
-                                        .retain(|p| p != &new_canonical.file_path);
-                                    let new_fp = new_canonical.fingerprint();
-                                    let new_content_fp =
-                                        quick_file_fingerprint(&new_canonical.file_path);
-                                    documents[idx] = new_canonical;
-                                    meta_map.insert(new_fp, idx);
-                                    if let Some(h) = new_content_fp {
-                                        content_map.insert(h, idx);
-                                    }
-                                } else {
-                                    if !existing.duplicate_paths.contains(&doc.file_path)
-                                        && existing.file_path != doc.file_path
-                                    {
-                                        existing.duplicate_paths.push(doc.file_path);
-                                    }
-                                }
-                            } else {
-                                let idx = documents.len();
-                                meta_map.insert(fp, idx);
-                                if let Some(h) = content_fp {
-                                    content_map.insert(h, idx);
-                                }
-                                documents.push(doc);
+                    if let Some(idx) = existing_idx {
+                        let existing = &mut documents[idx];
+                        if is_better_canonical(&doc, existing) {
+                            let mut new_canonical = doc;
+                            new_canonical
+                                .duplicate_paths
+                                .push(existing.file_path.clone());
+                            new_canonical
+                                .duplicate_paths
+                                .append(&mut existing.duplicate_paths);
+                            new_canonical
+                                .duplicate_paths
+                                .retain(|p| p != &new_canonical.file_path);
+                            let new_fp = new_canonical.fingerprint();
+                            let new_content_fp = quick_file_fingerprint(&new_canonical.file_path);
+                            documents[idx] = new_canonical;
+                            meta_map.insert(new_fp, idx);
+                            if let Some(h) = new_content_fp {
+                                content_map.insert(h, idx);
+                            }
+                        } else {
+                            if !existing.duplicate_paths.contains(&doc.file_path)
+                                && existing.file_path != doc.file_path
+                            {
+                                existing.duplicate_paths.push(doc.file_path);
+                            }
+                        }
+                    } else {
+                        let idx = documents.len();
+                        meta_map.insert(fp, idx);
+                        if let Some(h) = content_fp {
+                            content_map.insert(h, idx);
+                        }
+                        documents.push(doc);
 
-                                if let Some(max) = limit {
-                                    if documents.len() >= max {
-                                        break;
-                                    }
-                                }
+                        if let Some(max) = limit {
+                            if documents.len() >= max {
+                                break;
                             }
                         }
                     }
@@ -196,6 +192,38 @@ impl LibraryScanner {
 
         documents
     }
+}
+
+/// Returns true if the path has a `.pdf` extension (case-insensitive).
+pub fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+/// Returns true if the path has a `.djvu` or `.djv` extension (case-insensitive).
+pub fn is_djvu_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("djvu") || ext.eq_ignore_ascii_case("djv"))
+}
+
+/// Returns true if the path is a supported document format (`.pdf`, `.djvu`, or `.djv`).
+pub fn is_supported_document_path(path: &Path) -> bool {
+    is_pdf_path(path) || is_djvu_path(path)
+}
+
+/// Strips a single trailing `.pdf`, `.djvu`, or `.djv` extension (case-insensitive).
+pub fn strip_document_extension(file_name: &str) -> &str {
+    for ext in [".djvu", ".djv", ".pdf"] {
+        if let Some(idx) = file_name.len().checked_sub(ext.len()) {
+            if file_name
+                .get(idx..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+            {
+                return &file_name[..idx];
+            }
+        }
+    }
+    file_name
 }
 
 /// Expands leading `~` to the user's home directory.
@@ -461,5 +489,62 @@ mod tests {
         assert_eq!(html_authors[0].full_name(), "Ping Wang");
         assert_eq!(html_authors[1].full_name(), "Suryadeep Ray");
         assert_eq!(html_authors[2].full_name(), "Kawin Nimsaila");
+    }
+
+    #[test]
+    fn test_document_extension_helpers() {
+        assert!(is_pdf_path(Path::new("/tmp/paper.pdf")));
+        assert!(is_pdf_path(Path::new("/tmp/PAPER.PDF")));
+        assert!(!is_pdf_path(Path::new("/tmp/paper.djvu")));
+
+        assert!(is_djvu_path(Path::new("/tmp/paper.djvu")));
+        assert!(is_djvu_path(Path::new("/tmp/paper.DJVU")));
+        assert!(is_djvu_path(Path::new("/tmp/paper.djv")));
+        assert!(is_djvu_path(Path::new("/tmp/paper.DJV")));
+        assert!(!is_djvu_path(Path::new("/tmp/paper.pdf")));
+
+        assert!(is_supported_document_path(Path::new("/tmp/a.pdf")));
+        assert!(is_supported_document_path(Path::new("/tmp/b.djvu")));
+        assert!(is_supported_document_path(Path::new("/tmp/c.DJV")));
+        assert!(!is_supported_document_path(Path::new("/tmp/d.txt")));
+        assert!(!is_supported_document_path(Path::new("/tmp/noext")));
+
+        assert_eq!(strip_document_extension("paper.pdf"), "paper");
+        assert_eq!(strip_document_extension("paper.PDF"), "paper");
+        assert_eq!(strip_document_extension("paper.djvu"), "paper");
+        assert_eq!(strip_document_extension("paper.DJVU"), "paper");
+        assert_eq!(strip_document_extension("paper.djv"), "paper");
+        assert_eq!(strip_document_extension("paper.DJV"), "paper");
+        assert_eq!(strip_document_extension("book0.pdf.pdf"), "book0.pdf");
+        assert_eq!(strip_document_extension("notes.txt"), "notes.txt");
+        assert_eq!(strip_document_extension("noext"), "noext");
+    }
+
+    #[test]
+    fn test_library_scanner_discovers_pdf_and_djvu() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let papers_dir = dir.path().join("papers");
+        std::fs::create_dir_all(&papers_dir).unwrap();
+        std::fs::write(
+            papers_dir.join("alpha.pdf"),
+            b"%PDF-1.4\n% alpha document payload 0001\n",
+        )
+        .unwrap();
+        std::fs::write(
+            papers_dir.join("beta.djvu"),
+            b"AT&TFORM_beta_document_payload_0002",
+        )
+        .unwrap();
+        std::fs::write(
+            papers_dir.join("gamma.DJV"),
+            b"AT&TFORM_gamma_document_payload_0003",
+        )
+        .unwrap();
+        std::fs::write(papers_dir.join("ignored.txt"), b"hello").unwrap();
+
+        let docs = LibraryScanner::new(&papers_dir).scan();
+        let mut names: Vec<String> = docs.into_iter().map(|d| d.file_name).collect();
+        names.sort();
+        assert_eq!(names, vec!["alpha.pdf", "beta.djvu", "gamma.DJV"]);
     }
 }

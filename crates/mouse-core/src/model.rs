@@ -585,6 +585,8 @@ pub struct Document {
     pub publisher: Option<String>,
     pub doi: Option<String>,
     pub arxiv_id: Option<String>,
+    #[serde(default)]
+    pub isbn: Option<String>,
     pub journal: Option<String>,
     pub volume: Option<String>,
     pub pages: Option<String>,
@@ -747,16 +749,32 @@ impl Document {
         } else if self.decompiled_content.is_some() {
             "Decompiled LLM"
         } else if self.pdftotext_content.is_some() {
-            "pdftotext"
+            if self.is_djvu() {
+                "djvutxt"
+            } else {
+                "pdftotext"
+            }
         } else if self.fulltext_content.is_some() {
             match self.fulltext_format {
                 FulltextFormat::Tex => "LaTeX (.tex)",
                 FulltextFormat::Decompiled => "Decompiled LLM",
-                _ => "pdftotext",
+                _ => {
+                    if self.is_djvu() {
+                        "djvutxt"
+                    } else {
+                        "pdftotext"
+                    }
+                }
             }
         } else {
             "None"
         }
+    }
+
+    /// Checks if this document's source file is a DjVu file (`.djvu` / `.djv`).
+    pub fn is_djvu(&self) -> bool {
+        crate::scanner::is_djvu_path(&self.file_path)
+            || crate::scanner::is_djvu_path(std::path::Path::new(&self.file_name))
     }
 
     /// Checks if this paper is identified as an arXiv document
@@ -770,11 +788,9 @@ impl Document {
                 .unwrap_or(false)
     }
 
-    /// Checks if bibliographic metadata has been extracted or enriched
-    pub fn has_metadata(&self) -> bool {
-        if self.needs_attention() {
-            return false;
-        }
+    /// Returns true if Stage 1 local ingestion/extraction has already been performed
+    /// on this document (regardless of whether online enrichment or author cleanup is still needed).
+    pub fn is_locally_ingested(&self) -> bool {
         self.tags.iter().any(|t| {
             t == "extracted:local"
                 || t == "stage1:completed"
@@ -783,8 +799,17 @@ impl Document {
                 || t == "stage2:completed"
                 || t == "stage2:api"
                 || t == "stage2:gemini"
-        }) || self.is_enriched()
+        }) || self.processing_status != ProcessingStatus::Unprocessed
+            || self.is_enriched()
             || self.pdftotext_content.is_some()
+    }
+
+    /// Checks if bibliographic metadata has been extracted or enriched
+    pub fn has_metadata(&self) -> bool {
+        if self.needs_attention() {
+            return false;
+        }
+        self.is_locally_ingested()
     }
 
     /// Evaluates if a document needs parsing attention (missing identifiers, unknown or implausible authors, or missing title)
@@ -799,7 +824,8 @@ impl Document {
                     .iter()
                     .any(|t| t == "stage2:gemini" || t == "enriched_by:gemini")
                 && self.doi.is_none()
-                && self.arxiv_id.is_none())
+                && self.arxiv_id.is_none()
+                && self.isbn.is_none())
     }
 
     /// Label describing the origin and status of bibliographic metadata
@@ -820,6 +846,8 @@ impl Document {
                 "✓ arXiv API"
             } else if self.doi.is_some() {
                 "✓ CrossRef DOI"
+            } else if self.isbn.is_some() {
+                "✓ ISBN"
             } else {
                 "✓ API Enriched"
             }
@@ -845,12 +873,22 @@ impl Document {
         } else if self.decompiled_content.is_some() {
             "✓ Decompiled LLM"
         } else if self.pdftotext_content.is_some() {
-            "✓ pdftotext"
+            if self.is_djvu() {
+                "✓ djvutxt"
+            } else {
+                "✓ pdftotext"
+            }
         } else if self.fulltext_content.is_some() {
             match self.fulltext_format {
                 FulltextFormat::Tex => "✓ LaTeX (.tex)",
                 FulltextFormat::Decompiled => "✓ Decompiled LLM",
-                _ => "✓ pdftotext",
+                _ => {
+                    if self.is_djvu() {
+                        "✓ djvutxt"
+                    } else {
+                        "✓ pdftotext"
+                    }
+                }
             }
         } else {
             "○ No text extracted"
@@ -1016,13 +1054,14 @@ impl Document {
             return DocumentType::Thesis;
         }
 
-        // 3. Technical Report / White paper / Working paper
-        if tax.is_report_text(&venue_lower)
-            || tax.is_report_text(&journal_lower)
-            || tax.is_report_text(&publisher_lower)
-            || tax.is_report_text(&title_lower)
-            || tax.is_report_text(&file_name_lower)
-            || self.tags.iter().any(|t| tax.is_report_text(t))
+        // 3. Technical Report / White paper / Working paper (never override ISBN-bearing books)
+        if self.isbn.is_none()
+            && (tax.is_report_text(&venue_lower)
+                || tax.is_report_text(&journal_lower)
+                || tax.is_report_text(&publisher_lower)
+                || tax.is_report_text(&title_lower)
+                || tax.is_report_text(&file_name_lower)
+                || self.tags.iter().any(|t| tax.is_report_text(t)))
         {
             return DocumentType::Report;
         }
@@ -1033,7 +1072,14 @@ impl Document {
         }
 
         // 5. Book or Book Chapter
-        let is_book_related = venue_lower.contains("book")
+        let has_books_dir = self.file_path.components().any(|c| {
+            matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("books"))
+        });
+        let has_journal_signal = !journal_lower.is_empty()
+            || (self.doi.is_some() && !self.doi.as_deref().is_some_and(is_preprint_doi));
+        let is_book_related = self.isbn.is_some()
+            || (has_books_dir && !has_journal_signal)
+            || venue_lower.contains("book")
             || publisher_lower.contains("press")
             || publisher_lower.contains("springer")
             || venue_lower.contains("in:")
@@ -1298,6 +1344,10 @@ impl Document {
 
         if let Some(doi) = &self.doi {
             lines.push(format!("  doi     = {{{doi}}},"));
+        }
+
+        if let Some(isbn) = &self.isbn {
+            lines.push(format!("  isbn    = {{{isbn}}},"));
         }
 
         if let Some(arxiv_id) = &self.arxiv_id {
@@ -1718,6 +1768,27 @@ impl Document {
             }
         }
 
+        // 2b. Authoritative ISBN equivalence
+        if let (Some(isbn_a), Some(isbn_b)) = (&self.isbn, &other.isbn) {
+            if let (Some(clean_a), Some(clean_b)) = (
+                crate::isbn::normalize_isbn(isbn_a),
+                crate::isbn::normalize_isbn(isbn_b),
+            ) {
+                if clean_a == clean_b {
+                    if let (Some(y_a), Some(y_b)) = (self.year, other.year) {
+                        if (y_a - y_b).abs() > 3 {
+                            let norm_a = normalize_title(&self.title);
+                            let norm_b = normalize_title(&other.title);
+                            if !check_title_similarity(&norm_a, &norm_b) {
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
         // 3. Multi-part publications must NEVER be merged (Part I vs Part II, Chapter 1 vs 2)
         if has_conflicting_parts(&self.title, &other.title)
             || has_conflicting_parts(&self.file_name, &other.file_name)
@@ -1782,6 +1853,12 @@ impl Document {
             let clean_doi = normalize_doi(doi);
             if !clean_doi.is_empty() {
                 return format!("doi:{}", clean_doi);
+            }
+        }
+
+        if let Some(isbn) = &self.isbn {
+            if let Some(clean_isbn) = crate::isbn::normalize_isbn(isbn) {
+                return format!("isbn:{}", clean_isbn);
             }
         }
 
@@ -1944,10 +2021,7 @@ pub fn is_duplicate_filename(path: &std::path::Path) -> bool {
 /// Checks if a filename is a non-informative raw hash, UUID, or raw arXiv ID (e.g. `lrLw-...`, `1805.02632.pdf`, `book0.pdf.pdf`).
 pub fn is_raw_hash_filename(file_name: &str) -> bool {
     let name = file_name.trim();
-    let stem = name
-        .strip_suffix(".pdf")
-        .or_else(|| name.strip_suffix(".PDF"))
-        .unwrap_or(name);
+    let stem = crate::scanner::strip_document_extension(name);
     if stem.chars().all(|c| c.is_ascii_digit() || c == '.') && stem.contains('.') {
         return true;
     }
@@ -1982,7 +2056,11 @@ pub fn check_pdf_file_health(path: &std::path::Path) -> Option<bool> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 1024];
     let n = std::io::Read::read(&mut file, &mut buf).ok()?;
-    Some(buf[..n].windows(5).any(|w| w == b"%PDF-"))
+    if crate::scanner::is_djvu_path(path) {
+        Some(n >= 8 && &buf[..8] == b"AT&TFORM")
+    } else {
+        Some(buf[..n].windows(5).any(|w| w == b"%PDF-"))
+    }
 }
 
 /// Returns `true` if `path` exists on disk as a healthy PDF file.

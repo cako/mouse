@@ -322,7 +322,6 @@ impl ArxivClient {
 /// Parses `\bibitem` entries from LaTeX/BBL into ReferenceNodes without regex lookaround
 fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
     let mut refs = Vec::new();
-    let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap();
 
     for part in tex.split("\\bibitem").skip(1) {
         let clean_part = if let Some((before, _)) = part.split_once("\\end{thebibliography}") {
@@ -356,30 +355,28 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
             continue;
         }
 
-        let clean_raw = raw
-            .replace("\\newblock", " ")
-            .replace("\\emph", "")
-            .replace("\\textbf", "")
-            .replace('{', "")
-            .replace('}', "")
-            .replace('~', " ");
+        let parsed = crate::citation_parser::parse_citation_string(&raw);
+        let clean_raw = crate::citation_parser::clean_latex_citation_text(&raw);
 
-        let year = year_re
-            .captures(&clean_raw)
-            .and_then(|c| c[1].parse::<i32>().ok());
+        let final_title = parsed.title.unwrap_or_else(|| clean_raw.clone());
+        let simhash = crate::simhash::compute_paper_simhash(
+            &final_title,
+            parsed.authors.first().map(|a| a.last_name.as_str()),
+            parsed.year,
+        );
 
         refs.push(ReferenceNode {
             id: format!("bibitem:{}", key.trim()),
-            raw_citation: Some(clean_raw.clone()),
-            title: Some(clean_raw),
-            authors: Vec::new(),
-            year,
-            venue: None,
+            raw_citation: Some(clean_raw),
+            title: Some(final_title),
+            authors: parsed.authors,
+            year: parsed.year,
+            venue: parsed.venue,
             venue_short: None,
-            doi: None,
-            arxiv_id: None,
+            doi: parsed.doi,
+            arxiv_id: parsed.arxiv_id,
             resolved_document_id: None,
-            simhash: None,
+            simhash: Some(simhash),
             abstract_text: None,
             global_citations: None,
         });

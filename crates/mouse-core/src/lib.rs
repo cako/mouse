@@ -1,9 +1,11 @@
 pub mod arxiv;
 pub mod bibtex;
+pub mod citation_parser;
 pub mod crossref;
 pub mod db;
 pub mod duplicates;
 pub mod http_client;
+pub mod isbn;
 pub mod llm_extractor;
 pub mod local_embeddings;
 pub mod metadata_engine;
@@ -18,6 +20,8 @@ pub mod text_utils;
 pub mod vector_db;
 pub mod venue;
 
+pub use citation_parser::{parse_citation_string, ParsedCitation};
+
 pub use taxonomy::{Taxonomy, GLOBAL_TAXONOMY};
 pub use text_utils::{
     clean_author_raw_str, clean_author_token, clean_title_html, contains_unprintable_or_control,
@@ -31,15 +35,21 @@ pub use duplicates::{
     find_duplicate_candidates, DuplicateCandidate, DuplicateKind, DuplicateStatus,
 };
 pub use http_client::{create_blocking_http_client, run_blocking_safe};
-pub use metadata_engine::{compute_path_hash, smart_extract_local, EngineError, MetadataEngine};
+pub use isbn::{
+    extract_isbn_from_filename, extract_isbn_from_text, normalize_isbn, BookMetadata, IsbnClient,
+    IsbnError,
+};
+pub use metadata_engine::{
+    compute_path_hash, smart_extract_local, EngineError, EnrichmentReport, MetadataEngine,
+};
 
 pub use model::{
     check_pdf_file_health, is_better_canonical, is_preprint_doi, is_preprint_path,
     is_presentation_path, is_supplementary_path, is_valid_pdf_file, normalize_arxiv_id,
     normalize_doi, normalize_title, Article, Author, CitationStyle, Document,
-    DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
-    ExternalLandmarkNode, FileRole, FulltextFormat, MetadataHealth, ProcessingStatus,
-    ReferenceNode, ReferenceProjection, Venue,
+    DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType, ExternalLandmarkNode,
+    FileRole, FulltextFormat, MetadataHealth, ProcessingStatus, ReferenceNode, ReferenceProjection,
+    Venue,
 };
 pub use projection::{
     fit_sne_2d, kmeans_2d, project_multichunk_centroids, CentroidProjectionResult,
@@ -47,7 +57,9 @@ pub use projection::{
 };
 pub use publisher::normalize_publisher;
 pub use scanner::{
-    expand_tilde, parse_article_from_pdf_path, parse_document_from_pdf_path, LibraryScanner,
+    expand_tilde, is_djvu_path, is_pdf_path, is_supported_document_path,
+    parse_article_from_pdf_path, parse_document_from_pdf_path, strip_document_extension,
+    LibraryScanner,
 };
 pub use simhash::{compute_paper_simhash, hamming_distance, is_simhash_match};
 pub use vector_db::{

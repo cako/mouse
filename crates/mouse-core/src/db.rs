@@ -138,6 +138,7 @@ impl Database {
                 publisher TEXT,
                 doi TEXT,
                 arxiv_id TEXT,
+                isbn TEXT,
                 journal TEXT,
                 volume TEXT,
                 pages TEXT,
@@ -297,6 +298,11 @@ impl Database {
             "ALTER TABLE documents ADD COLUMN document_type TEXT DEFAULT 'document'",
             [],
         );
+        let _ = conn.execute("ALTER TABLE documents ADD COLUMN isbn TEXT", []);
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_isbn ON documents(isbn)",
+            [],
+        );
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_authors_doc_pos ON document_authors(document_id, position)",
             [],
@@ -402,9 +408,9 @@ impl Database {
         let sanitized_title = if crate::text_utils::is_plausible_title(&raw_title) {
             raw_title
         } else {
-            crate::metadata_engine::clean_title(
-                doc.file_name.strip_suffix(".pdf").unwrap_or(&doc.file_name),
-            )
+            crate::metadata_engine::clean_title(crate::scanner::strip_document_extension(
+                &doc.file_name,
+            ))
         };
 
         let mut clean_authors: Vec<Author> = doc
@@ -436,8 +442,8 @@ impl Database {
                 id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                 doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                 fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                pdftotext_content, tex_content, decompiled_content, document_type, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, CURRENT_TIMESTAMP)",
+                pdftotext_content, tex_content, decompiled_content, document_type, isbn, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, CURRENT_TIMESTAMP)",
             params![
                 doc.id,
                 doc.file_path.to_string_lossy(),
@@ -466,6 +472,7 @@ impl Database {
                 doc.tex_content,
                 doc.decompiled_content,
                 doc.doc_type().db_str(),
+                doc.isbn,
             ],
         )?;
 
@@ -570,7 +577,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
              FROM documents
              ORDER BY title ASC",
         )?;
@@ -619,6 +626,7 @@ impl Database {
                 publisher: row.get(9)?,
                 doi: row.get(10)?,
                 arxiv_id: row.get(11)?,
+                isbn: row.get(27)?,
                 journal: row.get(12)?,
                 volume: row.get(13)?,
                 pages: row.get(14)?,
@@ -665,7 +673,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
              FROM documents WHERE id = ?1",
         )?;
 
@@ -714,6 +722,7 @@ impl Database {
                     publisher: row.get(9)?,
                     doi: row.get(10)?,
                     arxiv_id: row.get(11)?,
+                    isbn: row.get(27)?,
                     journal: row.get(12)?,
                     volume: row.get(13)?,
                     pages: row.get(14)?,
@@ -749,87 +758,126 @@ impl Database {
         }
     }
 
-    /// Lightweight check for `ingest`: returns `Some(true)` if `id` already exists in `documents`
-    /// with usable metadata and `file_path` is already recorded (as `file_path` or in `duplicate_paths`),
+    /// Lightweight check for `ingest`: returns `Some(true)` if `id` (or `file_path` / `duplicate_paths`)
+    /// already exists in `documents` and has completed Stage 1 local ingestion,
     /// avoiding loading fulltext blobs, keywords, files, and references.
     pub fn has_ingested_metadata_at_path(
         &self,
         id: &str,
         file_path: &std::path::Path,
     ) -> Result<Option<bool>, DbError> {
+        fn eval_row(
+            file_path: &std::path::Path,
+            stored_path: String,
+            tags_json: Option<String>,
+            dup_json: Option<String>,
+            proc_status_str: Option<String>,
+            has_pdftotext: bool,
+        ) -> Option<bool> {
+            let duplicate_paths: Vec<PathBuf> = dup_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let path_recorded = PathBuf::from(stored_path) == file_path
+                || duplicate_paths.iter().any(|p| p == file_path);
+            if !path_recorded {
+                return Some(false);
+            }
+
+            let mut doc = Document::default();
+            doc.tags = tags_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            doc.processing_status = proc_status_str
+                .as_deref()
+                .map(ProcessingStatus::from)
+                .unwrap_or(ProcessingStatus::Unprocessed);
+            doc.pdftotext_content = if has_pdftotext {
+                Some(String::new())
+            } else {
+                None
+            };
+            Some(doc.is_locally_ingested())
+        }
+
         let conn = self.conn.lock().unwrap();
         let row_opt = conn
             .query_row(
-                "SELECT file_path, title, doi, arxiv_id, tags, duplicate_paths, processing_status,
+                "SELECT file_path, tags, duplicate_paths, processing_status,
                         pdftotext_content IS NOT NULL
                  FROM documents WHERE id = ?1",
                 params![id],
                 |row| {
-                    let stored_path: String = row.get(0)?;
-                    let title: String = row.get(1)?;
-                    let doi: Option<String> = row.get(2)?;
-                    let arxiv_id: Option<String> = row.get(3)?;
-                    let tags_json: Option<String> = row.get(4)?;
-                    let dup_json: Option<String> = row.get(5)?;
-                    let proc_status_str: Option<String> = row.get(6).ok();
-                    let has_pdftotext: bool = row.get(7)?;
                     Ok((
-                        stored_path,
-                        title,
-                        doi,
-                        arxiv_id,
-                        tags_json,
-                        dup_json,
-                        proc_status_str,
-                        has_pdftotext,
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3).ok().flatten(),
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((
-            stored_path,
-            title,
-            doi,
-            arxiv_id,
-            tags_json,
-            dup_json,
-            proc_status_str,
-            has_pdftotext,
-        )) = row_opt
-        else {
-            return Ok(None);
-        };
-
-        let duplicate_paths: Vec<PathBuf> = dup_json
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let path_recorded = PathBuf::from(stored_path) == file_path
-            || duplicate_paths.iter().any(|p| p == file_path);
-        if !path_recorded {
-            return Ok(Some(false));
+        if let Some((stored_path, tags_json, dup_json, proc_status_str, has_pdftotext)) = row_opt {
+            return Ok(eval_row(
+                file_path,
+                stored_path,
+                tags_json,
+                dup_json,
+                proc_status_str,
+                has_pdftotext,
+            ));
         }
 
-        let mut doc = Document::default();
-        doc.id = id.to_string();
-        doc.title = title;
-        doc.doi = doi;
-        doc.arxiv_id = arxiv_id;
-        doc.tags = tags_json
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        doc.processing_status = proc_status_str
-            .as_deref()
-            .map(ProcessingStatus::from)
-            .unwrap_or(ProcessingStatus::Unprocessed);
-        doc.pdftotext_content = if has_pdftotext {
-            Some(String::new())
-        } else {
-            None
-        };
-        doc.authors = self.fetch_authors_for_doc(&conn, id)?;
+        // Fallback lookup for duplicate copies recorded in another document's duplicate_paths
+        let file_path_str = file_path.to_string_lossy().to_string();
+        let dup_like = format!("%{file_path_str}%");
+        let mut stmt = conn.prepare(
+            "SELECT file_path, tags, duplicate_paths, processing_status,
+                    pdftotext_content IS NOT NULL
+             FROM documents
+             WHERE file_path = ?1 OR duplicate_paths LIKE ?2",
+        )?;
+        let rows = stmt.query_map(params![file_path_str, dup_like], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3).ok().flatten(),
+                row.get::<_, bool>(4)?,
+            ))
+        })?;
 
-        Ok(Some(doc.has_metadata()))
+        let mut found_path_match = false;
+        for row in rows {
+            let (stored_path, tags_json, dup_json, proc_status_str, has_pdftotext) = row?;
+            let duplicate_paths: Vec<PathBuf> = dup_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let path_recorded = PathBuf::from(&stored_path) == file_path
+                || duplicate_paths.iter().any(|p| p == file_path);
+            if path_recorded {
+                found_path_match = true;
+                if eval_row(
+                    file_path,
+                    stored_path,
+                    tags_json,
+                    dup_json,
+                    proc_status_str,
+                    has_pdftotext,
+                ) == Some(true)
+                {
+                    return Ok(Some(true));
+                }
+            }
+        }
+
+        if found_path_match {
+            Ok(Some(false))
+        } else {
+            Ok(None)
+        }
     }
 
     fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
@@ -876,6 +924,7 @@ impl Database {
             publisher: row.get(9)?,
             doi: row.get(10)?,
             arxiv_id: row.get(11)?,
+            isbn: row.get(27)?,
             journal: row.get(12)?,
             volume: row.get(13)?,
             pages: row.get(14)?,
@@ -910,7 +959,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
              FROM documents
              WHERE doi IS NOT NULL AND (
                 LOWER(doi) = LOWER(?1) OR
@@ -943,7 +992,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
              FROM documents
              WHERE arxiv_id IS NOT NULL AND (
                 LOWER(arxiv_id) = LOWER(?1) OR
@@ -951,6 +1000,36 @@ impl Database {
              )",
         )?;
         let rows = stmt.query_map(params![clean, like_pat], Self::map_document_row)?;
+        let mut docs = Vec::new();
+        for r in rows {
+            docs.push(r?);
+        }
+        for doc in &mut docs {
+            doc.authors = self.fetch_authors_for_doc(&conn, &doc.id)?;
+            doc.author_keywords = self.fetch_keywords_for_doc(&conn, &doc.id)?;
+            doc.files = self.fetch_files_for_doc(&conn, &doc.id)?;
+            doc.references = self.fetch_references_for_doc(&conn, &doc.id)?;
+        }
+        Ok(docs)
+    }
+
+    /// Fetches all documents with matching ISBN (normalized to ISBN-13).
+    pub fn get_documents_by_isbn(&self, isbn: &str) -> Result<Vec<Document>, DbError> {
+        let Some(clean) = crate::isbn::normalize_isbn(isbn) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
+                    doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
+                    fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+             FROM documents
+             WHERE isbn IS NOT NULL AND (
+                isbn = ?1 OR REPLACE(REPLACE(isbn, '-', ''), ' ', '') = ?1
+             )",
+        )?;
+        let rows = stmt.query_map(params![clean], Self::map_document_row)?;
         let mut docs = Vec::new();
         for r in rows {
             docs.push(r?);
@@ -975,7 +1054,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
              FROM documents
              WHERE year BETWEEN ?1 AND ?2",
         )?;
@@ -1020,6 +1099,18 @@ impl Database {
             let clean = crate::model::normalize_arxiv_id(arxiv);
             if !clean.is_empty() {
                 let candidates = self.get_documents_by_arxiv(&clean)?;
+                for candidate in candidates {
+                    if candidate.is_same_article(doc) {
+                        return Ok(Some(candidate));
+                    }
+                }
+            }
+        }
+
+        // 3b. Lookup by normalized ISBN if present
+        if let Some(isbn) = &doc.isbn {
+            if let Some(clean) = crate::isbn::normalize_isbn(isbn) {
+                let candidates = self.get_documents_by_isbn(&clean)?;
                 for candidate in candidates {
                     if candidate.is_same_article(doc) {
                         return Ok(Some(candidate));
@@ -2226,7 +2317,7 @@ impl Database {
                     d.venue, d.venue_short, d.publisher, d.doi, d.arxiv_id, d.journal, d.volume, d.pages,
                     d.abstract_text, d.fulltext_content, d.fulltext_format, d.tags, d.file_size_bytes,
                     d.duplicate_paths, d.simhash, d.processing_status,
-                    d.pdftotext_content, d.tex_content, d.decompiled_content, d.document_type
+                    d.pdftotext_content, d.tex_content, d.decompiled_content, d.document_type, d.isbn
              FROM documents_fts fts
              JOIN documents d ON fts.id = d.id
              WHERE documents_fts MATCH ?1
@@ -2278,6 +2369,7 @@ impl Database {
                 publisher: row.get(9)?,
                 doi: row.get(10)?,
                 arxiv_id: row.get(11)?,
+                isbn: row.get(27)?,
                 journal: row.get(12)?,
                 volume: row.get(13)?,
                 pages: row.get(14)?,
@@ -2465,7 +2557,11 @@ impl Database {
         }
 
         // Ensure canonical file entry exists on published document
-        if !published.files.iter().any(|f| f.path == published.file_path) {
+        if !published
+            .files
+            .iter()
+            .any(|f| f.path == published.file_path)
+        {
             published.files.insert(
                 0,
                 DocumentFile {

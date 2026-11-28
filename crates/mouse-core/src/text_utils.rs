@@ -146,6 +146,11 @@ pub fn is_plausible_author_name(s: &str) -> bool {
     {
         return false;
     }
+    // Surnames in academic literature must contain at least one uppercase letter
+    // (e.g. "Smith", "Tsvankin", "da Costa Filho", "van der Werff")
+    if !trimmed.chars().any(|c| c.is_uppercase()) {
+        return false;
+    }
     // Surnames in academic literature have at most 3 words (e.g. "da Costa Filho", "van der Werff")
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if words.is_empty() || words.len() > 3 {
@@ -172,6 +177,10 @@ pub fn is_plausible_first_name(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return true;
+    }
+    // A non-empty given name must contain at least one uppercase letter or initial
+    if !trimmed.chars().any(|c| c.is_uppercase()) {
+        return false;
     }
     if contains_unprintable_or_control(trimmed) {
         return false;

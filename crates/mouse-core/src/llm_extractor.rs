@@ -71,8 +71,9 @@ impl GeminiExtractor {
 
         let mut all_embeddings = Vec::with_capacity(texts.len());
 
-        // Process in sub-batches of up to 30 items
-        for chunk in texts.chunks(30) {
+        // Process in sub-batches of up to 16 items so even 3,500-char chunks stay well below
+        // Gemini's 30,000 tokens/minute free-tier single-request ceiling.
+        for chunk in texts.chunks(16) {
             let requests: Vec<Value> = chunk
                 .iter()
                 .map(|text| {
@@ -99,22 +100,38 @@ impl GeminiExtractor {
                 "requests": requests
             });
 
-            let client = self.client.clone();
-            let url_clone = url.clone();
-            let (status_code, text_res) = crate::run_blocking_safe(move || {
-                let resp = match client.post(&url_clone).json(&body).send() {
-                    Ok(r) => r,
-                    Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-                };
-                let code = resp.status().as_u16();
-                let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-                (code, txt)
-            });
+            let mut attempt = 0;
+            let text = loop {
+                attempt += 1;
+                let client = self.client.clone();
+                let url_clone = url.clone();
+                let body_clone = body.clone();
+                let (status_code, text_res) = crate::run_blocking_safe(move || {
+                    let resp = match client.post(&url_clone).json(&body_clone).send() {
+                        Ok(r) => r,
+                        Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+                    };
+                    let code = resp.status().as_u16();
+                    let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+                    (code, txt)
+                });
 
-            let text = text_res?;
-            if status_code < 200 || status_code >= 300 {
-                return Err(LlmError::Status(status_code, text));
-            }
+                let resp_text = text_res?;
+                if (200..300).contains(&status_code) {
+                    break resp_text;
+                }
+
+                let retryable =
+                    (status_code == 429 && !is_daily_quota_error(&resp_text)) || status_code == 503;
+                if retryable && attempt <= 4 {
+                    let wait_secs =
+                        parse_gemini_retry_delay_secs(&resp_text).unwrap_or(15 * attempt as u64);
+                    std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                    continue;
+                }
+
+                return Err(LlmError::Status(status_code, resp_text));
+            };
 
             let resp_json: Value =
                 serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
@@ -799,6 +816,49 @@ pub fn try_repair_json_array(s: &str) -> Option<String> {
     }
 }
 
+/// Parses Gemini `RetryInfo.retryDelay` (e.g. `"17s"` or `"17.613s"`) with a +2s margin.
+fn parse_gemini_retry_delay_secs(err_body: &str) -> Option<u64> {
+    if let Ok(json) = serde_json::from_str::<Value>(err_body) {
+        if let Some(details) = json
+            .get("error")
+            .and_then(|e| e.get("details"))
+            .and_then(|d| d.as_array())
+        {
+            for item in details {
+                if let Some(delay) = item.get("retryDelay").and_then(|v| v.as_str()) {
+                    let trimmed = delay.trim().trim_end_matches('s');
+                    if let Ok(secs) = trimmed.parse::<f64>() {
+                        return Some((secs.ceil() as u64 + 2).clamp(3, 90));
+                    }
+                }
+            }
+        }
+        if let Some(msg) = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            if let Some(idx) = msg.find("Please retry in ") {
+                let rest = &msg[idx + "Please retry in ".len()..];
+                let num_str: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                if let Ok(secs) = num_str.parse::<f64>() {
+                    return Some((secs.ceil() as u64 + 2).clamp(3, 90));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when Gemini indicates a daily quota exhaustion that won't clear within seconds.
+fn is_daily_quota_error(err_body: &str) -> bool {
+    let lower = err_body.to_ascii_lowercase();
+    lower.contains("perday") || lower.contains("per_day") || lower.contains("daily")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,5 +909,24 @@ mod tests {
         let repaired = try_repair_json_array(truncated).expect("should repair");
         let parsed: serde_json::Value = serde_json::from_str(&repaired).expect("valid json");
         assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_parse_gemini_retry_delay_secs() {
+        let body = r#"{
+          "error": {
+            "code": 429,
+            "message": "Please retry in 17.613361364s.",
+            "details": [
+              { "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{ "quotaId": "EmbedContentTokensPerMinutePerProjectPerModel-FreeTier" }] },
+              { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "17s" }
+            ]
+          }
+        }"#;
+        assert_eq!(parse_gemini_retry_delay_secs(body), Some(19));
+        assert!(!is_daily_quota_error(body));
+        assert!(is_daily_quota_error(
+            r#"{"quotaId": "RequestsPerDay-FreeTier"}"#
+        ));
     }
 }

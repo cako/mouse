@@ -203,6 +203,28 @@ fn test_metadata_health_inspection() {
 }
 
 #[test]
+fn test_is_locally_ingested_vs_has_metadata() {
+    let mut parsed_needs_attention = mock_document("local_only", "Local Paper");
+    parsed_needs_attention.authors = vec![Author::new("", "Unknown")];
+    parsed_needs_attention.doi = None;
+    parsed_needs_attention.arxiv_id = None;
+    parsed_needs_attention.processing_status = ProcessingStatus::Parsed;
+    parsed_needs_attention.tags = vec!["extracted:local".into(), "stage1:completed".into()];
+
+    assert!(parsed_needs_attention.needs_attention());
+    assert!(!parsed_needs_attention.has_metadata());
+    assert!(parsed_needs_attention.is_locally_ingested());
+
+    let mut unprocessed = mock_document("raw_stub", "Stub Paper");
+    unprocessed.venue = None;
+    unprocessed.venue_short = None;
+    unprocessed.processing_status = ProcessingStatus::Unprocessed;
+    unprocessed.tags.clear();
+    unprocessed.pdftotext_content = None;
+    assert!(!unprocessed.is_locally_ingested());
+}
+
+#[test]
 fn test_document_type_inference() {
     // 1. Thesis
     let mut thesis = mock_document("t1", "Full Waveform Inversion");
@@ -450,6 +472,37 @@ fn test_is_same_article_preprint_doi_and_exclusions() {
     assert!(!is_supplementary_path(Path::new(
         "/tmp/Seismic_Inversion.pdf"
     )));
+}
+
+#[test]
+fn test_book_isbn_inference_bibtex_and_same_article() {
+    let mut book1 = mock_document("b1", "Techniques of Constructive Analysis");
+    book1.authors = vec![
+        mock_author("Douglas S.", "Bridges"),
+        mock_author("Luminiţa Simona", "Vîţa"),
+    ];
+    book1.isbn = Some("9780387336466".into());
+    book1.publisher = Some("Springer".into());
+    book1.venue = None;
+    book1.venue_short = None;
+
+    assert_eq!(book1.doc_type(), DocumentType::Book);
+    let bib = book1.to_bibtex();
+    assert!(bib.starts_with("@book{"));
+    assert!(bib.contains("isbn    = {9780387336466},"));
+
+    let mut book2 = mock_document("b2", "Techniques of Constructive Analysis (2nd copy)");
+    book2.isbn = Some("0-387-33646-X".into());
+    assert!(book1.is_same_article(&book2));
+    assert_eq!(book1.fingerprint(), book2.fingerprint());
+
+    let mut lnm = mock_document(
+        "b3",
+        "Lecture Notes in Mathematics Editors: J.-M. Morel, Cachan",
+    );
+    lnm.isbn = Some("9783642040412".into());
+    lnm.venue = Some("Technical Report / Lecture Notes".into());
+    assert_eq!(lnm.doc_type(), DocumentType::Book);
 }
 
 #[test]

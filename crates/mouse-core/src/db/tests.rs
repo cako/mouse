@@ -487,6 +487,67 @@ fn test_get_external_landmark_references() {
 }
 
 #[test]
+fn test_reparse_unstructured_references_resolves_detr() {
+    let db = Database::open_in_memory().unwrap();
+
+    // 1. Target document in local library (DETR paper)
+    let mut detr = mock_document(
+        "f60623a3454bb68e",
+        "End-to-End Object Detection with Transformers",
+    );
+    detr.authors = vec![
+        mock_author("Nicolas", "Carion"),
+        mock_author("Francisco", "Massa"),
+    ];
+    detr.year = Some(2020);
+    detr.simhash = Some(detr.calculate_simhash());
+    db.upsert_document(&detr).unwrap();
+
+    // 2. Citing document with raw unstructured bibitem reference
+    let raw = "Nicolas Carion, Francisco Massa, Gabriel Synnaeve, Nicolas Usunier, Alexander Kirillov, and Sergey Zagoruyko.   End-to-end object detection with transformers.   In ECCV, 2020.";
+    let mut citing_doc = mock_document("citing_doc_vit", "An Image is Worth 16x16 Words");
+    citing_doc.references = vec![ReferenceNode {
+        id: "bibitem:carion20-detr".to_string(),
+        raw_citation: Some(raw.to_string()),
+        title: Some(raw.to_string()), // Corrupted title previously set to entire raw citation
+        authors: Vec::new(),          // Empty authors previously
+        year: Some(2020),
+        venue: None,
+        venue_short: None,
+        doi: None,
+        arxiv_id: None,
+        resolved_document_id: None,
+        simhash: None,
+        abstract_text: None,
+        global_citations: None,
+    }];
+    db.upsert_document(&citing_doc).unwrap();
+
+    // Initially unlinked
+    let citing = db.get_document("citing_doc_vit").unwrap().unwrap();
+    assert!(citing.references[0].resolved_document_id.is_none());
+
+    // 3. Run reparse_unstructured_references
+    let updated = db.reparse_unstructured_references().unwrap();
+    assert_eq!(updated, 1);
+
+    // 4. Verify reference has clean title, parsed authors, and is resolved to detr doc id
+    let citing_after = db.get_document("citing_doc_vit").unwrap().unwrap();
+    let ref_node = &citing_after.references[0];
+    assert_eq!(
+        ref_node.title.as_deref(),
+        Some("End-to-end object detection with transformers")
+    );
+    assert_eq!(ref_node.authors.len(), 6);
+    assert_eq!(ref_node.authors[0].last_name, "Carion");
+    assert_eq!(
+        ref_node.resolved_document_id.as_deref(),
+        Some("f60623a3454bb68e"),
+        "Reference should be resolved via SimHash Hamming match"
+    );
+}
+
+#[test]
 fn test_file_roles_preprint_and_presentation_sqlite_roundtrip() {
     let db = Database::open_in_memory().unwrap();
     let mut doc = mock_document("doc_roles", "Paper with Attachments");
@@ -612,4 +673,67 @@ fn test_merge_preprint_into_published_preserves_arxiv_and_rewires_refs() {
         loaded_citing.references[0].resolved_document_id.as_deref(),
         Some("pub_1")
     );
+}
+
+#[test]
+fn test_has_ingested_metadata_at_path_skips_stage1_and_duplicates() {
+    let db = Database::open_in_memory().unwrap();
+
+    // 1. Parsed + extracted:local doc with Unknown author & no DOI/arXiv should still be considered ingested
+    let mut parsed = mock_document("parsed_id", "Local Paper");
+    parsed.file_path = PathBuf::from("/tmp/local_paper.pdf");
+    parsed.file_name = "local_paper.pdf".into();
+    parsed.authors = vec![mock_author("", "Unknown")];
+    parsed.doi = None;
+    parsed.arxiv_id = None;
+    parsed.processing_status = ProcessingStatus::Parsed;
+    parsed.tags = vec!["extracted:local".into(), "stage1:completed".into()];
+    parsed.duplicate_paths = vec![PathBuf::from("/tmp/local_paper (2).pdf")];
+    db.upsert_document(&parsed).unwrap();
+
+    assert_eq!(
+        db.has_ingested_metadata_at_path("parsed_id", Path::new("/tmp/local_paper.pdf"))
+            .unwrap(),
+        Some(true)
+    );
+    // Duplicate path queried with its own distinct path hash id should also resolve via fallback
+    assert_eq!(
+        db.has_ingested_metadata_at_path("other_path_hash", Path::new("/tmp/local_paper (2).pdf"))
+            .unwrap(),
+        Some(true)
+    );
+
+    // 2. Unprocessed stub without extracted:local or pdftotext_content returns Some(false)
+    let mut stub = mock_document("stub_id", "Stub Paper");
+    stub.file_path = PathBuf::from("/tmp/stub_paper.pdf");
+    stub.file_name = "stub_paper.pdf".into();
+    stub.venue = None;
+    stub.venue_short = None;
+    stub.processing_status = ProcessingStatus::Unprocessed;
+    stub.tags.clear();
+    stub.pdftotext_content = None;
+    db.upsert_document(&stub).unwrap();
+
+    assert_eq!(
+        db.has_ingested_metadata_at_path("stub_id", Path::new("/tmp/stub_paper.pdf"))
+            .unwrap(),
+        Some(false)
+    );
+}
+
+#[test]
+fn test_isbn_sqlite_roundtrip_and_lookup() {
+    let db = Database::open_in_memory().unwrap();
+    let mut book = mock_document("book_1", "Lie Groups, Lie Algebras, and Representations");
+    book.isbn = Some("9780387401225".into());
+    book.document_type = DocumentType::Book;
+    db.upsert_document(&book).unwrap();
+
+    let loaded = db.get_document("book_1").unwrap().unwrap();
+    assert_eq!(loaded.isbn.as_deref(), Some("9780387401225"));
+
+    // Lookup using ISBN-10 should normalize and match the stored ISBN-13 record
+    let matches = db.get_documents_by_isbn("0-387-40122-9").unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, "book_1");
 }

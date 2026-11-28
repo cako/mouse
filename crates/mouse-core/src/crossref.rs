@@ -81,86 +81,361 @@ impl CrossRefClient {
         title: &str,
         author: &str,
     ) -> Result<Option<CrossRefMetadata>, CrossRefError> {
+        self.search_bibliographic_inner(title, author, false)
+    }
+
+    /// Searches CrossRef for book-level works matching `title` and `author`.
+    pub fn search_book(
+        &self,
+        title: &str,
+        author: &str,
+    ) -> Result<Option<CrossRefMetadata>, CrossRefError> {
+        self.search_bibliographic_inner(title, author, true)
+    }
+
+    fn search_bibliographic_inner(
+        &self,
+        title: &str,
+        author: &str,
+        books_only: bool,
+    ) -> Result<Option<CrossRefMetadata>, CrossRefError> {
         let client = self.client.clone();
         let title_s = title.to_string();
         let author_s = author.to_string();
 
         crate::run_blocking_safe(move || {
             let url = "https://api.crossref.org/works";
-            let resp = client
-                .get(url)
-                .query(&[
-                    ("query.bibliographic", title_s.as_str()),
-                    ("query.author", author_s.as_str()),
-                    ("rows", "1"),
-                ])
-                .send()?;
 
-            if !resp.status().is_success() {
+            let search_with_author =
+                |auth_opt: Option<&str>| -> Result<Option<Value>, CrossRefError> {
+                    let mut req = client
+                        .get(url)
+                        .query(&[("query.title", title_s.as_str()), ("rows", "5")]);
+                    if books_only {
+                        req = req.query(&[(
+                            "filter",
+                            "type:book,type:monograph,type:edited-book,type:reference-book",
+                        )]);
+                    }
+                    if let Some(a) = auth_opt {
+                        req = req.query(&[("query.author", a)]);
+                    }
+                    let resp = req.send()?;
+                    if !resp.status().is_success() {
+                        return Ok(None);
+                    }
+                    let body_val: Value = resp
+                        .json()
+                        .map_err(|e| CrossRefError::Json(e.to_string()))?;
+                    Ok(Some(body_val))
+                };
+
+            let author_trimmed = author_s.trim();
+            let has_author = !author_trimmed.is_empty()
+                && crate::text_utils::is_plausible_author_name(author_trimmed);
+
+            let body_val = if has_author {
+                match search_with_author(Some(author_trimmed))? {
+                    Some(b) => {
+                        let has_items = b
+                            .pointer("/message/items")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| !arr.is_empty())
+                            .unwrap_or(false);
+                        if has_items {
+                            Some(b)
+                        } else {
+                            search_with_author(None)?
+                        }
+                    }
+                    None => search_with_author(None)?,
+                }
+            } else {
+                search_with_author(None)?
+            };
+
+            let Some(body_val) = body_val else {
                 return Ok(None);
-            }
+            };
 
-            let body_val: Value = resp
-                .json()
-                .map_err(|e| CrossRefError::Json(e.to_string()))?;
             if let Some(items) = body_val
                 .pointer("/message/items")
                 .and_then(|v| v.as_array())
             {
-                if let Some(top_item) = items.first() {
-                    // Verify candidate title similarity
-                    if let Some(top_title) = top_item
+                let norm_orig: String = title_s
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                let words_orig: std::collections::HashSet<String> = title_s
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() > 2)
+                    .map(|w| w.to_lowercase())
+                    .collect();
+
+                struct Candidate<'a> {
+                    item: &'a Value,
+                    exact_title: bool,
+                    valid_substring: bool,
+                    dice: f64,
+                    score: f64,
+                    author_matched: bool,
+                    is_journal: bool,
+                    book_rank: u8,
+                }
+
+                let mut candidates = Vec::new();
+
+                for item in items {
+                    let cand_title = match item
                         .get("title")
                         .and_then(|t| t.as_array())
                         .and_then(|a| a.first())
                         .and_then(|s| s.as_str())
                     {
-                        let score = top_item
-                            .get("score")
-                            .and_then(|s| s.as_f64())
-                            .unwrap_or(0.0);
-                        let norm_top = top_title
-                            .to_lowercase()
-                            .chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .collect::<String>();
-                        let norm_orig = title_s
-                            .to_lowercase()
-                            .chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .collect::<String>();
-                        let words_orig: Vec<&str> = title_s
-                            .split(|c: char| !c.is_alphanumeric())
-                            .filter(|w| w.len() > 3)
-                            .collect();
-                        let words_top: Vec<&str> = top_title
-                            .split(|c: char| !c.is_alphanumeric())
-                            .filter(|w| w.len() > 3)
-                            .collect();
-                        let matches = words_orig
-                            .iter()
-                            .filter(|w| words_top.iter().any(|t| t.eq_ignore_ascii_case(w)))
-                            .count();
-                        let overlap = if !words_orig.is_empty() {
-                            (matches as f64) / (words_orig.len() as f64)
-                        } else {
-                            0.0
-                        };
+                        Some(t) => t,
+                        None => continue,
+                    };
 
-                        if score >= 20.0
-                            && (norm_top.contains(&norm_orig)
-                                || norm_orig.contains(&norm_top)
-                                || norm_top == norm_orig
-                                || overlap >= 0.65)
-                        {
-                            return parse_crossref_message(top_item).map(Some);
-                        }
+                    let work_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    let book_rank = book_work_rank(work_type);
+                    if books_only && (book_rank == 0 || is_generic_book_part_title(cand_title)) {
+                        continue;
                     }
+
+                    let score = item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+                    let norm_cand: String = cand_title
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+
+                    let words_cand: std::collections::HashSet<String> = cand_title
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| w.len() > 2)
+                        .map(|w| w.to_lowercase())
+                        .collect();
+                    let matches = words_orig.intersection(&words_cand).count();
+                    let total_words = words_orig.len() + words_cand.len();
+                    let dice = if total_words > 0 {
+                        (2.0 * matches as f64) / (total_words as f64)
+                    } else {
+                        0.0
+                    };
+
+                    let len_ratio = if !norm_cand.is_empty() && !norm_orig.is_empty() {
+                        (norm_cand.len().min(norm_orig.len()) as f64)
+                            / (norm_cand.len().max(norm_orig.len()) as f64)
+                    } else {
+                        0.0
+                    };
+                    let substring_title = (norm_cand.contains(&norm_orig)
+                        || norm_orig.contains(&norm_cand))
+                        && !norm_orig.is_empty();
+
+                    let author_matched = if has_author {
+                        item.get("author")
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|author_val| {
+                                    let fam = author_val
+                                        .get("family")
+                                        .and_then(|f| f.as_str())
+                                        .unwrap_or("");
+                                    let full = author_val
+                                        .get("name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("");
+                                    if fam.is_empty() && full.is_empty() {
+                                        return false;
+                                    }
+                                    fam.eq_ignore_ascii_case(author_trimmed)
+                                        || (!fam.is_empty()
+                                            && author_trimmed
+                                                .split(|c: char| !c.is_alphanumeric())
+                                                .any(|w| w.eq_ignore_ascii_case(fam)))
+                                        || (!full.is_empty()
+                                            && (full.eq_ignore_ascii_case(author_trimmed)
+                                                || full
+                                                    .to_lowercase()
+                                                    .contains(&author_trimmed.to_lowercase())))
+                                })
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+
+                    let is_journal = work_type == "journal-article";
+
+                    let exact_title = norm_cand == norm_orig;
+                    let valid_substring = substring_title
+                        && (len_ratio >= 0.60
+                            || (has_author && author_matched && len_ratio >= 0.40));
+
+                    let is_valid = if books_only && has_author && !author_matched {
+                        false
+                    } else if exact_title {
+                        true
+                    } else if has_author {
+                        if !author_matched {
+                            false
+                        } else {
+                            score >= 20.0 && (valid_substring || dice >= 0.65)
+                        }
+                    } else {
+                        score >= 25.0 && ((valid_substring && dice >= 0.70) || dice >= 0.80)
+                    };
+
+                    if is_valid {
+                        candidates.push(Candidate {
+                            item,
+                            exact_title,
+                            valid_substring,
+                            dice,
+                            score,
+                            author_matched,
+                            is_journal,
+                            book_rank,
+                        });
+                    }
+                }
+
+                // Rank candidates:
+                // 1. Exact title match
+                // 2. Author match
+                // 3. Book-level type (when books_only) or journal article over proceedings
+                // 4. Substring title match
+                // 5. Higher Dice word similarity
+                // 6. CrossRef relevance score
+                candidates.sort_by(|a, b| {
+                    b.exact_title
+                        .cmp(&a.exact_title)
+                        .then_with(|| b.author_matched.cmp(&a.author_matched))
+                        .then_with(|| {
+                            if books_only {
+                                b.book_rank.cmp(&a.book_rank)
+                            } else {
+                                b.is_journal.cmp(&a.is_journal)
+                            }
+                        })
+                        .then_with(|| b.valid_substring.cmp(&a.valid_substring))
+                        .then_with(|| {
+                            b.dice
+                                .partial_cmp(&a.dice)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| {
+                            b.score
+                                .partial_cmp(&a.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+
+                if let Some(best) = candidates.first() {
+                    return parse_crossref_message(best.item).map(Some);
                 }
             }
             Ok(None)
         })
     }
+
+    /// Fetches book metadata by ISBN via CrossRef `/works?filter=isbn:{isbn},type:...`.
+    pub fn fetch_by_isbn(&self, isbn: &str) -> Result<Option<CrossRefMetadata>, CrossRefError> {
+        let Some(clean_isbn) = crate::isbn::normalize_isbn(isbn) else {
+            return Ok(None);
+        };
+        let client = self.client.clone();
+
+        crate::run_blocking_safe(move || {
+            let filter_val = format!(
+                "isbn:{clean_isbn},type:book,type:monograph,type:edited-book,type:reference-book,type:book-series,type:book-set"
+            );
+            let resp = client
+                .get("https://api.crossref.org/works")
+                .query(&[("filter", filter_val.as_str()), ("rows", "5")])
+                .send()?;
+            if !resp.status().is_success() {
+                return Ok(None);
+            }
+            let body_val: Value = resp
+                .json()
+                .map_err(|e| CrossRefError::Json(e.to_string()))?;
+            let Some(items) = body_val
+                .pointer("/message/items")
+                .and_then(|v| v.as_array())
+            else {
+                return Ok(None);
+            };
+
+            let best = items
+                .iter()
+                .filter(|item| {
+                    let work_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    let title = item
+                        .get("title")
+                        .and_then(|t| t.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    book_work_rank(work_type) > 0 && !is_generic_book_part_title(title)
+                })
+                .max_by_key(|item| {
+                    let work_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    book_work_rank(work_type)
+                });
+            if let Some(item) = best {
+                return parse_crossref_message(item).map(Some);
+            }
+            Ok(None)
+        })
+    }
+}
+
+fn book_work_rank(work_type: &str) -> u8 {
+    match work_type {
+        "book" | "monograph" | "edited-book" | "reference-book" => 2,
+        "book-series" | "book-set" => 1,
+        _ => 0,
+    }
+}
+
+fn is_generic_book_part_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "references"
+            | "bibliography"
+            | "index"
+            | "author index"
+            | "subject index"
+            | "preface"
+            | "foreword"
+            | "introduction"
+            | "contents"
+            | "table of contents"
+            | "title page"
+            | "frontmatter"
+            | "backmatter"
+            | "copyright"
+            | "book review"
+            | "book reviews"
+            | "errata"
+            | "acknowledgments"
+            | "acknowledgements"
+            | "glossary"
+            | "notation"
+            | "exercises"
+            | "solutions"
+            | "list of figures"
+            | "list of tables"
+    ) {
+        return true;
+    }
+
+    ["chapter ", "appendix ", "part ", "section ", "book review"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefError> {
@@ -302,15 +577,40 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
                 .and_then(|u| u.as_str())
                 .map(|s| s.trim().to_string());
 
-            let id = if let Some(d) = &ref_doi {
+            let (parsed_title, parsed_authors, parsed_year, parsed_venue, parsed_doi, parsed_arxiv) =
+                if let Some(ref raw) = raw_citation {
+                    let p = crate::citation_parser::parse_citation_string(raw);
+                    (p.title, p.authors, p.year, p.venue, p.doi, p.arxiv_id)
+                } else {
+                    (None, Vec::new(), None, None, None, None)
+                };
+
+            let final_title = ref_title.or(parsed_title);
+            let final_authors = if let Some(a) = ref_author {
+                vec![a]
+            } else {
+                parsed_authors
+            };
+            let final_year = ref_year.or(parsed_year);
+            let final_venue = ref_venue.or(parsed_venue);
+            let final_doi = ref_doi.or(parsed_doi);
+            let final_arxiv = parsed_arxiv;
+
+            let simhash = crate::simhash::compute_paper_simhash(
+                final_title.as_deref().unwrap_or(""),
+                final_authors.first().map(|a| a.last_name.as_str()),
+                final_year,
+            );
+
+            let id = if let Some(d) = &final_doi {
                 format!("doi:{}", d.to_lowercase())
-            } else if let Some(t) = &ref_title {
+            } else if let Some(t) = &final_title {
                 let norm = t
                     .to_lowercase()
                     .chars()
                     .filter(|c| c.is_alphanumeric())
                     .collect::<String>();
-                format!("ref:{}:{}", ref_year.unwrap_or(0), norm)
+                format!("ref:{}:{}", final_year.unwrap_or(0), norm)
             } else {
                 format!("ref:{}:{i}", doi.as_deref().unwrap_or("anon"))
             };
@@ -318,15 +618,15 @@ fn parse_crossref_message(message: &Value) -> Result<CrossRefMetadata, CrossRefE
             references.push(ReferenceNode {
                 id,
                 raw_citation,
-                title: ref_title,
-                authors: ref_author.into_iter().collect(),
-                year: ref_year,
-                venue: ref_venue,
+                title: final_title,
+                authors: final_authors,
+                year: final_year,
+                venue: final_venue,
                 venue_short: None,
-                doi: ref_doi,
-                arxiv_id: None,
+                doi: final_doi,
+                arxiv_id: final_arxiv,
                 resolved_document_id: None,
-                simhash: None,
+                simhash: Some(simhash),
                 abstract_text: None,
                 global_citations: None,
             });
@@ -423,5 +723,76 @@ mod tests {
         assert!(res.is_some());
         let meta = res.unwrap();
         assert_eq!(meta.doi.as_deref(), Some("10.1190/1.1443620"));
+    }
+
+    #[test]
+    fn test_search_bibliographic_alkhalifah() {
+        let client = CrossRefClient::new();
+        let res = client
+            .search_bibliographic(
+                "Velocity analysis for transversely isotropic media",
+                "Alkhalifah",
+            )
+            .unwrap();
+        assert!(res.is_some());
+        let meta = res.unwrap();
+        assert_eq!(meta.doi.as_deref(), Some("10.1190/1.1443888"));
+        assert!(
+            meta.venue.as_deref().unwrap_or("").contains("Geophysics"),
+            "Expected Geophysics venue, got: {:?}",
+            meta.venue
+        );
+        assert!(meta.authors.iter().any(|a| a.last_name == "Alkhalifah"));
+        assert!(meta.authors.iter().any(|a| a.last_name == "Tsvankin"));
+    }
+
+    #[test]
+    fn test_search_bibliographic_rejects_spurious_real_numbers_overlap() {
+        let client = CrossRefClient::new();
+        let res = client
+            .search_bibliographic("How Real are the Real Numbers", "Sher")
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "Expected no spurious match for Jeremy Sher's 1999 paper, but got: {:?}",
+            res
+        );
+    }
+
+    #[test]
+    fn test_book_work_rank_and_generic_part_titles() {
+        assert_eq!(book_work_rank("book"), 2);
+        assert_eq!(book_work_rank("monograph"), 2);
+        assert_eq!(book_work_rank("edited-book"), 2);
+        assert_eq!(book_work_rank("reference-book"), 2);
+        assert_eq!(book_work_rank("book-series"), 1);
+        assert_eq!(book_work_rank("book-set"), 1);
+        assert_eq!(book_work_rank("book-chapter"), 0);
+        assert_eq!(book_work_rank("journal-article"), 0);
+        assert_eq!(book_work_rank("other"), 0);
+
+        assert!(is_generic_book_part_title("References"));
+        assert!(is_generic_book_part_title("Author Index"));
+        assert!(is_generic_book_part_title("Book Review"));
+        assert!(is_generic_book_part_title(
+            "Chapter 14: Classical Mechanics"
+        ));
+        assert!(is_generic_book_part_title("Appendix D: Rough-Background"));
+        assert!(is_generic_book_part_title("Preface"));
+        assert!(is_generic_book_part_title("Introduction"));
+        assert!(!is_generic_book_part_title("Introduction to Algorithms"));
+        assert!(!is_generic_book_part_title(
+            "A History of Western Philosophy"
+        ));
+    }
+
+    #[test]
+    fn test_fetch_by_isbn_rejects_book_chapters() {
+        let client = CrossRefClient::new();
+        // Vermeer 9781560803034 only has SEG chapter entries ("References") on CrossRef
+        let res = client.fetch_by_isbn("9781560803034").unwrap();
+        if let Some(meta) = res {
+            assert!(!is_generic_book_part_title(&meta.title));
+        }
     }
 }

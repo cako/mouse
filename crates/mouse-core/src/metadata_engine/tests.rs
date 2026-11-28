@@ -389,3 +389,296 @@ fn test_alkhalifah_tsvankin_authors() {
         assert_eq!(doc.venue.as_deref(), Some("Geophysics"));
     }
 }
+
+#[test]
+fn test_parse_djvu_metadata_and_extensions() {
+    let raw = "\
+title\t\"Wavefield \\\"Imaging\\\" in Anisotropic Media\\\\Part 1\"\n\
+author\t\"Alice Smith, Bob Jones\"\n\
+creator\t\"Ignored Creator\"\n\
+keywords\t\"seismology, anisotropy; migration\"\n\
+creationdate\t\"1999-05-01\"\n\
+year\t\"2014\"\n";
+
+    let (title, authors, keywords, year) = parse_djvu_metadata(raw);
+    assert_eq!(
+        title.as_deref(),
+        Some("Wavefield \"Imaging\" in Anisotropic Media\\Part 1")
+    );
+    assert_eq!(authors.len(), 2);
+    assert_eq!(authors[0].full_name(), "Alice Smith");
+    assert_eq!(authors[1].full_name(), "Bob Jones");
+    assert_eq!(keywords, vec!["seismology", "anisotropy", "migration"]);
+    assert_eq!(year, Some(2014));
+
+    assert!(!is_valid_embedded_title("scan.djvu"));
+    assert!(!is_valid_embedded_title("scan.djv"));
+    assert_eq!(
+        extract_arxiv_id_from_context("2010.11929.djvu", ""),
+        Some("2010.11929".to_string())
+    );
+    assert_eq!(
+        extract_arxiv_id_from_context("2010.11929.DJV", ""),
+        Some("2010.11929".to_string())
+    );
+    assert!(crate::model::is_raw_hash_filename("1805.02632.djvu"));
+    assert!(crate::model::is_raw_hash_filename("book0.djv"));
+}
+
+fn djvulibre_tools_available() -> bool {
+    ["c44", "djvm", "djvused", "djvutxt", "ddjvu"]
+        .iter()
+        .all(|bin| {
+            std::process::Command::new("which")
+                .arg(bin)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+}
+
+fn write_test_ppm(path: &Path) {
+    let mut bytes = Vec::from(b"P6\n64 64\n255\n".as_slice());
+    bytes.extend(std::iter::repeat_n(240u8, 64 * 64 * 3));
+    std::fs::write(path, bytes).expect("write test ppm");
+}
+
+#[test]
+fn test_djvu_multipage_extraction_pipeline() {
+    if !djvulibre_tools_available() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let ppm1 = dir.path().join("p1.ppm");
+    let ppm2 = dir.path().join("p2.ppm");
+    let djvu1 = dir.path().join("p1.djvu");
+    let djvu2 = dir.path().join("p2.djvu");
+    let bundled = dir.path().join("sample_paper.djvu");
+
+    write_test_ppm(&ppm1);
+    write_test_ppm(&ppm2);
+
+    assert!(std::process::Command::new("c44")
+        .arg(&ppm1)
+        .arg(&djvu1)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("c44")
+        .arg(&ppm2)
+        .arg(&djvu2)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("djvm")
+        .arg("-c")
+        .arg(&bundled)
+        .arg(&djvu1)
+        .arg(&djvu2)
+        .status()
+        .unwrap()
+        .success());
+
+    let script = r#"create-shared-ant
+set-meta
+title	"Elastic Wave Inversion in Heterogeneous Media"
+author	"Jane Doe, John Roe"
+keywords	"inversion, seismic"
+year	"2021"
+doi	"10.1190/geo2021-0001.1"
+.
+select 1
+set-txt
+(page 0 0 64 64 "Elastic Wave Inversion in Heterogeneous Media\nPublished 2021\nAbstract: We study seismic wave propagation and inversion results in detail.\nDOI: 10.1190/geo2021-0001.1\n")
+.
+select 2
+set-txt
+(page 0 0 64 64 "Discussion and conclusions on wavefield analysis.\n\nREFERENCES\n\nTarantola, A., 1986, A strategy for nonlinear elastic inversion of seismic reflection data: Geophysics, 51, 1893-1903.\nVirieux, J., 1984, SH-wave propagation in heterogeneous media: Geophysics, 49, 1933-1942.\n")
+.
+"#;
+    let script_path = dir.path().join("inject.dsed");
+    std::fs::write(&script_path, script).unwrap();
+    assert!(std::process::Command::new("djvused")
+        .arg("-f")
+        .arg(&script_path)
+        .arg("-s")
+        .arg(&bundled)
+        .status()
+        .unwrap()
+        .success());
+
+    assert_eq!(get_pdf_page_count(&bundled), Some(2));
+
+    let (emb_title, emb_authors, emb_kw, emb_year, raw_info) = extract_pdf_embedded_info(&bundled);
+    assert_eq!(
+        emb_title.as_deref(),
+        Some("Elastic Wave Inversion in Heterogeneous Media")
+    );
+    assert_eq!(emb_authors.len(), 2);
+    assert_eq!(emb_authors[0].full_name(), "Jane Doe");
+    assert_eq!(emb_authors[1].full_name(), "John Roe");
+    assert_eq!(emb_kw, vec!["inversion", "seismic"]);
+    assert_eq!(emb_year, Some(2021));
+    assert!(raw_info.contains("10.1190/geo2021-0001.1"));
+
+    let (header, pages) = extract_pdf_header_text(&bundled);
+    assert_eq!(pages, 2);
+    assert!(header.contains("Elastic Wave Inversion"));
+
+    let (fulltext_opt, fmt) = extract_fulltext(&bundled);
+    assert_eq!(fmt, FulltextFormat::Txt);
+    let fulltext = fulltext_opt.expect("fulltext extracted");
+    assert!(fulltext.contains("Abstract:"));
+    assert!(fulltext.contains("REFERENCES"));
+
+    let refs = locate_and_extract_references_text(&bundled, None).expect("references found");
+    assert!(refs.contains("Tarantola, A., 1986"));
+
+    let pngs = render_pdf_pages_to_png(&bundled, 1, 2);
+    assert_eq!(pngs.len(), 2);
+    for png in &pngs {
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    let doc = smart_extract_local(&bundled);
+    assert!(doc.is_djvu());
+    assert_eq!(doc.title, "Elastic Wave Inversion in Heterogeneous Media");
+    assert_eq!(doc.year, Some(2021));
+    assert_eq!(doc.doi.as_deref(), Some("10.1190/geo2021-0001.1"));
+    assert_eq!(doc.processing_status, ProcessingStatus::Parsed);
+}
+
+#[test]
+fn test_djvu_single_page_textless_handles_clamping_and_empty_text() {
+    if !djvulibre_tools_available() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let ppm = dir.path().join("blank.ppm");
+    let djvu = dir.path().join("blank.djvu");
+    write_test_ppm(&ppm);
+
+    assert!(std::process::Command::new("c44")
+        .arg(&ppm)
+        .arg(&djvu)
+        .status()
+        .unwrap()
+        .success());
+
+    assert_eq!(get_pdf_page_count(&djvu), Some(1));
+    assert_eq!(extract_fulltext(&djvu), (None, FulltextFormat::None));
+
+    let (header, pages) = extract_pdf_header_text(&djvu);
+    assert_eq!(pages, 1);
+    assert!(header.is_empty());
+}
+
+#[test]
+fn test_apply_arxiv_tex_fulltext_replaces_local_pdftotext() {
+    let mut doc = crate::test_utils::mock_document("ax_replace", "Wavefield Paper");
+    doc.pdftotext_content = Some("local extracted text".to_string());
+    doc.fulltext_content = Some("local extracted text".to_string());
+    doc.fulltext_format = FulltextFormat::Txt;
+    doc.tags.push("arxiv:no_tex".to_string());
+
+    let tex = "\\section{Intro} Exact LaTeX source".to_string();
+    apply_arxiv_tex_fulltext(&mut doc, tex.clone(), Vec::new());
+
+    assert_eq!(doc.tex_content.as_deref(), Some(tex.as_str()));
+    assert_eq!(doc.fulltext_content.as_deref(), Some(tex.as_str()));
+    assert_eq!(doc.fulltext_format, FulltextFormat::Tex);
+    assert!(doc.pdftotext_content.is_none());
+    assert!(!doc.tags.iter().any(|t| t == "arxiv:no_tex"));
+}
+
+#[test]
+fn test_extract_references_snippet_multibyte_utf8_at_byte_100() {
+    let body_prefix =
+        "Introduction body text repeated so references appear after the 25 percent threshold.\n"
+            .repeat(6);
+    // "\nREFERENCES\n" is 12 bytes, then 86 ASCII bytes -> byte 98..101 is '”' (3 bytes), straddling byte 100
+    let refs_header = "\nREFERENCES\n";
+    let pad = "a".repeat(86);
+    let text = format!(
+        "{body_prefix}{refs_header}{pad}” rest of reference entry [1] Smith et al., 2011.\n\nAPPENDIX A\nProof details."
+    );
+    let ref_start = text.find("\nREFERENCES\n").unwrap();
+    assert!(!text[ref_start..].is_char_boundary(100));
+
+    let snippet = extract_references_snippet_from_text(&text)
+        .expect("should extract snippet without panicking");
+    assert!(snippet.contains("REFERENCES"));
+    assert!(snippet.contains("Smith et al., 2011."));
+    assert!(!snippet.contains("APPENDIX A"));
+}
+
+#[test]
+fn test_book_filename_fallback_and_toc_index_snippets() {
+    let (t1, a1) = parse_book_filename_fallback(
+        "Bridges, Douglas S.; Vîţa, Luminiţa Simona - Techniques of Constructive Analysis - 9780387336466",
+    );
+    assert_eq!(t1.as_deref(), Some("Techniques of Constructive Analysis"));
+    assert_eq!(a1.len(), 2);
+    assert_eq!(a1[0].last_name, "Bridges");
+    assert_eq!(a1[1].last_name, "Vîţa");
+
+    let (t2, a2) = parse_book_filename_fallback(
+        "Keisler, H. Jerome - Foundations of Infinitesimal Calculus - free",
+    );
+    assert_eq!(t2.as_deref(), Some("Foundations of Infinitesimal Calculus"));
+    assert_eq!(a2.len(), 1);
+    assert_eq!(a2[0].last_name, "Keisler");
+
+    let (t3, a3) = parse_book_filename_fallback(
+        "Bishop, Errett - Foundations of Constructive Analysis - noisbn",
+    );
+    assert_eq!(t3.as_deref(), Some("Foundations of Constructive Analysis"));
+    assert_eq!(a3.len(), 1);
+    assert_eq!(a3[0].last_name, "Bishop");
+
+    let (t4, a4) = parse_book_filename_fallback(
+        "Gasquet, Claude; Witomski, Patrick - Analyse de Fourier et applications - ",
+    );
+    assert_eq!(t4.as_deref(), Some("Analyse de Fourier et applications"));
+    assert_eq!(a4.len(), 2);
+
+    let (t5, a5) = parse_book_filename_fallback(
+        "Sasane, Amol - 9781786343338 - A Friendly Approach to Functional Analysis",
+    );
+    assert_eq!(
+        t5.as_deref(),
+        Some("A Friendly Approach to Functional Analysis")
+    );
+    assert_eq!(a5.len(), 1);
+    assert_eq!(a5[0].last_name, "Sasane");
+
+    let toc_text = "Preface\nThanks to everyone.\n\nContents\n\n1. Metric Spaces ........... 1\n2. Normed Spaces ........... 45\n";
+    let toc = extract_toc_snippet_from_text(toc_text).expect("toc found");
+    assert!(toc.starts_with("Contents"));
+    assert!(toc.contains("Metric Spaces"));
+
+    let idx_text = "Appendix B\nProof details.\n\nIndex\n\nabsolute value, 30\ncompactly generated, 104\nnormed space, 48\n";
+    let idx = extract_index_snippet_from_text(idx_text).expect("index found");
+    assert!(idx.starts_with("Index"));
+    assert!(idx.contains("compactly generated"));
+}
+
+#[test]
+fn test_book_real_sample_extraction_if_present() {
+    let sample_pdf = std::path::PathBuf::from(
+        "/home/cdacosta/Books/Mathematics/Analysis/Bridges, Douglas S.; Vîţa, Luminiţa Simona - Techniques of Constructive Analysis - 9780387336466.pdf",
+    );
+    if sample_pdf.exists() {
+        let doc = smart_extract_local(&sample_pdf);
+        assert_eq!(doc.isbn.as_deref(), Some("9780387336466"));
+        assert_eq!(doc.doc_type(), crate::model::DocumentType::Book);
+        assert_eq!(doc.title, "Techniques of Constructive Analysis");
+        assert!(!doc.authors.is_empty());
+
+        let toc_idx = extract_book_toc_and_index(&sample_pdf).expect("ToC and Index extracted");
+        assert!(toc_idx.contains("=== TABLE OF CONTENTS ==="));
+        assert!(toc_idx.contains("=== INDEX ==="));
+        assert!(toc_idx.len() < 100_000);
+    }
+}
