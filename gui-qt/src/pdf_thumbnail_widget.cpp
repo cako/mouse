@@ -51,6 +51,7 @@ namespace {
 }  // namespace
 
 PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
+    setObjectName(QStringLiteral("pdfThumbnailFrame"));
     setFrameShape(QFrame::StyledPanel);
     setFrameShadow(QFrame::Plain);
     setMinimumWidth(220);
@@ -60,12 +61,14 @@ PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
     layout->setSpacing(4);
 
     image_label_ = new QLabel(this);
+    image_label_->setObjectName(QStringLiteral("pdfThumbnailImage"));
     image_label_->setAlignment(Qt::AlignCenter);
     image_label_->setMinimumHeight(290);
     image_label_->setWordWrap(true);
     image_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
     caption_label_ = new QLabel(this);
+    caption_label_->setObjectName(QStringLiteral("pdfThumbnailCaption"));
     caption_label_->setAlignment(Qt::AlignCenter);
     caption_label_->setWordWrap(false);
 
@@ -106,6 +109,12 @@ void PdfThumbnailWidget::clear() {
     setCursor(Qt::ArrowCursor);
     show_placeholder(QStringLiteral("Select a paper"));
     caption_label_->setText(QStringLiteral("Preview"));
+}
+
+void PdfThumbnailWidget::apply_font(const QFont& base_font) {
+    setFont(base_font);
+    image_label_->setFont(base_font);
+    caption_label_->setFont(base_font);
 }
 
 void PdfThumbnailWidget::start_pending_preview() {

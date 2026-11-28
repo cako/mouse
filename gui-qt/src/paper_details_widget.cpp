@@ -28,11 +28,9 @@ namespace {
 
 [[nodiscard]] QString format_doc_type(const QString& raw_type) {
     if (raw_type.isEmpty()) {
-        return QStringLiteral("Document");
+        return QStringLiteral("DOCUMENT");
     }
-    QString out = raw_type.trimmed();
-    out[0] = out[0].toUpper();
-    return out;
+    return raw_type.trimmed().toUpper();
 }
 
 [[nodiscard]] QString format_file_size(std::int64_t bytes) {
@@ -62,24 +60,28 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
 
     content_widget_ = new QWidget(this);
+    content_widget_->setObjectName(QStringLiteral("detailsScrollContent"));
     auto* root = new QVBoxLayout(content_widget_);
     root->setContentsMargins(10, 10, 10, 10);
     root->setSpacing(8);
 
     empty_label_ = new QLabel(QStringLiteral("Select a paper to view details."), content_widget_);
+    empty_label_->setObjectName(QStringLiteral("detailsEmptyLabel"));
     empty_label_->setAlignment(Qt::AlignCenter);
     root->addWidget(empty_label_);
 
     details_body_ = new QWidget(content_widget_);
+    details_body_->setObjectName(QStringLiteral("detailsBody"));
     auto* body = new QVBoxLayout(details_body_);
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(8);
 
     type_label_ = new QLabel(details_body_);
-    type_label_->setStyleSheet(QStringLiteral("color: palette(highlight); font-weight: 600;"));
+    type_label_->setObjectName(QStringLiteral("docTypeLabel"));
     body->addWidget(type_label_);
 
     title_label_ = make_value_label(details_body_);
+    title_label_->setObjectName(QStringLiteral("detailsTitleLabel"));
     body->addWidget(title_label_);
 
     form_layout_ = new QFormLayout();
@@ -98,14 +100,14 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     keywords_val_ = make_value_label(details_body_);
     file_val_ = make_value_label(details_body_);
 
-    form_layout_->addRow(QStringLiteral("Authors:"), authors_val_);
-    form_layout_->addRow(QStringLiteral("Venue:"), venue_val_);
-    form_layout_->addRow(QStringLiteral("Year:"), date_val_);
-    form_layout_->addRow(QStringLiteral("Publisher:"), publisher_val_);
-    form_layout_->addRow(QStringLiteral("DOI:"), doi_val_);
-    form_layout_->addRow(QStringLiteral("arXiv:"), arxiv_val_);
-    form_layout_->addRow(QStringLiteral("Keywords:"), keywords_val_);
-    form_layout_->addRow(QStringLiteral("File:"), file_val_);
+    add_meta_row(QStringLiteral("Authors:"), authors_val_);
+    add_meta_row(QStringLiteral("Venue:"), venue_val_);
+    add_meta_row(QStringLiteral("Year:"), date_val_);
+    add_meta_row(QStringLiteral("Publisher:"), publisher_val_);
+    add_meta_row(QStringLiteral("DOI:"), doi_val_);
+    add_meta_row(QStringLiteral("arXiv:"), arxiv_val_);
+    add_meta_row(QStringLiteral("Keywords:"), keywords_val_);
+    add_meta_row(QStringLiteral("File:"), file_val_);
     body->addLayout(form_layout_);
 
     auto* actions_row = new QHBoxLayout();
@@ -115,6 +117,10 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     open_btn_ = new QPushButton(QStringLiteral("Open PDF"), details_body_);
     reveal_btn_ = new QPushButton(QStringLiteral("Reveal Folder"), details_body_);
     copy_path_btn_ = new QPushButton(QStringLiteral("Copy Path"), details_body_);
+
+    open_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    reveal_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    copy_path_btn_->setObjectName(QStringLiteral("detailsActionButton"));
 
     open_btn_->setFocusPolicy(Qt::NoFocus);
     reveal_btn_->setFocusPolicy(Qt::NoFocus);
@@ -127,7 +133,9 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     body->addLayout(actions_row);
 
     abstract_heading_ = new QLabel(QStringLiteral("Abstract"), details_body_);
+    abstract_heading_->setObjectName(QStringLiteral("detailsAbstractHeading"));
     abstract_val_ = make_value_label(details_body_);
+    abstract_val_->setObjectName(QStringLiteral("detailsAbstractText"));
     body->addWidget(abstract_heading_);
     body->addWidget(abstract_val_);
     body->addStretch(1);
@@ -240,6 +248,15 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
     setFont(base_font);
     content_widget_->setFont(base_font);
 
+    // Qt stylesheets block parent->child font propagation on QLabel/QPushButton,
+    // so apply the zoomed font explicitly to every child widget.
+    for (QLabel* lbl : content_widget_->findChildren<QLabel*>()) {
+        lbl->setFont(base_font);
+    }
+    for (QPushButton* btn : content_widget_->findChildren<QPushButton*>()) {
+        btn->setFont(base_font);
+    }
+
     QFont title_font = base_font;
     title_font.setBold(true);
     if (base_font.pointSizeF() > 0.0) {
@@ -257,6 +274,14 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
     }
     small_font.setBold(true);
     type_label_->setFont(small_font);
+}
+
+void PaperDetailsWidget::add_meta_row(const QString& label_text, QLabel* field_label) {
+    field_label->setObjectName(QStringLiteral("detailsValueLabel"));
+    auto* key_label = new QLabel(label_text, details_body_);
+    key_label->setObjectName(QStringLiteral("detailsMetaLabel"));
+    key_label->setAlignment(Qt::AlignRight | Qt::AlignTop);
+    form_layout_->addRow(key_label, field_label);
 }
 
 void PaperDetailsWidget::set_form_row(QLabel* field_label,

@@ -29,6 +29,8 @@ add_library(mouse_qt_core STATIC
     src/paper.hpp
     src/database.hpp
     src/database.cpp
+    src/settings.hpp
+    src/settings.cpp
 )
 target_include_directories(mouse_qt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mouse_qt_core PUBLIC Qt6::Core SQLite::SQLite3)
@@ -44,6 +46,8 @@ add_executable(mouse-qt
     src/paper_table_model.cpp
     src/pdf_thumbnail_widget.hpp
     src/pdf_thumbnail_widget.cpp
+    src/theme.hpp
+    src/theme.cpp
 )
 target_link_libraries(mouse-qt PRIVATE mouse_qt_core Qt6::Widgets)
 mouse_configure_warnings(mouse-qt)
@@ -55,3 +59,10 @@ add_executable(mouse_qt_tests
 target_link_libraries(mouse_qt_tests PRIVATE mouse_qt_core)
 mouse_configure_warnings(mouse_qt_tests)
 add_test(NAME database_test COMMAND mouse_qt_tests)
+
+add_executable(mouse_qt_settings_tests
+    tests/settings_test.cpp
+)
+target_link_libraries(mouse_qt_settings_tests PRIVATE mouse_qt_core)
+mouse_configure_warnings(mouse_qt_settings_tests)
+add_test(NAME settings_test COMMAND mouse_qt_settings_tests)

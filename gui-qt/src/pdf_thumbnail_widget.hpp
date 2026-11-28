@@ -4,6 +4,7 @@
 #include <QPixmap>
 #include <QString>
 
+class QFont;
 class QLabel;
 class QMouseEvent;
 class QProcess;
@@ -12,7 +13,7 @@ class QTimer;
 
 namespace mouse {
 
-/// Async, disk-cached page-1 PDF thumbnail preview anchored in the bottom-left pane.
+/// Async, disk-cached page-1 PDF thumbnail preview anchored in the bottom-right pane.
 class PdfThumbnailWidget final : public QFrame {
     Q_OBJECT
 
@@ -22,6 +23,7 @@ public:
 
     void set_paper(const QString& doc_id, const QString& file_path);
     void clear();
+    void apply_font(const QFont& base_font);
 
 signals:
     void activated();

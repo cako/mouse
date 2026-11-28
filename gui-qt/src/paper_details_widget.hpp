@@ -29,6 +29,7 @@ signals:
     void status_message(const QString& msg);
 
 private:
+    void add_meta_row(const QString& label_text, QLabel* field_label);
     void set_form_row(QLabel* field_label, const QString& value, const QString& tooltip = {});
     void set_link_row(QLabel* field_label, const QString& display, const QString& url);
 

@@ -1,13 +1,22 @@
 #pragma once
 
 #include "database.hpp"
+#include "settings.hpp"
 
 #include <QMainWindow>
 #include <array>
 #include <filesystem>
 #include <optional>
 
+class QAction;
+class QCloseEvent;
+class QLabel;
 class QLineEdit;
+class QMenu;
+class QMoveEvent;
+class QResizeEvent;
+class QSpinBox;
+class QSplitter;
 class QTabWidget;
 class QTableView;
 class QTimer;
@@ -24,10 +33,16 @@ class MainWindow final : public QMainWindow {
     Q_OBJECT
 
 public:
-    explicit MainWindow(std::filesystem::path db_path, QWidget* parent = nullptr);
+    explicit MainWindow(std::filesystem::path db_path,
+                        std::filesystem::path settings_path,
+                        AppSettings settings,
+                        QWidget* parent = nullptr);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void moveEvent(QMoveEvent* event) override;
 
 private slots:
     void run_query();
@@ -42,33 +57,48 @@ private:
     };
 
     void setup_ui();
+    void setup_menu_bar();
     void setup_shortcuts();
     void on_scope_button_clicked(SearchField clicked_field);
     void set_search_fields(SearchField fields);
     void sync_scope_buttons();
+    void set_theme_mode(ThemeMode mode);
+    void set_zoom_level(int level, bool show_status);
     void adjust_zoom(int delta_steps);
     void reset_zoom();
     void apply_zoom(bool show_status = true);
+    void restore_layout();
+    void schedule_layout_save();
+    void capture_layout_into_settings();
+    void persist_settings();
     void update_inspector_for_row(int row);
     void open_paper_row(int row);
     [[nodiscard]] int selected_row() const;
 
-    static constexpr int kDefaultZoomSteps = 2;
-
     std::filesystem::path db_path_;
+    std::filesystem::path settings_path_;
+    AppSettings settings_;
     std::optional<Database> db_;
     SearchField current_fields_ = SearchField::DefaultFields;
     double base_font_pt_ = 10.0;
-    int zoom_steps_ = kDefaultZoomSteps;
+    bool restoring_layout_ = true;
 
     QLineEdit* search_edit_ = nullptr;
     std::array<ScopeButton, 4> scope_buttons_{};
+    QMenu* file_menu_ = nullptr;
+    QMenu* settings_menu_ = nullptr;
+    std::array<QAction*, 3> theme_actions_{};
+    QLabel* zoom_menu_label_ = nullptr;
+    QSpinBox* zoom_spin_ = nullptr;
+    QSplitter* main_splitter_ = nullptr;
+    QSplitter* right_splitter_ = nullptr;
     QTabWidget* inspector_tabs_ = nullptr;
     PaperDetailsWidget* details_widget_ = nullptr;
     PdfThumbnailWidget* thumbnail_widget_ = nullptr;
     QTableView* table_view_ = nullptr;
     PaperTableModel* model_ = nullptr;
     QTimer* search_timer_ = nullptr;
+    QTimer* layout_save_timer_ = nullptr;
 };
 
 }  // namespace mouse

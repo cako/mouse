@@ -1,0 +1,147 @@
+#include "settings.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path path;
+
+    TempDir() {
+        const auto stamp =
+            std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               ("mouse_qt_settings_test_" + std::to_string(stamp));
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void test_factory_defaults() {
+    const mouse::AppSettings defaults;
+    assert(defaults.theme == mouse::ThemeMode::System);
+    assert(defaults.zoom_level == 0);
+    assert(mouse::AppSettings::kFactoryZoomLevel == 0);
+}
+
+void test_missing_file_returns_defaults() {
+    TempDir dir;
+    const auto missing = dir.path / "does_not_exist.json";
+    const auto loaded = mouse::load_settings(missing);
+    assert(loaded.theme == mouse::ThemeMode::System);
+    assert(loaded.zoom_level == 0);
+}
+
+void test_round_trip_and_clamping() {
+    TempDir dir;
+    const auto cfg_path = dir.path / "nested" / "settings.json";
+
+    mouse::AppSettings s;
+    s.theme = mouse::ThemeMode::Dark;
+    s.zoom_level = 3;
+    assert(mouse::save_settings(cfg_path, s));
+
+    const auto loaded = mouse::load_settings(cfg_path);
+    assert(loaded.theme == mouse::ThemeMode::Dark);
+    assert(loaded.zoom_level == 3);
+
+    s.theme = mouse::ThemeMode::Light;
+    s.zoom_level = 999;
+    assert(mouse::save_settings(cfg_path, s));
+    const auto clamped_high = mouse::load_settings(cfg_path);
+    assert(clamped_high.theme == mouse::ThemeMode::Light);
+    assert(clamped_high.zoom_level == mouse::AppSettings::kMaxZoomLevel);
+
+    s.theme = mouse::ThemeMode::System;
+    s.zoom_level = -999;
+    assert(mouse::save_settings(cfg_path, s));
+    const auto clamped_low = mouse::load_settings(cfg_path);
+    assert(clamped_low.theme == mouse::ThemeMode::System);
+    assert(clamped_low.zoom_level == mouse::AppSettings::kMinZoomLevel);
+}
+
+void test_corrupt_json_falls_back_to_defaults() {
+    TempDir dir;
+    const auto bad_path = dir.path / "bad.json";
+    {
+        std::ofstream out(bad_path);
+        out << "{ not valid json !!!";
+    }
+    const auto loaded = mouse::load_settings(bad_path);
+    assert(loaded.theme == mouse::ThemeMode::System);
+    assert(loaded.zoom_level == 0);
+}
+
+void test_window_geometry_and_layout() {
+    TempDir dir;
+    const auto cfg_path = dir.path / "layout.json";
+
+    mouse::AppSettings s;
+    s.theme = mouse::ThemeMode::Dark;
+    s.zoom_level = 3;
+    s.window.x = 120;
+    s.window.y = 85;
+    s.window.width = 1440;
+    s.window.height = 900;
+    s.window.maximized = true;
+    s.column_widths = {80, 520, 210, 170};
+    s.main_splitter = {980, 440};
+    s.right_splitter = {420, 460};
+    assert(mouse::save_settings(cfg_path, s));
+
+    const auto loaded = mouse::load_settings(cfg_path);
+    assert(loaded.theme == mouse::ThemeMode::Dark);
+    assert(loaded.zoom_level == 3);
+    assert(loaded.window.x == 120);
+    assert(loaded.window.y == 85);
+    assert(loaded.window.width == 1440);
+    assert(loaded.window.height == 900);
+    assert(loaded.window.maximized);
+    assert((loaded.column_widths == std::vector<int>{80, 520, 210, 170}));
+    assert((loaded.main_splitter == std::vector<int>{980, 440}));
+    assert((loaded.right_splitter == std::vector<int>{420, 460}));
+
+    // Tiny invalid dimensions are ignored while theme/zoom remain intact.
+    const auto tiny_path = dir.path / "tiny.json";
+    {
+        std::ofstream out(tiny_path);
+        out << R"({"theme":"light","zoom_level":1,"window":{"x":10,"y":10,"width":10,"height":10}})";
+    }
+    const auto tiny_loaded = mouse::load_settings(tiny_path);
+    assert(tiny_loaded.theme == mouse::ThemeMode::Light);
+    assert(tiny_loaded.zoom_level == 1);
+    assert(!tiny_loaded.window.width.has_value());
+    assert(!tiny_loaded.window.height.has_value());
+
+    // Backward-compatible minimal settings file loads cleanly.
+    const auto minimal_path = dir.path / "minimal.json";
+    {
+        std::ofstream out(minimal_path);
+        out << R"({"theme":"dark","zoom_level":3})";
+    }
+    const auto min_loaded = mouse::load_settings(minimal_path);
+    assert(min_loaded.theme == mouse::ThemeMode::Dark);
+    assert(min_loaded.zoom_level == 3);
+    assert(min_loaded.column_widths.empty());
+    assert(!min_loaded.window.width.has_value());
+}
+
+}  // namespace
+
+int main() {
+    test_factory_defaults();
+    test_missing_file_returns_defaults();
+    test_round_trip_and_clamping();
+    test_corrupt_json_falls_back_to_defaults();
+    test_window_geometry_and_layout();
+    std::cout << "All mouse_qt_settings_tests passed.\n";
+    return 0;
+}

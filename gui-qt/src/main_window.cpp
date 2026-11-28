@@ -3,9 +3,12 @@
 #include "paper_details_widget.hpp"
 #include "paper_table_model.hpp"
 #include "pdf_thumbnail_widget.hpp"
+#include "theme.hpp"
 
+#include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
@@ -14,17 +17,25 @@
 #include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMenuBar>
+#include <QMoveEvent>
+#include <QResizeEvent>
 #include <QShortcut>
+#include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 #include <algorithm>
 #include <chrono>
 
@@ -45,12 +56,31 @@ namespace {
         .arg(QString::fromUtf8(label.data(), static_cast<int>(label.size())));
 }
 
+[[nodiscard]] QString format_zoom_badge(int zoom_level) {
+    if (zoom_level == 0) {
+        return QStringLiteral("Normal");
+    }
+    if (zoom_level > 0) {
+        return QStringLiteral("+%1").arg(zoom_level);
+    }
+    return QString::number(zoom_level);
+}
+
 }  // namespace
 
-MainWindow::MainWindow(std::filesystem::path db_path, QWidget* parent)
-    : QMainWindow(parent), db_path_(std::move(db_path)) {
+MainWindow::MainWindow(std::filesystem::path db_path,
+                       std::filesystem::path settings_path,
+                       AppSettings settings,
+                       QWidget* parent)
+    : QMainWindow(parent),
+      db_path_(std::move(db_path)),
+      settings_path_(std::move(settings_path)),
+      settings_(settings) {
     setup_ui();
+    setup_menu_bar();
     setup_shortcuts();
+    apply_zoom(false);
+    restore_layout();
     reload_database();
 }
 
@@ -95,9 +125,7 @@ void MainWindow::setup_ui() {
         btn->setCheckable(true);
         btn->setAutoRaise(false);
         btn->setFocusPolicy(Qt::NoFocus);
-        btn->setStyleSheet(QStringLiteral(
-            "QToolButton { padding: 3px 8px; }"
-            "QToolButton:checked { font-weight: 600; }"));
+        btn->setObjectName(QStringLiteral("scopeButton"));
 
         const SearchField field = scope.field;
         connect(btn, &QToolButton::clicked, this,
@@ -108,11 +136,11 @@ void MainWindow::setup_ui() {
     }
     sync_scope_buttons();
 
-    auto* main_splitter = new QSplitter(Qt::Horizontal, central);
+    main_splitter_ = new QSplitter(Qt::Horizontal, central);
 
     model_ = new PaperTableModel(this);
 
-    table_view_ = new QTableView(main_splitter);
+    table_view_ = new QTableView(main_splitter_);
     table_view_->setModel(model_);
     table_view_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_view_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -138,33 +166,48 @@ void MainWindow::setup_ui() {
     table_view_->setColumnWidth(PaperTableModel::ColVenue, 140);
     header->setSortIndicatorShown(false);
 
-    auto* right_splitter = new QSplitter(Qt::Vertical, main_splitter);
+    right_splitter_ = new QSplitter(Qt::Vertical, main_splitter_);
 
-    inspector_tabs_ = new QTabWidget(right_splitter);
+    inspector_tabs_ = new QTabWidget(right_splitter_);
     details_widget_ = new PaperDetailsWidget(inspector_tabs_);
     inspector_tabs_->addTab(details_widget_, QStringLiteral("Details"));
 
-    thumbnail_widget_ = new PdfThumbnailWidget(right_splitter);
+    thumbnail_widget_ = new PdfThumbnailWidget(right_splitter_);
 
-    right_splitter->addWidget(inspector_tabs_);
-    right_splitter->addWidget(thumbnail_widget_);
-    right_splitter->setStretchFactor(0, 1);
-    right_splitter->setStretchFactor(1, 0);
-    right_splitter->setSizes({370, 360});
+    right_splitter_->addWidget(inspector_tabs_);
+    right_splitter_->addWidget(thumbnail_widget_);
+    right_splitter_->setStretchFactor(0, 1);
+    right_splitter_->setStretchFactor(1, 0);
+    right_splitter_->setSizes({370, 360});
 
-    main_splitter->addWidget(table_view_);
-    main_splitter->addWidget(right_splitter);
-    main_splitter->setStretchFactor(0, 1);
-    main_splitter->setStretchFactor(1, 0);
-    main_splitter->setSizes({860, 410});
+    main_splitter_->addWidget(table_view_);
+    main_splitter_->addWidget(right_splitter_);
+    main_splitter_->setStretchFactor(0, 1);
+    main_splitter_->setStretchFactor(1, 0);
+    main_splitter_->setSizes({860, 410});
 
     layout->addLayout(search_row);
-    layout->addWidget(main_splitter, 1);
+    layout->addWidget(main_splitter_, 1);
     setCentralWidget(central);
 
     search_timer_ = new QTimer(this);
     search_timer_->setSingleShot(true);
     search_timer_->setInterval(120);
+
+    layout_save_timer_ = new QTimer(this);
+    layout_save_timer_->setSingleShot(true);
+    layout_save_timer_->setInterval(400);
+    connect(layout_save_timer_, &QTimer::timeout, this, [this]() {
+        capture_layout_into_settings();
+        persist_settings();
+    });
+
+    connect(header, &QHeaderView::sectionResized, this,
+            [this](int, int, int) { schedule_layout_save(); });
+    connect(main_splitter_, &QSplitter::splitterMoved, this,
+            [this](int, int) { schedule_layout_save(); });
+    connect(right_splitter_, &QSplitter::splitterMoved, this,
+            [this](int, int) { schedule_layout_save(); });
 
     connect(search_edit_, &QLineEdit::textChanged, this, [this]() { search_timer_->start(); });
     connect(search_timer_, &QTimer::timeout, this, &MainWindow::run_query);
@@ -192,8 +235,92 @@ void MainWindow::setup_ui() {
     connect(header, &QHeaderView::sectionClicked, this,
             [header](int) { header->setSortIndicatorShown(true); });
 
-    apply_zoom(false);
     search_edit_->setFocus();
+}
+
+void MainWindow::setup_menu_bar() {
+    file_menu_ = menuBar()->addMenu(QStringLiteral("&File"));
+
+    QAction* open_act = file_menu_->addAction(QStringLiteral("Open Selected PDF"));
+    connect(open_act, &QAction::triggered, this, &MainWindow::open_selected_paper);
+
+    QAction* reload_act = file_menu_->addAction(QStringLiteral("Reload Database"));
+    reload_act->setShortcuts(
+        {QKeySequence(QStringLiteral("Ctrl+R")), QKeySequence(Qt::Key_F5)});
+    connect(reload_act, &QAction::triggered, this, &MainWindow::reload_database);
+
+    file_menu_->addSeparator();
+
+    QAction* quit_act = file_menu_->addAction(QStringLiteral("Quit"));
+    quit_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
+    connect(quit_act, &QAction::triggered, this, &QWidget::close);
+
+    settings_menu_ = menuBar()->addMenu(QStringLiteral("&Settings"));
+
+    QAction* theme_hdr = settings_menu_->addAction(QStringLiteral("Theme"));
+    theme_hdr->setEnabled(false);
+
+    auto* theme_group = new QActionGroup(settings_menu_);
+    theme_group->setExclusive(true);
+
+    struct ThemeDef {
+        ThemeMode mode;
+        const char* label;
+    };
+    constexpr std::array<ThemeDef, 3> kThemes{{
+        {ThemeMode::Dark, "Dark"},
+        {ThemeMode::Light, "Light"},
+        {ThemeMode::System, "System"},
+    }};
+
+    for (std::size_t i = 0; i < kThemes.size(); ++i) {
+        QAction* act = settings_menu_->addAction(QString::fromLatin1(kThemes[i].label));
+        act->setCheckable(true);
+        act->setChecked(settings_.theme == kThemes[i].mode);
+        theme_group->addAction(act);
+        theme_actions_[i] = act;
+
+        const ThemeMode mode = kThemes[i].mode;
+        connect(act, &QAction::triggered, this, [this, mode]() { set_theme_mode(mode); });
+    }
+
+    settings_menu_->addSeparator();
+
+    auto* zoom_row = new QWidget(settings_menu_);
+    zoom_row->setObjectName(QStringLiteral("settingsZoomRow"));
+    auto* zoom_layout = new QHBoxLayout(zoom_row);
+    zoom_layout->setContentsMargins(12, 4, 12, 4);
+    zoom_layout->setSpacing(8);
+
+    zoom_menu_label_ = new QLabel(QStringLiteral("Zoom level:"), zoom_row);
+    zoom_spin_ = new QSpinBox(zoom_row);
+    zoom_spin_->setRange(AppSettings::kMinZoomLevel, AppSettings::kMaxZoomLevel);
+    zoom_spin_->setValue(settings_.zoom_level);
+    zoom_spin_->setToolTip(QStringLiteral("0 = factory normal; +3 = 3 steps larger"));
+
+    zoom_layout->addWidget(zoom_menu_label_);
+    zoom_layout->addWidget(zoom_spin_);
+
+    auto* zoom_action = new QWidgetAction(settings_menu_);
+    zoom_action->setDefaultWidget(zoom_row);
+    settings_menu_->addAction(zoom_action);
+
+    connect(zoom_spin_, &QSpinBox::valueChanged, this, [this](int val) {
+        set_zoom_level(val, true);
+    });
+
+    QAction* zoom_in_act = settings_menu_->addAction(QStringLiteral("Zoom In"));
+    zoom_in_act->setShortcuts(
+        {QKeySequence::ZoomIn, QKeySequence(Qt::CTRL | Qt::Key_Equal)});
+    connect(zoom_in_act, &QAction::triggered, this, [this]() { adjust_zoom(1); });
+
+    QAction* zoom_out_act = settings_menu_->addAction(QStringLiteral("Zoom Out"));
+    zoom_out_act->setShortcut(QKeySequence::ZoomOut);
+    connect(zoom_out_act, &QAction::triggered, this, [this]() { adjust_zoom(-1); });
+
+    QAction* reset_act = settings_menu_->addAction(QStringLiteral("Reset Zoom to Normal"));
+    reset_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
+    connect(reset_act, &QAction::triggered, this, &MainWindow::reset_zoom);
 }
 
 void MainWindow::setup_shortcuts() {
@@ -203,14 +330,13 @@ void MainWindow::setup_shortcuts() {
         search_edit_->selectAll();
     });
 
-    auto* reload_ctrl_r = new QShortcut(QKeySequence(QStringLiteral("Ctrl+R")), this);
-    connect(reload_ctrl_r, &QShortcut::activated, this, &MainWindow::reload_database);
-
-    auto* reload_f5 = new QShortcut(QKeySequence(Qt::Key_F5), this);
-    connect(reload_f5, &QShortcut::activated, this, &MainWindow::reload_database);
-
-    auto* quit_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Q")), this);
-    connect(quit_shortcut, &QShortcut::activated, this, &QWidget::close);
+    auto* open_settings = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma), this);
+    connect(open_settings, &QShortcut::activated, this, [this]() {
+        if (settings_menu_ != nullptr) {
+            const QRect rect = menuBar()->actionGeometry(settings_menu_->menuAction());
+            settings_menu_->popup(menuBar()->mapToGlobal(rect.bottomLeft()));
+        }
+    });
 
     struct ScopeShortcut {
         const char* seq;
@@ -232,18 +358,6 @@ void MainWindow::setup_shortcuts() {
             search_edit_->setFocus();
         });
     }
-
-    auto* zoom_in = new QShortcut(QKeySequence::ZoomIn, this);
-    connect(zoom_in, &QShortcut::activated, this, [this]() { adjust_zoom(1); });
-
-    auto* zoom_in_equal = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Equal), this);
-    connect(zoom_in_equal, &QShortcut::activated, this, [this]() { adjust_zoom(1); });
-
-    auto* zoom_out = new QShortcut(QKeySequence::ZoomOut, this);
-    connect(zoom_out, &QShortcut::activated, this, [this]() { adjust_zoom(-1); });
-
-    auto* zoom_reset = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), this);
-    connect(zoom_reset, &QShortcut::activated, this, &MainWindow::reset_zoom);
 }
 
 void MainWindow::on_scope_button_clicked(SearchField clicked_field) {
@@ -279,29 +393,71 @@ void MainWindow::sync_scope_buttons() {
     }
 }
 
+void MainWindow::set_theme_mode(ThemeMode mode) {
+    settings_.theme = mode;
+    if (qApp != nullptr) {
+        apply_mouse_theme(*qApp, mode);
+    }
+
+    const int idx = (mode == ThemeMode::Dark) ? 0 : (mode == ThemeMode::Light ? 1 : 2);
+    if (theme_actions_[static_cast<std::size_t>(idx)] != nullptr) {
+        theme_actions_[static_cast<std::size_t>(idx)]->setChecked(true);
+    }
+
+    apply_zoom(false);
+    persist_settings();
+    statusBar()->showMessage(
+        QStringLiteral("Theme: %1").arg(theme_mode_to_string(mode)), 2000);
+}
+
+void MainWindow::set_zoom_level(int level, bool show_status) {
+    const int clamped =
+        std::clamp(level, AppSettings::kMinZoomLevel, AppSettings::kMaxZoomLevel);
+    settings_.zoom_level = clamped;
+    if (zoom_spin_ != nullptr) {
+        const QSignalBlocker blocker(zoom_spin_);
+        zoom_spin_->setValue(clamped);
+    }
+    apply_zoom(show_status);
+    persist_settings();
+}
+
 void MainWindow::adjust_zoom(int delta_steps) {
-    zoom_steps_ = std::clamp(zoom_steps_ + delta_steps, -5, 16);
-    apply_zoom(true);
+    set_zoom_level(settings_.zoom_level + delta_steps, true);
 }
 
 void MainWindow::reset_zoom() {
-    zoom_steps_ = kDefaultZoomSteps;
-    apply_zoom(true);
+    set_zoom_level(AppSettings::kFactoryZoomLevel, true);
 }
 
 void MainWindow::apply_zoom(bool show_status) {
-    const double pt = std::clamp(base_font_pt_ + static_cast<double>(zoom_steps_), 6.0, 28.0);
+    const double pt =
+        std::clamp(base_font_pt_ + static_cast<double>(settings_.zoom_level), 6.0, 28.0);
     QFont zoomed = font();
     zoomed.setPointSizeF(pt);
 
     setFont(zoomed);
+    menuBar()->setFont(zoomed);
+    if (file_menu_ != nullptr) {
+        file_menu_->setFont(zoomed);
+    }
+    if (settings_menu_ != nullptr) {
+        settings_menu_->setFont(zoomed);
+    }
+    if (zoom_menu_label_ != nullptr) {
+        zoom_menu_label_->setFont(zoomed);
+    }
+    if (zoom_spin_ != nullptr) {
+        zoom_spin_->setFont(zoomed);
+    }
     search_edit_->setFont(zoomed);
     table_view_->setFont(zoomed);
     table_view_->horizontalHeader()->setFont(zoomed);
     statusBar()->setFont(zoomed);
     inspector_tabs_->setFont(zoomed);
+    inspector_tabs_->tabBar()->setFont(zoomed);
     details_widget_->apply_font(zoomed);
-    thumbnail_widget_->setFont(zoomed);
+    thumbnail_widget_->apply_font(zoomed);
     for (const auto& entry : scope_buttons_) {
         if (entry.button != nullptr) {
             entry.button->setFont(zoomed);
@@ -310,11 +466,118 @@ void MainWindow::apply_zoom(bool show_status) {
 
     const QFontMetrics fm(zoomed);
     table_view_->verticalHeader()->setDefaultSectionSize(std::max(20, fm.height() + 10));
-    table_view_->setColumnWidth(PaperTableModel::ColYear,
-                                std::max(72, fm.horizontalAdvance(QStringLiteral("2025")) + 24));
+    const int min_year_w = std::max(56, fm.horizontalAdvance(QStringLiteral("2025")) + 24);
+    if (table_view_->columnWidth(PaperTableModel::ColYear) < min_year_w) {
+        table_view_->setColumnWidth(PaperTableModel::ColYear, min_year_w);
+    }
 
     if (show_status) {
-        statusBar()->showMessage(QStringLiteral("Zoom: %1 pt").arg(pt, 0, 'f', 0), 1500);
+        statusBar()->showMessage(
+            QStringLiteral("Zoom: %1 (%2 pt)")
+                .arg(format_zoom_badge(settings_.zoom_level))
+                .arg(pt, 0, 'f', 0),
+            1500);
+    }
+}
+
+void MainWindow::restore_layout() {
+    restoring_layout_ = true;
+
+    const int w = settings_.window.width.value_or(1280);
+    const int h = settings_.window.height.value_or(780);
+    resize(w, h);
+    if (settings_.window.x && settings_.window.y) {
+        move(*settings_.window.x, *settings_.window.y);
+    }
+
+    if (settings_.column_widths.size() == static_cast<std::size_t>(PaperTableModel::ColCount)) {
+        for (int col = 0; col < PaperTableModel::ColCount; ++col) {
+            table_view_->setColumnWidth(
+                col, std::max(32, settings_.column_widths[static_cast<std::size_t>(col)]));
+        }
+    }
+
+    if (settings_.main_splitter.size() == 2) {
+        main_splitter_->setSizes({settings_.main_splitter[0], settings_.main_splitter[1]});
+    }
+    if (settings_.right_splitter.size() == 2) {
+        right_splitter_->setSizes({settings_.right_splitter[0], settings_.right_splitter[1]});
+    }
+
+    restoring_layout_ = false;
+}
+
+void MainWindow::schedule_layout_save() {
+    if (!restoring_layout_ && layout_save_timer_ != nullptr) {
+        layout_save_timer_->start();
+    }
+}
+
+void MainWindow::capture_layout_into_settings() {
+    settings_.window.maximized = isMaximized();
+    if (!isMaximized()) {
+        if (width() >= 480 && height() >= 320) {
+            settings_.window.x = pos().x();
+            settings_.window.y = pos().y();
+            settings_.window.width = width();
+            settings_.window.height = height();
+        }
+    } else if (!settings_.window.width || !settings_.window.height) {
+        const QRect norm = normalGeometry();
+        if (norm.isValid() && norm.width() >= 480 && norm.height() >= 320) {
+            settings_.window.x = norm.x();
+            settings_.window.y = norm.y();
+            settings_.window.width = norm.width();
+            settings_.window.height = norm.height();
+        }
+    }
+
+    settings_.column_widths.clear();
+    settings_.column_widths.reserve(PaperTableModel::ColCount);
+    for (int col = 0; col < PaperTableModel::ColCount; ++col) {
+        settings_.column_widths.push_back(std::max(32, table_view_->columnWidth(col)));
+    }
+
+    const QList<int> main_sizes = main_splitter_->sizes();
+    if (main_sizes.size() == 2 && main_sizes[0] > 0 && main_sizes[1] > 0) {
+        settings_.main_splitter = {main_sizes[0], main_sizes[1]};
+    }
+
+    const QList<int> right_sizes = right_splitter_->sizes();
+    if (right_sizes.size() == 2 && right_sizes[0] > 0 && right_sizes[1] > 0) {
+        settings_.right_splitter = {right_sizes[0], right_sizes[1]};
+    }
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    if (layout_save_timer_ != nullptr) {
+        layout_save_timer_->stop();
+    }
+    capture_layout_into_settings();
+    persist_settings();
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    if (!restoring_layout_ && isVisible()) {
+        schedule_layout_save();
+    }
+}
+
+void MainWindow::moveEvent(QMoveEvent* event) {
+    QMainWindow::moveEvent(event);
+    if (!restoring_layout_ && isVisible()) {
+        schedule_layout_save();
+    }
+}
+
+void MainWindow::persist_settings() {
+    if (!save_settings(settings_path_, settings_)) {
+        statusBar()->showMessage(
+            QStringLiteral("Failed to save settings to %1")
+                .arg(QString::fromStdString(settings_path_.string())),
+            3000);
     }
 }
 
