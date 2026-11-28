@@ -47,8 +47,8 @@ namespace {
 
 constexpr std::array<int, 4> kPersistentColumns{{
     PaperTableModel::ColYear,
-    PaperTableModel::ColTitle,
     PaperTableModel::ColAuthors,
+    PaperTableModel::ColTitle,
     PaperTableModel::ColVenue,
 }};
 
@@ -192,15 +192,15 @@ void MainWindow::setup_ui() {
     auto* header = table_view_->horizontalHeader();
     header->setSectionResizeMode(PaperTableModel::ColSimilarity, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColYear, QHeaderView::Interactive);
-    header->setSectionResizeMode(PaperTableModel::ColTitle, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColAuthors, QHeaderView::Interactive);
+    header->setSectionResizeMode(PaperTableModel::ColTitle, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColVenue, QHeaderView::Interactive);
     header->setStretchLastSection(true);
     table_view_->setColumnWidth(PaperTableModel::ColSimilarity, 76);
     table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     table_view_->setColumnWidth(PaperTableModel::ColYear, 72);
-    table_view_->setColumnWidth(PaperTableModel::ColTitle, 440);
     table_view_->setColumnWidth(PaperTableModel::ColAuthors, 180);
+    table_view_->setColumnWidth(PaperTableModel::ColTitle, 440);
     table_view_->setColumnWidth(PaperTableModel::ColVenue, 140);
     header->setSortIndicatorShown(false);
 

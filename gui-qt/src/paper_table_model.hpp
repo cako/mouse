@@ -15,8 +15,8 @@ public:
     enum Column {
         ColSimilarity = 0,
         ColYear,
-        ColTitle,
         ColAuthors,
+        ColTitle,
         ColVenue,
         ColCount
     };
