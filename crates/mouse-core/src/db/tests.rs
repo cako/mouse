@@ -737,3 +737,209 @@ fn test_isbn_sqlite_roundtrip_and_lookup() {
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].id, "book_1");
 }
+
+#[test]
+fn test_upsert_document_preserves_document_embeddings() {
+    let db = Database::open_in_memory().expect("open memory db");
+    let mut doc = mock_document("doc_emb_1", "Original Title");
+    db.upsert_document(&doc).expect("initial upsert");
+
+    let original_vec = vec![0.25_f32, -0.5_f32, 0.75_f32, 0.125_f32];
+    db.save_document_embedding(&doc.id, &original_vec)
+        .expect("save embedding");
+
+    doc.title = "Updated Title".to_string();
+    doc.tags.push("embedded".to_string());
+    db.upsert_document(&doc).expect("second upsert");
+
+    let blob: Vec<u8> = {
+        let conn = db.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT embedding FROM document_embeddings WHERE document_id = ?1",
+            params!["doc_emb_1"],
+            |row| row.get(0),
+        )
+        .expect("embedding row still exists")
+    };
+    let decoded: Vec<f32> = blob
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(decoded, original_vec);
+
+    let reloaded = db.get_document("doc_emb_1").unwrap().unwrap();
+    assert_eq!(reloaded.title, "Updated Title");
+}
+
+#[test]
+fn test_document_chunks_roundtrip_upsert_cascade_and_readonly() {
+    let tmp = tempfile::NamedTempFile::new().expect("temp db");
+    let db = Database::open(tmp.path()).expect("open file db");
+
+    let mut doc = mock_document("doc_chunk_1", "Wavefield Imaging");
+    doc.authors = vec![mock_author("Ada", "Lovelace")];
+    doc.year = Some(2024);
+    doc.venue_short = Some("NeurIPS".to_string());
+    db.upsert_document(&doc).expect("upsert doc");
+
+    let v0 = crate::vector_search::compute_pseudo_embedding("wavefield acoustic overview", 768);
+    let v1 = crate::vector_search::compute_pseudo_embedding("seismic migration kernel", 768);
+    db.save_document_chunks(
+        &doc.id,
+        crate::embeddings::EMBEDDING_MODEL_ID,
+        &[
+            ("Overview chunk".to_string(), v0.clone()),
+            ("Body chunk 1".to_string(), v1.clone()),
+        ],
+    )
+    .expect("save chunks");
+
+    // Re-upserting document must preserve document_chunks (ON CONFLICT DO UPDATE, not REPLACE)
+    doc.title = "Wavefield Imaging (Updated)".to_string();
+    db.upsert_document(&doc).expect("re-upsert doc");
+
+    let embedded = db.get_embedded_document_ids().expect("embedded ids");
+    assert!(embedded.contains("doc_chunk_1"));
+    assert_eq!(
+        db.count_document_chunks(Some(crate::embeddings::EMBEDDING_MODEL_ID))
+            .unwrap(),
+        2
+    );
+
+    let chunks = db.get_document_chunks("doc_chunk_1").unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].chunk_text, "Overview chunk");
+    assert_eq!(chunks[1].embedding, v1);
+
+    // Read-only connection can read chunks/stats and rejects writes
+    let ro_db = Database::open_read_only(tmp.path()).expect("open read-only");
+    assert_eq!(ro_db.get_document_chunks("doc_chunk_1").unwrap().len(), 2);
+    assert!(ro_db.upsert_document(&doc).is_err());
+    drop(ro_db);
+
+    // Deleting document cascades to document_chunks
+    assert!(db.delete_document("doc_chunk_1").unwrap());
+    assert_eq!(db.get_document_chunks("doc_chunk_1").unwrap().len(), 0);
+}
+
+#[test]
+fn test_vector_search_maxsim_similar_fts_and_stats() {
+    let db = Database::open_in_memory().expect("open memory db");
+    let model = crate::embeddings::EMBEDDING_MODEL_ID;
+
+    let mut d1 = mock_document("doc1", "Semi-Supervised Graph Transformers");
+    d1.authors = vec![mock_author("Alice", "Chen")];
+    d1.year = Some(2023);
+    d1.venue_short = Some("ICLR".to_string());
+    d1.doi = Some("10.1109/TGRS.2023.10001".to_string());
+    d1.abstract_text = Some("Graph neural networks for semi-supervised learning.".to_string());
+    d1.tex_content = Some("\\section{Intro} Graph attention.".to_string());
+    d1.fulltext_format = FulltextFormat::Tex;
+    d1.tags = vec!["graph".to_string(), "vectorized".to_string()];
+
+    let mut d2 = mock_document("doc2", "Full Waveform Inversion in Salt Basins");
+    d2.authors = vec![mock_author("Bob", "Martinez")];
+    d2.year = Some(2020);
+    d2.venue_short = Some("Geophysics".to_string());
+    d2.abstract_text = Some("Acoustic seismic inversion methods.".to_string());
+    d2.tags = vec!["seismic".to_string(), "vectorized".to_string()];
+
+    let mut d3 = mock_document("doc3", "Attention Mechanisms for Seismic Picking");
+    d3.authors = vec![mock_author("Alice", "Chen")];
+    d3.year = Some(2024);
+    d3.venue_short = Some("NeurIPS".to_string());
+    d3.tags = vec!["seismic".to_string(), "vectorized".to_string()];
+
+    db.upsert_document(&d1).unwrap();
+    db.upsert_document(&d2).unwrap();
+    db.upsert_document(&d3).unwrap();
+
+    // Multi-chunk non-averaged embeddings: d1 has one graph chunk and one seismic-adjacent chunk;
+    // d3 has a transformer-attention chunk and a seismic-picking chunk.
+    let v_graph = crate::vector_search::compute_pseudo_embedding("graph transformer attention", 64);
+    let v_seismic =
+        crate::vector_search::compute_pseudo_embedding("seismic wavefield acoustic inversion", 64);
+    let v_picking = crate::vector_search::compute_pseudo_embedding("seismic wavefield picking", 64);
+
+    db.save_document_chunks(
+        "doc1",
+        model,
+        &[
+            ("Graph transformer overview".to_string(), v_graph.clone()),
+            ("Attention layer math".to_string(), v_graph.clone()),
+        ],
+    )
+    .unwrap();
+    db.save_document_chunks(
+        "doc2",
+        model,
+        &[("Seismic acoustic inversion".to_string(), v_seismic.clone())],
+    )
+    .unwrap();
+    db.save_document_chunks(
+        "doc3",
+        model,
+        &[
+            ("Transformer attention block".to_string(), v_graph.clone()),
+            ("Seismic picking dataset".to_string(), v_picking.clone()),
+        ],
+    )
+    .unwrap();
+
+    // Chunk search
+    let q_seismic =
+        crate::vector_search::compute_pseudo_embedding("seismic wavefield acoustic inversion", 64);
+    let chunk_hits = db
+        .search_chunks_by_vector(
+            &q_seismic,
+            5,
+            &crate::vector_search::SearchFilter::default(),
+        )
+        .unwrap();
+    assert_eq!(chunk_hits[0].document_id, "doc2");
+    assert!(chunk_hits[0].similarity > 0.99);
+
+    // Filtered document vector search (year_min = 2022 excludes doc2 from 2020)
+    let filter_recent = crate::vector_search::SearchFilter {
+        year_min: Some(2022),
+        ..Default::default()
+    };
+    let doc_hits = db
+        .search_documents_by_vector(&q_seismic, 5, &filter_recent)
+        .unwrap();
+    assert_eq!(doc_hits[0].document_id, "doc3");
+
+    // Offline MaxSim find_similar_documents: doc3 shares a transformer chunk with doc1 AND a seismic chunk with doc2
+    let sim_to_d1 = db.find_similar_documents("doc1", 5).unwrap();
+    assert_eq!(sim_to_d1[0].document_id, "doc3");
+    assert!(sim_to_d1[0].best_similarity > 0.99);
+
+    // FTS5 compact search with hyphenated token + DOI query (tests sanitizer)
+    let fts_hyphen = db
+        .search_documents_compact(
+            Some("semi-supervised"),
+            &crate::vector_search::SearchFilter::default(),
+            10,
+        )
+        .unwrap();
+    assert_eq!(fts_hyphen.len(), 1);
+    assert_eq!(fts_hyphen[0].id, "doc1");
+
+    // Multi-chunk FIt-SNE projection from document_chunks (5 total chunks >= 4)
+    let proj_opts = crate::projection::ProjectionOptions {
+        perplexity: 2.0,
+        epochs: 30,
+        use_spectral_init: false,
+    };
+    let projected = db.recompute_projections_fit_sne(Some(proj_opts)).unwrap();
+    assert_eq!(projected, 3);
+    assert_eq!(db.get_document_projections().unwrap().len(), 3);
+    assert_eq!(db.get_document_chunk_projections(None).unwrap().len(), 5);
+
+    // Library stats
+    let stats = db.get_library_stats().unwrap();
+    assert_eq!(stats.total_documents, 3);
+    assert_eq!(stats.tex_documents, 1);
+    assert_eq!(stats.embedded_documents, 3);
+    assert_eq!(stats.total_chunks, 5);
+}

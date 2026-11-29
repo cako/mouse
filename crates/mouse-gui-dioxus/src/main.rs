@@ -824,7 +824,7 @@ fn enrich_references_action(
     });
 }
 
-/// Helper: Generate 384-d Gemini embeddings and store in LanceDB in a background thread
+/// Helper: Generate 768-d Gemini (`gemini-embedding-2`) embeddings and store non-averaged chunks in SQLite
 fn generate_embeddings_action(
     db: Database,
     engine: Arc<MetadataEngine>,
@@ -836,11 +836,11 @@ fn generate_embeddings_action(
 ) {
     let title = doc.title.clone();
     status_msg.set(format!(
-        "Generating 384-d Gemini embeddings for \"{title}\"..."
+        "Generating 768-d Gemini embeddings for \"{title}\"..."
     ));
-    notification.set(Some(format!(
-        "🧠 Generating embeddings & indexing into LanceDB..."
-    )));
+    notification.set(Some(
+        "🧠 Generating Gemini embeddings & storing chunks in SQLite...".to_string(),
+    ));
 
     spawn(async move {
         let (tx, rx) = futures_channel::oneshot::channel();
@@ -865,10 +865,10 @@ fn generate_embeddings_action(
                 documents.set(docs);
                 selected_id.set(Some(enriched_id));
                 notification.set(Some(format!(
-                    "✓ Embeddings indexed in LanceDB ({chunk_info}, 384-dim) for \"{enriched_title}\"!"
+                    "✓ Embeddings stored in SQLite ({chunk_info}, 768-d Gemini) for \"{enriched_title}\"!"
                 )));
                 status_msg.set(format!(
-                    "Generated 384-d LanceDB embeddings ({chunk_info}) for \"{enriched_title}\""
+                    "Generated 768-d Gemini SQLite embeddings ({chunk_info}) for \"{enriched_title}\""
                 ));
             }
             Ok(Err(e)) => {
@@ -1299,7 +1299,7 @@ fn run_batch_all_action(
                         }
                     }
                 }
-                // 4. Vector embeddings in LanceDB
+                // 4. Vector embeddings in SQLite (gemini-embedding-2, 768-d)
                 if !current.has_embeddings() && current.has_fulltext() {
                     if engine_clone.generate_and_store_embedding(&current).is_ok() {
                         s3_count += 1;
@@ -1605,9 +1605,9 @@ fn render_metadata_inspector(
             .tags
             .iter()
             .find(|t| t.starts_with("vectorized:") && t.ends_with("chunks"))
-            .map(|t| format!(" ({}, 384-dim)", t.trim_start_matches("vectorized:")))
-            .unwrap_or_else(|| " (384-dim)".to_string());
-        format!("✓ Indexed in LanceDB via {active_source_label}{chunk_suffix}")
+            .map(|t| format!(" ({}, 768-dim)", t.trim_start_matches("vectorized:")))
+            .unwrap_or_else(|| " (768-dim)".to_string());
+        format!("✓ Stored in SQLite via {active_source_label}{chunk_suffix}")
     } else {
         format!("Not generated (Active source: {active_source_label})")
     };
@@ -1786,7 +1786,7 @@ fn render_metadata_inspector(
                         class: "stage-section-actions",
                         button {
                             class: "btn-stage-action btn-stage-primary",
-                            title: "Generate 384-dimensional Gemini embeddings and index into LanceDB (.tex first priority, then decompiled, then pdftotext)",
+                            title: "Generate 768-dimensional Google gemini-embedding-2 embeddings and store chunks in SQLite (.tex first priority, then decompiled, then pdftotext)",
                             onclick: {
                                 let doc_c = doc.clone();
                                 let db = db.clone();
@@ -1800,7 +1800,7 @@ fn render_metadata_inspector(
             }
         }
 
-        // Simple 2-column metadata table matching SQLite/LanceDB schema
+        // Simple 2-column metadata table matching SQLite schema
         div { style: "border: 1px solid var(--border); border-radius: 6px; margin-bottom: 20px;",
             table { class: "meta-table",
                 thead {
@@ -2770,7 +2770,7 @@ fn App() -> Element {
                                 span { class: "stage-pill-count", "{fulltext_ready_count}" }
                             }
                             span { class: "stage-pill-arrow", "→" }
-                            div { class: "stage-pill", title: "Vector Embeddings (LanceDB)",
+                            div { class: "stage-pill", title: "Vector Embeddings (gemini-embedding-2 768-d, SQLite)",
                                 span { class: "stage-pill-label", "Embeddings" }
                                 span { class: "stage-pill-count", "{embeddings_ready_count}" }
                             }
@@ -2833,7 +2833,7 @@ fn App() -> Element {
                             button {
                                 class: "btn-batch",
                                 disabled: *is_batch_running.read(),
-                                title: "Generate vector embeddings and index in LanceDB for all files having fulltext",
+                                title: "Generate Google gemini-embedding-2 vector embeddings and store chunks in SQLite for all files having fulltext",
                                 onclick: {
                                     let db = db.clone();
                                     let engine = metadata_engine.clone();

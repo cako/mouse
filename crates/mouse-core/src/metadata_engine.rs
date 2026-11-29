@@ -66,6 +66,7 @@ pub struct MetadataEngine {
     arxiv: ArxivClient,
     isbn_client: IsbnClient,
     llm: Option<GeminiExtractor>,
+    embedder: Option<crate::embeddings::GeminiEmbeddingClient>,
     db: Database,
 }
 
@@ -96,17 +97,24 @@ pub(crate) fn apply_arxiv_tex_fulltext(
 impl MetadataEngine {
     pub fn new(db: Database) -> Self {
         let llm = GeminiExtractor::new().ok();
+        let embedder = crate::embeddings::GeminiEmbeddingClient::new().ok();
         Self {
             crossref: CrossRefClient::new(),
             arxiv: ArxivClient::new(),
             isbn_client: IsbnClient::new(),
             llm,
+            embedder,
             db,
         }
     }
 
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// Returns true if a Gemini API key was found for `gemini-embedding-2`.
+    pub fn has_embedding_client(&self) -> bool {
+        self.embedder.is_some()
     }
 
     /// Primary processing pipeline for a single document file or collection of files.
@@ -1242,26 +1250,43 @@ impl MetadataEngine {
         Ok(updated)
     }
 
-    /// Button 3 Action: Generates multi-chunk 384-dimensional text embeddings using Gemini
-    /// (via batchEmbedContents) and indexes all chunks into LanceDB for complete paper semantic search.
+    /// Generates 768-dimensional Google `gemini-embedding-2` embeddings (8k context)
+    /// in batches and stores each chunk individually in SQLite (`document_chunks`) without averaging.
     pub fn generate_and_store_embedding(&self, doc: &Document) -> Result<Document, EngineError> {
-        let llm = self.llm.as_ref().ok_or_else(|| {
-            EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+        self.generate_and_store_embedding_with_batch_size(
+            doc,
+            crate::embeddings::DEFAULT_EMBED_BATCH_SIZE,
+        )
+    }
+
+    /// Generates 768-dimensional Google `gemini-embedding-2` embeddings with an explicit batch size
+    /// and stores each chunk individually in SQLite (`document_chunks`) without averaging.
+    pub fn generate_and_store_embedding_with_batch_size(
+        &self,
+        doc: &Document,
+        batch_size: usize,
+    ) -> Result<Document, EngineError> {
+        let embedder = self.embedder.as_ref().ok_or_else(|| {
+            EngineError::Extractor(
+                "No GEMINI_API_KEY or GOOGLE_API_KEY found in environment, .env, or ~/.mouse/.env"
+                    .to_string(),
+            )
         })?;
 
         let chunks = prepare_document_chunks(doc);
-        let chunk_strs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
-
-        let vectors = llm
-            .generate_embeddings_batch(&chunk_strs)
-            .map_err(|e| EngineError::Extractor(format!("Gemini batch embedding failed: {e}")))?;
+        let vectors = embedder
+            .embed_documents(&chunks, Some(batch_size.max(1)))
+            .map_err(|e| EngineError::Extractor(format!("Gemini embedding failed: {e}")))?;
 
         let chunk_count = vectors.len();
         let indexed_chunks: Vec<(String, Vec<f32>)> =
             chunks.into_iter().zip(vectors.into_iter()).collect();
 
-        crate::vector_db::VectorDatabase::index_document_chunks_sync(doc, indexed_chunks)
-            .map_err(|e| EngineError::Extractor(format!("LanceDB vector indexing error: {e}")))?;
+        self.db.save_document_chunks(
+            &doc.id,
+            crate::embeddings::EMBEDDING_MODEL_ID,
+            &indexed_chunks,
+        )?;
 
         let mut updated = doc.clone();
         updated.tags.retain(|t| !t.starts_with("vectorized"));
@@ -1269,9 +1294,11 @@ impl MetadataEngine {
         updated
             .tags
             .push(format!("vectorized:{}chunks", chunk_count));
+        if !updated.tags.iter().any(|t| t == "embedded") {
+            updated.tags.push("embedded".to_string());
+        }
 
         self.db.upsert_document(&updated)?;
-
         Ok(updated)
     }
 
@@ -1368,14 +1395,18 @@ impl MetadataEngine {
     }
 }
 
-/// Chunks a document into semantic passages for multi-vector embedding.
-/// - Chunk 0: High-level overview anchor (Title, Authors, Year, Venue, Abstract).
-/// - Chunks 1..N: Fulltext sections (~3,500 chars per chunk with ~400 char overlap).
-/// Precedence for body text: 1. .tex, 2. decompiled, 3. pdftotext, 4. fallback
+/// Chunks a document into 8k-token-aware semantic passages for `nomic-embed-text-v1.5`.
+/// - Papers whose overview + cleaned body fit within `SINGLE_CHUNK_MAX_CHARS` (20,000 chars)
+///   stay whole in a single chunk.
+/// - Larger papers emit Chunk 0 as the overview anchor (Title, Authors, Year, Venue, Abstract)
+///   followed by overlapping `MULTI_CHUNK_SIZE` (18,000 chars, 1,500 overlap) body passages.
+/// Precedence for body text: 1. .tex (comments stripped), 2. decompiled, 3. pdftotext, 4. fallback.
 pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
-    let mut chunks = Vec::new();
+    const SINGLE_CHUNK_MAX_CHARS: usize = 20_000;
+    const MULTI_CHUNK_SIZE: usize = 18_000;
+    const MULTI_CHUNK_OVERLAP: usize = 1_500;
+    const MAX_BODY_CHUNKS: usize = 64;
 
-    // Chunk 0: Overview anchor
     let mut overview = format!("Title: {}\nAuthors: {}\n", doc.title, doc.display_authors());
     if let Some(y) = doc.year {
         overview.push_str(&format!("Year: {}\n", y));
@@ -1386,17 +1417,21 @@ pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
     if let Some(ref abs) = doc.abstract_text {
         overview.push_str(&format!("Abstract: {}\n", abs));
     }
-    chunks.push(overview);
 
-    // Extract body text according to priority: 1. .tex, 2. decompiled, 3. pdftotext, then fallback
     let body_opt = if let Some(ref tex) = doc.tex_content {
-        Some(tex.clone())
+        Some(crate::vector_search::strip_tex_comments(tex))
     } else if let Some(ref dec) = doc.decompiled_content {
-        Some(dec.clone())
+        Some(crate::vector_search::strip_tex_comments(dec))
     } else if let Some(ref pdf) = doc.pdftotext_content {
         Some(pdf.clone())
     } else if let Some(ref ft) = doc.fulltext_content {
-        Some(ft.clone())
+        if doc.fulltext_format == FulltextFormat::Tex
+            || doc.fulltext_format == FulltextFormat::Decompiled
+        {
+            Some(crate::vector_search::strip_tex_comments(ft))
+        } else {
+            Some(ft.clone())
+        }
     } else if let Some(ref tc) = doc.text_content {
         Some(tc.clone())
     } else if doc.file_path.exists() {
@@ -1405,38 +1440,41 @@ pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
         None
     };
 
-    if let Some(fulltext) = body_opt {
-        let trimmed = fulltext.trim();
-        // Only generate body chunks if there is substantial text beyond a short snippet
-        if trimmed.len() > 1000 {
-            let chunk_size = 3500;
-            let chunk_overlap = 400;
-            let max_body_chunks = 30;
+    let Some(fulltext) = body_opt else {
+        return vec![overview];
+    };
 
-            let chars: Vec<char> = trimmed.chars().collect();
-            let mut start = 0;
-            let mut body_idx = 1;
+    let trimmed = fulltext.trim();
+    if trimmed.is_empty() {
+        return vec![overview];
+    }
 
-            while start < chars.len() && body_idx <= max_body_chunks {
-                let end = (start + chunk_size).min(chars.len());
-                let slice: String = chars[start..end].iter().collect();
-                let clean_slice = slice.trim();
+    let overview_chars = overview.chars().count();
+    let body_chars: Vec<char> = trimmed.chars().collect();
+    if overview_chars + body_chars.len() <= SINGLE_CHUNK_MAX_CHARS {
+        return vec![format!("{overview}\n{trimmed}")];
+    }
 
-                if !clean_slice.is_empty() {
-                    let chunk_text = format!(
-                        "Title: {}\nPassage {} (chars {}-{}):\n{}",
-                        doc.title, body_idx, start, end, clean_slice
-                    );
-                    chunks.push(chunk_text);
-                    body_idx += 1;
-                }
+    let mut chunks = Vec::new();
+    chunks.push(overview);
 
-                if end == chars.len() {
-                    break;
-                }
-                start = end.saturating_sub(chunk_overlap);
-            }
+    let mut start = 0usize;
+    let mut body_idx = 1usize;
+    while start < body_chars.len() && body_idx <= MAX_BODY_CHUNKS {
+        let end = (start + MULTI_CHUNK_SIZE).min(body_chars.len());
+        let slice: String = body_chars[start..end].iter().collect();
+        let clean_slice = slice.trim();
+        if !clean_slice.is_empty() {
+            chunks.push(format!(
+                "Title: {}\nPassage {} (chars {}-{}):\n{}",
+                doc.title, body_idx, start, end, clean_slice
+            ));
+            body_idx += 1;
         }
+        if end == body_chars.len() {
+            break;
+        }
+        start = end.saturating_sub(MULTI_CHUNK_OVERLAP);
     }
 
     chunks

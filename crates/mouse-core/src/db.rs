@@ -1,10 +1,13 @@
 use crate::duplicates::{normalize_pair, DuplicateCandidate, DuplicateKind, DuplicateStatus};
+use crate::embeddings::EMBEDDING_MODEL_ID;
 use crate::model::{
     Author, Document, DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType,
     ExternalLandmarkNode, FileRole, FulltextFormat, ProcessingStatus, ReferenceNode,
     ReferenceProjection,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::projection::DocumentChunkEmbedding;
+use crate::vector_search::{decode_f32_le, encode_f32_le};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +17,7 @@ pub enum DbError {
     Io(std::io::Error),
     Json(serde_json::Error),
     Projection(crate::projection::ProjectionError),
-    LocalEmbedding(crate::local_embeddings::LocalEmbeddingError),
+    Embedding(crate::embeddings::EmbeddingError),
 }
 
 impl std::fmt::Display for DbError {
@@ -24,7 +27,7 @@ impl std::fmt::Display for DbError {
             DbError::Io(e) => write!(f, "IO error: {e}"),
             DbError::Json(e) => write!(f, "JSON serialization error: {e}"),
             DbError::Projection(e) => write!(f, "Projection error: {e}"),
-            DbError::LocalEmbedding(e) => write!(f, "Local embedding error: {e}"),
+            DbError::Embedding(e) => write!(f, "Embedding error: {e}"),
         }
     }
 }
@@ -55,9 +58,9 @@ impl From<crate::projection::ProjectionError> for DbError {
     }
 }
 
-impl From<crate::local_embeddings::LocalEmbeddingError> for DbError {
-    fn from(e: crate::local_embeddings::LocalEmbeddingError) -> Self {
-        DbError::LocalEmbedding(e)
+impl From<crate::embeddings::EmbeddingError> for DbError {
+    fn from(e: crate::embeddings::EmbeddingError) -> Self {
+        DbError::Embedding(e)
     }
 }
 
@@ -98,13 +101,39 @@ impl Database {
 
     /// Opens the default database at `~/.mouse/mouse.db` (or `./mouse.db` fallback).
     pub fn open_default() -> Result<Self, DbError> {
-        let path = if let Some(home) = std::env::var_os("HOME") {
-            let p = PathBuf::from(home).join(".mouse").join("mouse.db");
-            p
+        let path = Self::default_path();
+        Self::open(path)
+    }
+
+    /// Returns the default database path (`~/.mouse/mouse.db` or `./mouse.db` fallback).
+    pub fn default_path() -> PathBuf {
+        if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home).join(".mouse").join("mouse.db")
         } else {
             PathBuf::from("./mouse.db")
-        };
-        Self::open(path)
+        }
+    }
+
+    /// Opens an existing SQLite database in strictly read-only mode without running schema migrations.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let p = path.as_ref();
+        let conn = Connection::open_with_flags(
+            p,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path: Some(p.to_path_buf()),
+        })
+    }
+
+    /// Opens the default database in strictly read-only mode.
+    pub fn open_default_read_only() -> Result<Self, DbError> {
+        Self::open_read_only(Self::default_path())
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -211,6 +240,24 @@ impl Database {
                 FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS document_embeddings (
+                document_id TEXT PRIMARY KEY,
+                embedding BLOB NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS document_chunks (
+                document_id TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                chunk_text TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                model TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (document_id, chunk_idx),
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS document_chunk_projections (
                 document_id TEXT NOT NULL,
                 chunk_idx INTEGER NOT NULL,
@@ -232,9 +279,14 @@ impl Database {
             CREATE TABLE IF NOT EXISTS reference_embeddings (
                 id TEXT PRIMARY KEY,
                 embedding BLOB NOT NULL,
+                vector BLOB,
+                dim INTEGER,
+                model TEXT NOT NULL DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
+            CREATE INDEX IF NOT EXISTS idx_doc_chunks_doc ON document_chunks(document_id);
+            CREATE INDEX IF NOT EXISTS idx_doc_chunks_model ON document_chunks(model);
             CREATE INDEX IF NOT EXISTS idx_chunk_proj_doc ON document_chunk_projections(document_id);
             CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi);
             CREATE INDEX IF NOT EXISTS idx_docs_arxiv ON documents(arxiv_id);
@@ -334,11 +386,11 @@ impl Database {
             [],
         );
 
-        // Auto-heal and sync "embedded" tag for all documents that have embeddings in document_embeddings
+        // Auto-heal and sync "embedded" tag for documents that have embeddings
         let _ = conn.execute(
             "UPDATE documents 
              SET tags = json_insert(COALESCE(tags, '[]'), '$[#]', 'embedded') 
-             WHERE id IN (SELECT document_id FROM document_embeddings) 
+             WHERE (id IN (SELECT document_id FROM document_chunks) OR id IN (SELECT document_id FROM document_embeddings))
                AND (tags NOT LIKE '%embedded%' AND tags NOT LIKE '%vectorized%')",
             [],
         );
@@ -358,8 +410,23 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS reference_embeddings (
                 id TEXT PRIMARY KEY,
                 embedding BLOB NOT NULL,
+                vector BLOB,
+                dim INTEGER,
+                model TEXT NOT NULL DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE reference_embeddings ADD COLUMN vector BLOB",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE reference_embeddings ADD COLUMN dim INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE reference_embeddings ADD COLUMN model TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -438,12 +505,41 @@ impl Database {
             .join(", ");
 
         tx.execute(
-            "INSERT OR REPLACE INTO documents (
+            "INSERT INTO documents (
                 id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                 doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                 fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
                 pdftotext_content, tex_content, decompiled_content, document_type, isbn, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, CURRENT_TIMESTAMP)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET
+                file_path = excluded.file_path,
+                file_name = excluded.file_name,
+                title = excluded.title,
+                has_et_al = excluded.has_et_al,
+                publication_date = excluded.publication_date,
+                year = excluded.year,
+                venue = excluded.venue,
+                venue_short = excluded.venue_short,
+                publisher = excluded.publisher,
+                doi = excluded.doi,
+                arxiv_id = excluded.arxiv_id,
+                journal = excluded.journal,
+                volume = excluded.volume,
+                pages = excluded.pages,
+                abstract_text = excluded.abstract_text,
+                fulltext_content = excluded.fulltext_content,
+                fulltext_format = excluded.fulltext_format,
+                tags = excluded.tags,
+                file_size_bytes = excluded.file_size_bytes,
+                duplicate_paths = excluded.duplicate_paths,
+                simhash = excluded.simhash,
+                processing_status = excluded.processing_status,
+                pdftotext_content = excluded.pdftotext_content,
+                tex_content = excluded.tex_content,
+                decompiled_content = excluded.decompiled_content,
+                document_type = excluded.document_type,
+                isbn = excluded.isbn,
+                updated_at = CURRENT_TIMESTAMP",
             params![
                 doc.id,
                 doc.file_path.to_string_lossy(),
@@ -1835,12 +1931,118 @@ impl Database {
         Ok(())
     }
 
-    /// Recomputes all 2D document projections using native Rust FIt-SNE (Fast Interpolation-based t-SNE)
-    /// from cached embeddings in `document_embeddings`.
+    /// Saves or updates a single document's 384-d embedding vector as a little-endian f32 BLOB.
+    pub fn save_document_embedding(&self, doc_id: &str, embedding: &[f32]) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        let bytes: Vec<u8> = embedding.iter().flat_map(|v| v.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO document_embeddings (document_id, embedding, updated_at)
+             VALUES (?1, ?2, CURRENT_TIMESTAMP)
+             ON CONFLICT(document_id) DO UPDATE SET
+                 embedding = excluded.embedding,
+                 updated_at = CURRENT_TIMESTAMP",
+            params![doc_id, bytes],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the set of document IDs that currently have chunk embeddings for the active Nomic model.
+    pub fn get_embedded_document_ids(&self) -> Result<std::collections::HashSet<String>, DbError> {
+        self.get_embedded_document_ids_for_model(EMBEDDING_MODEL_ID)
+    }
+
+    /// Recomputes all 2D document & chunk projections using native Rust FIt-SNE.
+    /// Prefers non-averaged multi-chunk embeddings in `document_chunks` for the active Nomic model,
+    /// falling back to legacy `document_embeddings` only if no chunk embeddings exist yet.
     pub fn recompute_projections_fit_sne(
         &self,
         options: Option<crate::projection::ProjectionOptions>,
     ) -> Result<usize, DbError> {
+        let chunk_embeddings = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT document_id, chunk_idx, embedding
+                 FROM document_chunks
+                 WHERE model = ?1
+                 ORDER BY document_id, chunk_idx",
+            )?;
+            let rows = stmt.query_map(params![EMBEDDING_MODEL_ID], |row| {
+                let id: String = row.get(0)?;
+                let chunk_idx: usize = row.get::<_, i64>(1)? as usize;
+                let blob: Vec<u8> = row.get(2)?;
+                Ok((id, chunk_idx, blob))
+            })?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (id, chunk_idx, blob) = row?;
+                let vec = decode_f32_le(&blob);
+                if !vec.is_empty() {
+                    list.push(DocumentChunkEmbedding {
+                        document_id: id,
+                        chunk_idx,
+                        is_anchor: chunk_idx == 0,
+                        vector: vec,
+                    });
+                }
+            }
+            list
+        };
+
+        if !chunk_embeddings.is_empty() {
+            if chunk_embeddings.len() < 4 {
+                return Ok(0);
+            }
+            let opts = options.unwrap_or_else(|| crate::projection::ProjectionOptions {
+                perplexity: 30.0,
+                epochs: if chunk_embeddings.len() > 5000 {
+                    500
+                } else {
+                    750
+                },
+                use_spectral_init: true,
+            });
+            let mut results = crate::projection::project_multichunk_centroids(
+                &chunk_embeddings,
+                Some(opts),
+                Some(8),
+            )?;
+
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for r in &results {
+                min_x = min_x.min(r.x);
+                max_x = max_x.max(r.x);
+                min_y = min_y.min(r.y);
+                max_y = max_y.max(r.y);
+                for c in &r.chunks {
+                    min_x = min_x.min(c.x);
+                    max_x = max_x.max(c.x);
+                    min_y = min_y.min(c.y);
+                    max_y = max_y.max(c.y);
+                }
+            }
+            let range_x = (max_x - min_x).max(1e-6);
+            let range_y = (max_y - min_y).max(1e-6);
+            let norm_x = |x: f64| ((x - min_x) / range_x) * 2000.0 - 1000.0;
+            let norm_y = |y: f64| ((y - min_y) / range_y) * 2000.0 - 1000.0;
+
+            for r in &mut results {
+                r.x = norm_x(r.x);
+                r.y = norm_y(r.y);
+                for c in &mut r.chunks {
+                    c.x = norm_x(c.x);
+                    c.y = norm_y(c.y);
+                }
+            }
+
+            let count = results.len();
+            self.save_multichunk_projection_results(&results)?;
+            return Ok(count);
+        }
+
+        // Legacy fallback if only document_embeddings exists
         let (doc_ids, embeddings) = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
@@ -1855,11 +2057,8 @@ impl Database {
             })?;
             for row in rows {
                 let (id, blob) = row?;
-                if blob.len() % 4 == 0 && !blob.is_empty() {
-                    let floats: Vec<f32> = blob
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
+                let floats = decode_f32_le(&blob);
+                if !floats.is_empty() {
                     ids.push(id);
                     embs.push(floats);
                 }
@@ -1867,7 +2066,7 @@ impl Database {
             (ids, embs)
         };
 
-        if doc_ids.is_empty() {
+        if doc_ids.len() < 4 {
             return Ok(0);
         }
 
@@ -1957,7 +2156,7 @@ impl Database {
         Ok(())
     }
 
-    /// Saves a batch of reference embeddings into SQLite.
+    /// Saves a batch of reference embeddings into SQLite tagged with the active Nomic model.
     pub fn save_reference_embeddings(
         &self,
         embeddings: &[(String, Vec<f32>)],
@@ -1966,45 +2165,46 @@ impl Database {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO reference_embeddings (id, vector, dim, updated_at)
-                 VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
+                "INSERT OR REPLACE INTO reference_embeddings (id, embedding, vector, dim, model, updated_at)
+                 VALUES (?1, ?2, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
             )?;
             for (id, vec) in embeddings {
-                let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-                stmt.execute(params![id, bytes, vec.len() as i64])?;
+                let bytes = encode_f32_le(vec);
+                stmt.execute(params![id, bytes, vec.len() as i64, EMBEDDING_MODEL_ID])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Loads all cached reference embeddings from SQLite.
+    /// Loads cached reference embeddings matching the active Nomic model from SQLite.
     pub fn get_reference_embeddings_map(
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<f32>>, DbError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, vector, dim FROM reference_embeddings")?;
-        let rows = stmt.query_map([], |row| {
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(vector, embedding), dim
+             FROM reference_embeddings
+             WHERE model = ?1",
+        )?;
+        let rows = stmt.query_map(params![EMBEDDING_MODEL_ID], |row| {
             let id: String = row.get(0)?;
             let bytes: Vec<u8> = row.get(1)?;
-            let dim: usize = row.get(2)?;
-            let vec: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                .collect();
+            let dim: Option<usize> = row.get(2)?;
+            let vec = decode_f32_le(&bytes);
             Ok((id, vec, dim))
         })?;
         let mut map = std::collections::HashMap::new();
         for r in rows {
             let (id, vec, dim) = r?;
-            if vec.len() == dim {
+            if !vec.is_empty() && dim.map_or(true, |d| d == vec.len()) {
                 map.insert(id, vec);
             }
         }
         Ok(map)
     }
 
-    /// Recomputes all reference embeddings and 2D FIt-SNE projections using local FastEmbed (`all-MiniLM-L6-v2`)
+    /// Recomputes all reference embeddings and 2D FIt-SNE projections using local FastEmbed (`nomic-embed-text-v1.5`)
     /// for both library documents and external landmark references. Caches vectors in SQLite.
     pub fn recompute_reference_landscape_fastembed(
         &self,
@@ -2149,10 +2349,10 @@ impl Database {
             }
         }
 
-        // Generate embeddings locally via FastEmbed for any uncached texts
+        // Generate embeddings via Google gemini-embedding-2 for any uncached texts
         if !uncached_texts.is_empty() {
-            let engine = crate::local_embeddings::LocalEmbeddingEngine::new()?;
-            let new_embeddings = engine.embed_batch(uncached_texts, Some(64))?;
+            let client = crate::embeddings::GeminiEmbeddingClient::new()?;
+            let new_embeddings = client.embed_documents(&uncached_texts, Some(32))?;
 
             let mut to_save = Vec::with_capacity(new_embeddings.len());
             for (sub_idx, &orig_idx) in uncached_indices.iter().enumerate() {
@@ -2648,6 +2848,8 @@ impl Database {
         Ok(())
     }
 }
+
+mod search;
 
 #[cfg(test)]
 mod tests;

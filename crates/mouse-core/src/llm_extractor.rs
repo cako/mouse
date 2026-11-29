@@ -2,7 +2,6 @@ use crate::model::{Author, ReferenceNode};
 use crate::publisher::normalize_publisher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmExtractedMetadata {
@@ -56,125 +55,6 @@ impl GeminiExtractor {
             client,
             model: "gemini-flash-lite-latest".to_string(),
         })
-    }
-
-    /// Generates 384-dimensional text embeddings in batch using Gemini's batchEmbedContents API.
-    pub fn generate_embeddings_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, LlmError> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents?key={}",
-            self.api_key
-        );
-
-        let mut all_embeddings = Vec::with_capacity(texts.len());
-
-        // Process in sub-batches of up to 16 items so even 3,500-char chunks stay well below
-        // Gemini's 30,000 tokens/minute free-tier single-request ceiling.
-        for chunk in texts.chunks(16) {
-            let requests: Vec<Value> = chunk
-                .iter()
-                .map(|text| {
-                    let clean = if text.len() > 8000 {
-                        crate::text_utils::safe_truncate_str(text, 8000)
-                    } else if text.trim().is_empty() {
-                        "academic research document"
-                    } else {
-                        text
-                    };
-                    json!({
-                        "model": "models/gemini-embedding-001",
-                        "content": {
-                            "parts": [
-                                { "text": clean }
-                            ]
-                        },
-                        "outputDimensionality": 384
-                    })
-                })
-                .collect();
-
-            let body = json!({
-                "requests": requests
-            });
-
-            let mut attempt = 0;
-            let text = loop {
-                attempt += 1;
-                let client = self.client.clone();
-                let url_clone = url.clone();
-                let body_clone = body.clone();
-                let (status_code, text_res) = crate::run_blocking_safe(move || {
-                    let resp = match client.post(&url_clone).json(&body_clone).send() {
-                        Ok(r) => r,
-                        Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-                    };
-                    let code = resp.status().as_u16();
-                    let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-                    (code, txt)
-                });
-
-                let resp_text = text_res?;
-                if (200..300).contains(&status_code) {
-                    break resp_text;
-                }
-
-                let retryable =
-                    (status_code == 429 && !is_daily_quota_error(&resp_text)) || status_code == 503;
-                if retryable && attempt <= 4 {
-                    let wait_secs =
-                        parse_gemini_retry_delay_secs(&resp_text).unwrap_or(15 * attempt as u64);
-                    std::thread::sleep(std::time::Duration::from_secs(wait_secs));
-                    continue;
-                }
-
-                return Err(LlmError::Status(status_code, resp_text));
-            };
-
-            let resp_json: Value =
-                serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-            let embeddings_arr = resp_json
-                .get("embeddings")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    LlmError::Json("Missing 'embeddings' array in Gemini batch response".into())
-                })?;
-
-            for item in embeddings_arr {
-                let values_val = item
-                    .get("values")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| LlmError::Json("Missing 'values' in embedding item".into()))?;
-
-                let mut vector = Vec::with_capacity(values_val.len());
-                for val in values_val {
-                    if let Some(f) = val.as_f64() {
-                        vector.push(f as f32);
-                    }
-                }
-
-                if vector.len() != 384 {
-                    return Err(LlmError::Json(format!(
-                        "Expected 384-dim embedding, got {} dimensions",
-                        vector.len()
-                    )));
-                }
-
-                all_embeddings.push(vector);
-            }
-        }
-
-        Ok(all_embeddings)
-    }
-
-    /// Generates a single 384-dimensional text embedding using Gemini's text embedding model.
-    pub fn generate_embedding(&self, text: &str) -> Result<Vec<f32>, LlmError> {
-        let mut results = self.generate_embeddings_batch(&[text])?;
-        results
-            .pop()
-            .ok_or_else(|| LlmError::Json("No embedding returned from Gemini".to_string()))
     }
 
     /// Single-shot comprehensive metadata & references extraction to minimize token cost and API calls.
@@ -771,28 +651,40 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Helper to search for GEMINI_API_KEY from environment or `.env` files
+/// Searches for `GEMINI_API_KEY` or `GOOGLE_API_KEY` from environment, `.env` files, or `~/.mouse/.env`.
 pub fn find_gemini_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-        if !key.trim().is_empty() {
-            return Some(key.trim().to_string());
+    for var_name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Ok(key) = std::env::var(var_name) {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
 
-    // Check .env in current directory or parent directories
-    let candidates = [
-        Path::new(".env"),
-        Path::new("../.env"),
-        Path::new("../../.env"),
+    let mut candidates = vec![
+        std::path::PathBuf::from(".env"),
+        std::path::PathBuf::from("../.env"),
+        std::path::PathBuf::from("../../.env"),
     ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(std::path::PathBuf::from(home).join(".mouse").join(".env"));
+    }
 
-    for path in &candidates {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            for line in content.lines() {
-                if let Some(val) = line.strip_prefix("GEMINI_API_KEY=") {
-                    let key = val.trim().trim_matches('"').trim_matches('\'');
-                    if !key.is_empty() {
-                        return Some(key.to_string());
+    for path in candidates {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+                for var_name in ["GEMINI_API_KEY=", "GOOGLE_API_KEY="] {
+                    if let Some(val) = line.strip_prefix(var_name) {
+                        let key = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !key.is_empty() {
+                            return Some(key.to_string());
+                        }
                     }
                 }
             }
@@ -816,92 +708,9 @@ pub fn try_repair_json_array(s: &str) -> Option<String> {
     }
 }
 
-/// Parses Gemini `RetryInfo.retryDelay` (e.g. `"17s"` or `"17.613s"`) with a +2s margin.
-fn parse_gemini_retry_delay_secs(err_body: &str) -> Option<u64> {
-    if let Ok(json) = serde_json::from_str::<Value>(err_body) {
-        if let Some(details) = json
-            .get("error")
-            .and_then(|e| e.get("details"))
-            .and_then(|d| d.as_array())
-        {
-            for item in details {
-                if let Some(delay) = item.get("retryDelay").and_then(|v| v.as_str()) {
-                    let trimmed = delay.trim().trim_end_matches('s');
-                    if let Ok(secs) = trimmed.parse::<f64>() {
-                        return Some((secs.ceil() as u64 + 2).clamp(3, 90));
-                    }
-                }
-            }
-        }
-        if let Some(msg) = json
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-        {
-            if let Some(idx) = msg.find("Please retry in ") {
-                let rest = &msg[idx + "Please retry in ".len()..];
-                let num_str: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                    .collect();
-                if let Ok(secs) = num_str.parse::<f64>() {
-                    return Some((secs.ceil() as u64 + 2).clamp(3, 90));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Returns true when Gemini indicates a daily quota exhaustion that won't clear within seconds.
-fn is_daily_quota_error(err_body: &str) -> bool {
-    let lower = err_body.to_ascii_lowercase();
-    lower.contains("perday") || lower.contains("per_day") || lower.contains("daily")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_gemini_embedding_live_if_key_available() {
-        if let Ok(extractor) = GeminiExtractor::new() {
-            match extractor.generate_embedding("Deep learning seismic inversion") {
-                Ok(vec) => assert_eq!(vec.len(), 384),
-                Err(e)
-                    if e.to_string().contains("RESOURCE_EXHAUSTED")
-                        || e.to_string().contains("429") =>
-                {
-                    eprintln!("Skipping test due to Gemini API quota exhaustion: {e}");
-                }
-                Err(e) => panic!("generate embedding failed: {e}"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_gemini_embeddings_batch_live_if_key_available() {
-        if let Ok(extractor) = GeminiExtractor::new() {
-            let chunks = vec![
-                "Chunk 1: Seismic interferometry principles and virtual sources.",
-                "Chunk 2: Multidimensional deconvolution with point-spread functions.",
-            ];
-            match extractor.generate_embeddings_batch(&chunks) {
-                Ok(vectors) => {
-                    assert_eq!(vectors.len(), 2);
-                    assert_eq!(vectors[0].len(), 384);
-                    assert_eq!(vectors[1].len(), 384);
-                }
-                Err(e)
-                    if e.to_string().contains("RESOURCE_EXHAUSTED")
-                        || e.to_string().contains("429") =>
-                {
-                    eprintln!("Skipping test due to Gemini API quota exhaustion: {e}");
-                }
-                Err(e) => panic!("generate batch embeddings failed: {e}"),
-            }
-        }
-    }
 
     #[test]
     fn test_try_repair_json_array() {
@@ -909,24 +718,5 @@ mod tests {
         let repaired = try_repair_json_array(truncated).expect("should repair");
         let parsed: serde_json::Value = serde_json::from_str(&repaired).expect("valid json");
         assert_eq!(parsed.as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_parse_gemini_retry_delay_secs() {
-        let body = r#"{
-          "error": {
-            "code": 429,
-            "message": "Please retry in 17.613361364s.",
-            "details": [
-              { "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{ "quotaId": "EmbedContentTokensPerMinutePerProjectPerModel-FreeTier" }] },
-              { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "17s" }
-            ]
-          }
-        }"#;
-        assert_eq!(parse_gemini_retry_delay_secs(body), Some(19));
-        assert!(!is_daily_quota_error(body));
-        assert!(is_daily_quota_error(
-            r#"{"quotaId": "RequestsPerDay-FreeTier"}"#
-        ));
     }
 }

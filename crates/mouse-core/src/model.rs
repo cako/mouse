@@ -895,7 +895,7 @@ impl Document {
         }
     }
 
-    /// Checks if vector embeddings have been generated and indexed in LanceDB
+    /// Checks if vector embeddings have been generated and stored in SQLite
     pub fn has_embeddings(&self) -> bool {
         self.tags
             .iter()
@@ -905,7 +905,7 @@ impl Document {
     /// Label describing vector embeddings status
     pub fn embeddings_status_label(&self) -> &'static str {
         if self.has_embeddings() {
-            "✓ LanceDB (384-d)"
+            "✓ Gemini-2 (768-d, SQLite)"
         } else {
             "○ Not generated"
         }

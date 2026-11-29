@@ -4,10 +4,10 @@ pub mod citation_parser;
 pub mod crossref;
 pub mod db;
 pub mod duplicates;
+pub mod embeddings;
 pub mod http_client;
 pub mod isbn;
 pub mod llm_extractor;
-pub mod local_embeddings;
 pub mod metadata_engine;
 pub mod model;
 pub mod projection;
@@ -17,7 +17,7 @@ pub mod simhash;
 pub mod taxonomy;
 pub mod test_utils;
 pub mod text_utils;
-pub mod vector_db;
+pub mod vector_search;
 pub mod venue;
 
 pub use citation_parser::{parse_citation_string, ParsedCitation};
@@ -34,6 +34,10 @@ pub use db::Database;
 pub use duplicates::{
     find_duplicate_candidates, DuplicateCandidate, DuplicateKind, DuplicateStatus,
 };
+pub use embeddings::{
+    EmbeddingError, GeminiEmbeddingClient, DEFAULT_EMBED_BATCH_SIZE, EMBEDDING_DIM,
+    EMBEDDING_MODEL_ID, MAX_CONTEXT_TOKENS,
+};
 pub use http_client::{create_blocking_http_client, run_blocking_safe};
 pub use isbn::{
     extract_isbn_from_filename, extract_isbn_from_text, normalize_isbn, BookMetadata, IsbnClient,
@@ -42,7 +46,6 @@ pub use isbn::{
 pub use metadata_engine::{
     compute_path_hash, smart_extract_local, EngineError, EnrichmentReport, MetadataEngine,
 };
-
 pub use model::{
     check_pdf_file_health, is_better_canonical, is_preprint_doi, is_preprint_path,
     is_presentation_path, is_supplementary_path, is_valid_pdf_file, normalize_arxiv_id,
@@ -62,8 +65,9 @@ pub use scanner::{
     LibraryScanner,
 };
 pub use simhash::{compute_paper_simhash, hamming_distance, is_simhash_match};
-pub use vector_db::{
-    compute_pseudo_embedding, DistanceType, DocumentVectorMatch, Index, OptimizeAction,
-    VectorDatabase, VectorMatch, VectorRecord,
+pub use vector_search::{
+    compute_pseudo_embedding, cosine_similarity, decode_f32_le, encode_f32_le, l2_normalize,
+    rrf_fuse, strip_tex_comments, ChunkEmbeddingRecord, ChunkSearchMatch, DocumentSearchMatch,
+    DocumentSummary, LibraryStats, SearchFilter,
 };
 pub use venue::{normalize_venue, NormalizedVenue};

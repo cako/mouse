@@ -3,7 +3,7 @@ use colored::*;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use mouse_core::{
     expand_tilde, is_djvu_path, is_supported_document_path, smart_extract_local, Database,
-    Document, FulltextFormat, MetadataEngine,
+    Document, MetadataEngine,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,8 +135,16 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Generate 384-dimensional vector embeddings and index in LanceDB
+    /// Generate 768-dimensional Google gemini-embedding-2 embeddings (8k context, multi-chunk, non-averaged) in SQLite
     Embed {
+        /// Concurrent document workers (default: 4)
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+
+        /// Chunks per batchEmbedContents API call (default: 16)
+        #[arg(long)]
+        batch_size: Option<usize>,
+
         /// Force re-generating embeddings even if already generated
         #[arg(short, long)]
         force: bool,
@@ -150,7 +158,7 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Recompute 2D FIt-SNE projections and semantic clusters using pure Rust
+    /// Recompute 2D FIt-SNE projections and semantic clusters using pure Rust (gemini-embedding-2, 768-d)
     Project {
         /// Minimum in-degree for external reference citations (default: 1 for ALL references)
         #[arg(long, default_value_t = 1)]
@@ -163,6 +171,13 @@ enum Commands {
 
     /// Display library statistics and pipeline progress
     Status {
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Start the read-only MCP server over stdio for AI agents
+    Mcp {
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
@@ -411,7 +426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_arxiv_fulltext_step(&database, &engine, force, limit).await?;
                 run_enrich_step(&database, &engine, false, force, limit, None).await?;
                 run_references_step(&database, &engine, force, limit, true).await?;
-                run_embed_step(&database, &engine, force, limit).await?;
+                run_embed_step(&database, &engine, 4, None, force, limit).await?;
             }
         }
 
@@ -472,16 +487,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Embed { force, limit, db } => {
+        Commands::Embed {
+            concurrency,
+            batch_size,
+            force,
+            limit,
+            db,
+        } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_embed_step(&database, &engine, force, limit).await?;
+            run_embed_step(&database, &engine, concurrency, batch_size, force, limit).await?;
         }
 
         Commands::Project { min_citations, db } => {
             let database = open_db(db.as_deref())?;
             println!(
-                "\n{} Step: Recomputing 2D FIt-SNE Semantic Projections in Pure Rust...",
+                "\n{} Step: Recomputing 2D FIt-SNE Semantic Projections in Pure Rust (gemini-embedding-2, 768-d)...",
                 "🗺️".cyan()
             );
             let count_sem = database.recompute_projections_fit_sne(None)?;
@@ -492,7 +513,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             println!(
-                "\n{} Step: Computing Reference Landscape Embeddings with local FastEmbed (min citations: {})...",
+                "\n{} Step: Computing Reference Landscape Embeddings with Google gemini-embedding-2 768-d (min citations: {})...",
                 "🧠".cyan(),
                 min_citations
             );
@@ -507,6 +528,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Status { db } => {
             let database = open_db(db.as_deref())?;
             print_status(&database)?;
+        }
+
+        Commands::Mcp { db } => {
+            mouse_mcp::init_stderr_tracing();
+            let expanded = db.as_deref().map(expand_tilde);
+            mouse_mcp::serve_stdio(expanded.as_deref()).await?;
         }
     }
 
@@ -1229,14 +1256,37 @@ async fn run_arxiv_fulltext_step(
 async fn run_embed_step(
     database: &Database,
     engine: &Arc<MetadataEngine>,
+    concurrency: usize,
+    batch_size: Option<usize>,
     force: bool,
     limit: Option<usize>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n{} Step: LanceDB Vector Embeddings", "🧠".cyan());
+    if !engine.has_embedding_client() {
+        return Err(
+            "No GEMINI_API_KEY or GOOGLE_API_KEY found in environment, .env, or ~/.mouse/.env."
+                .into(),
+        );
+    }
+
+    let workers = concurrency.max(1);
+    let eff_batch_size = batch_size
+        .unwrap_or(mouse_core::DEFAULT_EMBED_BATCH_SIZE)
+        .max(1);
+
+    println!(
+        "\n{} Step: Google Gemini Vector Embeddings ({}, {}-d, {}k ctx, {} concurrent workers)",
+        "🌐".cyan(),
+        mouse_core::EMBEDDING_MODEL_ID,
+        mouse_core::EMBEDDING_DIM,
+        mouse_core::MAX_CONTEXT_TOKENS / 1024,
+        workers
+    );
+
+    let embedded_ids = database.get_embedded_document_ids()?;
     let all = database.get_all_documents().unwrap_or_default();
     let mut targets: Vec<Document> = all
         .into_iter()
-        .filter(|d| d.has_fulltext() && (!d.has_embeddings() || force))
+        .filter(|d| force || !embedded_ids.contains(&d.id))
         .collect();
 
     if let Some(lim) = limit {
@@ -1247,62 +1297,58 @@ async fn run_embed_step(
     if total == 0 {
         println!(
             "{}",
-            "✓ All eligible documents with fulltext already have vector embeddings.".green()
+            "✓ All documents already have gemini-embedding-2 chunks in SQLite.".green()
         );
         return Ok(());
     }
 
     println!(
-        "Generating embeddings for {} documents...",
+        "Generating non-averaged chunk embeddings for {} documents...",
         total.to_string().cyan().bold()
     );
     let start = Instant::now();
     let pb = ProgressBar::new(total as u64);
     pb.set_style(progress_bar_style());
 
-    let mut success_count = 0;
-    let mut fail_count = 0;
+    let mut success_count = 0usize;
+    let mut fail_count = 0usize;
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(workers));
+    let mut join_set = tokio::task::JoinSet::new();
 
     for doc in targets {
-        pb.set_message(truncate_msg(&doc.title, 60));
-
+        let permit = sem.clone().acquire_owned().await?;
         let engine_clone = engine.clone();
-        let doc_clone = doc.clone();
-        let mut res = tokio::task::spawn_blocking(move || {
-            engine_clone.generate_and_store_embedding(&doc_clone)
-        })
-        .await
-        .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+        join_set.spawn(async move {
+            let _permit = permit;
+            let title = doc.title.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                engine_clone.generate_and_store_embedding_with_batch_size(&doc, eff_batch_size)
+            })
+            .await
+            .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+            (title, res)
+        });
+    }
 
-        if let Err(ref e) = res {
-            let err_str = e.to_string();
-            if err_str.contains("429")
-                || err_str.contains("ResourceExhausted")
-                || err_str.contains("503")
-            {
-                tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
-                let engine_retry = engine.clone();
-                let doc_retry = doc.clone();
-                res = tokio::task::spawn_blocking(move || {
-                    engine_retry.generate_and_store_embedding(&doc_retry)
-                })
-                .await
-                .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
-            }
-        }
-
-        match res {
-            Ok(_) => {
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((title, Ok(_))) => {
                 success_count += 1;
+                pb.set_message(truncate_msg(&title, 60));
             }
-            Err(e) => {
-                tracing::warn!("Failed to generate embedding for {}: {e}", doc.title);
+            Ok((title, Err(e))) => {
+                tracing::warn!("Failed to generate Gemini embedding for {}: {e}", title);
                 pb.println(format!(
                     "  {} {}: {}",
                     "⚠️".yellow(),
-                    truncate_msg(&doc.title, 45),
+                    truncate_msg(&title, 45),
                     e
                 ));
+                fail_count += 1;
+            }
+            Err(e) => {
+                tracing::warn!("Embedding worker panicked: {e}");
                 fail_count += 1;
             }
         }
@@ -1310,13 +1356,19 @@ async fn run_embed_step(
     }
 
     pb.finish_with_message("Embeddings generation completed");
+    let total_chunks = database
+        .count_document_chunks(Some(mouse_core::EMBEDDING_MODEL_ID))
+        .unwrap_or(0);
     println!(
         "{} Vector Embeddings Finished in {:.2}s:",
         "✓".green().bold(),
         start.elapsed().as_secs_f64()
     );
     println!(
-        "  • Indexed in LanceDB: {}",
+        "  • Stored in SQLite ({}, {}-d, {} total chunks): {}",
+        mouse_core::EMBEDDING_MODEL_ID,
+        mouse_core::EMBEDDING_DIM,
+        total_chunks,
         success_count.to_string().green().bold()
     );
     if fail_count > 0 {
@@ -1347,17 +1399,8 @@ async fn run_embed_step(
 }
 
 fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
-    let all = database.get_all_documents()?;
-    let total = all.len();
-
-    let metadata_ready = all.iter().filter(|d| d.has_metadata()).count();
-    let enriched = all.iter().filter(|d| d.is_enriched()).count();
-    let fulltext_ready = all.iter().filter(|d| d.has_fulltext()).count();
-    let tex_ready = all
-        .iter()
-        .filter(|d| d.tex_content.is_some() || d.fulltext_format == FulltextFormat::Tex)
-        .count();
-    let embeddings_ready = all.iter().filter(|d| d.has_embeddings()).count();
+    let stats = database.get_library_stats()?;
+    let total = stats.total_documents;
 
     println!(
         "\n{}",
@@ -1366,7 +1409,7 @@ fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "              {} {}",
         "🐭 MOUSE LIBRARY STATUS".cyan().bold(),
-        "(SQLite & LanceDB)".dimmed()
+        "(SQLite)".dimmed()
     );
     println!(
         "{}\n",
@@ -1388,6 +1431,9 @@ fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let all = database.get_all_documents()?;
+    let metadata_ready = all.iter().filter(|d| d.has_metadata()).count();
+
     println!(
         "  • {} {:>6} ({})",
         "Metadata Extracted:   ".cyan(),
@@ -1397,21 +1443,23 @@ fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "  • {} {:>6} ({})",
         "Authoritative Enriched:".blue(),
-        enriched,
-        pct(enriched)
+        stats.enriched_documents,
+        pct(stats.enriched_documents)
     );
     println!(
         "  • {} {:>6} ({})  [LaTeX .tex: {}]",
         "Fulltext Ready:       ".yellow(),
-        fulltext_ready,
-        pct(fulltext_ready),
-        tex_ready
+        stats.fulltext_documents,
+        pct(stats.fulltext_documents),
+        stats.tex_documents
     );
     println!(
-        "  • {} {:>6} ({})",
+        "  • {} {:>6} ({})  [{} chunks, {}]",
         "Vector Embeddings:    ".magenta(),
-        embeddings_ready,
-        pct(embeddings_ready)
+        stats.embedded_documents,
+        pct(stats.embedded_documents),
+        stats.total_chunks,
+        stats.embedding_model
     );
     println!(
         "\n{}",

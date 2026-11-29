@@ -17,6 +17,27 @@ fn test_prepare_document_chunks_short_paper() {
 }
 
 #[test]
+fn test_prepare_document_chunks_medium_paper_fits_single_nomic_chunk() {
+    let mut doc = mock_document("doc_med", "Acoustic Wavefields Note");
+    doc.authors = vec![mock_author("Alice", "Smith")];
+    doc.year = Some(2022);
+    doc.abstract_text = Some("Short abstract.".to_string());
+    doc.tex_content = Some(
+        "% private tex comment that should be stripped\n\\section{Intro}\nWavefield equation 12\\%.\n"
+            .to_string()
+            + &"Wavefield propagation obeys hyperbolic PDEs. ".repeat(200),
+    );
+    doc.fulltext_format = FulltextFormat::Tex;
+
+    let chunks = prepare_document_chunks(&doc);
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].contains("Title: Acoustic Wavefields Note"));
+    assert!(chunks[0].contains("\\section{Intro}"));
+    assert!(chunks[0].contains("12\\%"));
+    assert!(!chunks[0].contains("private tex comment"));
+}
+
+#[test]
 fn test_prepare_document_chunks_long_paper() {
     let mut doc = mock_document("doc_long", "Comprehensive Treatise on Acoustic Wavefields");
     doc.authors = vec![mock_author("Alice", "Smith"), mock_author("Bob", "Jones")];
@@ -25,14 +46,14 @@ fn test_prepare_document_chunks_long_paper() {
     doc.abstract_text =
         Some("We explore acoustic wave propagation in heterogeneous media.".to_string());
 
-    // Generate ~12,000 characters of body text
+    // Generate ~40,000 characters of body text (> 20,000 char single-chunk threshold for Nomic 8k)
     let paragraph = "Wavefield propagation in elastic and acoustic media obeys hyperbolic partial differential equations. Boundary conditions and source terms dictate the Green's function response in complex subsurface geologies.\n";
-    let body_text = paragraph.repeat(60); // ~12,000 chars
+    let body_text = paragraph.repeat(200);
     doc.fulltext_content = Some(body_text);
 
     let chunks = prepare_document_chunks(&doc);
 
-    // Should generate Chunk 0 (overview) + multiple body chunks (each ~3,500 chars with overlap)
+    // Should generate Chunk 0 (overview) + multiple body chunks (18,000 chars each with 1,500 overlap)
     assert!(chunks.len() >= 3);
     assert!(chunks[0].contains("Title: Comprehensive Treatise on Acoustic Wavefields"));
     assert!(chunks[0].contains("Abstract: We explore acoustic wave propagation"));
