@@ -186,6 +186,12 @@ public:
         std::string_view doc_id,
         std::string_view normalized_doi);
 
+    /// Atomically updates manually edited bibliographic metadata, authors, keywords, and FTS5 index.
+    [[nodiscard]] static std::expected<void, std::string> update_document_metadata(
+        const std::filesystem::path& db_path,
+        std::string_view doc_id,
+        const EditablePaperMetadata& meta);
+
     /// Atomically applies fetched CrossRef metadata (and optional references/abstract) to `doc_id`.
     [[nodiscard]] static std::expected<void, std::string> apply_crossref_metadata(
         const std::filesystem::path& db_path,

@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "database.hpp"
 
 #include <array>
@@ -764,6 +768,138 @@ void test_doi_and_crossref_writes() {
     assert(by_ft.has_value() && by_ft->size() == 1 && (*by_ft)[0].id == "target");
 }
 
+void test_manual_metadata_edit() {
+    TempDir dir;
+    const auto db_path = dir.path / "manual_edit.db";
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            volume TEXT,
+            pages TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            pdftotext_content TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            tags TEXT,
+            document_type TEXT NOT NULL DEFAULT 'document',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, year, venue, publisher, doi,
+                               abstract_text, fulltext_content, processing_status, document_type, tags)
+        VALUES
+            ('doc_edit', '/tmp/edit.pdf', 'edit.pdf', 'Initial Title', 2020, 'Old Conf',
+             'Old Pub', '10.1000/old', 'Old abstract.', 'unique preserved fulltext',
+             'Enriched', 'conference_paper', '["enriched_by:api"]');
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('doc_edit', 0, 'Old', 'Author');
+        INSERT INTO document_keywords (document_id, keyword)
+        VALUES ('doc_edit', 'legacy_kw');
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        VALUES ('doc_edit', 'Initial Title', 'Old Author', 'Old abstract.',
+                'unique preserved fulltext', '["enriched_by:api"]');
+    )sql");
+    db.reset();
+
+    mouse::EditablePaperMetadata meta;
+    meta.title = QStringLiteral("Edited Seismic Inversion Paper");
+    meta.document_type = QStringLiteral("journal_article");
+    meta.authors = {
+        {QStringLiteral("Yuting"), QStringLiteral("Duan")},
+        {QStringLiteral("Paul"), QStringLiteral("Sava")},
+    };
+    meta.has_et_al = false;
+    meta.year = 2024;
+    meta.publication_date = QStringLiteral("2024-05");
+    meta.venue = QStringLiteral("Geophysics");
+    meta.venue_short = QStringLiteral("GEOPHYSICS");
+    meta.publisher = QStringLiteral("SEG");
+    meta.doi = QStringLiteral("10.1190/geo2024-0001.1");
+    meta.arxiv_id = QStringLiteral("2405.01234");
+    meta.keywords = {QStringLiteral("elastic RTM"), QStringLiteral("imaging")};
+    meta.abstract_text = QStringLiteral("Updated elastic reverse time migration abstract.");
+
+    const auto upd_res =
+        mouse::Database::update_document_metadata(db_path, "doc_edit", meta);
+    if (!upd_res.has_value()) {
+        std::cerr << "update_document_metadata failed: " << upd_res.error() << "\n";
+        std::abort();
+    }
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    if (!opened.has_value()) {
+        std::abort();
+    }
+    const auto det = opened->get_paper_details("doc_edit");
+    if (!det.has_value() || !det->has_value() ||
+        (*det)->title != QStringLiteral("Edited Seismic Inversion Paper") ||
+        (*det)->document_type != QStringLiteral("journal_article") ||
+        (*det)->year != 2024 ||
+        (*det)->publication_date != QStringLiteral("2024-05") ||
+        (*det)->venue != QStringLiteral("Geophysics") ||
+        (*det)->venue_short != QStringLiteral("GEOPHYSICS") ||
+        (*det)->publisher != QStringLiteral("SEG") ||
+        (*det)->doi != QStringLiteral("10.1190/geo2024-0001.1") ||
+        (*det)->arxiv_id != QStringLiteral("2405.01234") ||
+        (*det)->authors.size() != 2 ||
+        (*det)->authors[0].last_name != QStringLiteral("Duan") ||
+        (*det)->authors[1].last_name != QStringLiteral("Sava") ||
+        (*det)->keyword_list.size() != 2 ||
+        (*det)->abstract_text != QStringLiteral("Updated elastic reverse time migration abstract.")) {
+        std::cerr << "get_paper_details mismatch after update_document_metadata\n";
+        std::abort();
+    }
+
+    const auto by_title = opened->search("Seismic Inversion", mouse::SearchField::Title);
+    const auto by_author = opened->search("Sava", mouse::SearchField::Author);
+    const auto by_kw = opened->search("keyword:\"elastic RTM\"", mouse::SearchField::DefaultFields);
+    const auto by_ft = opened->search("preserved", mouse::SearchField::Text);
+    if (!by_title.has_value() || by_title->size() != 1 || (*by_title)[0].id != "doc_edit" ||
+        !by_author.has_value() || by_author->size() != 1 || (*by_author)[0].id != "doc_edit" ||
+        !by_kw.has_value() || by_kw->size() != 1 || (*by_kw)[0].id != "doc_edit" ||
+        !by_ft.has_value() || by_ft->size() != 1 || (*by_ft)[0].id != "doc_edit") {
+        std::cerr << "FTS5/keyword search mismatch after update_document_metadata\n";
+        std::abort();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -777,6 +913,7 @@ int main() {
     test_list_and_search_wal_db();
     test_mean_centered_anisotropic_similarity();
     test_doi_and_crossref_writes();
+    test_manual_metadata_edit();
     std::cout << "All mouse_qt_tests passed.\n";
     return 0;
 }

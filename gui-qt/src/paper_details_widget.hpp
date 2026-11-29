@@ -8,11 +8,18 @@
 #include <optional>
 #include <vector>
 
+class QComboBox;
+class QEvent;
 class QFont;
 class QFormLayout;
+class QFrame;
 class QLabel;
 class QLineEdit;
+class QPlainTextEdit;
 class QPushButton;
+class QResizeEvent;
+class QShowEvent;
+class QTimer;
 class QToolButton;
 class QVBoxLayout;
 class QWidget;
@@ -30,13 +37,20 @@ public:
     void set_snippets(const std::vector<TextSnippet>& snippets);
     void clear();
     void apply_font(const QFont& base_font);
+    void set_live_resize_active(bool active);
+    void set_doi_fetching(bool fetching);
+    void set_edit_unlocked(bool unlocked);
+    [[nodiscard]] bool is_edit_unlocked() const noexcept;
+
+    [[nodiscard]] static std::vector<AuthorName> parse_authors_text(const QString& raw,
+                                                                    bool& has_et_al_out);
+    [[nodiscard]] static std::optional<int> extract_year(const QString& raw_date);
 
     [[nodiscard]] const std::optional<PaperDetails>& current_details() const noexcept {
         return current_details_;
     }
 
 signals:
-    void open_pdf_requested();
     void find_similar_requested();
     void find_references_requested();
     void find_cited_by_requested();
@@ -46,60 +60,111 @@ signals:
     void snippet_clicked(const QString& search_term);
     void copy_citation_requested(CitationFormat format);
     void crossref_search_requested(const QString& candidate_doi);
+    void metadata_save_requested(const QString& doc_id, const EditablePaperMetadata& metadata);
     void status_message(const QString& msg);
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+    bool viewportEvent(QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
 private:
     void add_meta_row(const QString& label_text, QWidget* field_widget);
-    void set_form_row(QLabel* field_label, const QString& value, const QString& tooltip = {});
-    void set_rich_form_row(QLabel* field_label, const QString& html, const QString& tooltip = {});
-    void set_link_row(QLabel* field_label, const QString& display, const QString& url);
-    void set_doi_unlocked(bool unlocked);
+    void set_form_row(QWidget* row_widget,
+                      QLabel* field_label,
+                      const QString& value,
+                      const QString& tooltip = {});
+    void set_rich_form_row(QWidget* row_widget,
+                           QLabel* field_label,
+                           const QString& html,
+                           const QString& tooltip = {});
+    void set_link_row(QWidget* row_widget,
+                      QLabel* field_label,
+                      const QString& display,
+                      const QString& url);
+    void populate_edit_fields();
+    void restore_read_only_rows();
+    void emit_save_metadata();
     void update_doi_controls();
+    void refresh_icons();
+    void refresh_link_colors();
     void refresh_doi_icons();
     void clear_snippets();
+    void sync_content_geometry(bool force = false);
+    void handle_viewport_resized();
 
     QWidget* content_widget_ = nullptr;
     QLabel* empty_label_ = nullptr;
     QWidget* details_body_ = nullptr;
 
     QLabel* type_label_ = nullptr;
+    QComboBox* doc_type_combo_ = nullptr;
     QLabel* status_badge_label_ = nullptr;
+    QToolButton* edit_lock_btn_ = nullptr;
     QLabel* title_label_ = nullptr;
+    QLineEdit* title_edit_ = nullptr;
+    QWidget* edit_actions_bar_ = nullptr;
+    QPushButton* save_edit_btn_ = nullptr;
+    QPushButton* cancel_edit_btn_ = nullptr;
+    QFrame* meta_card_ = nullptr;
     QFormLayout* form_layout_ = nullptr;
 
+    QWidget* authors_row_widget_ = nullptr;
     QLabel* authors_val_ = nullptr;
+    QLineEdit* authors_edit_ = nullptr;
+    QWidget* venue_row_widget_ = nullptr;
     QLabel* venue_val_ = nullptr;
+    QLineEdit* venue_edit_ = nullptr;
+    QLineEdit* venue_short_edit_ = nullptr;
+    QWidget* date_row_widget_ = nullptr;
     QLabel* date_val_ = nullptr;
+    QLineEdit* date_edit_ = nullptr;
+    QWidget* publisher_row_widget_ = nullptr;
     QLabel* publisher_val_ = nullptr;
+    QLineEdit* publisher_edit_ = nullptr;
     QWidget* doi_row_widget_ = nullptr;
     QLabel* doi_val_ = nullptr;
     QLineEdit* doi_edit_ = nullptr;
-    QToolButton* doi_lock_btn_ = nullptr;
     QToolButton* doi_search_btn_ = nullptr;
+    QWidget* arxiv_row_widget_ = nullptr;
     QLabel* arxiv_val_ = nullptr;
+    QLineEdit* arxiv_edit_ = nullptr;
+    QWidget* keywords_row_widget_ = nullptr;
     QLabel* keywords_val_ = nullptr;
+    QLineEdit* keywords_edit_ = nullptr;
+    QWidget* file_row_widget_ = nullptr;
     QLabel* file_val_ = nullptr;
+    QToolButton* reveal_btn_ = nullptr;
+    QToolButton* copy_path_btn_ = nullptr;
 
-    QPushButton* open_btn_ = nullptr;
-    QPushButton* reveal_btn_ = nullptr;
-    QPushButton* copy_path_btn_ = nullptr;
     QPushButton* cite_btn_ = nullptr;
     QPushButton* similar_btn_ = nullptr;
     QPushButton* references_btn_ = nullptr;
     QPushButton* cited_by_btn_ = nullptr;
     QPushButton* coupling_btn_ = nullptr;
 
+    QLabel* explore_heading_ = nullptr;
     QLabel* snippets_heading_ = nullptr;
     QWidget* snippets_box_ = nullptr;
     QVBoxLayout* snippets_layout_ = nullptr;
 
     QLabel* abstract_heading_ = nullptr;
     QLabel* abstract_val_ = nullptr;
+    QPlainTextEdit* abstract_edit_ = nullptr;
 
     QFont current_font_;
     QString current_file_path_;
     QString saved_doi_;
     std::optional<PaperDetails> current_details_;
+
+    QTimer* reflow_timer_ = nullptr;
+    int laid_out_width_ = -1;
+    int laid_out_min_height_ = 0;
+    bool content_dirty_ = true;
+    bool live_resize_active_ = false;
+    bool pending_width_reflow_ = false;
+    bool syncing_geometry_ = false;
+    bool doi_fetching_ = false;
 };
 
 }  // namespace mouse

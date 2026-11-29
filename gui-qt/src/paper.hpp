@@ -95,4 +95,21 @@ struct PaperDetails {
     EnrichmentStatus enrichment_status = EnrichmentStatus::Enriched;
 };
 
+/// User-editable bibliographic metadata submitted from the Details inspector.
+struct EditablePaperMetadata {
+    QString title;
+    QString document_type;
+    std::vector<AuthorName> authors;
+    bool has_et_al = false;
+    std::optional<int> year;
+    QString publication_date;
+    QString venue;
+    QString venue_short;
+    QString publisher;
+    QString doi;
+    QString arxiv_id;
+    std::vector<QString> keywords;
+    QString abstract_text;
+};
+
 }  // namespace mouse

@@ -1,27 +1,35 @@
 #include "paper_details_widget.hpp"
 #include "crossref.hpp"
+#include "icons.hpp"
+#include "theme.hpp"
 
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
+#include <QEvent>
 #include <QFileInfo>
 #include <QFont>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
-#include <QIcon>
 #include <QLabel>
+#include <QLayout>
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QMenu>
-#include <QPainter>
-#include <QPalette>
-#include <QPixmap>
+#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QResizeEvent>
 #include <QScrollBar>
+#include <QShortcut>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QStringList>
 #include <QStyle>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -72,7 +80,10 @@ namespace {
                                        bool clickable_links = false,
                                        bool external_links = false) {
     auto* lbl = new QLabel(parent);
+    lbl->setObjectName(QStringLiteral("detailsValueLabel"));
     lbl->setWordWrap(true);
+    lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
+    lbl->setMinimumWidth(0);
     lbl->setTextInteractionFlags((clickable_links || external_links)
                                      ? Qt::TextBrowserInteraction
                                      : Qt::TextSelectableByMouse);
@@ -80,47 +91,172 @@ namespace {
     return lbl;
 }
 
-[[nodiscard]] QIcon make_lock_icon(bool unlocked, const QColor& stroke) {
-    QPixmap pm(32, 32);
-    pm.setDevicePixelRatio(2.0);
-    pm.fill(Qt::transparent);
+[[nodiscard]] QWidget* make_editable_row(QWidget* parent,
+                                         QLabel* val_label,
+                                         QLineEdit*& out_edit,
+                                         const QString& placeholder) {
+    auto* row = new QWidget(parent);
+    row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    auto* lay = new QHBoxLayout(row);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(0);
 
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    QPen pen(stroke, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-    p.setPen(pen);
-    p.setBrush(Qt::NoBrush);
+    out_edit = new QLineEdit(row);
+    out_edit->setPlaceholderText(placeholder);
+    out_edit->hide();
 
-    // Padlock shackle
-    if (unlocked) {
-        p.drawArc(QRectF(4.8, 2.0, 6.4, 6.2), 15 * 16, 165 * 16);
-        p.drawLine(QPointF(4.8, 5.2), QPointF(4.8, 7.2));
-    } else {
-        p.drawArc(QRectF(4.8, 2.2, 6.4, 6.2), 0, 180 * 16);
-        p.drawLine(QPointF(4.8, 5.2), QPointF(4.8, 7.2));
-        p.drawLine(QPointF(11.2, 5.2), QPointF(11.2, 7.2));
-    }
-
-    // Padlock body
-    p.drawRoundedRect(QRectF(3.5, 7.2, 9.0, 6.6), 1.4, 1.4);
-    p.setPen(Qt::NoPen);
-    p.setBrush(stroke);
-    p.drawEllipse(QPointF(8.0, 10.5), 1.0, 1.0);
-    return QIcon(pm);
+    lay->addWidget(val_label, 1);
+    lay->addWidget(out_edit, 1);
+    return row;
 }
 
-[[nodiscard]] QIcon make_search_icon(const QColor& stroke) {
-    QPixmap pm(32, 32);
-    pm.setDevicePixelRatio(2.0);
-    pm.fill(Qt::transparent);
+[[nodiscard]] QString join_authors_for_edit(const PaperDetails& details) {
+    QString out;
+    if (!details.authors.empty()) {
+        QStringList parts;
+        parts.reserve(static_cast<qsizetype>(details.authors.size()));
+        for (const AuthorName& a : details.authors) {
+            const QString disp = a.display_name();
+            if (!disp.isEmpty()) {
+                parts.append(disp);
+            }
+        }
+        out = parts.join(QStringLiteral(", "));
+    } else {
+        out = details.full_authors.trimmed();
+    }
+    if (details.has_et_al && !out.isEmpty() &&
+        !out.endsWith(QStringLiteral("et al."), Qt::CaseInsensitive)) {
+        out.append(QStringLiteral(" et al."));
+    }
+    return out;
+}
 
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(QPen(stroke, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.setBrush(Qt::NoBrush);
-    p.drawEllipse(QPointF(6.8, 6.8), 4.1, 4.1);
-    p.drawLine(QPointF(9.9, 9.9), QPointF(13.6, 13.6));
-    return QIcon(pm);
+[[nodiscard]] QString join_keywords_for_edit(const PaperDetails& details) {
+    if (!details.keyword_list.empty()) {
+        QStringList parts;
+        parts.reserve(static_cast<qsizetype>(details.keyword_list.size()));
+        for (const QString& kw : details.keyword_list) {
+            const QString c = kw.trimmed();
+            if (!c.isEmpty()) {
+                parts.append(c);
+            }
+        }
+        return parts.join(QStringLiteral(", "));
+    }
+    return details.keywords.trimmed();
+}
+
+[[nodiscard]] std::vector<QString> parse_keywords_text(const QString& raw) {
+    std::vector<QString> out;
+    static const QRegularExpression sep_re(QStringLiteral("[,;]"));
+    const QStringList parts = raw.split(sep_re, Qt::SkipEmptyParts);
+    for (const QString& p : parts) {
+        const QString clean = p.simplified();
+        if (!clean.isEmpty()) {
+            out.push_back(clean);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] AuthorName split_single_author_name(const QString& token, bool allow_comma_last_first) {
+    const QString clean = token.simplified();
+    if (clean.isEmpty()) {
+        return {};
+    }
+    if (allow_comma_last_first && clean.contains(QLatin1Char(','))) {
+        const qsizetype comma = clean.indexOf(QLatin1Char(','));
+        const QString last = clean.left(comma).simplified();
+        const QString first = clean.mid(comma + 1).simplified();
+        if (!last.isEmpty() || !first.isEmpty()) {
+            return AuthorName{first, last};
+        }
+    }
+    const qsizetype sp = clean.lastIndexOf(QLatin1Char(' '));
+    if (sp > 0) {
+        return AuthorName{clean.left(sp).simplified(), clean.mid(sp + 1).simplified()};
+    }
+    return AuthorName{{}, clean};
+}
+
+class FlowLayout final : public QLayout {
+public:
+    explicit FlowLayout(int spacing = 6) {
+        setContentsMargins(0, 0, 0, 0);
+        setSpacing(spacing);
+    }
+    ~FlowLayout() override {
+        while (QLayoutItem* item = takeAt(0)) {
+            delete item;
+        }
+    }
+
+    void addItem(QLayoutItem* item) override { items_.append(item); }
+    int count() const override { return static_cast<int>(items_.size()); }
+    QLayoutItem* itemAt(int index) const override {
+        return (index >= 0 && index < items_.size()) ? items_.at(index) : nullptr;
+    }
+    QLayoutItem* takeAt(int index) override {
+        if (index >= 0 && index < items_.size()) {
+            return items_.takeAt(index);
+        }
+        return nullptr;
+    }
+    Qt::Orientations expandingDirections() const override { return {}; }
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int width) const override {
+        return do_layout(QRect(0, 0, width, 0), true);
+    }
+    void setGeometry(const QRect& rect) override {
+        QLayout::setGeometry(rect);
+        do_layout(rect, false);
+    }
+    QSize sizeHint() const override { return minimumSize(); }
+    QSize minimumSize() const override {
+        QSize sz;
+        for (const QLayoutItem* item : items_) {
+            sz = sz.expandedTo(item->minimumSize());
+        }
+        const QMargins m = contentsMargins();
+        sz += QSize(m.left() + m.right(), m.top() + m.bottom());
+        return sz;
+    }
+
+private:
+    int do_layout(const QRect& rect, bool test_only) const {
+        const QMargins m = contentsMargins();
+        const QRect eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom());
+        int x = eff.x();
+        int y = eff.y();
+        int line_h = 0;
+        const int sp = spacing();
+
+        for (QLayoutItem* item : items_) {
+            const QSize item_sz = item->sizeHint();
+            int next_x = x + item_sz.width();
+            if (next_x > eff.right() + 1 && line_h > 0) {
+                x = eff.x();
+                y += line_h + sp;
+                next_x = x + item_sz.width();
+                line_h = 0;
+            }
+            if (!test_only) {
+                item->setGeometry(QRect(QPoint(x, y), item_sz));
+            }
+            x = next_x + sp;
+            line_h = std::max(line_h, item_sz.height());
+        }
+        return y + line_h - rect.y() + m.bottom();
+    }
+
+    QList<QLayoutItem*> items_;
+};
+
+[[nodiscard]] QString styled_link_html(const QString& href, const QString& display_text) {
+    const QString link_hex = ThemeManager::instance().tokens().link.name();
+    return QStringLiteral("<a href=\"%1\" style=\"color:%2; text-decoration:none;\">%3</a>")
+        .arg(href.toHtmlEscaped(), link_hex, display_text.toHtmlEscaped());
 }
 
 [[nodiscard]] QString build_clickable_authors_html(const PaperDetails& details) {
@@ -135,8 +271,7 @@ namespace {
             continue;
         }
         const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(display));
-        links.append(QStringLiteral("<a href=\"mouse-author:%1\">%2</a>")
-                         .arg(encoded, display.toHtmlEscaped()));
+        links.append(styled_link_html(QStringLiteral("mouse-author:%1").arg(encoded), display));
     }
     QString html = links.join(QStringLiteral(", "));
     if (details.has_et_al && !html.isEmpty()) {
@@ -157,24 +292,101 @@ namespace {
             continue;
         }
         const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(clean));
-        links.append(QStringLiteral("<a href=\"mouse-keyword:%1\">%2</a>")
-                         .arg(encoded, clean.toHtmlEscaped()));
+        links.append(styled_link_html(QStringLiteral("mouse-keyword:%1").arg(encoded), clean));
     }
     return links.join(QStringLiteral(", "));
 }
 
+struct ScopeFlagGuard {
+    bool& flag;
+    explicit ScopeFlagGuard(bool& f) noexcept : flag(f) { flag = true; }
+    ~ScopeFlagGuard() { flag = false; }
+};
+
+void invalidate_layout_tree(QLayout* lay) {
+    if (lay == nullptr) {
+        return;
+    }
+    for (int i = 0; i < lay->count(); ++i) {
+        if (QLayoutItem* item = lay->itemAt(i)) {
+            if (QLayout* child_lay = item->layout()) {
+                invalidate_layout_tree(child_lay);
+            } else if (QWidget* w = item->widget()) {
+                if (w->layout() != nullptr) {
+                    invalidate_layout_tree(w->layout());
+                }
+            }
+        }
+    }
+    lay->invalidate();
+}
+
 }  // namespace
 
+std::vector<AuthorName> PaperDetailsWidget::parse_authors_text(const QString& raw,
+                                                                 bool& has_et_al_out) {
+    has_et_al_out = false;
+    QString text = raw.simplified();
+    static const QRegularExpression et_al_re(
+        QStringLiteral("(?:,\\s*|\\s+)et\\s+al\\.?$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto match = et_al_re.match(text);
+    if (match.hasMatch()) {
+        has_et_al_out = true;
+        text.chop(match.capturedLength());
+        text = text.simplified();
+    }
+    if (text.isEmpty()) {
+        return {};
+    }
+
+    const bool has_semicolon = text.contains(QLatin1Char(';'));
+    const QStringList parts =
+        text.split(has_semicolon ? QLatin1Char(';') : QLatin1Char(','), Qt::SkipEmptyParts);
+    std::vector<AuthorName> out;
+    out.reserve(static_cast<std::size_t>(parts.size()));
+    for (const QString& part : parts) {
+        AuthorName parsed = split_single_author_name(part, has_semicolon);
+        if (!parsed.display_name().isEmpty()) {
+            out.push_back(std::move(parsed));
+        }
+    }
+    return out;
+}
+
+std::optional<int> PaperDetailsWidget::extract_year(const QString& raw_date) {
+    static const QRegularExpression year_re(QStringLiteral("\\b(1[5-9]\\d{2}|20\\d{2}|21\\d{2})\\b"));
+    const auto match = year_re.match(raw_date);
+    if (!match.hasMatch()) {
+        return std::nullopt;
+    }
+    bool ok = false;
+    const int yr = match.captured(1).toInt(&ok);
+    return ok ? std::optional<int>(yr) : std::nullopt;
+}
+
 PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
-    setWidgetResizable(true);
+    setWidgetResizable(false);
     setFrameShape(QFrame::NoFrame);
-    setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    reflow_timer_ = new QTimer(this);
+    reflow_timer_->setSingleShot(true);
+    reflow_timer_->setInterval(180);
+    connect(reflow_timer_, &QTimer::timeout, this, [this]() {
+        if (pending_width_reflow_ || content_dirty_ ||
+            (viewport() != nullptr && viewport()->width() != laid_out_width_)) {
+            pending_width_reflow_ = false;
+            sync_content_geometry(false);
+        }
+    });
 
     content_widget_ = new QWidget(this);
     content_widget_->setObjectName(QStringLiteral("detailsScrollContent"));
+    content_widget_->setMinimumWidth(0);
     auto* root = new QVBoxLayout(content_widget_);
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(8);
+    root->setContentsMargins(16, 14, 16, 16);
+    root->setSpacing(12);
 
     empty_label_ = new QLabel(QStringLiteral("Select a paper to view details."), content_widget_);
     empty_label_->setObjectName(QStringLiteral("detailsEmptyLabel"));
@@ -183,119 +395,58 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
 
     details_body_ = new QWidget(content_widget_);
     details_body_->setObjectName(QStringLiteral("detailsBody"));
+    details_body_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     auto* body = new QVBoxLayout(details_body_);
     body->setContentsMargins(0, 0, 0, 0);
-    body->setSpacing(8);
+    body->setSpacing(12);
 
     auto* header_row = new QHBoxLayout();
     header_row->setContentsMargins(0, 0, 0, 0);
-    header_row->setSpacing(8);
+    header_row->setSpacing(6);
 
     type_label_ = new QLabel(details_body_);
-    type_label_->setObjectName(QStringLiteral("docTypeLabel"));
+    type_label_->setObjectName(QStringLiteral("docTypeBadge"));
+
+    doc_type_combo_ = new QComboBox(details_body_);
+    doc_type_combo_->setObjectName(QStringLiteral("detailsCombo"));
+    doc_type_combo_->setEditable(true);
+    doc_type_combo_->addItems({
+        QStringLiteral("journal_article"),
+        QStringLiteral("conference_paper"),
+        QStringLiteral("preprint"),
+        QStringLiteral("book"),
+        QStringLiteral("book_chapter"),
+        QStringLiteral("thesis"),
+        QStringLiteral("report"),
+        QStringLiteral("document"),
+    });
+    doc_type_combo_->hide();
 
     status_badge_label_ = new QLabel(details_body_);
     status_badge_label_->setObjectName(QStringLiteral("detailsPendingBadge"));
     status_badge_label_->hide();
 
-    header_row->addWidget(type_label_);
-    header_row->addWidget(status_badge_label_);
-    header_row->addStretch(1);
-    body->addLayout(header_row);
+    edit_lock_btn_ = new QToolButton(details_body_);
+    edit_lock_btn_->setObjectName(QStringLiteral("iconButton"));
+    edit_lock_btn_->setProperty("role", QStringLiteral("editLock"));
+    edit_lock_btn_->setCheckable(true);
+    edit_lock_btn_->setFocusPolicy(Qt::NoFocus);
+    edit_lock_btn_->setAutoRaise(false);
+    edit_lock_btn_->setIconSize(QSize(14, 14));
+    edit_lock_btn_->setFixedSize(26, 26);
+    edit_lock_btn_->setToolTip(QStringLiteral("Unlock all metadata fields to edit"));
 
-    title_label_ = make_value_label(details_body_);
-    title_label_->setObjectName(QStringLiteral("detailsTitleLabel"));
-    body->addWidget(title_label_);
-
-    form_layout_ = new QFormLayout();
-    form_layout_->setContentsMargins(0, 2, 0, 2);
-    form_layout_->setHorizontalSpacing(10);
-    form_layout_->setVerticalSpacing(5);
-    form_layout_->setLabelAlignment(Qt::AlignRight | Qt::AlignTop);
-    form_layout_->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-
-    authors_val_ = make_value_label(details_body_, true, false);
-    venue_val_ = make_value_label(details_body_);
-    date_val_ = make_value_label(details_body_);
-    publisher_val_ = make_value_label(details_body_);
-
-    doi_row_widget_ = new QWidget(details_body_);
-    auto* doi_row_layout = new QHBoxLayout(doi_row_widget_);
-    doi_row_layout->setContentsMargins(0, 0, 0, 0);
-    doi_row_layout->setSpacing(4);
-
-    doi_val_ = make_value_label(doi_row_widget_, true, true);
-    doi_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-
-    doi_edit_ = new QLineEdit(doi_row_widget_);
-    doi_edit_->setPlaceholderText(QStringLiteral("10.xxxx/..."));
-    doi_edit_->hide();
-
-    doi_lock_btn_ = new QToolButton(doi_row_widget_);
-    doi_lock_btn_->setObjectName(QStringLiteral("detailsIconButton"));
-    doi_lock_btn_->setCheckable(true);
-    doi_lock_btn_->setFocusPolicy(Qt::NoFocus);
-    doi_lock_btn_->setAutoRaise(false);
-    doi_lock_btn_->setIconSize(QSize(14, 14));
-    doi_lock_btn_->setFixedSize(24, 24);
-    doi_lock_btn_->setToolTip(QStringLiteral("Unlock DOI to edit"));
-
-    doi_search_btn_ = new QToolButton(doi_row_widget_);
-    doi_search_btn_->setObjectName(QStringLiteral("detailsIconButton"));
-    doi_search_btn_->setFocusPolicy(Qt::NoFocus);
-    doi_search_btn_->setAutoRaise(false);
-    doi_search_btn_->setIconSize(QSize(14, 14));
-    doi_search_btn_->setFixedSize(24, 24);
-    doi_search_btn_->setToolTip(
-        QStringLiteral("Search CrossRef with this DOI & preview metadata update"));
-
-    doi_row_layout->addWidget(doi_val_, 1);
-    doi_row_layout->addWidget(doi_edit_, 1);
-    doi_row_layout->addWidget(doi_lock_btn_);
-    doi_row_layout->addWidget(doi_search_btn_);
-
-    arxiv_val_ = make_value_label(details_body_, true, true);
-    keywords_val_ = make_value_label(details_body_, true, false);
-    file_val_ = make_value_label(details_body_);
-
-    authors_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-    venue_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-    date_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-    publisher_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-    arxiv_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-    keywords_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-    file_val_->setObjectName(QStringLiteral("detailsValueLabel"));
-
-    add_meta_row(QStringLiteral("Authors:"), authors_val_);
-    add_meta_row(QStringLiteral("Venue:"), venue_val_);
-    add_meta_row(QStringLiteral("Year:"), date_val_);
-    add_meta_row(QStringLiteral("Publisher:"), publisher_val_);
-    add_meta_row(QStringLiteral("DOI:"), doi_row_widget_);
-    add_meta_row(QStringLiteral("arXiv:"), arxiv_val_);
-    add_meta_row(QStringLiteral("Keywords:"), keywords_val_);
-    add_meta_row(QStringLiteral("File:"), file_val_);
-    body->addLayout(form_layout_);
-    refresh_doi_icons();
-
-    auto* actions_row = new QHBoxLayout();
-    actions_row->setContentsMargins(0, 2, 0, 2);
-    actions_row->setSpacing(6);
-
-    open_btn_ = new QPushButton(QStringLiteral("Open PDF"), details_body_);
-    reveal_btn_ = new QPushButton(QStringLiteral("Reveal Folder"), details_body_);
-    copy_path_btn_ = new QPushButton(QStringLiteral("Copy Path"), details_body_);
-    cite_btn_ = new QPushButton(QStringLiteral("Copy Cite"), details_body_);
-
-    for (QPushButton* b : {open_btn_, reveal_btn_, copy_path_btn_, cite_btn_}) {
-        b->setObjectName(QStringLiteral("detailsActionButton"));
-        b->setFocusPolicy(Qt::NoFocus);
-    }
+    cite_btn_ = new QPushButton(QStringLiteral("Cite"), details_body_);
+    cite_btn_->setObjectName(QStringLiteral("secondaryButton"));
+    cite_btn_->setIconSize(QSize(14, 14));
+    cite_btn_->setFocusPolicy(Qt::NoFocus);
 
     auto* cite_menu = new QMenu(cite_btn_);
     QAction* bib_act = cite_menu->addAction(QStringLiteral("Copy BibTeX (Ctrl+Shift+C)"));
     QAction* apa_act = cite_menu->addAction(QStringLiteral("Copy APA"));
     QAction* ieee_act = cite_menu->addAction(QStringLiteral("Copy IEEE"));
     cite_btn_->setMenu(cite_menu);
+    cite_btn_->setProperty("hasMenu", true);
     cite_btn_->setToolTip(QStringLiteral("Copy formatted citation (BibTeX, APA, IEEE)"));
 
     connect(bib_act, &QAction::triggered, this,
@@ -305,24 +456,159 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     connect(ieee_act, &QAction::triggered, this,
             [this]() { emit copy_citation_requested(CitationFormat::Ieee); });
 
-    actions_row->addWidget(open_btn_);
-    actions_row->addWidget(reveal_btn_);
-    actions_row->addWidget(copy_path_btn_);
-    actions_row->addWidget(cite_btn_);
-    actions_row->addStretch(1);
-    body->addLayout(actions_row);
+    header_row->addWidget(type_label_, 0, Qt::AlignVCenter);
+    header_row->addWidget(doc_type_combo_, 0, Qt::AlignVCenter);
+    header_row->addWidget(status_badge_label_, 0, Qt::AlignVCenter);
+    header_row->addStretch(1);
+    header_row->addWidget(edit_lock_btn_, 0, Qt::AlignVCenter);
+    header_row->addWidget(cite_btn_, 0, Qt::AlignVCenter);
+    body->addLayout(header_row);
 
-    auto* relations_row = new QHBoxLayout();
-    relations_row->setContentsMargins(0, 0, 0, 2);
-    relations_row->setSpacing(6);
+    title_label_ = make_value_label(details_body_);
+    title_label_->setObjectName(QStringLiteral("detailsTitleLabel"));
+    body->addWidget(title_label_);
+
+    title_edit_ = new QLineEdit(details_body_);
+    title_edit_->setPlaceholderText(QStringLiteral("Paper title"));
+    title_edit_->hide();
+    body->addWidget(title_edit_);
+
+    edit_actions_bar_ = new QWidget(details_body_);
+    auto* actions_lay = new QHBoxLayout(edit_actions_bar_);
+    actions_lay->setContentsMargins(0, 0, 0, 0);
+    actions_lay->setSpacing(6);
+    save_edit_btn_ = new QPushButton(QStringLiteral("Save Changes"), edit_actions_bar_);
+    save_edit_btn_->setObjectName(QStringLiteral("saveEditButton"));
+    save_edit_btn_->setToolTip(QStringLiteral("Save metadata changes (Ctrl+S)"));
+    cancel_edit_btn_ = new QPushButton(QStringLiteral("Cancel"), edit_actions_bar_);
+    cancel_edit_btn_->setObjectName(QStringLiteral("ghostButton"));
+    cancel_edit_btn_->setToolTip(QStringLiteral("Discard edits and re-lock"));
+    actions_lay->addWidget(save_edit_btn_);
+    actions_lay->addWidget(cancel_edit_btn_);
+    actions_lay->addStretch(1);
+    edit_actions_bar_->hide();
+    body->addWidget(edit_actions_bar_);
+
+    meta_card_ = new QFrame(details_body_);
+    meta_card_->setObjectName(QStringLiteral("inspectorCard"));
+    meta_card_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    form_layout_ = new QFormLayout(meta_card_);
+    form_layout_->setContentsMargins(12, 10, 12, 10);
+    form_layout_->setHorizontalSpacing(12);
+    form_layout_->setVerticalSpacing(6);
+    form_layout_->setLabelAlignment(Qt::AlignRight | Qt::AlignTop);
+    form_layout_->setRowWrapPolicy(QFormLayout::DontWrapRows);
+    form_layout_->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+
+    authors_val_ = make_value_label(meta_card_, true, false);
+    authors_row_widget_ = make_editable_row(
+        meta_card_, authors_val_, authors_edit_,
+        QStringLiteral("First Last, First Last (or Last, First; ...)"));
+
+    venue_val_ = make_value_label(meta_card_);
+    venue_row_widget_ = make_editable_row(
+        meta_card_, venue_val_, venue_edit_, QStringLiteral("Journal or conference name"));
+
+    venue_short_edit_ = new QLineEdit(meta_card_);
+    venue_short_edit_->setPlaceholderText(QStringLiteral("Abbreviation (e.g. GEOPHYSICS)"));
+    venue_short_edit_->hide();
+
+    date_val_ = make_value_label(meta_card_);
+    date_row_widget_ = make_editable_row(
+        meta_card_, date_val_, date_edit_, QStringLiteral("YYYY or YYYY-MM-DD"));
+
+    publisher_val_ = make_value_label(meta_card_);
+    publisher_row_widget_ = make_editable_row(
+        meta_card_, publisher_val_, publisher_edit_, QStringLiteral("Publisher"));
+
+    doi_row_widget_ = new QWidget(meta_card_);
+    doi_row_widget_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    auto* doi_row_layout = new QHBoxLayout(doi_row_widget_);
+    doi_row_layout->setContentsMargins(0, 0, 0, 0);
+    doi_row_layout->setSpacing(4);
+
+    doi_val_ = make_value_label(doi_row_widget_, true, true);
+
+    doi_edit_ = new QLineEdit(doi_row_widget_);
+    doi_edit_->setPlaceholderText(QStringLiteral("10.xxxx/..."));
+    doi_edit_->hide();
+
+    doi_search_btn_ = new QToolButton(doi_row_widget_);
+    doi_search_btn_->setObjectName(QStringLiteral("iconButton"));
+    doi_search_btn_->setProperty("role", QStringLiteral("doiSearch"));
+    doi_search_btn_->setFocusPolicy(Qt::NoFocus);
+    doi_search_btn_->setAutoRaise(false);
+    doi_search_btn_->setIconSize(QSize(14, 14));
+    doi_search_btn_->setFixedSize(26, 26);
+    doi_search_btn_->setToolTip(
+        QStringLiteral("Search CrossRef with this DOI & preview metadata update"));
+
+    doi_row_layout->addWidget(doi_val_, 1);
+    doi_row_layout->addWidget(doi_edit_, 1);
+    doi_row_layout->addWidget(doi_search_btn_);
+
+    arxiv_val_ = make_value_label(meta_card_, true, true);
+    arxiv_row_widget_ = make_editable_row(
+        meta_card_, arxiv_val_, arxiv_edit_, QStringLiteral("e.g. 2401.12345"));
+
+    keywords_val_ = make_value_label(meta_card_, true, false);
+    keywords_row_widget_ = make_editable_row(
+        meta_card_, keywords_val_, keywords_edit_, QStringLiteral("comma-separated keywords"));
+
+    file_row_widget_ = new QWidget(meta_card_);
+    file_row_widget_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    auto* file_row_layout = new QHBoxLayout(file_row_widget_);
+    file_row_layout->setContentsMargins(0, 0, 0, 0);
+    file_row_layout->setSpacing(4);
+
+    file_val_ = make_value_label(file_row_widget_);
+
+    reveal_btn_ = new QToolButton(file_row_widget_);
+    reveal_btn_->setObjectName(QStringLiteral("iconButton"));
+    reveal_btn_->setFocusPolicy(Qt::NoFocus);
+    reveal_btn_->setAutoRaise(false);
+    reveal_btn_->setIconSize(QSize(14, 14));
+    reveal_btn_->setFixedSize(26, 26);
+    reveal_btn_->setToolTip(QStringLiteral("Reveal containing folder"));
+
+    copy_path_btn_ = new QToolButton(file_row_widget_);
+    copy_path_btn_->setObjectName(QStringLiteral("iconButton"));
+    copy_path_btn_->setFocusPolicy(Qt::NoFocus);
+    copy_path_btn_->setAutoRaise(false);
+    copy_path_btn_->setIconSize(QSize(14, 14));
+    copy_path_btn_->setFixedSize(26, 26);
+    copy_path_btn_->setToolTip(QStringLiteral("Copy file path to clipboard"));
+
+    file_row_layout->addWidget(file_val_, 1);
+    file_row_layout->addWidget(reveal_btn_);
+    file_row_layout->addWidget(copy_path_btn_);
+
+    add_meta_row(QStringLiteral("Authors"), authors_row_widget_);
+    add_meta_row(QStringLiteral("Venue"), venue_row_widget_);
+    add_meta_row(QStringLiteral("Short Venue"), venue_short_edit_);
+    form_layout_->setRowVisible(venue_short_edit_, false);
+    add_meta_row(QStringLiteral("Year"), date_row_widget_);
+    add_meta_row(QStringLiteral("Publisher"), publisher_row_widget_);
+    add_meta_row(QStringLiteral("DOI"), doi_row_widget_);
+    add_meta_row(QStringLiteral("arXiv"), arxiv_row_widget_);
+    add_meta_row(QStringLiteral("Keywords"), keywords_row_widget_);
+    add_meta_row(QStringLiteral("File"), file_row_widget_);
+    body->addWidget(meta_card_);
+
+    explore_heading_ = new QLabel(QStringLiteral("EXPLORE GRAPH"), details_body_);
+    explore_heading_->setObjectName(QStringLiteral("sectionHeading"));
+    body->addWidget(explore_heading_);
+
+    auto* relations_row = new FlowLayout(6);
 
     similar_btn_ = new QPushButton(QStringLiteral("Similar"), details_body_);
-    references_btn_ = new QPushButton(QStringLiteral("References (0)"), details_body_);
+    references_btn_ = new QPushButton(QStringLiteral("Refs (0)"), details_body_);
     cited_by_btn_ = new QPushButton(QStringLiteral("Cited By (0)"), details_body_);
     coupling_btn_ = new QPushButton(QStringLiteral("Shared Refs"), details_body_);
 
     for (QPushButton* b : {similar_btn_, references_btn_, cited_by_btn_, coupling_btn_}) {
-        b->setObjectName(QStringLiteral("detailsActionButton"));
+        b->setObjectName(QStringLiteral("chipButton"));
+        b->setIconSize(QSize(13, 13));
         b->setFocusPolicy(Qt::NoFocus);
     }
 
@@ -336,26 +622,31 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     relations_row->addWidget(references_btn_);
     relations_row->addWidget(cited_by_btn_);
     relations_row->addWidget(coupling_btn_);
-    relations_row->addStretch(1);
     body->addLayout(relations_row);
 
-    snippets_heading_ = new QLabel(QStringLiteral("Search Matches"), details_body_);
-    snippets_heading_->setObjectName(QStringLiteral("detailsAbstractHeading"));
+    snippets_heading_ = new QLabel(QStringLiteral("SEARCH MATCHES"), details_body_);
+    snippets_heading_->setObjectName(QStringLiteral("sectionHeading"));
     snippets_box_ = new QWidget(details_body_);
     snippets_layout_ = new QVBoxLayout(snippets_box_);
     snippets_layout_->setContentsMargins(0, 0, 0, 0);
-    snippets_layout_->setSpacing(4);
+    snippets_layout_->setSpacing(6);
     snippets_heading_->hide();
     snippets_box_->hide();
     body->addWidget(snippets_heading_);
     body->addWidget(snippets_box_);
 
-    abstract_heading_ = new QLabel(QStringLiteral("Abstract"), details_body_);
-    abstract_heading_->setObjectName(QStringLiteral("detailsAbstractHeading"));
+    abstract_heading_ = new QLabel(QStringLiteral("ABSTRACT"), details_body_);
+    abstract_heading_->setObjectName(QStringLiteral("sectionHeading"));
     abstract_val_ = make_value_label(details_body_);
     abstract_val_->setObjectName(QStringLiteral("detailsAbstractText"));
+    abstract_edit_ = new QPlainTextEdit(details_body_);
+    abstract_edit_->setObjectName(QStringLiteral("detailsTextEdit"));
+    abstract_edit_->setPlaceholderText(QStringLiteral("Abstract text"));
+    abstract_edit_->setFixedHeight(110);
+    abstract_edit_->hide();
     body->addWidget(abstract_heading_);
     body->addWidget(abstract_val_);
+    body->addWidget(abstract_edit_);
     body->addStretch(1);
 
     root->addWidget(details_body_, 1);
@@ -380,14 +671,26 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
         }
     });
 
-    connect(open_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::open_pdf_requested);
-    connect(doi_lock_btn_, &QToolButton::toggled, this,
-            [this](bool checked) { set_doi_unlocked(checked); });
+    connect(edit_lock_btn_, &QToolButton::toggled, this,
+            [this](bool checked) { set_edit_unlocked(checked); });
+    connect(save_edit_btn_, &QPushButton::clicked, this,
+            &PaperDetailsWidget::emit_save_metadata);
+    connect(cancel_edit_btn_, &QPushButton::clicked, this,
+            [this]() { set_edit_unlocked(false); });
+
+    auto* save_shortcut = new QShortcut(QKeySequence::Save, details_body_);
+    save_shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(save_shortcut, &QShortcut::activated, this, [this]() {
+        if (is_edit_unlocked()) {
+            emit_save_metadata();
+        }
+    });
+
     connect(doi_edit_, &QLineEdit::textChanged, this, [this](const QString&) {
         update_doi_controls();
     });
     auto trigger_doi_search = [this]() {
-        const QString raw = doi_lock_btn_->isChecked() ? doi_edit_->text() : saved_doi_;
+        const QString raw = is_edit_unlocked() ? doi_edit_->text() : saved_doi_;
         const QString norm = normalize_doi(raw);
         if (!is_valid_doi(norm)) {
             emit status_message(QStringLiteral("Enter a valid DOI (10.xxxx/...) to search CrossRef"));
@@ -403,7 +706,7 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     connect(cited_by_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::find_cited_by_requested);
     connect(coupling_btn_, &QPushButton::clicked, this,
             &PaperDetailsWidget::find_coupling_requested);
-    connect(reveal_btn_, &QPushButton::clicked, this, [this]() {
+    connect(reveal_btn_, &QToolButton::clicked, this, [this]() {
         const QString resolved = expand_home_path(current_file_path_);
         const QFileInfo info(resolved);
         const QString dir = info.absolutePath();
@@ -415,12 +718,22 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
             emit status_message(QStringLiteral("Failed to open folder: %1").arg(dir));
         }
     });
-    connect(copy_path_btn_, &QPushButton::clicked, this, [this]() {
+    connect(copy_path_btn_, &QToolButton::clicked, this, [this]() {
         QApplication::clipboard()->setText(expand_home_path(current_file_path_));
         emit status_message(QStringLiteral("Copied file path"));
     });
 
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
+        refresh_icons();
+        refresh_link_colors();
+    });
+    refresh_icons();
+
     clear();
+}
+
+bool PaperDetailsWidget::is_edit_unlocked() const noexcept {
+    return edit_lock_btn_ != nullptr && edit_lock_btn_->isChecked();
 }
 
 void PaperDetailsWidget::set_details(const PaperDetails& details) {
@@ -429,10 +742,13 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
 
     current_details_ = details;
     current_file_path_ = details.file_path;
+    saved_doi_ = normalize_doi(details.doi);
+    doi_fetching_ = false;
+
     type_label_->setText(format_doc_type(details.document_type));
     if (details.enrichment_status == EnrichmentStatus::Unresolved) {
         status_badge_label_->setObjectName(QStringLiteral("detailsUnresolvedBadge"));
-        status_badge_label_->setText(QStringLiteral("⚠ Unresolved"));
+        status_badge_label_->setText(QStringLiteral("Unresolved"));
         status_badge_label_->setToolTip(QStringLiteral(
             "Online/LLM enrichment was attempted but could not resolve metadata.\n"
             "Verify title, authors, year, and venue."));
@@ -441,7 +757,7 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
         status_badge_label_->show();
     } else if (details.enrichment_status == EnrichmentStatus::Pending) {
         status_badge_label_->setObjectName(QStringLiteral("detailsPendingBadge"));
-        status_badge_label_->setText(QStringLiteral("○ Unenriched"));
+        status_badge_label_->setText(QStringLiteral("Unenriched"));
         status_badge_label_->setToolTip(QStringLiteral(
             "Metadata extracted locally; online/LLM enrichment has not completed yet."));
         status_badge_label_->style()->unpolish(status_badge_label_);
@@ -452,7 +768,56 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
     }
     title_label_->setText(details.title.isEmpty() ? QStringLiteral("(Untitled)") : details.title);
 
-    set_rich_form_row(authors_val_, build_clickable_authors_html(details),
+    QString file_display = details.file_name.trimmed();
+    const QString resolved = expand_home_path(details.file_path);
+    if (file_display.isEmpty() && !resolved.isEmpty()) {
+        file_display = QFileInfo(resolved).fileName();
+    }
+    const QString size_str = format_file_size(details.file_size_bytes);
+    if (!file_display.isEmpty() && !size_str.isEmpty()) {
+        file_display.append(QStringLiteral(" (%1)").arg(size_str));
+    }
+    file_val_->setTextFormat(Qt::PlainText);
+    file_val_->setText(file_display);
+    file_val_->setToolTip(resolved);
+    form_layout_->setRowVisible(file_row_widget_, !file_display.isEmpty());
+
+    const bool has_file = !resolved.isEmpty();
+    reveal_btn_->setEnabled(has_file);
+    copy_path_btn_->setEnabled(has_file);
+    cite_btn_->setEnabled(true);
+    edit_lock_btn_->setEnabled(true);
+
+    similar_btn_->setEnabled(true);
+    references_btn_->setText(
+        QStringLiteral("Refs (%1)").arg(details.in_library_references_count));
+    references_btn_->setEnabled(details.in_library_references_count > 0);
+    cited_by_btn_->setText(
+        QStringLiteral("Cited By (%1)").arg(details.in_library_cited_by_count));
+    cited_by_btn_->setEnabled(details.in_library_cited_by_count > 0);
+    coupling_btn_->setEnabled(details.total_references_count > 0 ||
+                              details.in_library_references_count > 0);
+
+    set_edit_unlocked(false);
+    verticalScrollBar()->setValue(0);
+}
+
+void PaperDetailsWidget::restore_read_only_rows() {
+    if (!current_details_.has_value()) {
+        form_layout_->setRowVisible(authors_row_widget_, false);
+        form_layout_->setRowVisible(venue_row_widget_, false);
+        form_layout_->setRowVisible(venue_short_edit_, false);
+        form_layout_->setRowVisible(date_row_widget_, false);
+        form_layout_->setRowVisible(publisher_row_widget_, false);
+        form_layout_->setRowVisible(arxiv_row_widget_, false);
+        form_layout_->setRowVisible(keywords_row_widget_, false);
+        abstract_heading_->hide();
+        abstract_val_->hide();
+        return;
+    }
+
+    const PaperDetails& details = *current_details_;
+    set_rich_form_row(authors_row_widget_, authors_val_, build_clickable_authors_html(details),
                       QStringLiteral("Click an author to filter library"));
 
     QString venue_display = details.venue.trimmed();
@@ -464,63 +829,181 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
             venue_display.append(QStringLiteral(" (%1)").arg(v_short));
         }
     }
-    set_form_row(venue_val_, venue_display);
+    set_form_row(venue_row_widget_, venue_val_, venue_display);
+    form_layout_->setRowVisible(venue_short_edit_, false);
 
     QString date_display = details.publication_date.trimmed();
     if (date_display.isEmpty() && details.year) {
         date_display = QString::number(*details.year);
     }
-    set_form_row(date_val_, date_display);
-    set_form_row(publisher_val_, details.publisher.trimmed());
+    set_form_row(date_row_widget_, date_val_, date_display);
+    set_form_row(publisher_row_widget_, publisher_val_, details.publisher.trimmed());
 
-    saved_doi_ = normalize_doi(details.doi);
-    set_doi_unlocked(false);
+    if (saved_doi_.isEmpty()) {
+        doi_val_->setTextFormat(Qt::PlainText);
+        doi_val_->setText(QStringLiteral("(none)"));
+        doi_val_->setEnabled(false);
+        doi_val_->setToolTip(
+            QStringLiteral("No DOI recorded — click lock icon to edit metadata"));
+    } else {
+        const QString doi_url =
+            saved_doi_.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
+                ? saved_doi_
+                : QStringLiteral("https://doi.org/") + saved_doi_;
+        doi_val_->setEnabled(true);
+        doi_val_->setTextFormat(Qt::RichText);
+        doi_val_->setText(styled_link_html(doi_url, saved_doi_));
+        doi_val_->setToolTip(doi_url);
+    }
 
     const QString arxiv_clean = details.arxiv_id.trimmed();
     if (arxiv_clean.isEmpty()) {
-        set_link_row(arxiv_val_, {}, {});
+        set_link_row(arxiv_row_widget_, arxiv_val_, {}, {});
     } else {
-        set_link_row(arxiv_val_, QStringLiteral("arXiv:%1").arg(arxiv_clean),
+        set_link_row(arxiv_row_widget_, arxiv_val_, QStringLiteral("arXiv:%1").arg(arxiv_clean),
                      QStringLiteral("https://arxiv.org/abs/") + arxiv_clean);
     }
 
-    set_rich_form_row(keywords_val_, build_clickable_keywords_html(details),
+    set_rich_form_row(keywords_row_widget_, keywords_val_, build_clickable_keywords_html(details),
                       QStringLiteral("Click a keyword to filter library"));
-
-    QString file_display = details.file_name.trimmed();
-    const QString resolved = expand_home_path(details.file_path);
-    if (file_display.isEmpty() && !resolved.isEmpty()) {
-        file_display = QFileInfo(resolved).fileName();
-    }
-    const QString size_str = format_file_size(details.file_size_bytes);
-    if (!file_display.isEmpty() && !size_str.isEmpty()) {
-        file_display.append(QStringLiteral(" (%1)").arg(size_str));
-    }
-    set_form_row(file_val_, file_display, resolved);
-
-    const bool has_file = !resolved.isEmpty();
-    open_btn_->setEnabled(has_file);
-    reveal_btn_->setEnabled(has_file);
-    copy_path_btn_->setEnabled(has_file);
-    cite_btn_->setEnabled(true);
-
-    similar_btn_->setEnabled(true);
-    references_btn_->setText(
-        QStringLiteral("References (%1)").arg(details.in_library_references_count));
-    references_btn_->setEnabled(details.in_library_references_count > 0);
-    cited_by_btn_->setText(
-        QStringLiteral("Cited By (%1)").arg(details.in_library_cited_by_count));
-    cited_by_btn_->setEnabled(details.in_library_cited_by_count > 0);
-    coupling_btn_->setEnabled(details.total_references_count > 0 ||
-                              details.in_library_references_count > 0);
 
     const QString abs_clean = details.abstract_text.trimmed();
     const bool has_abs = !abs_clean.isEmpty();
     abstract_heading_->setVisible(has_abs);
     abstract_val_->setVisible(has_abs);
     abstract_val_->setText(abs_clean);
+}
 
-    verticalScrollBar()->setValue(0);
+void PaperDetailsWidget::populate_edit_fields() {
+    if (!current_details_.has_value()) {
+        return;
+    }
+    const PaperDetails& details = *current_details_;
+    {
+        const QSignalBlocker blocker(doc_type_combo_);
+        const QString dt = details.document_type.trimmed().isEmpty()
+                               ? QStringLiteral("document")
+                               : details.document_type.trimmed();
+        doc_type_combo_->setCurrentText(dt);
+    }
+    title_edit_->setText(details.title);
+    authors_edit_->setText(join_authors_for_edit(details));
+    venue_edit_->setText(details.venue.trimmed());
+    venue_short_edit_->setText(details.venue_short.trimmed());
+    QString date_str = details.publication_date.trimmed();
+    if (date_str.isEmpty() && details.year) {
+        date_str = QString::number(*details.year);
+    }
+    date_edit_->setText(date_str);
+    publisher_edit_->setText(details.publisher.trimmed());
+    {
+        const QSignalBlocker blocker(doi_edit_);
+        doi_edit_->setText(saved_doi_);
+    }
+    arxiv_edit_->setText(details.arxiv_id.trimmed());
+    keywords_edit_->setText(join_keywords_for_edit(details));
+    abstract_edit_->setPlainText(details.abstract_text.trimmed());
+}
+
+void PaperDetailsWidget::set_edit_unlocked(bool unlocked) {
+    const bool active_unlock = unlocked && current_details_.has_value();
+    {
+        const QSignalBlocker lock_blocker(edit_lock_btn_);
+        edit_lock_btn_->setChecked(active_unlock);
+    }
+
+    if (active_unlock) {
+        populate_edit_fields();
+        type_label_->hide();
+        doc_type_combo_->show();
+        title_label_->hide();
+        title_edit_->show();
+        edit_actions_bar_->show();
+
+        for (QWidget* row_w : {authors_row_widget_, venue_row_widget_, date_row_widget_,
+                               publisher_row_widget_, arxiv_row_widget_, keywords_row_widget_}) {
+            form_layout_->setRowVisible(row_w, true);
+        }
+        form_layout_->setRowVisible(venue_short_edit_, true);
+        venue_short_edit_->show();
+
+        for (QLabel* lbl : {authors_val_, venue_val_, date_val_, publisher_val_,
+                            doi_val_, arxiv_val_, keywords_val_}) {
+            lbl->hide();
+        }
+        for (QLineEdit* ed : {authors_edit_, venue_edit_, date_edit_, publisher_edit_,
+                              doi_edit_, arxiv_edit_, keywords_edit_}) {
+            ed->show();
+        }
+
+        abstract_heading_->show();
+        abstract_val_->hide();
+        abstract_edit_->show();
+
+        edit_lock_btn_->setToolTip(QStringLiteral("Lock fields (discard unsaved edits)"));
+        title_edit_->setFocus();
+        title_edit_->selectAll();
+    } else {
+        doc_type_combo_->hide();
+        type_label_->show();
+        title_edit_->hide();
+        title_label_->show();
+        edit_actions_bar_->hide();
+        venue_short_edit_->hide();
+        abstract_edit_->hide();
+
+        for (QLineEdit* ed : {authors_edit_, venue_edit_, date_edit_, publisher_edit_,
+                              doi_edit_, arxiv_edit_, keywords_edit_}) {
+            ed->hide();
+        }
+        for (QLabel* lbl : {authors_val_, venue_val_, date_val_, publisher_val_,
+                            doi_val_, arxiv_val_, keywords_val_}) {
+            lbl->show();
+        }
+
+        restore_read_only_rows();
+        edit_lock_btn_->setToolTip(QStringLiteral("Unlock all metadata fields to edit"));
+    }
+
+    update_doi_controls();
+    refresh_doi_icons();
+    content_dirty_ = true;
+    sync_content_geometry(true);
+}
+
+void PaperDetailsWidget::emit_save_metadata() {
+    if (!current_details_.has_value()) {
+        return;
+    }
+    const QString title_clean = title_edit_->text().trimmed();
+    if (title_clean.isEmpty()) {
+        emit status_message(QStringLiteral("Title cannot be empty"));
+        title_edit_->setFocus();
+        return;
+    }
+
+    EditablePaperMetadata meta;
+    meta.title = title_clean;
+    meta.document_type = doc_type_combo_->currentText().trimmed().toLower();
+    if (meta.document_type.isEmpty()) {
+        meta.document_type = QStringLiteral("document");
+    }
+    meta.authors = parse_authors_text(authors_edit_->text(), meta.has_et_al);
+    meta.venue = venue_edit_->text().trimmed();
+    meta.venue_short = venue_short_edit_->text().trimmed();
+    const QString raw_date = date_edit_->text().trimmed();
+    meta.year = extract_year(raw_date);
+    if (!raw_date.isEmpty()) {
+        // Store full date string when specified, or canonical year string if only YYYY was entered.
+        meta.publication_date = raw_date;
+    }
+    meta.publisher = publisher_edit_->text().trimmed();
+    meta.doi = normalize_doi(doi_edit_->text());
+    meta.arxiv_id = arxiv_edit_->text().trimmed();
+    meta.keywords = parse_keywords_text(keywords_edit_->text());
+    meta.abstract_text = abstract_edit_->toPlainText().trimmed();
+
+    emit metadata_save_requested(current_details_->id, meta);
 }
 
 void PaperDetailsWidget::set_snippets(const std::vector<TextSnippet>& snippets) {
@@ -542,9 +1025,12 @@ void PaperDetailsWidget::set_snippets(const std::vector<TextSnippet>& snippets) 
 
         const QString term_encoded =
             QString::fromLatin1(QUrl::toPercentEncoding(snip.search_term));
+        const QString jump_link =
+            styled_link_html(QStringLiteral("mouse-jump:%1").arg(term_encoded),
+                             QStringLiteral("Jump to PDF \u2192"));
         lbl->setText(
-            QStringLiteral("<b>[%1]</b> %2 &nbsp;<a href=\"mouse-jump:%3\">Jump to PDF &rarr;</a>")
-                .arg(snip.field.toHtmlEscaped(), snip.html, term_encoded));
+            QStringLiteral("<b>[%1]</b> %2 &nbsp;%3")
+                .arg(snip.field.toHtmlEscaped(), snip.html, jump_link));
         lbl->setToolTip(QStringLiteral("Open PDF and jump to '%1'").arg(snip.search_term));
 
         connect(lbl, &QLabel::linkActivated, this, [this](const QString& link) {
@@ -561,6 +1047,8 @@ void PaperDetailsWidget::set_snippets(const std::vector<TextSnippet>& snippets) 
 
     snippets_heading_->show();
     snippets_box_->show();
+    content_dirty_ = true;
+    sync_content_geometry(true);
 }
 
 void PaperDetailsWidget::clear_snippets() {
@@ -572,17 +1060,23 @@ void PaperDetailsWidget::clear_snippets() {
     }
     snippets_heading_->hide();
     snippets_box_->hide();
+    content_dirty_ = true;
+    sync_content_geometry(true);
 }
 
 void PaperDetailsWidget::clear() {
     current_details_.reset();
     current_file_path_.clear();
     saved_doi_.clear();
-    set_doi_unlocked(false);
+    doi_fetching_ = false;
+    set_edit_unlocked(false);
+    edit_lock_btn_->setEnabled(false);
     clear_snippets();
     status_badge_label_->hide();
     details_body_->hide();
     empty_label_->show();
+    content_dirty_ = true;
+    sync_content_geometry(true);
 }
 
 void PaperDetailsWidget::apply_font(const QFont& base_font) {
@@ -590,159 +1084,322 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
     setFont(base_font);
     content_widget_->setFont(base_font);
 
-    // Qt stylesheets block parent->child font propagation on QLabel/QPushButton,
-    // so apply the zoomed font explicitly to every child widget.
     for (QLabel* lbl : content_widget_->findChildren<QLabel*>()) {
         lbl->setFont(base_font);
     }
     for (QPushButton* btn : content_widget_->findChildren<QPushButton*>()) {
         btn->setFont(base_font);
     }
-    if (doi_edit_ != nullptr) {
-        doi_edit_->setFont(base_font);
+    for (QLineEdit* ed : content_widget_->findChildren<QLineEdit*>()) {
+        ed->setFont(base_font);
     }
-    if (doi_lock_btn_ != nullptr) {
-        doi_lock_btn_->setFont(base_font);
+    if (doc_type_combo_ != nullptr) {
+        doc_type_combo_->setFont(base_font);
     }
-    if (doi_search_btn_ != nullptr) {
-        doi_search_btn_->setFont(base_font);
+    if (abstract_edit_ != nullptr) {
+        abstract_edit_->setFont(base_font);
     }
-    refresh_doi_icons();
+
+    const double base_pt = base_font.pointSizeF();
+    const QFont mono = ThemeManager::instance().mono_font(base_pt > 0.0 ? base_pt - 0.5 : -1.0);
+    for (QLabel* mlbl : {doi_val_, arxiv_val_, date_val_}) {
+        if (mlbl != nullptr) {
+            mlbl->setFont(mono);
+        }
+    }
+    for (QLineEdit* med : {doi_edit_, arxiv_edit_, date_edit_}) {
+        if (med != nullptr) {
+            med->setFont(mono);
+        }
+    }
+
+    const int btn_sz = std::max(24, QFontMetrics(base_font).height() + 8);
+    const int icon_sz = std::max(13, btn_sz - 10);
+    for (QToolButton* btn : {edit_lock_btn_, doi_search_btn_, reveal_btn_, copy_path_btn_}) {
+        if (btn != nullptr) {
+            btn->setFont(base_font);
+            btn->setFixedSize(btn_sz, btn_sz);
+            btn->setIconSize(QSize(icon_sz, icon_sz));
+        }
+    }
+    refresh_icons();
 
     QFont title_font = base_font;
-    title_font.setBold(true);
-    if (base_font.pointSizeF() > 0.0) {
-        title_font.setPointSizeF(base_font.pointSizeF() + 1.5);
+    title_font.setWeight(QFont::DemiBold);
+    if (base_pt > 0.0) {
+        title_font.setPointSizeF(base_pt + 2.5);
     }
     title_label_->setFont(title_font);
 
-    QFont bold_font = base_font;
-    bold_font.setBold(true);
-    abstract_heading_->setFont(bold_font);
-    snippets_heading_->setFont(bold_font);
-
-    QFont type_font = base_font;
-    type_font.setBold(true);
-    type_font.setCapitalization(QFont::SmallCaps);
-    type_label_->setFont(type_font);
+    QFont heading_font = base_font;
+    heading_font.setWeight(QFont::DemiBold);
+    heading_font.setLetterSpacing(QFont::PercentageSpacing, 105.0);
+    if (base_pt > 1.5) {
+        heading_font.setPointSizeF(std::max(7.5, base_pt - 1.5));
+    }
+    explore_heading_->setFont(heading_font);
+    abstract_heading_->setFont(heading_font);
+    snippets_heading_->setFont(heading_font);
 
     QFont badge_font = base_font;
-    if (base_font.pointSizeF() > 1.0) {
-        badge_font.setPointSizeF(std::max(7.5, base_font.pointSizeF() - 1.0));
+    if (base_pt > 1.5) {
+        badge_font.setPointSizeF(std::max(7.5, base_pt - 1.2));
     }
-    badge_font.setBold(true);
+    badge_font.setWeight(QFont::DemiBold);
+    type_label_->setFont(badge_font);
     status_badge_label_->setFont(badge_font);
+
+    content_dirty_ = true;
+    sync_content_geometry(true);
 }
 
-void PaperDetailsWidget::set_doi_unlocked(bool unlocked) {
-    {
-        const QSignalBlocker lock_blocker(doi_lock_btn_);
-        doi_lock_btn_->setChecked(unlocked);
+void PaperDetailsWidget::set_live_resize_active(bool active) {
+    if (live_resize_active_ == active) {
+        return;
     }
-    {
-        const QSignalBlocker edit_blocker(doi_edit_);
-        doi_edit_->setText(saved_doi_);
+    live_resize_active_ = active;
+    if (!active) {
+        if (reflow_timer_ != nullptr) {
+            reflow_timer_->stop();
+        }
+        if (pending_width_reflow_ || content_dirty_ ||
+            (viewport() != nullptr && viewport()->width() != laid_out_width_)) {
+            pending_width_reflow_ = false;
+            sync_content_geometry(false);
+        }
+    }
+}
+
+void PaperDetailsWidget::resizeEvent(QResizeEvent* event) {
+    QScrollArea::resizeEvent(event);
+    handle_viewport_resized();
+}
+
+bool PaperDetailsWidget::viewportEvent(QEvent* event) {
+    const bool handled = QScrollArea::viewportEvent(event);
+    if (event != nullptr && event->type() == QEvent::Resize) {
+        handle_viewport_resized();
+    }
+    return handled;
+}
+
+void PaperDetailsWidget::showEvent(QShowEvent* event) {
+    QScrollArea::showEvent(event);
+    sync_content_geometry(true);
+}
+
+void PaperDetailsWidget::handle_viewport_resized() {
+    if (syncing_geometry_ || viewport() == nullptr) {
+        return;
+    }
+    const int vp_w = viewport()->width();
+    if (vp_w <= 0) {
+        return;
+    }
+    if (!content_dirty_ && vp_w == laid_out_width_) {
+        sync_content_geometry(false);
+        return;
+    }
+    if (live_resize_active_) {
+        pending_width_reflow_ = true;
+        if (reflow_timer_ != nullptr) {
+            reflow_timer_->start();
+        }
+        return;
+    }
+    sync_content_geometry(false);
+}
+
+void PaperDetailsWidget::sync_content_geometry(bool force) {
+    if (syncing_geometry_ || content_widget_ == nullptr || viewport() == nullptr) {
+        return;
+    }
+    const int vp_w = viewport()->width();
+    const int vp_h = viewport()->height();
+    if (vp_w <= 0) {
+        return;
     }
 
-    doi_val_->setVisible(!unlocked);
-    doi_edit_->setVisible(unlocked);
-    doi_lock_btn_->setToolTip(
-        unlocked ? QStringLiteral("Lock DOI (discard unsaved edit)")
-                 : QStringLiteral("Unlock DOI to edit"));
-
-    if (unlocked) {
-        doi_edit_->setFocus();
-        doi_edit_->selectAll();
-    } else if (saved_doi_.isEmpty()) {
-        doi_val_->setTextFormat(Qt::PlainText);
-        doi_val_->setText(QStringLiteral("(none)"));
-        doi_val_->setEnabled(false);
-        doi_val_->setToolTip(QStringLiteral("No DOI recorded — click lock icon to enter one"));
-    } else {
-        const QString doi_url =
-            saved_doi_.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
-                ? saved_doi_
-                : QStringLiteral("https://doi.org/") + saved_doi_;
-        doi_val_->setEnabled(true);
-        doi_val_->setTextFormat(Qt::RichText);
-        doi_val_->setText(
-            QStringLiteral("<a href=\"%1\">%2</a>")
-                .arg(doi_url.toHtmlEscaped(), saved_doi_.toHtmlEscaped()));
-        doi_val_->setToolTip(doi_url);
+    if (!force && !content_dirty_ && vp_w == laid_out_width_) {
+        const int target_h = std::max(laid_out_min_height_, vp_h);
+        if (content_widget_->height() != target_h) {
+            content_widget_->resize(laid_out_width_, target_h);
+        }
+        return;
     }
 
+    const ScopeFlagGuard guard(syncing_geometry_);
+    for (int pass = 0; pass < 2; ++pass) {
+        const int cur_w = viewport()->width();
+        const int cur_h = viewport()->height();
+        if (cur_w <= 0) {
+            break;
+        }
+        content_dirty_ = false;
+        laid_out_width_ = cur_w;
+
+        QLayout* lay = content_widget_->layout();
+        invalidate_layout_tree(lay);
+        int pref_h = (lay != nullptr && lay->hasHeightForWidth())
+                         ? lay->heightForWidth(cur_w)
+                         : content_widget_->sizeHint().height();
+        if (pref_h <= 0) {
+            pref_h = content_widget_->sizeHint().height();
+        }
+        laid_out_min_height_ = pref_h;
+
+        const int target_h = std::max(pref_h, cur_h);
+        if (content_widget_->width() != cur_w || content_widget_->height() != target_h) {
+            content_widget_->resize(cur_w, target_h);
+        }
+        if (lay != nullptr) {
+            lay->activate();
+        }
+        if (viewport()->width() == cur_w) {
+            break;
+        }
+    }
+}
+
+void PaperDetailsWidget::set_doi_fetching(bool fetching) {
+    if (doi_fetching_ == fetching) {
+        return;
+    }
+    doi_fetching_ = fetching;
     update_doi_controls();
     refresh_doi_icons();
 }
 
 void PaperDetailsWidget::update_doi_controls() {
     const QString candidate =
-        normalize_doi(doi_lock_btn_->isChecked() ? doi_edit_->text() : saved_doi_);
+        normalize_doi(is_edit_unlocked() ? doi_edit_->text() : saved_doi_);
     const bool valid = is_valid_doi(candidate);
-    doi_search_btn_->setEnabled(valid);
-    if (valid) {
+    doi_search_btn_->setEnabled(!doi_fetching_ && valid);
+    if (doi_fetching_) {
+        doi_search_btn_->setToolTip(QStringLiteral("Fetching metadata from CrossRef..."));
+    } else if (valid) {
         doi_search_btn_->setToolTip(
             QStringLiteral("Search CrossRef for \"%1\" & preview update").arg(candidate));
     } else {
         doi_search_btn_->setToolTip(
-            QStringLiteral("Unlock and enter a valid DOI (10.xxxx/...) to search CrossRef"));
+            QStringLiteral("Unlock metadata and enter a valid DOI (10.xxxx/...) to search CrossRef"));
     }
+}
+
+void PaperDetailsWidget::refresh_icons() {
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    if (reveal_btn_ != nullptr) {
+        reveal_btn_->setIcon(icon(IconId::FolderOpen, t.text_secondary, 13));
+    }
+    if (copy_path_btn_ != nullptr) {
+        copy_path_btn_->setIcon(icon(IconId::Copy, t.text_secondary, 13));
+    }
+    if (cite_btn_ != nullptr) {
+        cite_btn_->setIcon(icon(IconId::Quote, t.text_secondary, 14));
+    }
+    if (similar_btn_ != nullptr) {
+        similar_btn_->setIcon(icon(IconId::Sparkles, t.accent, 13));
+    }
+    if (references_btn_ != nullptr) {
+        references_btn_->setIcon(icon(IconId::References, t.text_secondary, 13));
+    }
+    if (cited_by_btn_ != nullptr) {
+        cited_by_btn_->setIcon(icon(IconId::CitedBy, t.text_secondary, 13));
+    }
+    if (coupling_btn_ != nullptr) {
+        coupling_btn_->setIcon(icon(IconId::SharedRefs, t.text_secondary, 13));
+    }
+    refresh_doi_icons();
+}
+
+void PaperDetailsWidget::refresh_link_colors() {
+    if (!current_details_.has_value()) {
+        return;
+    }
+    const PaperDetails& details = *current_details_;
+    const bool unlocked = is_edit_unlocked();
+    set_rich_form_row(authors_row_widget_, authors_val_, build_clickable_authors_html(details),
+                      QStringLiteral("Click an author to filter library"));
+    set_rich_form_row(keywords_row_widget_, keywords_val_, build_clickable_keywords_html(details),
+                      QStringLiteral("Click a keyword to filter library"));
+
+    const QString arxiv_clean = details.arxiv_id.trimmed();
+    if (!arxiv_clean.isEmpty()) {
+        set_link_row(arxiv_row_widget_, arxiv_val_, QStringLiteral("arXiv:%1").arg(arxiv_clean),
+                     QStringLiteral("https://arxiv.org/abs/") + arxiv_clean);
+    }
+    if (!unlocked && !saved_doi_.isEmpty()) {
+        const QString doi_url =
+            saved_doi_.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
+                ? saved_doi_
+                : QStringLiteral("https://doi.org/") + saved_doi_;
+        doi_val_->setText(styled_link_html(doi_url, saved_doi_));
+    }
+    if (unlocked) {
+        form_layout_->setRowVisible(authors_row_widget_, true);
+        form_layout_->setRowVisible(keywords_row_widget_, true);
+        form_layout_->setRowVisible(arxiv_row_widget_, true);
+    }
+    content_dirty_ = true;
+    sync_content_geometry(true);
 }
 
 void PaperDetailsWidget::refresh_doi_icons() {
-    if (doi_lock_btn_ == nullptr || doi_search_btn_ == nullptr) {
+    if (edit_lock_btn_ == nullptr || doi_search_btn_ == nullptr) {
         return;
     }
-    const bool unlocked = doi_lock_btn_->isChecked();
-    const bool dark = QApplication::palette().color(QPalette::Window).lightness() < 128;
-    const QColor normal_fg = QApplication::palette().color(QPalette::ButtonText);
-    const QColor unlock_fg = dark ? QColor(0xF5, 0xB0, 0x41) : QColor(0xB4, 0x53, 0x09);
-
-    doi_lock_btn_->setIcon(make_lock_icon(unlocked, unlocked ? unlock_fg : normal_fg));
-    doi_search_btn_->setIcon(make_search_icon(normal_fg));
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    const bool unlocked = is_edit_unlocked();
+    edit_lock_btn_->setIcon(
+        icon(unlocked ? IconId::Unlock : IconId::Lock,
+             unlocked ? t.status_warning : t.text_secondary, 13));
+    doi_search_btn_->setIcon(icon(doi_fetching_ ? IconId::Hourglass : IconId::Search,
+                                  doi_fetching_ ? t.accent : t.text_secondary, 13));
 }
 
 void PaperDetailsWidget::add_meta_row(const QString& label_text, QWidget* field_widget) {
-    auto* key_label = new QLabel(label_text, details_body_);
+    auto* key_label = new QLabel(label_text, meta_card_);
     key_label->setObjectName(QStringLiteral("detailsMetaLabel"));
     key_label->setAlignment(Qt::AlignRight | Qt::AlignTop);
     form_layout_->addRow(key_label, field_widget);
 }
 
-void PaperDetailsWidget::set_form_row(QLabel* field_label,
+void PaperDetailsWidget::set_form_row(QWidget* row_widget,
+                                      QLabel* field_label,
                                       const QString& value,
                                       const QString& tooltip) {
     const bool visible = !value.isEmpty();
     field_label->setTextFormat(Qt::PlainText);
     field_label->setText(value);
     field_label->setToolTip(tooltip);
-    form_layout_->setRowVisible(field_label, visible);
+    form_layout_->setRowVisible(row_widget, visible);
 }
 
-void PaperDetailsWidget::set_rich_form_row(QLabel* field_label,
+void PaperDetailsWidget::set_rich_form_row(QWidget* row_widget,
+                                           QLabel* field_label,
                                            const QString& html,
                                            const QString& tooltip) {
     const bool visible = !html.trimmed().isEmpty();
     field_label->setTextFormat(Qt::RichText);
     field_label->setText(html);
     field_label->setToolTip(tooltip);
-    form_layout_->setRowVisible(field_label, visible);
+    form_layout_->setRowVisible(row_widget, visible);
 }
 
-void PaperDetailsWidget::set_link_row(QLabel* field_label,
+void PaperDetailsWidget::set_link_row(QWidget* row_widget,
+                                      QLabel* field_label,
                                       const QString& display,
                                       const QString& url) {
     const bool visible = !display.isEmpty() && !url.isEmpty();
     if (visible) {
         field_label->setTextFormat(Qt::RichText);
-        field_label->setText(
-            QStringLiteral("<a href=\"%1\">%2</a>").arg(url.toHtmlEscaped(), display.toHtmlEscaped()));
+        field_label->setText(styled_link_html(url, display));
         field_label->setToolTip(url);
     } else {
         field_label->clear();
         field_label->setToolTip(QString());
     }
-    form_layout_->setRowVisible(field_label, visible);
+    form_layout_->setRowVisible(row_widget, visible);
 }
 
 }  // namespace mouse

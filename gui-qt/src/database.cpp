@@ -2569,4 +2569,276 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     return {};
 }
 
+std::expected<void, std::string> Database::update_document_metadata(
+    const std::filesystem::path& db_path,
+    std::string_view doc_id,
+    const EditablePaperMetadata& meta) {
+    const QString trimmed_title = meta.title.trimmed();
+    if (trimmed_title.isEmpty()) {
+        return std::unexpected("Title cannot be empty.");
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(db_path, ec)) {
+        return std::unexpected("Database not found: " + db_path.string());
+    }
+
+    sqlite3* raw = nullptr;
+    const std::string path_str = db_path.string();
+    const int rc = sqlite3_open_v2(path_str.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+    SqlitePtr db(raw);
+    if (rc != SQLITE_OK) {
+        const std::string err = db ? sqlite3_errmsg(db.get()) : sqlite3_errstr(rc);
+        return std::unexpected("Failed to open SQLite database for write: " + err);
+    }
+    sqlite3_busy_timeout(db.get(), 5000);
+
+    char* exec_err = nullptr;
+    if (sqlite3_exec(db.get(), "BEGIN IMMEDIATE", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to begin transaction: " + msg);
+    }
+
+    bool committed = false;
+    struct RollbackGuard {
+        sqlite3* handle;
+        bool& done;
+        ~RollbackGuard() {
+            if (!done && handle != nullptr) {
+                sqlite3_exec(handle, "ROLLBACK", nullptr, nullptr, nullptr);
+            }
+        }
+    } guard{db.get(), committed};
+
+    const bool has_tags_col = column_exists(db.get(), "documents", "tags");
+    const bool has_doc_type_col = column_exists(db.get(), "documents", "document_type");
+    const bool has_pub_date_col = column_exists(db.get(), "documents", "publication_date");
+    const bool has_venue_short_col = column_exists(db.get(), "documents", "venue_short");
+    const bool has_publisher_col = column_exists(db.get(), "documents", "publisher");
+    const bool has_arxiv_col = column_exists(db.get(), "documents", "arxiv_id");
+    const bool has_updated_at_col = column_exists(db.get(), "documents", "updated_at");
+
+    QString existing_fulltext;
+    QString existing_tags_raw = QStringLiteral("[]");
+    {
+        const std::string sel_sql =
+            std::string("SELECT COALESCE(NULLIF(fulltext_content, ''), pdftotext_content, ''), ") +
+            (has_tags_col ? "COALESCE(tags, '[]') " : "'[]' ") +
+            "FROM documents WHERE id = ?1 LIMIT 1";
+        auto sel_stmt = prepare_stmt(db.get(), sel_sql);
+        if (!sel_stmt) {
+            return std::unexpected(sel_stmt.error());
+        }
+        if (!bind_utf8(sel_stmt->get(), 1, doc_id)) {
+            return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db.get()));
+        }
+        if (sqlite3_step(sel_stmt->get()) != SQLITE_ROW) {
+            return std::unexpected("Document not found in database.");
+        }
+        existing_fulltext = column_qstring(sel_stmt->get(), 0);
+        existing_tags_raw = column_qstring(sel_stmt->get(), 1);
+    }
+
+    const QString final_doc_type = meta.document_type.trimmed().isEmpty()
+                                       ? QStringLiteral("document")
+                                       : meta.document_type.trimmed().toLower();
+    const int has_et_al_int = meta.has_et_al ? 1 : 0;
+
+    std::string upd_sql =
+        "UPDATE documents SET title = ?1, year = ?2, venue = ?3, doi = ?4, "
+        "abstract_text = ?5, has_et_al = ?6";
+    int next_param = 7;
+    int doc_type_param = -1;
+    int pub_date_param = -1;
+    int venue_short_param = -1;
+    int publisher_param = -1;
+    int arxiv_param = -1;
+
+    if (has_doc_type_col) {
+        upd_sql += ", document_type = ?" + std::to_string(next_param);
+        doc_type_param = next_param++;
+    }
+    if (has_pub_date_col) {
+        upd_sql += ", publication_date = ?" + std::to_string(next_param);
+        pub_date_param = next_param++;
+    }
+    if (has_venue_short_col) {
+        upd_sql += ", venue_short = ?" + std::to_string(next_param);
+        venue_short_param = next_param++;
+    }
+    if (has_publisher_col) {
+        upd_sql += ", publisher = ?" + std::to_string(next_param);
+        publisher_param = next_param++;
+    }
+    if (has_arxiv_col) {
+        upd_sql += ", arxiv_id = ?" + std::to_string(next_param);
+        arxiv_param = next_param++;
+    }
+    if (has_updated_at_col) {
+        upd_sql += ", updated_at = CURRENT_TIMESTAMP";
+    }
+    const int id_param = next_param++;
+    upd_sql += " WHERE id = ?" + std::to_string(id_param);
+
+    {
+        auto upd_stmt = prepare_stmt(db.get(), upd_sql);
+        if (!upd_stmt) {
+            return std::unexpected(upd_stmt.error());
+        }
+        sqlite3_stmt* s = upd_stmt->get();
+        auto bind_qstr = [s](int idx, const QString& val) -> bool {
+            const QByteArray u = val.toUtf8();
+            return bind_utf8(s, idx,
+                             std::string_view(u.constData(), static_cast<std::size_t>(u.size())));
+        };
+        auto bind_opt_qstr = [&bind_qstr, s](int idx, const QString& val) -> bool {
+            const QString t = val.trimmed();
+            if (t.isEmpty()) {
+                return sqlite3_bind_null(s, idx) == SQLITE_OK;
+            }
+            return bind_qstr(idx, t);
+        };
+
+        bool ok = bind_qstr(1, trimmed_title) &&
+                  (meta.year.has_value()
+                       ? (sqlite3_bind_int(s, 2, *meta.year) == SQLITE_OK)
+                       : (sqlite3_bind_null(s, 2) == SQLITE_OK)) &&
+                  bind_opt_qstr(3, meta.venue) &&
+                  bind_opt_qstr(4, meta.doi) &&
+                  bind_opt_qstr(5, meta.abstract_text) &&
+                  (sqlite3_bind_int(s, 6, has_et_al_int) == SQLITE_OK);
+        if (doc_type_param > 0) {
+            ok = ok && bind_qstr(doc_type_param, final_doc_type);
+        }
+        if (pub_date_param > 0) {
+            ok = ok && bind_opt_qstr(pub_date_param, meta.publication_date);
+        }
+        if (venue_short_param > 0) {
+            ok = ok && bind_opt_qstr(venue_short_param, meta.venue_short);
+        }
+        if (publisher_param > 0) {
+            ok = ok && bind_opt_qstr(publisher_param, meta.publisher);
+        }
+        if (arxiv_param > 0) {
+            ok = ok && bind_opt_qstr(arxiv_param, meta.arxiv_id);
+        }
+        ok = ok && bind_utf8(s, id_param, doc_id);
+        if (!ok || sqlite3_step(s) != SQLITE_DONE) {
+            return std::unexpected(std::string("SQLite update error: ") + sqlite3_errmsg(db.get()));
+        }
+    }
+
+    QString display_authors;
+    if (table_exists(db.get(), "document_authors")) {
+        auto del_stmt =
+            prepare_stmt(db.get(), "DELETE FROM document_authors WHERE document_id = ?1");
+        if (!del_stmt || !bind_utf8(del_stmt->get(), 1, doc_id) ||
+            sqlite3_step(del_stmt->get()) != SQLITE_DONE) {
+            return std::unexpected(std::string("Failed to update authors: ") +
+                                   sqlite3_errmsg(db.get()));
+        }
+
+        QStringList auth_names;
+        for (std::size_t pos = 0; pos < meta.authors.size(); ++pos) {
+            const AuthorName& a = meta.authors[pos];
+            const QString disp = a.display_name();
+            if (disp.isEmpty()) {
+                continue;
+            }
+            auto ins_stmt = prepare_stmt(
+                db.get(),
+                "INSERT INTO document_authors (document_id, position, first_name, last_name) "
+                "VALUES (?1, ?2, ?3, ?4)");
+            if (!ins_stmt) {
+                return std::unexpected(ins_stmt.error());
+            }
+            const QByteArray fn = a.first_name.trimmed().toUtf8();
+            const QByteArray ln = a.last_name.trimmed().toUtf8();
+            const bool ok =
+                bind_utf8(ins_stmt->get(), 1, doc_id) &&
+                (sqlite3_bind_int(ins_stmt->get(), 2, static_cast<int>(pos)) == SQLITE_OK) &&
+                bind_utf8(ins_stmt->get(), 3,
+                          std::string_view(fn.constData(), static_cast<std::size_t>(fn.size()))) &&
+                bind_utf8(ins_stmt->get(), 4,
+                          std::string_view(ln.constData(), static_cast<std::size_t>(ln.size())));
+            if (!ok || sqlite3_step(ins_stmt->get()) != SQLITE_DONE) {
+                return std::unexpected(std::string("Failed to insert author: ") +
+                                       sqlite3_errmsg(db.get()));
+            }
+            auth_names.append(disp);
+        }
+        display_authors = auth_names.join(QStringLiteral(", "));
+    }
+
+    if (table_exists(db.get(), "document_keywords")) {
+        auto del_kw =
+            prepare_stmt(db.get(), "DELETE FROM document_keywords WHERE document_id = ?1");
+        if (!del_kw || !bind_utf8(del_kw->get(), 1, doc_id) ||
+            sqlite3_step(del_kw->get()) != SQLITE_DONE) {
+            return std::unexpected(std::string("Failed to update keywords: ") +
+                                   sqlite3_errmsg(db.get()));
+        }
+
+        QStringList seen_kw;
+        for (const QString& raw_kw : meta.keywords) {
+            const QString kw = raw_kw.trimmed();
+            if (kw.isEmpty() || seen_kw.contains(kw, Qt::CaseInsensitive)) {
+                continue;
+            }
+            seen_kw.append(kw);
+            auto ins_kw = prepare_stmt(
+                db.get(),
+                "INSERT INTO document_keywords (document_id, keyword) VALUES (?1, ?2)");
+            if (!ins_kw) {
+                return std::unexpected(ins_kw.error());
+            }
+            const QByteArray kwb = kw.toUtf8();
+            const bool ok =
+                bind_utf8(ins_kw->get(), 1, doc_id) &&
+                bind_utf8(ins_kw->get(), 2,
+                          std::string_view(kwb.constData(), static_cast<std::size_t>(kwb.size())));
+            if (!ok || sqlite3_step(ins_kw->get()) != SQLITE_DONE) {
+                return std::unexpected(std::string("Failed to insert keyword: ") +
+                                       sqlite3_errmsg(db.get()));
+            }
+        }
+    }
+
+    if (table_exists(db.get(), "documents_fts")) {
+        if (auto del_fts = prepare_stmt(db.get(), "DELETE FROM documents_fts WHERE id = ?1")) {
+            if (bind_utf8(del_fts->get(), 1, doc_id)) {
+                sqlite3_step(del_fts->get());
+            }
+        }
+        if (auto ins_fts = prepare_stmt(
+                db.get(),
+                "INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6)")) {
+            auto bind_q = [&](int idx, const QString& v) -> bool {
+                const QByteArray u = v.toUtf8();
+                return bind_utf8(ins_fts->get(), idx,
+                                 std::string_view(u.constData(), static_cast<std::size_t>(u.size())));
+            };
+            const bool fts_ok = bind_utf8(ins_fts->get(), 1, doc_id) &&
+                                bind_q(2, trimmed_title) &&
+                                bind_q(3, display_authors) &&
+                                bind_q(4, meta.abstract_text.trimmed()) &&
+                                bind_q(5, existing_fulltext) &&
+                                bind_q(6, existing_tags_raw);
+            if (fts_ok) {
+                sqlite3_step(ins_fts->get());
+            }
+        }
+    }
+
+    if (sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to commit transaction: " + msg);
+    }
+    committed = true;
+    return {};
+}
+
 }  // namespace mouse
