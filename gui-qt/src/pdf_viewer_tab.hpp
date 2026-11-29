@@ -77,6 +77,11 @@ public:
     };
 
     [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
+#ifdef MOUSE_HAS_MUPDF
+    [[nodiscard]] static int select_best_search_hit(const std::vector<PdfSearchHit>& hits,
+                                                    int target_occurrence,
+                                                    const QString& context_hint);
+#endif
 
     void zoom_in();
     void zoom_out();
@@ -86,7 +91,9 @@ public:
     void fit_to_content();
     void open_find_bar();
     void close_find_bar();
-    void find_and_jump(const QString& term);
+    void find_and_jump(const QString& term,
+                       int target_occurrence = 0,
+                       const QString& context_hint = {});
     void clear_text_selection();
     void select_current_page_text();
     void set_color_mode(PdfColorMode mode);
@@ -163,6 +170,8 @@ private:
     bool doc_ready_ = false;
     PdfReadingState pending_initial_state_;
     QString pending_find_term_;
+    int pending_target_occurrence_ = 0;
+    QString pending_context_hint_;
     QString pending_fallback_token_;
 
 #ifdef MOUSE_HAS_MUPDF
@@ -182,6 +191,8 @@ private:
     std::vector<PdfSearchHit> search_hits_;
     int search_result_idx_ = -1;
     std::shared_ptr<std::atomic<uint64_t>> search_generation_;
+    QString last_completed_query_;
+    bool search_in_flight_ = false;
     std::unordered_map<int, ContentBounds> content_bounds_cache_;
 #elif defined(MOUSE_HAS_QT_PDF)
     PdfToneEffect* tone_effect_ = nullptr;

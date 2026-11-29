@@ -266,10 +266,53 @@ QFrame#relationBanner {
     border-left: 3px solid @accent@;
     border-radius: @radius_md@px;
 }
+QFrame#relationBanner[mode="ai"] {
+    background-color: @accent_subtle@;
+    border: 1px solid @accent_border@;
+    border-left: 3px solid @accent@;
+}
+QFrame#relationBanner[mode="lexical"] {
+    background-color: @status_warning_bg@;
+    border: 1px solid @status_warning_border@;
+    border-left: 3px solid @status_warning@;
+}
+QFrame#relationBanner[mode="citation"] {
+    background-color: @bg_surface_alt@;
+    border: 1px solid @border@;
+    border-left: 3px solid @border_strong@;
+}
+QLabel#relationModeBadge {
+    border-radius: @radius_sm@px;
+    padding: 2px 7px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    background-color: @bg_well@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+}
+QLabel#relationModeBadge[mode="ai"] {
+    background-color: @accent@;
+    color: @text_on_accent@;
+    border: 1px solid @accent@;
+}
+QLabel#relationModeBadge[mode="lexical"] {
+    background-color: @status_warning@;
+    color: @bg_surface@;
+    border: 1px solid @status_warning@;
+}
+QLabel#relationModeBadge[mode="citation"] {
+    background-color: @bg_well@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+}
 QLabel#relationBannerLabel {
     background-color: transparent;
     color: @text_selected@;
     font-weight: 500;
+}
+QFrame#relationBanner[mode="lexical"] QLabel#relationBannerLabel,
+QFrame#relationBanner[mode="citation"] QLabel#relationBannerLabel {
+    color: @text_primary@;
 }
 
 /* Tables & Trees */

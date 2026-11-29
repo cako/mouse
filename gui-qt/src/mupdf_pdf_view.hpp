@@ -59,6 +59,7 @@ public:
     [[nodiscard]] int current_page() const noexcept { return current_page_; }
     void jump_to(int zero_page, const QPointF& page_pt = {}, bool record_history = true);
     void navigate_back();
+    void recenter_on_current_search_hit();
 
     void set_search_hits(std::vector<PdfSearchHit> hits);
     void set_current_search_hit(int idx);
@@ -122,6 +123,7 @@ private:
     };
 
     void rebuild_layout();
+    void apply_jump_scroll(int target, const QPointF& page_pt);
     void invalidate_renders();
     [[nodiscard]] std::pair<int, int> visible_page_range() const;
     [[nodiscard]] QSize target_render_size(const PageGeometry& geom, qreal dpr) const;
@@ -184,6 +186,9 @@ private:
     int current_search_hit_ = -1;
 
     std::vector<NavLocation> nav_history_;
+    int last_jump_page_ = -1;
+    QPointF last_jump_pt_;
+    bool programmatic_scroll_ = false;
 };
 #else
 class MuPdfView final : public QAbstractScrollArea {

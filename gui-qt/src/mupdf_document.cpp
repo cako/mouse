@@ -304,14 +304,84 @@ int try_snap_word_and_copy(fz_context* ctx,
     return count;
 }
 
+struct SearchCallbackState {
+    std::vector<PdfSearchHit>* hits = nullptr;
+    int page = 0;
+    QPointF origin;
+};
+
+void populate_hit_contexts(const fz_stext_page* st, SearchCallbackState* state) {
+    if (st == nullptr || state == nullptr || state->hits == nullptr || state->hits->empty()) {
+        return;
+    }
+
+    struct StextLineInfo {
+        double y_mid = 0.0;
+        QString text;
+    };
+    std::vector<StextLineInfo> lines;
+
+    for (const fz_stext_block* blk = st->first_block; blk != nullptr; blk = blk->next) {
+        if (blk->type != FZ_STEXT_BLOCK_TEXT) {
+            continue;
+        }
+        for (const fz_stext_line* ln = blk->u.t.first_line; ln != nullptr; ln = ln->next) {
+            QString line_text;
+            for (const fz_stext_char* ch = ln->first_char; ch != nullptr; ch = ch->next) {
+                if (ch->c <= 0 || ch->c > 0x10FFFF) {
+                    continue;
+                }
+                const char32_t cp = static_cast<char32_t>(ch->c);
+                if (QChar::requiresSurrogates(cp)) {
+                    line_text.append(QChar(QChar::highSurrogate(cp)));
+                    line_text.append(QChar(QChar::lowSurrogate(cp)));
+                } else {
+                    line_text.append(QChar(static_cast<char16_t>(cp)));
+                }
+            }
+            const QString simplified = line_text.simplified();
+            if (simplified.isEmpty()) {
+                continue;
+            }
+            double y_mid = 0.5 * (static_cast<double>(ln->bbox.y0) +
+                                  static_cast<double>(ln->bbox.y1));
+            if (ln->bbox.y1 < ln->bbox.y0 && ln->first_char != nullptr) {
+                y_mid = static_cast<double>(ln->first_char->origin.y);
+            }
+            lines.push_back(StextLineInfo{y_mid, simplified});
+        }
+    }
+
+    if (lines.empty()) {
+        return;
+    }
+
+    for (PdfSearchHit& hit : *state->hits) {
+        const double target_y = hit.location_pt.y() + state->origin.y();
+        QString combined;
+        for (const StextLineInfo& ln : lines) {
+            if (std::abs(ln.y_mid - target_y) <= 36.0) {
+                if (!combined.isEmpty()) {
+                    combined.append(QLatin1Char(' '));
+                }
+                combined.append(ln.text);
+            }
+        }
+        hit.context = combined.simplified();
+    }
+}
+
 bool try_search_stext(fz_context* ctx,
                       fz_stext_page* st,
                       const char* needle,
                       fz_search_callback_fn* cb,
-                      void* opaque) {
+                      SearchCallbackState* state) {
     bool volatile ok = true;
     fz_try(ctx) {
-        fz_search_stext_page_cb(ctx, st, needle, cb, opaque);
+        fz_search_stext_page_cb(ctx, st, needle, cb, state);
+        if (state != nullptr && state->hits != nullptr && !state->hits->empty()) {
+            populate_hit_contexts(st, state);
+        }
     }
     fz_always(ctx) {
         fz_drop_stext_page(ctx, st);
@@ -368,12 +438,6 @@ void convert_outline_list(fz_context* ctx,
         out.push_back(std::move(node));
     }
 }
-
-struct SearchCallbackState {
-    std::vector<PdfSearchHit>* hits = nullptr;
-    int page = 0;
-    QPointF origin;
-};
 
 int on_mupdf_search_hit(fz_context*,
                         void* opaque,

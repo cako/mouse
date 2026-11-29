@@ -34,6 +34,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cstddef>
 
 namespace mouse {
 
@@ -540,16 +541,38 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     doi_search_btn_->setAutoRaise(false);
     doi_search_btn_->setIconSize(QSize(14, 14));
     doi_search_btn_->setFixedSize(26, 26);
-    doi_search_btn_->setToolTip(
-        QStringLiteral("Search CrossRef with this DOI & preview metadata update"));
+    doi_search_btn_->setToolTip(QStringLiteral(
+        "Search CrossRef / OpenAlex / DataCite with this DOI & preview metadata update"));
 
     doi_row_layout->addWidget(doi_val_, 1);
     doi_row_layout->addWidget(doi_edit_, 1);
     doi_row_layout->addWidget(doi_search_btn_);
 
-    arxiv_val_ = make_value_label(meta_card_, true, true);
-    arxiv_row_widget_ = make_editable_row(
-        meta_card_, arxiv_val_, arxiv_edit_, QStringLiteral("e.g. 2401.12345"));
+    arxiv_row_widget_ = new QWidget(meta_card_);
+    arxiv_row_widget_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    auto* arxiv_row_layout = new QHBoxLayout(arxiv_row_widget_);
+    arxiv_row_layout->setContentsMargins(0, 0, 0, 0);
+    arxiv_row_layout->setSpacing(4);
+
+    arxiv_val_ = make_value_label(arxiv_row_widget_, true, true);
+
+    arxiv_edit_ = new QLineEdit(arxiv_row_widget_);
+    arxiv_edit_->setPlaceholderText(QStringLiteral("e.g. 2401.12345"));
+    arxiv_edit_->hide();
+
+    arxiv_search_btn_ = new QToolButton(arxiv_row_widget_);
+    arxiv_search_btn_->setObjectName(QStringLiteral("iconButton"));
+    arxiv_search_btn_->setProperty("role", QStringLiteral("arxivSearch"));
+    arxiv_search_btn_->setFocusPolicy(Qt::NoFocus);
+    arxiv_search_btn_->setAutoRaise(false);
+    arxiv_search_btn_->setIconSize(QSize(14, 14));
+    arxiv_search_btn_->setFixedSize(26, 26);
+    arxiv_search_btn_->setToolTip(
+        QStringLiteral("Search arXiv API with this ID & preview metadata update"));
+
+    arxiv_row_layout->addWidget(arxiv_val_, 1);
+    arxiv_row_layout->addWidget(arxiv_edit_, 1);
+    arxiv_row_layout->addWidget(arxiv_search_btn_);
 
     keywords_val_ = make_value_label(meta_card_, true, false);
     keywords_row_widget_ = make_editable_row(
@@ -700,6 +723,22 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     };
     connect(doi_search_btn_, &QToolButton::clicked, this, trigger_doi_search);
     connect(doi_edit_, &QLineEdit::returnPressed, this, trigger_doi_search);
+
+    connect(arxiv_edit_, &QLineEdit::textChanged, this, [this](const QString&) {
+        update_arxiv_controls();
+    });
+    auto trigger_arxiv_search = [this]() {
+        const QString raw = is_edit_unlocked() ? arxiv_edit_->text() : saved_arxiv_id_;
+        const QString norm = normalize_arxiv_id(raw);
+        if (!is_valid_arxiv_id(norm)) {
+            emit status_message(
+                QStringLiteral("Enter a valid arXiv ID (e.g. 2401.12345) to search arXiv"));
+            return;
+        }
+        emit arxiv_search_requested(norm);
+    };
+    connect(arxiv_search_btn_, &QToolButton::clicked, this, trigger_arxiv_search);
+    connect(arxiv_edit_, &QLineEdit::returnPressed, this, trigger_arxiv_search);
     connect(similar_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::find_similar_requested);
     connect(references_btn_, &QPushButton::clicked, this,
             &PaperDetailsWidget::find_references_requested);
@@ -743,7 +782,9 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
     current_details_ = details;
     current_file_path_ = details.file_path;
     saved_doi_ = normalize_doi(details.doi);
+    saved_arxiv_id_ = normalize_arxiv_id(details.arxiv_id);
     doi_fetching_ = false;
+    arxiv_fetching_ = false;
 
     type_label_->setText(format_doc_type(details.document_type));
     if (details.enrichment_status == EnrichmentStatus::Unresolved) {
@@ -789,6 +830,7 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
     edit_lock_btn_->setEnabled(true);
 
     similar_btn_->setEnabled(true);
+    update_similar_button();
     references_btn_->setText(
         QStringLiteral("Refs (%1)").arg(details.in_library_references_count));
     references_btn_->setEnabled(details.in_library_references_count > 0);
@@ -856,13 +898,21 @@ void PaperDetailsWidget::restore_read_only_rows() {
         doi_val_->setToolTip(doi_url);
     }
 
-    const QString arxiv_clean = details.arxiv_id.trimmed();
-    if (arxiv_clean.isEmpty()) {
-        set_link_row(arxiv_row_widget_, arxiv_val_, {}, {});
+    if (saved_arxiv_id_.isEmpty()) {
+        arxiv_val_->setTextFormat(Qt::PlainText);
+        arxiv_val_->setText(QStringLiteral("(none)"));
+        arxiv_val_->setEnabled(false);
+        arxiv_val_->setToolTip(
+            QStringLiteral("No arXiv ID recorded — click lock icon to edit metadata"));
     } else {
-        set_link_row(arxiv_row_widget_, arxiv_val_, QStringLiteral("arXiv:%1").arg(arxiv_clean),
-                     QStringLiteral("https://arxiv.org/abs/") + arxiv_clean);
+        const QString arxiv_url = QStringLiteral("https://arxiv.org/abs/") + saved_arxiv_id_;
+        arxiv_val_->setEnabled(true);
+        arxiv_val_->setTextFormat(Qt::RichText);
+        arxiv_val_->setText(
+            styled_link_html(arxiv_url, QStringLiteral("arXiv:%1").arg(saved_arxiv_id_)));
+        arxiv_val_->setToolTip(arxiv_url);
     }
+    form_layout_->setRowVisible(arxiv_row_widget_, true);
 
     set_rich_form_row(keywords_row_widget_, keywords_val_, build_clickable_keywords_html(details),
                       QStringLiteral("Click a keyword to filter library"));
@@ -900,7 +950,10 @@ void PaperDetailsWidget::populate_edit_fields() {
         const QSignalBlocker blocker(doi_edit_);
         doi_edit_->setText(saved_doi_);
     }
-    arxiv_edit_->setText(details.arxiv_id.trimmed());
+    {
+        const QSignalBlocker blocker(arxiv_edit_);
+        arxiv_edit_->setText(saved_arxiv_id_);
+    }
     keywords_edit_->setText(join_keywords_for_edit(details));
     abstract_edit_->setPlainText(details.abstract_text.trimmed());
 }
@@ -966,6 +1019,7 @@ void PaperDetailsWidget::set_edit_unlocked(bool unlocked) {
     }
 
     update_doi_controls();
+    update_arxiv_controls();
     refresh_doi_icons();
     content_dirty_ = true;
     sync_content_geometry(true);
@@ -999,7 +1053,7 @@ void PaperDetailsWidget::emit_save_metadata() {
     }
     meta.publisher = publisher_edit_->text().trimmed();
     meta.doi = normalize_doi(doi_edit_->text());
-    meta.arxiv_id = arxiv_edit_->text().trimmed();
+    meta.arxiv_id = normalize_arxiv_id(arxiv_edit_->text());
     meta.keywords = parse_keywords_text(keywords_edit_->text());
     meta.abstract_text = abstract_edit_->toPlainText().trimmed();
 
@@ -1007,12 +1061,40 @@ void PaperDetailsWidget::emit_save_metadata() {
 }
 
 void PaperDetailsWidget::set_snippets(const std::vector<TextSnippet>& snippets) {
-    clear_snippets();
-    if (snippets.empty()) {
+    current_snippets_ = snippets;
+    snippets_expanded_ = false;
+    render_snippets();
+}
+
+void PaperDetailsWidget::render_snippets() {
+    while (QLayoutItem* item = snippets_layout_->takeAt(0)) {
+        if (QWidget* w = item->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    if (current_snippets_.empty()) {
+        snippets_heading_->setText(QStringLiteral("SEARCH MATCHES"));
+        snippets_heading_->hide();
+        snippets_box_->hide();
+        content_dirty_ = true;
+        sync_content_geometry(true);
         return;
     }
 
-    for (const TextSnippet& snip : snippets) {
+    snippets_heading_->setText(
+        QStringLiteral("SEARCH MATCHES (%1)").arg(current_snippets_.size()));
+
+    static constexpr std::size_t kInitialSnippetLimit = 12;
+    const std::size_t render_count =
+        snippets_expanded_ ? current_snippets_.size()
+                           : std::min(kInitialSnippetLimit, current_snippets_.size());
+
+    for (std::size_t i = 0; i < render_count; ++i) {
+        const TextSnippet& snip = current_snippets_[i];
         auto* lbl = new QLabel(snippets_box_);
         lbl->setObjectName(QStringLiteral("detailsSnippetLabel"));
         lbl->setWordWrap(true);
@@ -1023,26 +1105,40 @@ void PaperDetailsWidget::set_snippets(const std::vector<TextSnippet>& snippets) 
             lbl->setFont(current_font_);
         }
 
-        const QString term_encoded =
-            QString::fromLatin1(QUrl::toPercentEncoding(snip.search_term));
         const QString jump_link =
-            styled_link_html(QStringLiteral("mouse-jump:%1").arg(term_encoded),
+            styled_link_html(QStringLiteral("mouse-jump-idx:%1").arg(i),
                              QStringLiteral("Jump to PDF \u2192"));
-        lbl->setText(
-            QStringLiteral("<b>[%1]</b> %2 &nbsp;%3")
-                .arg(snip.field.toHtmlEscaped(), snip.html, jump_link));
+        lbl->setText(QStringLiteral("<b>#%1 [%2]</b> %3 &nbsp;%4")
+                         .arg(i + 1)
+                         .arg(snip.field.toHtmlEscaped(), snip.html, jump_link));
         lbl->setToolTip(QStringLiteral("Open PDF and jump to '%1'").arg(snip.search_term));
 
         connect(lbl, &QLabel::linkActivated, this, [this](const QString& link) {
-            static constexpr QStringView kPrefix = u"mouse-jump:";
+            static constexpr QStringView kPrefix = u"mouse-jump-idx:";
             if (link.startsWith(kPrefix)) {
-                const QString term = QUrl::fromPercentEncoding(link.mid(kPrefix.size()).toUtf8());
-                if (!term.isEmpty()) {
-                    emit snippet_clicked(term);
+                bool ok = false;
+                const std::size_t idx = link.mid(kPrefix.size()).toULongLong(&ok);
+                if (ok && idx < current_snippets_.size()) {
+                    emit snippet_clicked(current_snippets_[idx]);
                 }
             }
         });
         snippets_layout_->addWidget(lbl);
+    }
+
+    if (!snippets_expanded_ && current_snippets_.size() > kInitialSnippetLimit) {
+        auto* show_all_btn = new QPushButton(
+            QStringLiteral("Show all %1 matches").arg(current_snippets_.size()), snippets_box_);
+        show_all_btn->setObjectName(QStringLiteral("ghostButton"));
+        show_all_btn->setFocusPolicy(Qt::NoFocus);
+        if (current_font_.pointSizeF() > 0.0) {
+            show_all_btn->setFont(current_font_);
+        }
+        connect(show_all_btn, &QPushButton::clicked, this, [this]() {
+            snippets_expanded_ = true;
+            render_snippets();
+        });
+        snippets_layout_->addWidget(show_all_btn, 0, Qt::AlignLeft);
     }
 
     snippets_heading_->show();
@@ -1052,25 +1148,21 @@ void PaperDetailsWidget::set_snippets(const std::vector<TextSnippet>& snippets) 
 }
 
 void PaperDetailsWidget::clear_snippets() {
-    while (QLayoutItem* item = snippets_layout_->takeAt(0)) {
-        if (QWidget* w = item->widget()) {
-            w->deleteLater();
-        }
-        delete item;
-    }
-    snippets_heading_->hide();
-    snippets_box_->hide();
-    content_dirty_ = true;
-    sync_content_geometry(true);
+    current_snippets_.clear();
+    snippets_expanded_ = false;
+    render_snippets();
 }
 
 void PaperDetailsWidget::clear() {
     current_details_.reset();
     current_file_path_.clear();
     saved_doi_.clear();
+    saved_arxiv_id_.clear();
     doi_fetching_ = false;
+    arxiv_fetching_ = false;
     set_edit_unlocked(false);
     edit_lock_btn_->setEnabled(false);
+    update_similar_button();
     clear_snippets();
     status_badge_label_->hide();
     details_body_->hide();
@@ -1115,7 +1207,8 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
 
     const int btn_sz = std::max(24, QFontMetrics(base_font).height() + 8);
     const int icon_sz = std::max(13, btn_sz - 10);
-    for (QToolButton* btn : {edit_lock_btn_, doi_search_btn_, reveal_btn_, copy_path_btn_}) {
+    for (QToolButton* btn :
+         {edit_lock_btn_, doi_search_btn_, arxiv_search_btn_, reveal_btn_, copy_path_btn_}) {
         if (btn != nullptr) {
             btn->setFont(base_font);
             btn->setFixedSize(btn_sz, btn_sz);
@@ -1270,6 +1363,15 @@ void PaperDetailsWidget::set_doi_fetching(bool fetching) {
     refresh_doi_icons();
 }
 
+void PaperDetailsWidget::set_arxiv_fetching(bool fetching) {
+    if (arxiv_fetching_ == fetching) {
+        return;
+    }
+    arxiv_fetching_ = fetching;
+    update_arxiv_controls();
+    refresh_doi_icons();
+}
+
 void PaperDetailsWidget::update_doi_controls() {
     const QString candidate =
         normalize_doi(is_edit_unlocked() ? doi_edit_->text() : saved_doi_);
@@ -1279,10 +1381,46 @@ void PaperDetailsWidget::update_doi_controls() {
         doi_search_btn_->setToolTip(QStringLiteral("Fetching metadata from CrossRef..."));
     } else if (valid) {
         doi_search_btn_->setToolTip(
-            QStringLiteral("Search CrossRef for \"%1\" & preview update").arg(candidate));
+            QStringLiteral("Search CrossRef / OpenAlex / DataCite for \"%1\" & preview metadata update")
+                .arg(candidate));
     } else {
         doi_search_btn_->setToolTip(
             QStringLiteral("Unlock metadata and enter a valid DOI (10.xxxx/...) to search CrossRef"));
+    }
+}
+
+void PaperDetailsWidget::update_arxiv_controls() {
+    const QString candidate =
+        normalize_arxiv_id(is_edit_unlocked() ? arxiv_edit_->text() : saved_arxiv_id_);
+    const bool valid = is_valid_arxiv_id(candidate);
+    arxiv_search_btn_->setEnabled(!arxiv_fetching_ && valid);
+    if (arxiv_fetching_) {
+        arxiv_search_btn_->setToolTip(QStringLiteral("Fetching metadata from arXiv..."));
+    } else if (valid) {
+        arxiv_search_btn_->setToolTip(
+            QStringLiteral("Search arXiv for \"%1\" & preview metadata update").arg(candidate));
+    } else {
+        arxiv_search_btn_->setToolTip(QStringLiteral(
+            "Unlock metadata and enter a valid arXiv ID (e.g. 2401.12345) to search arXiv"));
+    }
+}
+
+void PaperDetailsWidget::update_similar_button() {
+    if (similar_btn_ == nullptr) {
+        return;
+    }
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    const bool has_emb = current_details_.has_value() && current_details_->has_embedding;
+    if (has_emb) {
+        similar_btn_->setText(QStringLiteral("Similar (AI)"));
+        similar_btn_->setIcon(icon(IconId::Sparkles, t.accent, 13));
+        similar_btn_->setToolTip(
+            QStringLiteral("Rank library by AI semantic embeddings (mean-centered cosine)"));
+    } else {
+        similar_btn_->setText(QStringLiteral("Similar (Lexical)"));
+        similar_btn_->setIcon(icon(IconId::Search, t.status_warning, 13));
+        similar_btn_->setToolTip(QStringLiteral(
+            "No AI embedding stored for this paper — ranks by lexical keyword match (FTS5 BM25)"));
     }
 }
 
@@ -1297,9 +1435,7 @@ void PaperDetailsWidget::refresh_icons() {
     if (cite_btn_ != nullptr) {
         cite_btn_->setIcon(icon(IconId::Quote, t.text_secondary, 14));
     }
-    if (similar_btn_ != nullptr) {
-        similar_btn_->setIcon(icon(IconId::Sparkles, t.accent, 13));
-    }
+    update_similar_button();
     if (references_btn_ != nullptr) {
         references_btn_->setIcon(icon(IconId::References, t.text_secondary, 13));
     }
@@ -1323,10 +1459,10 @@ void PaperDetailsWidget::refresh_link_colors() {
     set_rich_form_row(keywords_row_widget_, keywords_val_, build_clickable_keywords_html(details),
                       QStringLiteral("Click a keyword to filter library"));
 
-    const QString arxiv_clean = details.arxiv_id.trimmed();
-    if (!arxiv_clean.isEmpty()) {
-        set_link_row(arxiv_row_widget_, arxiv_val_, QStringLiteral("arXiv:%1").arg(arxiv_clean),
-                     QStringLiteral("https://arxiv.org/abs/") + arxiv_clean);
+    if (!unlocked && !saved_arxiv_id_.isEmpty()) {
+        const QString arxiv_url = QStringLiteral("https://arxiv.org/abs/") + saved_arxiv_id_;
+        arxiv_val_->setText(
+            styled_link_html(arxiv_url, QStringLiteral("arXiv:%1").arg(saved_arxiv_id_)));
     }
     if (!unlocked && !saved_doi_.isEmpty()) {
         const QString doi_url =
@@ -1334,6 +1470,9 @@ void PaperDetailsWidget::refresh_link_colors() {
                 ? saved_doi_
                 : QStringLiteral("https://doi.org/") + saved_doi_;
         doi_val_->setText(styled_link_html(doi_url, saved_doi_));
+    }
+    if (!current_snippets_.empty()) {
+        render_snippets();
     }
     if (unlocked) {
         form_layout_->setRowVisible(authors_row_widget_, true);
@@ -1355,6 +1494,10 @@ void PaperDetailsWidget::refresh_doi_icons() {
              unlocked ? t.status_warning : t.text_secondary, 13));
     doi_search_btn_->setIcon(icon(doi_fetching_ ? IconId::Hourglass : IconId::Search,
                                   doi_fetching_ ? t.accent : t.text_secondary, 13));
+    if (arxiv_search_btn_ != nullptr) {
+        arxiv_search_btn_->setIcon(icon(arxiv_fetching_ ? IconId::Hourglass : IconId::Search,
+                                        arxiv_fetching_ ? t.accent : t.text_secondary, 13));
+    }
 }
 
 void PaperDetailsWidget::add_meta_row(const QString& label_text, QWidget* field_widget) {

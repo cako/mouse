@@ -39,6 +39,7 @@ public:
     void apply_font(const QFont& base_font);
     void set_live_resize_active(bool active);
     void set_doi_fetching(bool fetching);
+    void set_arxiv_fetching(bool fetching);
     void set_edit_unlocked(bool unlocked);
     [[nodiscard]] bool is_edit_unlocked() const noexcept;
 
@@ -57,9 +58,10 @@ signals:
     void find_coupling_requested();
     void author_clicked(const QString& author_name);
     void keyword_clicked(const QString& keyword);
-    void snippet_clicked(const QString& search_term);
+    void snippet_clicked(const TextSnippet& snippet);
     void copy_citation_requested(CitationFormat format);
     void crossref_search_requested(const QString& candidate_doi);
+    void arxiv_search_requested(const QString& candidate_arxiv_id);
     void metadata_save_requested(const QString& doc_id, const EditablePaperMetadata& metadata);
     void status_message(const QString& msg);
 
@@ -86,9 +88,12 @@ private:
     void restore_read_only_rows();
     void emit_save_metadata();
     void update_doi_controls();
+    void update_arxiv_controls();
+    void update_similar_button();
     void refresh_icons();
     void refresh_link_colors();
     void refresh_doi_icons();
+    void render_snippets();
     void clear_snippets();
     void sync_content_geometry(bool force = false);
     void handle_viewport_resized();
@@ -129,6 +134,7 @@ private:
     QWidget* arxiv_row_widget_ = nullptr;
     QLabel* arxiv_val_ = nullptr;
     QLineEdit* arxiv_edit_ = nullptr;
+    QToolButton* arxiv_search_btn_ = nullptr;
     QWidget* keywords_row_widget_ = nullptr;
     QLabel* keywords_val_ = nullptr;
     QLineEdit* keywords_edit_ = nullptr;
@@ -155,7 +161,9 @@ private:
     QFont current_font_;
     QString current_file_path_;
     QString saved_doi_;
+    QString saved_arxiv_id_;
     std::optional<PaperDetails> current_details_;
+    std::vector<TextSnippet> current_snippets_;
 
     QTimer* reflow_timer_ = nullptr;
     int laid_out_width_ = -1;
@@ -165,6 +173,8 @@ private:
     bool pending_width_reflow_ = false;
     bool syncing_geometry_ = false;
     bool doi_fetching_ = false;
+    bool arxiv_fetching_ = false;
+    bool snippets_expanded_ = false;
 };
 
 }  // namespace mouse

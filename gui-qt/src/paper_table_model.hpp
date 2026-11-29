@@ -20,6 +20,7 @@ class PaperTableModel final : public QAbstractTableModel {
 public:
     enum CustomRole {
         RoleSimilarityScore = Qt::UserRole + 10,
+        RoleIsAiSimilarity = Qt::UserRole + 11,
     };
 
     enum Column {

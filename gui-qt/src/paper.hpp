@@ -62,6 +62,8 @@ struct TextSnippet {
     QString field;
     QString html;
     QString search_term;
+    QString context_plain;
+    int occurrence_index = 0;
 };
 
 /// Full bibliographic and file metadata displayed in the Details tab.

@@ -98,7 +98,7 @@ void test_paper_details_no_clipping_at_zoom_3(QApplication& app) {
     MOUSE_CHECK(cite_br.x() <= vp->width());
 
     const auto icon_btns = details_widget.findChildren<QToolButton*>(QStringLiteral("iconButton"));
-    MOUSE_CHECK(icon_btns.size() == 4);
+    MOUSE_CHECK(icon_btns.size() == 5);
     for (const QToolButton* btn : icon_btns) {
         const QPoint br = btn->mapTo(vp, btn->rect().bottomRight());
         MOUSE_CHECK(br.x() <= vp->width());
@@ -383,6 +383,241 @@ void test_paper_details_global_edit_lock(QApplication& app) {
     MOUSE_CHECK(!save_btn->isVisible());
 }
 
+void test_table_model_no_tooltips(QApplication& /*app*/) {
+    mouse::PaperTableModel model;
+    mouse::Paper p;
+    p.id = QStringLiteral("p_tip");
+    p.year = 2026;
+    p.authors = QStringLiteral("Alice Smith");
+    p.title = QStringLiteral("A Very Long Research Paper Title");
+    p.venue = QStringLiteral("Geophysics");
+    p.similarity = 0.87;
+    model.set_papers({p});
+
+    for (int col = 0; col < mouse::PaperTableModel::ColCount; ++col) {
+        MOUSE_CHECK(!model.data(model.index(0, col), Qt::ToolTipRole).isValid());
+    }
+}
+
+void test_paper_details_arxiv_fetching_state(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    mouse::PaperDetailsWidget details_widget;
+    details_widget.resize(420, 560);
+
+    mouse::PaperDetails d;
+    d.id = QStringLiteral("doc_arxiv");
+    d.document_type = QStringLiteral("preprint");
+    d.title = QStringLiteral("Spherical Spin Harmonics");
+    d.arxiv_id = QStringLiteral("2401.12345v2");
+    d.file_name = QStringLiteral("spin.pdf");
+    d.file_path = QStringLiteral("~/Articles/spin.pdf");
+    details_widget.set_details(d);
+    details_widget.show();
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    QToolButton* arxiv_search_btn = nullptr;
+    for (QToolButton* btn : details_widget.findChildren<QToolButton*>(QStringLiteral("iconButton"))) {
+        if (btn->property("role").toString() == QStringLiteral("arxivSearch")) {
+            arxiv_search_btn = btn;
+            break;
+        }
+    }
+    MOUSE_CHECK(arxiv_search_btn != nullptr);
+    MOUSE_CHECK(arxiv_search_btn->isEnabled());
+    MOUSE_CHECK(arxiv_search_btn->toolTip().contains(QStringLiteral("Search arXiv")));
+    MOUSE_CHECK(!arxiv_search_btn->icon().isNull());
+
+    QString emitted_id;
+    QObject::connect(&details_widget, &mouse::PaperDetailsWidget::arxiv_search_requested,
+                     [&](const QString& candidate) { emitted_id = candidate; });
+    arxiv_search_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(emitted_id == QStringLiteral("2401.12345v2"));
+
+    details_widget.set_arxiv_fetching(true);
+    MOUSE_CHECK(!arxiv_search_btn->isEnabled());
+    MOUSE_CHECK(arxiv_search_btn->toolTip().contains(QStringLiteral("Fetching")));
+    MOUSE_CHECK(!arxiv_search_btn->icon().isNull());
+
+    details_widget.set_arxiv_fetching(false);
+    MOUSE_CHECK(arxiv_search_btn->isEnabled());
+    MOUSE_CHECK(arxiv_search_btn->toolTip().contains(QStringLiteral("Search arXiv")));
+
+    // Empty arXiv shows "(none)" read-only placeholder and disables search button.
+    d.arxiv_id.clear();
+    details_widget.set_details(d);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(!arxiv_search_btn->isEnabled());
+    bool found_none_arxiv = false;
+    for (QLabel* lbl : details_widget.findChildren<QLabel*>(QStringLiteral("detailsValueLabel"))) {
+        if (lbl->isVisible() && lbl->text() == QStringLiteral("(none)") &&
+            lbl->toolTip().contains(QStringLiteral("No arXiv ID"))) {
+            found_none_arxiv = true;
+            break;
+        }
+    }
+    MOUSE_CHECK(found_none_arxiv);
+}
+
+void test_paper_details_similar_button_label(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    mouse::PaperDetailsWidget details_widget;
+    details_widget.resize(420, 560);
+
+    auto find_similar_btn = [&details_widget]() -> QPushButton* {
+        for (QPushButton* btn : details_widget.findChildren<QPushButton*>(QStringLiteral("chipButton"))) {
+            if (btn->text().startsWith(QStringLiteral("Similar"))) {
+                return btn;
+            }
+        }
+        return nullptr;
+    };
+
+    mouse::PaperDetails d;
+    d.id = QStringLiteral("doc_sim");
+    d.title = QStringLiteral("Embedding Check");
+    d.has_embedding = true;
+    details_widget.set_details(d);
+    details_widget.show();
+    QCoreApplication::processEvents();
+
+    QPushButton* sim_btn = find_similar_btn();
+    MOUSE_CHECK(sim_btn != nullptr);
+    MOUSE_CHECK(sim_btn->text() == QStringLiteral("Similar (AI)"));
+    MOUSE_CHECK(sim_btn->toolTip().contains(QStringLiteral("AI semantic embeddings")));
+
+    d.has_embedding = false;
+    details_widget.set_details(d);
+    QCoreApplication::processEvents();
+
+    MOUSE_CHECK(sim_btn->text() == QStringLiteral("Similar (Lexical)"));
+    MOUSE_CHECK(sim_btn->toolTip().contains(QStringLiteral("FTS5 BM25")));
+}
+
+void test_references_raw_citation_and_details_snippets(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    // Issue 6: raw_citation shown when title/authors/venue are empty even if doi is present.
+    mouse::PaperReferencesWidget refs_widget;
+    refs_widget.resize(480, 500);
+    auto* tree = refs_widget.findChild<QTreeWidget*>();
+    MOUSE_CHECK(tree != nullptr);
+
+    mouse::PaperReference ref_with_raw;
+    ref_with_raw.doi = QStringLiteral("10.1000/with-raw");
+    ref_with_raw.raw_citation = QStringLiteral("<i>Smith, J.</i> (2021) Spin harmonics on S2.");
+
+    mouse::PaperReference ref_bare_doi;
+    ref_bare_doi.doi = QStringLiteral("10.1000/bare-only");
+    ref_bare_doi.raw_citation = QStringLiteral("doi:10.1000/bare-only");
+
+    refs_widget.set_references({ref_with_raw, ref_bare_doi});
+    refs_widget.show();
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    MOUSE_CHECK(tree->topLevelItemCount() == 2);
+    const QString text0 = tree->topLevelItem(0)->text(1);
+    const QString text1 = tree->topLevelItem(1)->text(1);
+    MOUSE_CHECK(text0.contains(QStringLiteral("Smith, J. (2021) Spin harmonics on S2.")));
+    MOUSE_CHECK(text0.contains(QStringLiteral("DOI: 10.1000/with-raw")));
+    MOUSE_CHECK(text0.indexOf(QStringLiteral("Smith, J.")) <
+                text0.indexOf(QStringLiteral("DOI: 10.1000/with-raw")));
+    MOUSE_CHECK(text1 == QStringLiteral("DOI: 10.1000/bare-only"));
+
+    QToolButton* resolve_btn = nullptr;
+    for (QToolButton* btn : refs_widget.findChildren<QToolButton*>(QStringLiteral("filterChipButton"))) {
+        if (btn->text().contains(QStringLiteral("Resolve"))) {
+            resolve_btn = btn;
+            break;
+        }
+    }
+    MOUSE_CHECK(resolve_btn != nullptr);
+    MOUSE_CHECK(resolve_btn->isVisible());
+    MOUSE_CHECK(resolve_btn->text() == QStringLiteral("Resolve 2 DOIs"));
+
+    // Issue 5: 7 snippets render immediately under SEARCH MATCHES (7) and emit full TextSnippet.
+    mouse::PaperDetailsWidget details_widget;
+    details_widget.resize(440, 640);
+    mouse::PaperDetails d;
+    d.id = QStringLiteral("doc_snip");
+    d.title = QStringLiteral("Spin Harmonics");
+    details_widget.set_details(d);
+
+    std::vector<mouse::TextSnippet> snips7;
+    for (int i = 0; i < 7; ++i) {
+        mouse::TextSnippet s;
+        s.field = QStringLiteral("fulltext");
+        s.html = QStringLiteral("match <b>spin harmonics</b> #%1").arg(i);
+        s.search_term = QStringLiteral("spin harmonics");
+        s.context_plain = QStringLiteral("context around spin harmonics #%1").arg(i);
+        s.occurrence_index = i;
+        snips7.push_back(std::move(s));
+    }
+    details_widget.set_snippets(snips7);
+    details_widget.show();
+    QCoreApplication::processEvents();
+
+    bool found_heading_7 = false;
+    for (QLabel* lbl : details_widget.findChildren<QLabel*>(QStringLiteral("sectionHeading"))) {
+        if (lbl->text() == QStringLiteral("SEARCH MATCHES (7)")) {
+            found_heading_7 = true;
+            break;
+        }
+    }
+    MOUSE_CHECK(found_heading_7);
+
+    const auto snip_labels7 =
+        details_widget.findChildren<QLabel*>(QStringLiteral("detailsSnippetLabel"));
+    MOUSE_CHECK(snip_labels7.size() == 7);
+    MOUSE_CHECK(snip_labels7[3]->text().contains(QStringLiteral("#4 [fulltext]")));
+
+    mouse::TextSnippet clicked_snip;
+    bool snip_emitted = false;
+    QObject::connect(&details_widget, &mouse::PaperDetailsWidget::snippet_clicked,
+                     [&](const mouse::TextSnippet& snip) {
+                         snip_emitted = true;
+                         clicked_snip = snip;
+                     });
+    emit snip_labels7[3]->linkActivated(QStringLiteral("mouse-jump-idx:3"));
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(snip_emitted);
+    MOUSE_CHECK(clicked_snip.occurrence_index == 3);
+    MOUSE_CHECK(clicked_snip.context_plain == QStringLiteral("context around spin harmonics #3"));
+
+    // > 12 snippets collapses initially to 12 with "Show all N matches" expander.
+    std::vector<mouse::TextSnippet> snips15;
+    for (int i = 0; i < 15; ++i) {
+        mouse::TextSnippet s;
+        s.field = QStringLiteral("fulltext");
+        s.html = QStringLiteral("item %1").arg(i);
+        s.search_term = QStringLiteral("spin");
+        s.context_plain = QStringLiteral("ctx %1").arg(i);
+        s.occurrence_index = i;
+        snips15.push_back(std::move(s));
+    }
+    details_widget.set_snippets(snips15);
+    QCoreApplication::processEvents();
+
+    MOUSE_CHECK(details_widget.findChildren<QLabel*>(QStringLiteral("detailsSnippetLabel")).size() == 12);
+    QPushButton* show_all_btn = nullptr;
+    for (QPushButton* btn : details_widget.findChildren<QPushButton*>(QStringLiteral("ghostButton"))) {
+        if (btn->text() == QStringLiteral("Show all 15 matches")) {
+            show_all_btn = btn;
+            break;
+        }
+    }
+    MOUSE_CHECK(show_all_btn != nullptr && show_all_btn->isVisible());
+    show_all_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(details_widget.findChildren<QLabel*>(QStringLiteral("detailsSnippetLabel")).size() == 15);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -396,6 +631,10 @@ int main(int argc, char* argv[]) {
     test_paper_references_lazy_hidden_build(app);
     test_paper_details_doi_fetching_state(app);
     test_paper_details_global_edit_lock(app);
+    test_table_model_no_tooltips(app);
+    test_paper_details_arxiv_fetching_state(app);
+    test_paper_details_similar_button_label(app);
+    test_references_raw_citation_and_details_snippets(app);
 
     std::cout << "All mouse_qt_ui_tests passed.\n";
     return 0;

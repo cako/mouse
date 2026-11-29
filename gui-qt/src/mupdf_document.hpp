@@ -45,6 +45,7 @@ struct PdfSearchHit {
     int page = 0;
     std::vector<QPolygonF> quads_pt;
     QPointF location_pt;
+    QString context;
 };
 
 /// Applies a reading tone (Sepia or hue-preserving Dark inversion) in-place on ARGB32 images.

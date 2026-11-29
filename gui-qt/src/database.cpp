@@ -361,6 +361,13 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
     return false;
 }
 
+[[nodiscard]] QString format_ref_authors_list(const QStringList& names) {
+    if (names.size() > 4) {
+        return names.mid(0, 3).join(QStringLiteral(", ")) + QStringLiteral(" et al.");
+    }
+    return names.join(QStringLiteral(", "));
+}
+
 [[nodiscard]] QString parse_ref_authors_json(const QString& raw_json) {
     if (raw_json.trimmed().isEmpty()) {
         return {};
@@ -386,10 +393,7 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
             names.append(first);
         }
     }
-    if (names.size() > 4) {
-        return names.mid(0, 3).join(QStringLiteral(", ")) + QStringLiteral(" et al.");
-    }
-    return names.join(QStringLiteral(", "));
+    return format_ref_authors_list(names);
 }
 
 [[nodiscard]] bool is_ascii_boundary(const QString& text, qsizetype pos, qsizetype len) {
@@ -414,23 +418,7 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
         return snippets;
     }
 
-    QString norm;
-    norm.reserve(text.size());
-    bool prev_space = true;
-    for (QChar ch : text) {
-        if (ch.isSpace()) {
-            if (!prev_space) {
-                norm.append(QLatin1Char(' '));
-                prev_space = true;
-            }
-        } else {
-            norm.append(ch);
-            prev_space = false;
-        }
-    }
-    if (!norm.isEmpty() && norm.back() == QLatin1Char(' ')) {
-        norm.chop(1);
-    }
+    const QString norm = text.simplified();
     if (norm.isEmpty()) {
         return snippets;
     }
@@ -442,38 +430,106 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
         QString term;
     };
     std::vector<HitRange> hits;
-    for (const SearchTerm& t : terms) {
-        const QString needle = QString::fromUtf8(t.text.data(), static_cast<int>(t.text.size())).toLower();
-        if (needle.size() < 2) {
-            continue;
+
+    bool used_phrase = false;
+    if (terms.size() > 1) {
+        QStringList parts;
+        parts.reserve(static_cast<qsizetype>(terms.size()));
+        for (const SearchTerm& t : terms) {
+            const QString part =
+                QString::fromUtf8(t.text.data(), static_cast<int>(t.text.size())).simplified();
+            if (!part.isEmpty()) {
+                parts.append(part);
+            }
         }
-        qsizetype pos = 0;
-        while ((pos = lower.indexOf(needle, pos)) != -1) {
-            if (!t.exact || is_ascii_boundary(lower, pos, needle.size())) {
-                qsizetype word_end = pos + needle.size();
-                if (!t.exact) {
-                    while (word_end < norm.size() && norm[word_end].isLetterOrNumber()) {
-                        ++word_end;
-                    }
-                }
-                const bool overlaps = std::any_of(hits.begin(), hits.end(), [&](const HitRange& prev) {
-                    return std::abs(prev.start - pos) < 120;
-                });
-                if (!overlaps) {
+        if (parts.size() > 1) {
+            const QString phrase_lower = parts.join(QLatin1Char(' ')).toLower();
+            qsizetype pos = 0;
+            while ((pos = lower.indexOf(phrase_lower, pos)) != -1) {
+                if (is_ascii_boundary(lower, pos, phrase_lower.size())) {
+                    const qsizetype word_end = pos + phrase_lower.size();
                     hits.push_back(HitRange{pos, word_end, norm.mid(pos, word_end - pos)});
                     if (static_cast<int>(hits.size()) >= max_snippets) {
                         break;
                     }
+                    pos = word_end;
+                } else {
+                    ++pos;
                 }
             }
-            pos += needle.size();
-        }
-        if (static_cast<int>(hits.size()) >= max_snippets) {
-            break;
+            used_phrase = !hits.empty();
         }
     }
 
-    constexpr qsizetype kWindowHalf = 75;
+    if (!used_phrase) {
+        std::vector<std::vector<HitRange>> per_term_hits;
+        per_term_hits.reserve(terms.size());
+        const int per_term_cap = std::max(max_snippets * 2, 16);
+
+        for (const SearchTerm& t : terms) {
+            const QString needle =
+                QString::fromUtf8(t.text.data(), static_cast<int>(t.text.size()))
+                    .simplified()
+                    .toLower();
+            if (needle.size() < 2) {
+                continue;
+            }
+            std::vector<HitRange> term_hits;
+            qsizetype pos = 0;
+            while ((pos = lower.indexOf(needle, pos)) != -1) {
+                if (!t.exact || is_ascii_boundary(lower, pos, needle.size())) {
+                    qsizetype word_end = pos + needle.size();
+                    if (!t.exact) {
+                        while (word_end < norm.size() && norm[word_end].isLetterOrNumber()) {
+                            ++word_end;
+                        }
+                    }
+                    term_hits.push_back(HitRange{pos, word_end, norm.mid(pos, word_end - pos)});
+                    if (static_cast<int>(term_hits.size()) >= per_term_cap) {
+                        break;
+                    }
+                    pos = word_end;
+                } else {
+                    ++pos;
+                }
+            }
+            if (!term_hits.empty()) {
+                per_term_hits.push_back(std::move(term_hits));
+            }
+        }
+
+        std::vector<std::size_t> cursors(per_term_hits.size(), 0);
+        while (static_cast<int>(hits.size()) < max_snippets) {
+            bool added_any = false;
+            for (std::size_t ti = 0; ti < per_term_hits.size(); ++ti) {
+                const auto& th = per_term_hits[ti];
+                while (cursors[ti] < th.size()) {
+                    const HitRange& cand = th[cursors[ti]++];
+                    const bool overlaps =
+                        std::any_of(hits.begin(), hits.end(), [&](const HitRange& prev) {
+                            return cand.start < prev.end && cand.end > prev.start;
+                        });
+                    if (!overlaps) {
+                        hits.push_back(cand);
+                        added_any = true;
+                        break;
+                    }
+                }
+                if (static_cast<int>(hits.size()) >= max_snippets) {
+                    break;
+                }
+            }
+            if (!added_any) {
+                break;
+            }
+        }
+
+        std::sort(hits.begin(), hits.end(), [](const HitRange& a, const HitRange& b) {
+            return a.start < b.start;
+        });
+    }
+
+    constexpr qsizetype kWindowHalf = 65;
     for (const HitRange& h : hits) {
         qsizetype win_start = std::max<qsizetype>(0, h.start - kWindowHalf);
         qsizetype win_end = std::min<qsizetype>(norm.size(), h.end + kWindowHalf);
@@ -507,10 +563,22 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
             html.append(QStringLiteral("..."));
         }
 
+        const QString term_lower = h.term.toLower();
+        int occ_idx = 0;
+        if (!term_lower.isEmpty()) {
+            qsizetype scan_pos = 0;
+            while ((scan_pos = lower.indexOf(term_lower, scan_pos)) != -1 && scan_pos < h.start) {
+                ++occ_idx;
+                scan_pos += term_lower.size();
+            }
+        }
+
         TextSnippet snip;
         snip.field = field_name;
         snip.html = std::move(html);
         snip.search_term = h.term;
+        snip.context_plain = before + match + after;
+        snip.occurrence_index = occ_idx;
         snippets.push_back(std::move(snip));
     }
     return snippets;
@@ -527,6 +595,134 @@ void sqlite_exact_match(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
         return false;
     }
     return sqlite3_step(stmt) == SQLITE_ROW;
+}
+
+[[nodiscard]] std::unordered_set<std::string> fetch_table_columns(sqlite3* db,
+                                                                  std::string_view table) {
+    std::unordered_set<std::string> cols;
+    const std::string sql = "PRAGMA table_info(" + std::string(table) + ")";
+    auto stmt_res = prepare_stmt(db, sql);
+    if (!stmt_res) {
+        return cols;
+    }
+    sqlite3_stmt* stmt = stmt_res->get();
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* name_ptr = sqlite3_column_text(stmt, 1);
+        const int bytes = sqlite3_column_bytes(stmt, 1);
+        if (name_ptr != nullptr && bytes > 0) {
+            cols.emplace(reinterpret_cast<const char*>(name_ptr),
+                         static_cast<std::size_t>(bytes));
+        }
+    }
+    return cols;
+}
+
+[[nodiscard]] Database::SchemaCaps probe_schema_caps(sqlite3* db) {
+    Database::SchemaCaps caps;
+
+    std::unordered_set<std::string> tables;
+    if (auto tbl_stmt = prepare_stmt(db, "SELECT name FROM sqlite_master WHERE type='table'")) {
+        sqlite3_stmt* stmt = tbl_stmt->get();
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char* name_ptr = sqlite3_column_text(stmt, 0);
+            const int bytes = sqlite3_column_bytes(stmt, 0);
+            if (name_ptr != nullptr && bytes > 0) {
+                tables.emplace(reinterpret_cast<const char*>(name_ptr),
+                               static_cast<std::size_t>(bytes));
+            }
+        }
+    }
+
+    caps.has_references_graph = tables.contains("references_graph");
+    caps.has_document_embeddings = tables.contains("document_embeddings");
+    caps.has_document_authors = tables.contains("document_authors");
+    caps.has_document_keywords = tables.contains("document_keywords");
+    caps.has_documents_fts = tables.contains("documents_fts");
+
+    const auto doc_cols = fetch_table_columns(db, "documents");
+    caps.has_enrichment_cols =
+        doc_cols.contains("processing_status") && doc_cols.contains("tags");
+    caps.has_journal_vol_pages =
+        doc_cols.contains("journal") && doc_cols.contains("volume") && doc_cols.contains("pages");
+    caps.has_arxiv_id_col = doc_cols.contains("arxiv_id");
+    caps.has_updated_at_col = doc_cols.contains("updated_at");
+
+    if (caps.has_references_graph) {
+        const auto ref_cols = fetch_table_columns(db, "references_graph");
+        caps.has_ref_ext_cols =
+            ref_cols.contains("doi") && ref_cols.contains("arxiv_id") && ref_cols.contains("title");
+        caps.has_ref_full_cols =
+            caps.has_ref_ext_cols && ref_cols.contains("raw_citation") &&
+            ref_cols.contains("authors_json") && ref_cols.contains("year") &&
+            ref_cols.contains("venue");
+    }
+
+    return caps;
+}
+
+[[nodiscard]] std::shared_ptr<const std::unordered_map<std::string, EnrichmentStatus>>
+load_enrichment_status_cache(sqlite3* db) {
+    auto stmt_res = prepare_stmt(
+        db, "SELECT id, COALESCE(processing_status, ''), COALESCE(tags, '') FROM documents");
+    if (!stmt_res) {
+        return {};
+    }
+
+    auto status_map = std::make_shared<std::unordered_map<std::string, EnrichmentStatus>>();
+    sqlite3_stmt* stmt = stmt_res->get();
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* id_ptr = sqlite3_column_text(stmt, 0);
+        const int id_bytes = sqlite3_column_bytes(stmt, 0);
+        if (id_ptr == nullptr || id_bytes <= 0) {
+            continue;
+        }
+        const unsigned char* ps_ptr = sqlite3_column_text(stmt, 1);
+        const int ps_bytes = sqlite3_column_bytes(stmt, 1);
+        const unsigned char* tags_ptr = sqlite3_column_text(stmt, 2);
+        const int tags_bytes = sqlite3_column_bytes(stmt, 2);
+
+        const std::string_view ps =
+            (ps_ptr != nullptr && ps_bytes > 0)
+                ? std::string_view(reinterpret_cast<const char*>(ps_ptr),
+                                   static_cast<std::size_t>(ps_bytes))
+                : std::string_view{};
+        const std::string_view tags =
+            (tags_ptr != nullptr && tags_bytes > 0)
+                ? std::string_view(reinterpret_cast<const char*>(tags_ptr),
+                                   static_cast<std::size_t>(tags_bytes))
+                : std::string_view{};
+
+        status_map->emplace(
+            std::string(reinterpret_cast<const char*>(id_ptr), static_cast<std::size_t>(id_bytes)),
+            Database::classify_enrichment_status(ps, tags));
+    }
+    return status_map;
+}
+
+[[nodiscard]] std::expected<SqlitePtr, std::string> open_readonly_connection(
+    const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return std::unexpected("Database not found: " + path.string());
+    }
+
+    sqlite3* raw = nullptr;
+    const std::string path_str = path.string();
+    const int rc = sqlite3_open_v2(path_str.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    SqlitePtr db(raw);
+    if (rc != SQLITE_OK) {
+        const std::string err = db ? sqlite3_errmsg(db.get()) : sqlite3_errstr(rc);
+        return std::unexpected("Failed to open SQLite database '" + path_str + "': " + err);
+    }
+
+    sqlite3_busy_timeout(db.get(), 2000);
+    if (sqlite3_create_function_v2(db.get(), "mouse_exact_match", 2,
+                                   SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr, &sqlite_exact_match,
+                                   nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return std::unexpected(std::string("Failed to register SQLite exact-match function: ") +
+                               sqlite3_errmsg(db.get()));
+    }
+    return db;
 }
 
 [[nodiscard]] bool is_stopword(std::string_view tok) noexcept {
@@ -608,33 +804,28 @@ std::filesystem::path Database::default_db_path() {
 }
 
 std::expected<Database, std::string> Database::open_readonly(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        return std::unexpected("Database not found: " + path.string());
+    auto conn = open_readonly_connection(path);
+    if (!conn) {
+        return std::unexpected(conn.error());
     }
 
-    sqlite3* raw = nullptr;
-    const std::string path_str = path.string();
-    const int rc = sqlite3_open_v2(path_str.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
-    SqlitePtr db(raw);
-    if (rc != SQLITE_OK) {
-        const std::string err = db ? sqlite3_errmsg(db.get()) : sqlite3_errstr(rc);
-        return std::unexpected("Failed to open SQLite database '" + path_str + "': " + err);
+    const SchemaCaps caps = probe_schema_caps(conn->get());
+    std::shared_ptr<const std::unordered_map<std::string, EnrichmentStatus>> enrichment_cache;
+    if (caps.has_enrichment_cols) {
+        enrichment_cache = load_enrichment_status_cache(conn->get());
     }
 
-    sqlite3_busy_timeout(db.get(), 2000);
-    if (sqlite3_create_function_v2(db.get(), "mouse_exact_match", 2,
-                                   SQLITE_UTF8 | SQLITE_DETERMINISTIC, nullptr, &sqlite_exact_match,
-                                   nullptr, nullptr, nullptr) != SQLITE_OK) {
-        return std::unexpected(std::string("Failed to register SQLite exact-match function: ") +
-                               sqlite3_errmsg(db.get()));
+    return Database(std::move(*conn), caps, std::move(enrichment_cache));
+}
+
+std::expected<Database, std::string> Database::open_readonly_lightweight(
+    const std::filesystem::path& path,
+    const SchemaCaps& caps) {
+    auto conn = open_readonly_connection(path);
+    if (!conn) {
+        return std::unexpected(conn.error());
     }
-
-    const bool has_enrichment_cols =
-        column_exists(db.get(), "documents", "processing_status") &&
-        column_exists(db.get(), "documents", "tags");
-
-    return Database(std::move(db), has_enrichment_cols);
+    return Database(std::move(*conn), caps, nullptr);
 }
 
 EnrichmentStatus Database::classify_enrichment_status(
@@ -676,48 +867,13 @@ EnrichmentStatus Database::classify_enrichment_status(
 }
 
 void Database::attach_enrichment_status(std::vector<Paper>& papers) const {
-    if (!has_enrichment_cols_ || papers.empty()) {
+    if (!caps_.has_enrichment_cols || !enrichment_status_cache_ || papers.empty()) {
         return;
-    }
-    auto stmt_res = prepare_stmt(
-        db_.get(),
-        "SELECT id, COALESCE(processing_status, ''), COALESCE(tags, '') FROM documents");
-    if (!stmt_res) {
-        return;
-    }
-
-    std::unordered_map<std::string, EnrichmentStatus> status_map;
-    sqlite3_stmt* stmt = stmt_res->get();
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        const unsigned char* id_ptr = sqlite3_column_text(stmt, 0);
-        const int id_bytes = sqlite3_column_bytes(stmt, 0);
-        if (id_ptr == nullptr || id_bytes <= 0) {
-            continue;
-        }
-        const unsigned char* ps_ptr = sqlite3_column_text(stmt, 1);
-        const int ps_bytes = sqlite3_column_bytes(stmt, 1);
-        const unsigned char* tags_ptr = sqlite3_column_text(stmt, 2);
-        const int tags_bytes = sqlite3_column_bytes(stmt, 2);
-
-        const std::string_view ps =
-            (ps_ptr != nullptr && ps_bytes > 0)
-                ? std::string_view(reinterpret_cast<const char*>(ps_ptr),
-                                   static_cast<std::size_t>(ps_bytes))
-                : std::string_view{};
-        const std::string_view tags =
-            (tags_ptr != nullptr && tags_bytes > 0)
-                ? std::string_view(reinterpret_cast<const char*>(tags_ptr),
-                                   static_cast<std::size_t>(tags_bytes))
-                : std::string_view{};
-
-        status_map.emplace(
-            std::string(reinterpret_cast<const char*>(id_ptr), static_cast<std::size_t>(id_bytes)),
-            classify_enrichment_status(ps, tags));
     }
 
     for (Paper& p : papers) {
-        const auto it = status_map.find(p.id.toUtf8().toStdString());
-        if (it != status_map.end()) {
+        if (const auto it = enrichment_status_cache_->find(p.id.toUtf8().toStdString());
+            it != enrichment_status_cache_->end()) {
             p.enrichment_status = it->second;
         }
     }
@@ -804,8 +960,10 @@ bool Database::exact_word_match(std::string_view haystack, std::string_view need
         return false;
     }
 
-    const QString h = QString::fromUtf8(haystack.data(), static_cast<int>(haystack.size())).toLower();
-    const QString n = QString::fromUtf8(needle.data(), static_cast<int>(needle.size())).toLower();
+    const QString h =
+        QString::fromUtf8(haystack.data(), static_cast<int>(haystack.size())).simplified().toLower();
+    const QString n =
+        QString::fromUtf8(needle.data(), static_cast<int>(needle.size())).simplified().toLower();
     if (h.isEmpty() || n.isEmpty() || n.size() > h.size()) {
         return false;
     }
@@ -883,7 +1041,7 @@ std::expected<std::vector<Paper>, std::string> Database::search(std::string_view
 std::expected<std::vector<Paper>, std::string> Database::search_keywords_only(
     const std::vector<SearchTerm>& terms,
     int limit) const {
-    if (!table_exists(db_.get(), "document_keywords")) {
+    if (!caps_.has_document_keywords) {
         return std::vector<Paper>{};
     }
 
@@ -934,8 +1092,7 @@ std::expected<std::vector<Paper>, std::string> Database::search_keywords_only(
 std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_details(
     std::string_view id) const {
     const bool has_relations =
-        table_exists(db_.get(), "references_graph") &&
-        table_exists(db_.get(), "document_embeddings");
+        caps_.has_references_graph && caps_.has_document_embeddings;
     const std::string_view sql = has_relations ? kGetPaperDetailsFullSql : kGetPaperDetailsBasicSql;
 
     auto stmt_res = prepare_stmt(db_.get(), sql);
@@ -989,7 +1146,7 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
         details.has_embedding = sqlite3_column_int(stmt, 19) != 0;
     }
 
-    if (table_exists(db_.get(), "document_authors")) {
+    if (caps_.has_document_authors) {
         if (auto auth_stmt = prepare_stmt(
                 db_.get(),
                 "SELECT first_name, last_name FROM document_authors WHERE document_id = ?1 "
@@ -1007,7 +1164,7 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
         }
     }
 
-    if (table_exists(db_.get(), "document_keywords")) {
+    if (caps_.has_document_keywords) {
         if (auto kw_stmt = prepare_stmt(
                 db_.get(),
                 "SELECT keyword FROM document_keywords WHERE document_id = ?1 ORDER BY id ASC")) {
@@ -1032,9 +1189,7 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
         }
     }
 
-    if (column_exists(db_.get(), "documents", "journal") &&
-        column_exists(db_.get(), "documents", "volume") &&
-        column_exists(db_.get(), "documents", "pages")) {
+    if (caps_.has_journal_vol_pages) {
         if (auto extra_stmt = prepare_stmt(
                 db_.get(),
                 "SELECT COALESCE(journal, ''), COALESCE(volume, ''), COALESCE(pages, '') "
@@ -1048,7 +1203,7 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
         }
     }
 
-    if (table_exists(db_.get(), "references_graph")) {
+    if (caps_.has_references_graph) {
         if (auto cnt_stmt = prepare_stmt(
                 db_.get(),
                 "SELECT COUNT(*) FROM references_graph WHERE source_document_id = ?1")) {
@@ -1059,11 +1214,16 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
         }
     }
 
-    if (has_enrichment_cols_) {
-        if (auto st_stmt = prepare_stmt(
-                db_.get(),
-                "SELECT COALESCE(processing_status, ''), COALESCE(tags, '') "
-                "FROM documents WHERE id = ?1 LIMIT 1")) {
+    if (caps_.has_enrichment_cols) {
+        if (enrichment_status_cache_) {
+            if (const auto it = enrichment_status_cache_->find(std::string(id));
+                it != enrichment_status_cache_->end()) {
+                details.enrichment_status = it->second;
+            }
+        } else if (auto st_stmt = prepare_stmt(
+                       db_.get(),
+                       "SELECT COALESCE(processing_status, ''), COALESCE(tags, '') "
+                       "FROM documents WHERE id = ?1 LIMIT 1")) {
             if (bind_utf8(st_stmt->get(), 1, id) &&
                 sqlite3_step(st_stmt->get()) == SQLITE_ROW) {
                 const QString ps = column_qstring(st_stmt->get(), 0);
@@ -1079,20 +1239,11 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
 
 std::expected<std::vector<PaperReference>, std::string> Database::get_paper_references(
     std::string_view doc_id) const {
-    if (!table_exists(db_.get(), "references_graph")) {
+    if (!caps_.has_references_graph) {
         return std::vector<PaperReference>{};
     }
 
-    const bool has_full_cols =
-        column_exists(db_.get(), "references_graph", "raw_citation") &&
-        column_exists(db_.get(), "references_graph", "title") &&
-        column_exists(db_.get(), "references_graph", "authors_json") &&
-        column_exists(db_.get(), "references_graph", "year") &&
-        column_exists(db_.get(), "references_graph", "venue") &&
-        column_exists(db_.get(), "references_graph", "doi") &&
-        column_exists(db_.get(), "references_graph", "arxiv_id");
-
-    const std::string_view sql = has_full_cols
+    const std::string_view sql = caps_.has_ref_full_cols
         ? std::string_view(R"sql(
 SELECT r.id,
        COALESCE(r.raw_citation, ''),
@@ -1102,13 +1253,11 @@ SELECT r.id,
        COALESCE(NULLIF(r.venue, ''), NULLIF(t.venue_short, ''), t.venue, ''),
        COALESCE(r.doi, ''),
        COALESCE(r.arxiv_id, ''),
-       COALESCE(t.id, '')
+       COALESCE(t.id, ''),
+       COALESCE(r.resolved_document_id, '')
 FROM references_graph r
 LEFT JOIN documents t ON t.id = r.resolved_document_id
 WHERE r.source_document_id = ?1
-ORDER BY CASE WHEN t.id IS NOT NULL THEN 0 ELSE 1 END,
-         COALESCE(r.year, t.year, 0) DESC,
-         COALESCE(NULLIF(r.title, ''), t.title, r.raw_citation, '') COLLATE NOCASE ASC
 )sql")
         : std::string_view(R"sql(
 SELECT r.id,
@@ -1119,12 +1268,11 @@ SELECT r.id,
        COALESCE(NULLIF(t.venue_short, ''), t.venue, ''),
        '',
        '',
-       COALESCE(t.id, '')
+       COALESCE(t.id, ''),
+       COALESCE(r.resolved_document_id, '')
 FROM references_graph r
 LEFT JOIN documents t ON t.id = r.resolved_document_id
 WHERE r.source_document_id = ?1
-ORDER BY CASE WHEN t.id IS NOT NULL THEN 0 ELSE 1 END,
-         COALESCE(t.year, 0) DESC
 )sql");
 
     auto stmt_res = prepare_stmt(db_.get(), sql);
@@ -1136,35 +1284,295 @@ ORDER BY CASE WHEN t.id IS NOT NULL THEN 0 ELSE 1 END,
         return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db_.get()));
     }
 
-    std::vector<PaperReference> refs;
+    struct RefEntry {
+        PaperReference ref;
+        bool allow_doi_lib_match = false;
+    };
+    std::vector<RefEntry> entries;
     while (true) {
         const int rc = sqlite3_step(stmt);
         if (rc == SQLITE_ROW) {
-            PaperReference ref;
-            ref.id = column_qstring(stmt, 0);
-            ref.raw_citation = column_qstring(stmt, 1).trimmed();
-            ref.title = column_qstring(stmt, 2).trimmed();
-            ref.authors_display = parse_ref_authors_json(column_qstring(stmt, 3));
+            RefEntry entry;
+            entry.ref.id = column_qstring(stmt, 0);
+            entry.ref.raw_citation = column_qstring(stmt, 1).trimmed();
+            entry.ref.title = column_qstring(stmt, 2).trimmed();
+            entry.ref.authors_display = parse_ref_authors_json(column_qstring(stmt, 3));
             if (sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
-                ref.year = sqlite3_column_int(stmt, 4);
+                entry.ref.year = sqlite3_column_int(stmt, 4);
             }
-            ref.venue = column_qstring(stmt, 5).trimmed();
-            ref.doi = column_qstring(stmt, 6).trimmed();
-            ref.arxiv_id = column_qstring(stmt, 7).trimmed();
-            ref.resolved_document_id = column_qstring(stmt, 8).trimmed();
-            refs.push_back(std::move(ref));
+            entry.ref.venue = column_qstring(stmt, 5).trimmed();
+            entry.ref.doi = column_qstring(stmt, 6).trimmed();
+            entry.ref.arxiv_id = column_qstring(stmt, 7).trimmed();
+            entry.ref.resolved_document_id = column_qstring(stmt, 8).trimmed();
+            const QString raw_resolved = column_qstring(stmt, 9).trimmed();
+            entry.allow_doi_lib_match = raw_resolved.isEmpty() && entry.ref.resolved_document_id.isEmpty();
+            entries.push_back(std::move(entry));
         } else if (rc == SQLITE_DONE) {
             break;
         } else {
             return std::unexpected(std::string("SQLite step error: ") + sqlite3_errmsg(db_.get()));
         }
     }
+
+    auto make_placeholders = [](std::size_t count) {
+        std::string out;
+        out.reserve(count * 4);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (i > 0) {
+                out.append(", ");
+            }
+            out.push_back('?');
+            out.append(std::to_string(i + 1));
+        }
+        return out;
+    };
+    constexpr std::size_t kInBatch = 400;
+
+    // 1. Match library documents by DOI when resolved_document_id is NULL/empty.
+    if (caps_.has_ref_full_cols) {
+        std::vector<std::string> lib_lookup_dois;
+        std::unordered_set<std::string> seen_dois;
+        for (const RefEntry& e : entries) {
+            if (e.allow_doi_lib_match && !e.ref.doi.isEmpty()) {
+                std::string d = e.ref.doi.toLower().toUtf8().toStdString();
+                if (seen_dois.insert(d).second) {
+                    lib_lookup_dois.push_back(std::move(d));
+                }
+            }
+        }
+        if (!lib_lookup_dois.empty()) {
+            struct LibMatch {
+                QString id;
+                QString title;
+                std::optional<int> year;
+                QString venue;
+            };
+            std::unordered_map<std::string, LibMatch> lib_by_doi;
+            for (std::size_t off = 0; off < lib_lookup_dois.size(); off += kInBatch) {
+                const std::size_t end = std::min(lib_lookup_dois.size(), off + kInBatch);
+                const std::string qsql =
+                    "SELECT id, LOWER(TRIM(doi)), COALESCE(title, ''), year, "
+                    "COALESCE(NULLIF(venue_short, ''), venue, '') "
+                    "FROM documents WHERE doi IS NOT NULL AND TRIM(doi) != '' "
+                    "AND LOWER(TRIM(doi)) IN (" +
+                    make_placeholders(end - off) + ")";
+                if (auto lstmt = prepare_stmt(db_.get(), qsql)) {
+                    bool ok = true;
+                    for (std::size_t i = off; i < end; ++i) {
+                        ok = ok && bind_utf8(lstmt->get(), static_cast<int>(i - off + 1),
+                                             lib_lookup_dois[i]);
+                    }
+                    while (ok && sqlite3_step(lstmt->get()) == SQLITE_ROW) {
+                        const std::string doi_key =
+                            column_qstring(lstmt->get(), 1).toUtf8().toStdString();
+                        if (lib_by_doi.contains(doi_key)) {
+                            continue;
+                        }
+                        LibMatch m;
+                        m.id = column_qstring(lstmt->get(), 0).trimmed();
+                        m.title = column_qstring(lstmt->get(), 2).trimmed();
+                        if (sqlite3_column_type(lstmt->get(), 3) != SQLITE_NULL) {
+                            m.year = sqlite3_column_int(lstmt->get(), 3);
+                        }
+                        m.venue = column_qstring(lstmt->get(), 4).trimmed();
+                        lib_by_doi.emplace(doi_key, std::move(m));
+                    }
+                }
+            }
+            for (RefEntry& e : entries) {
+                if (e.allow_doi_lib_match && !e.ref.doi.isEmpty()) {
+                    const std::string d = e.ref.doi.toLower().toUtf8().toStdString();
+                    if (const auto it = lib_by_doi.find(d); it != lib_by_doi.end()) {
+                        e.ref.resolved_document_id = it->second.id;
+                        if (e.ref.title.isEmpty() && !it->second.title.isEmpty()) {
+                            e.ref.title = it->second.title;
+                        }
+                        if (!e.ref.year.has_value() && it->second.year.has_value()) {
+                            e.ref.year = it->second.year;
+                        }
+                        if (e.ref.venue.isEmpty() && !it->second.venue.isEmpty()) {
+                            e.ref.venue = it->second.venue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pull formatted authors from document_authors for matched library docs with empty authors_json.
+    if (caps_.has_document_authors) {
+        std::vector<std::string> doc_ids_need_authors;
+        std::unordered_set<std::string> seen_ids;
+        for (const RefEntry& e : entries) {
+            if (!e.ref.resolved_document_id.isEmpty() && e.ref.authors_display.isEmpty()) {
+                std::string rid = e.ref.resolved_document_id.toUtf8().toStdString();
+                if (seen_ids.insert(rid).second) {
+                    doc_ids_need_authors.push_back(std::move(rid));
+                }
+            }
+        }
+        if (!doc_ids_need_authors.empty()) {
+            std::unordered_map<std::string, QStringList> raw_authors_by_doc;
+            for (std::size_t off = 0; off < doc_ids_need_authors.size(); off += kInBatch) {
+                const std::size_t end = std::min(doc_ids_need_authors.size(), off + kInBatch);
+                const std::string asql =
+                    "SELECT document_id, first_name, last_name FROM document_authors "
+                    "WHERE document_id IN (" +
+                    make_placeholders(end - off) + ") ORDER BY document_id ASC, position ASC";
+                if (auto astmt = prepare_stmt(db_.get(), asql)) {
+                    bool ok = true;
+                    for (std::size_t i = off; i < end; ++i) {
+                        ok = ok && bind_utf8(astmt->get(), static_cast<int>(i - off + 1),
+                                             doc_ids_need_authors[i]);
+                    }
+                    while (ok && sqlite3_step(astmt->get()) == SQLITE_ROW) {
+                        const std::string did =
+                            column_qstring(astmt->get(), 0).toUtf8().toStdString();
+                        const QString first = column_qstring(astmt->get(), 1).trimmed();
+                        const QString last = column_qstring(astmt->get(), 2).trimmed();
+                        QString formatted;
+                        if (!first.isEmpty() && !last.isEmpty()) {
+                            formatted = first + QLatin1Char(' ') + last;
+                        } else if (!last.isEmpty()) {
+                            formatted = last;
+                        } else if (!first.isEmpty()) {
+                            formatted = first;
+                        }
+                        if (!formatted.isEmpty()) {
+                            raw_authors_by_doc[did].append(formatted);
+                        }
+                    }
+                }
+            }
+            for (RefEntry& e : entries) {
+                if (!e.ref.resolved_document_id.isEmpty() && e.ref.authors_display.isEmpty()) {
+                    const std::string rid = e.ref.resolved_document_id.toUtf8().toStdString();
+                    if (const auto it = raw_authors_by_doc.find(rid);
+                        it != raw_authors_by_doc.end()) {
+                        e.ref.authors_display = format_ref_authors_list(it->second);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Coalesce missing fields from sibling references_graph rows sharing normalized DOI.
+    if (caps_.has_ref_full_cols) {
+        std::vector<std::string> coalesce_dois;
+        std::unordered_set<std::string> seen_dois;
+        for (const RefEntry& e : entries) {
+            if (!e.ref.doi.isEmpty() &&
+                (e.ref.title.isEmpty() || e.ref.authors_display.isEmpty() ||
+                 !e.ref.year.has_value() || e.ref.venue.isEmpty())) {
+                std::string d = e.ref.doi.toLower().toUtf8().toStdString();
+                if (seen_dois.insert(d).second) {
+                    coalesce_dois.push_back(std::move(d));
+                }
+            }
+        }
+        if (!coalesce_dois.empty()) {
+            struct SiblingMeta {
+                QString title;
+                QString authors_display;
+                std::optional<int> year;
+                QString venue;
+            };
+            std::unordered_map<std::string, SiblingMeta> sibling_by_doi;
+            for (std::size_t off = 0; off < coalesce_dois.size(); off += kInBatch) {
+                const std::size_t end = std::min(coalesce_dois.size(), off + kInBatch);
+                const std::string ssql =
+                    "SELECT LOWER(TRIM(doi)), COALESCE(title, ''), COALESCE(authors_json, ''), "
+                    "year, COALESCE(venue, '') "
+                    "FROM references_graph "
+                    "WHERE doi IS NOT NULL AND TRIM(doi) != '' "
+                    "AND LOWER(TRIM(doi)) IN (" +
+                    make_placeholders(end - off) + ")";
+                if (auto sstmt = prepare_stmt(db_.get(), ssql)) {
+                    bool ok = true;
+                    for (std::size_t i = off; i < end; ++i) {
+                        ok = ok && bind_utf8(sstmt->get(), static_cast<int>(i - off + 1),
+                                             coalesce_dois[i]);
+                    }
+                    while (ok && sqlite3_step(sstmt->get()) == SQLITE_ROW) {
+                        const std::string doi_key =
+                            column_qstring(sstmt->get(), 0).toUtf8().toStdString();
+                        SiblingMeta& sib = sibling_by_doi[doi_key];
+                        if (sib.title.isEmpty()) {
+                            const QString t = column_qstring(sstmt->get(), 1).trimmed();
+                            if (!t.isEmpty()) {
+                                sib.title = t;
+                            }
+                        }
+                        if (sib.authors_display.isEmpty()) {
+                            const QString a = parse_ref_authors_json(column_qstring(sstmt->get(), 2));
+                            if (!a.isEmpty()) {
+                                sib.authors_display = a;
+                            }
+                        }
+                        if (!sib.year.has_value() &&
+                            sqlite3_column_type(sstmt->get(), 3) != SQLITE_NULL) {
+                            sib.year = sqlite3_column_int(sstmt->get(), 3);
+                        }
+                        if (sib.venue.isEmpty()) {
+                            const QString v = column_qstring(sstmt->get(), 4).trimmed();
+                            if (!v.isEmpty()) {
+                                sib.venue = v;
+                            }
+                        }
+                    }
+                }
+            }
+            for (RefEntry& e : entries) {
+                if (!e.ref.doi.isEmpty()) {
+                    const std::string d = e.ref.doi.toLower().toUtf8().toStdString();
+                    if (const auto it = sibling_by_doi.find(d); it != sibling_by_doi.end()) {
+                        if (e.ref.title.isEmpty() && !it->second.title.isEmpty()) {
+                            e.ref.title = it->second.title;
+                        }
+                        if (e.ref.authors_display.isEmpty() &&
+                            !it->second.authors_display.isEmpty()) {
+                            e.ref.authors_display = it->second.authors_display;
+                        }
+                        if (!e.ref.year.has_value() && it->second.year.has_value()) {
+                            e.ref.year = it->second.year;
+                        }
+                        if (e.ref.venue.isEmpty() && !it->second.venue.isEmpty()) {
+                            e.ref.venue = it->second.venue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<PaperReference> refs;
+    refs.reserve(entries.size());
+    for (RefEntry& e : entries) {
+        refs.push_back(std::move(e.ref));
+    }
+
+    std::stable_sort(refs.begin(), refs.end(), [](const PaperReference& a, const PaperReference& b) {
+        const bool a_in_lib = !a.resolved_document_id.isEmpty();
+        const bool b_in_lib = !b.resolved_document_id.isEmpty();
+        if (a_in_lib != b_in_lib) {
+            return a_in_lib;
+        }
+        const int ay = a.year.value_or(0);
+        const int by = b.year.value_or(0);
+        if (ay != by) {
+            return ay > by;
+        }
+        const QString& a_key = !a.title.isEmpty() ? a.title : a.raw_citation;
+        const QString& b_key = !b.title.isEmpty() ? b.title : b.raw_citation;
+        return QString::compare(a_key, b_key, Qt::CaseInsensitive) < 0;
+    });
+
     return refs;
 }
 
 std::expected<std::vector<Paper>, std::string> Database::find_references_in_library(
     std::string_view doc_id) const {
-    if (!table_exists(db_.get(), "references_graph")) {
+    if (!caps_.has_references_graph) {
         return std::vector<Paper>{};
     }
     auto stmt_res = prepare_stmt(db_.get(), kFindReferencesSql);
@@ -1183,7 +1591,7 @@ std::expected<std::vector<Paper>, std::string> Database::find_references_in_libr
 
 std::expected<std::vector<Paper>, std::string> Database::find_cited_by_in_library(
     std::string_view doc_id) const {
-    if (!table_exists(db_.get(), "references_graph")) {
+    if (!caps_.has_references_graph) {
         return std::vector<Paper>{};
     }
     auto stmt_res = prepare_stmt(db_.get(), kFindCitedBySql);
@@ -1203,14 +1611,11 @@ std::expected<std::vector<Paper>, std::string> Database::find_cited_by_in_librar
 std::expected<std::vector<Paper>, std::string> Database::find_bibliographic_coupling(
     std::string_view doc_id,
     int limit) const {
-    if (!table_exists(db_.get(), "references_graph")) {
+    if (!caps_.has_references_graph) {
         return std::vector<Paper>{};
     }
 
-    const bool has_ext_cols =
-        column_exists(db_.get(), "references_graph", "doi") &&
-        column_exists(db_.get(), "references_graph", "arxiv_id") &&
-        column_exists(db_.get(), "references_graph", "title");
+    const bool has_ext_cols = caps_.has_ref_ext_cols || caps_.has_ref_full_cols;
 
     const std::string_view sql = has_ext_cols
         ? std::string_view(R"sql(
@@ -1315,7 +1720,7 @@ LIMIT ?2
 std::expected<std::vector<Paper>, std::string> Database::find_co_cited(
     std::string_view doc_id,
     int limit) const {
-    if (!table_exists(db_.get(), "references_graph")) {
+    if (!caps_.has_references_graph) {
         return std::vector<Paper>{};
     }
 
@@ -1388,7 +1793,7 @@ std::expected<SimilarityResult, std::string> Database::find_similar_multi(
 
     std::unordered_set<std::string> seed_set(doc_ids.begin(), doc_ids.end());
 
-    if (table_exists(db_.get(), "document_embeddings")) {
+    if (caps_.has_document_embeddings) {
         struct EmbVec {
             std::vector<float> values;
             double norm = 0.0;
@@ -1839,7 +2244,7 @@ std::vector<TextSnippet> Database::get_search_snippets(
     }
 
     // Fallback to SQLite FTS5 snippet() (e.g. Porter-stemmed variants not caught by literal match).
-    if (results.empty() && table_exists(db_.get(), "documents_fts")) {
+    if (results.empty() && caps_.has_documents_fts) {
         const std::string fts_q = build_fts_query(
             parsed.query, (parsed.fields & (SearchField::Text | SearchField::Abstract)));
         if (!fts_q.empty()) {
@@ -1858,6 +2263,10 @@ std::vector<TextSnippet> Database::get_search_snippets(
                     const qsizetype m1 = raw_snip.indexOf(QChar(0x02), m0 + 1);
                     if (m0 != -1 && m1 > m0) {
                         const QString matched_word = raw_snip.mid(m0 + 1, m1 - m0 - 1).simplified();
+                        QString plain = raw_snip;
+                        plain.remove(QChar(0x01));
+                        plain.remove(QChar(0x02));
+                        plain = plain.simplified();
                         QString escaped = raw_snip.simplified().toHtmlEscaped();
                         escaped.replace(QChar(0x01), QStringLiteral("<b>"));
                         escaped.replace(QChar(0x02), QStringLiteral("</b>"));
@@ -1865,6 +2274,8 @@ std::vector<TextSnippet> Database::get_search_snippets(
                         s.field = field_label;
                         s.html = std::move(escaped);
                         s.search_term = matched_word;
+                        s.context_plain = std::move(plain);
+                        s.occurrence_index = 0;
                         results.push_back(std::move(s));
                     }
                 }
@@ -1879,6 +2290,9 @@ std::expected<std::vector<Paper>, std::string> Database::search_fts_only(
     const std::vector<SearchTerm>& terms,
     SearchField fields,
     int limit) const {
+    if (!caps_.has_documents_fts) {
+        return run_like_fallback(terms, fields, limit);
+    }
     const std::string col_prefix = fts_column_prefix(fields);
     std::string combined_fts;
     for (const SearchTerm& term : terms) {
@@ -1934,54 +2348,74 @@ std::expected<std::vector<Paper>, std::string> Database::search_with_author_join
     const std::vector<SearchTerm>& terms,
     SearchField fields,
     int limit) const {
+    if (!caps_.has_documents_fts) {
+        return run_like_fallback(terms, fields, limit);
+    }
+
     const std::string col_prefix = fts_column_prefix(fields);
     const auto fts_cols = active_fts_columns(fields);
     const std::string fts_exact_pred = build_fts_exact_predicate(fts_cols, "");
+    const bool include_authors = caps_.has_document_authors;
     const bool include_keywords =
-        has_field(fields, SearchField::Keyword) && table_exists(db_.get(), "document_keywords");
+        has_field(fields, SearchField::Keyword) && caps_.has_document_keywords;
 
-    std::string sql = R"sql(
-SELECT d.id,
-       d.title,
-       d.year,
-       COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
-       d.file_path,
-       d.has_et_al,
-       COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                        FROM document_authors a WHERE a.document_id = d.id), ''),
-                COALESCE((SELECT f.authors FROM documents_fts f WHERE f.id = d.id LIMIT 1), ''))
-FROM documents d
-WHERE )sql";
+    std::string sql =
+        "SELECT d.id, d.title, d.year, "
+        "COALESCE(NULLIF(d.venue_short, ''), d.venue, ''), "
+        "d.file_path, d.has_et_al, ";
+    if (include_authors) {
+        sql.append(
+            "COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position) "
+            "                 FROM document_authors a WHERE a.document_id = d.id), ''), "
+            "         COALESCE((SELECT f.authors FROM documents_fts f WHERE f.id = d.id LIMIT 1), '')) ");
+    } else {
+        sql.append("COALESCE((SELECT f.authors FROM documents_fts f WHERE f.id = d.id LIMIT 1), '') ");
+    }
+    sql.append("FROM documents d WHERE ");
 
     for (std::size_t i = 0; i < terms.size(); ++i) {
         if (i > 0) {
             sql.append(" AND ");
         }
-        if (terms[i].exact) {
-            sql.append(
-                "(EXISTS (SELECT 1 FROM document_authors a "
-                "WHERE a.document_id = d.id "
-                "AND mouse_exact_match(a.first_name || ' ' || a.last_name, ?)) ");
-            if (include_keywords) {
+        sql.append("d.id IN (");
+        bool has_union_branch = false;
+        if (include_authors) {
+            if (terms[i].exact) {
                 sql.append(
-                    "OR EXISTS (SELECT 1 FROM document_keywords k "
-                    "WHERE k.document_id = d.id AND mouse_exact_match(k.keyword, ?)) ");
-            }
-            sql.append("OR d.id IN (SELECT id FROM documents_fts WHERE documents_fts MATCH ? AND ");
-            sql.append(fts_exact_pred);
-            sql.append("))");
-        } else {
-            sql.append(
-                "(EXISTS (SELECT 1 FROM document_authors a "
-                "WHERE a.document_id = d.id "
-                "AND (a.first_name || ' ' || a.last_name) LIKE ? ESCAPE '\\') ");
-            if (include_keywords) {
+                    "SELECT document_id FROM document_authors a "
+                    "WHERE mouse_exact_match(a.first_name || ' ' || a.last_name, ?)");
+            } else {
                 sql.append(
-                    "OR EXISTS (SELECT 1 FROM document_keywords k "
-                    "WHERE k.document_id = d.id AND k.keyword LIKE ? ESCAPE '\\') ");
+                    "SELECT document_id FROM document_authors a "
+                    "WHERE (a.first_name || ' ' || a.last_name) LIKE ? ESCAPE '\\'");
             }
-            sql.append("OR d.id IN (SELECT id FROM documents_fts WHERE documents_fts MATCH ?))");
+            has_union_branch = true;
         }
+        if (include_keywords) {
+            if (has_union_branch) {
+                sql.append(" UNION ");
+            }
+            if (terms[i].exact) {
+                sql.append(
+                    "SELECT document_id FROM document_keywords k "
+                    "WHERE mouse_exact_match(k.keyword, ?)");
+            } else {
+                sql.append(
+                    "SELECT document_id FROM document_keywords k "
+                    "WHERE k.keyword LIKE ? ESCAPE '\\'");
+            }
+            has_union_branch = true;
+        }
+        if (has_union_branch) {
+            sql.append(" UNION ");
+        }
+        if (terms[i].exact) {
+            sql.append("SELECT id FROM documents_fts WHERE documents_fts MATCH ? AND ");
+            sql.append(fts_exact_pred);
+        } else {
+            sql.append("SELECT id FROM documents_fts WHERE documents_fts MATCH ?");
+        }
+        sql.push_back(')');
     }
 
     sql.append(
@@ -1995,7 +2429,9 @@ WHERE )sql";
         for (const SearchTerm& term : terms) {
             const std::string fts_tok = format_fts_term(term, col_prefix);
             if (term.exact) {
-                bind_ok = bind_ok && bind_utf8(stmt, param_idx++, term.text);
+                if (include_authors) {
+                    bind_ok = bind_ok && bind_utf8(stmt, param_idx++, term.text);
+                }
                 if (include_keywords) {
                     bind_ok = bind_ok && bind_utf8(stmt, param_idx++, term.text);
                 }
@@ -2005,7 +2441,9 @@ WHERE )sql";
                 }
             } else {
                 const std::string pattern = escape_like_pattern(term.text);
-                bind_ok = bind_ok && bind_utf8(stmt, param_idx++, pattern);
+                if (include_authors) {
+                    bind_ok = bind_ok && bind_utf8(stmt, param_idx++, pattern);
+                }
                 if (include_keywords) {
                     bind_ok = bind_ok && bind_utf8(stmt, param_idx++, pattern);
                 }
@@ -2077,8 +2515,7 @@ std::expected<std::vector<Paper>, std::string> Database::run_like_fallback(
             bind_values.push_back(arg);
             bind_values.push_back(arg);
         }
-        if (has_field(effective, SearchField::Keyword) &&
-            table_exists(db_.get(), "document_keywords")) {
+        if (has_field(effective, SearchField::Keyword) && caps_.has_document_keywords) {
             clauses.push_back(
                 term.exact ? "EXISTS (SELECT 1 FROM document_keywords k WHERE k.document_id = d.id AND mouse_exact_match(k.keyword, ?))"
                            : "EXISTS (SELECT 1 FROM document_keywords k WHERE k.document_id = d.id AND k.keyword LIKE ? ESCAPE '\\')");
@@ -2116,10 +2553,13 @@ std::expected<std::vector<Paper>, std::string> Database::run_like_fallback(
     return collect_papers(db_.get(), stmt);
 }
 
-std::expected<void, std::string> Database::update_document_doi(
+namespace {
+
+[[nodiscard]] std::expected<void, std::string> update_single_document_column(
     const std::filesystem::path& db_path,
     std::string_view doc_id,
-    std::string_view normalized_doi) {
+    std::string_view column_name,
+    std::string_view value) {
     std::error_code ec;
     if (!std::filesystem::exists(db_path, ec)) {
         return std::unexpected("Database not found: " + db_path.string());
@@ -2153,21 +2593,24 @@ std::expected<void, std::string> Database::update_document_doi(
         }
     } guard{db.get(), committed};
 
+    if (!column_exists(db.get(), "documents", column_name)) {
+        return std::unexpected("Database schema missing column: " + std::string(column_name));
+    }
+
     const bool has_updated_at = column_exists(db.get(), "documents", "updated_at");
     const std::string sql = has_updated_at
-        ? "UPDATE documents SET doi = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2"
-        : "UPDATE documents SET doi = ?1 WHERE id = ?2";
+        ? "UPDATE documents SET " + std::string(column_name) +
+              " = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2"
+        : "UPDATE documents SET " + std::string(column_name) + " = ?1 WHERE id = ?2";
 
     auto stmt_res = prepare_stmt(db.get(), sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
     sqlite3_stmt* stmt = stmt_res->get();
-    const bool bind_doi_ok =
-        normalized_doi.empty()
-            ? (sqlite3_bind_null(stmt, 1) == SQLITE_OK)
-            : bind_utf8(stmt, 1, normalized_doi);
-    if (!bind_doi_ok || !bind_utf8(stmt, 2, doc_id)) {
+    const bool bind_val_ok =
+        value.empty() ? (sqlite3_bind_null(stmt, 1) == SQLITE_OK) : bind_utf8(stmt, 1, value);
+    if (!bind_val_ok || !bind_utf8(stmt, 2, doc_id)) {
         return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db.get()));
     }
     if (sqlite3_step(stmt) != SQLITE_DONE) {
@@ -2184,6 +2627,139 @@ std::expected<void, std::string> Database::update_document_doi(
     }
     committed = true;
     return {};
+}
+
+}  // namespace
+
+std::expected<void, std::string> Database::update_document_doi(
+    const std::filesystem::path& db_path,
+    std::string_view doc_id,
+    std::string_view normalized_doi) {
+    return update_single_document_column(db_path, doc_id, "doi", normalized_doi);
+}
+
+std::expected<void, std::string> Database::update_document_arxiv_id(
+    const std::filesystem::path& db_path,
+    std::string_view doc_id,
+    std::string_view normalized_arxiv_id) {
+    return update_single_document_column(db_path, doc_id, "arxiv_id", normalized_arxiv_id);
+}
+
+std::expected<int, std::string> Database::update_references_by_doi(
+    const std::filesystem::path& db_path,
+    const std::vector<ResolvedRefMetadata>& resolved) {
+    if (resolved.empty()) {
+        return 0;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(db_path, ec)) {
+        return std::unexpected("Database not found: " + db_path.string());
+    }
+
+    sqlite3* raw = nullptr;
+    const std::string path_str = db_path.string();
+    const int rc = sqlite3_open_v2(path_str.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+    SqlitePtr db(raw);
+    if (rc != SQLITE_OK) {
+        const std::string err = db ? sqlite3_errmsg(db.get()) : sqlite3_errstr(rc);
+        return std::unexpected("Failed to open SQLite database for write: " + err);
+    }
+    sqlite3_busy_timeout(db.get(), 5000);
+
+    char* exec_err = nullptr;
+    if (sqlite3_exec(db.get(), "BEGIN IMMEDIATE", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to begin transaction: " + msg);
+    }
+
+    bool committed = false;
+    struct RollbackGuard {
+        sqlite3* handle;
+        bool& done;
+        ~RollbackGuard() {
+            if (!done && handle != nullptr) {
+                sqlite3_exec(handle, "ROLLBACK", nullptr, nullptr, nullptr);
+            }
+        }
+    } guard{db.get(), committed};
+
+    if (!table_exists(db.get(), "references_graph")) {
+        if (sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+            const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+            sqlite3_free(exec_err);
+            return std::unexpected("Failed to commit transaction: " + msg);
+        }
+        committed = true;
+        return 0;
+    }
+
+    auto stmt_res = prepare_stmt(
+        db.get(),
+        "UPDATE references_graph "
+        "SET title = COALESCE(NULLIF(TRIM(title), ''), ?2), "
+        "    authors_json = CASE "
+        "        WHEN ?3 IS NOT NULL AND (authors_json IS NULL OR TRIM(authors_json) IN ('', '[]')) "
+        "        THEN ?3 ELSE authors_json END, "
+        "    year = COALESCE(year, ?4), "
+        "    venue = COALESCE(NULLIF(TRIM(venue), ''), ?5) "
+        "WHERE LOWER(TRIM(doi)) = LOWER(?1)");
+    if (!stmt_res) {
+        return std::unexpected(stmt_res.error());
+    }
+    sqlite3_stmt* stmt = stmt_res->get();
+
+    int total_updated = 0;
+    for (const ResolvedRefMetadata& item : resolved) {
+        const QString doi_trimmed = item.doi.trimmed();
+        if (doi_trimmed.isEmpty()) {
+            continue;
+        }
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+
+        auto bind_opt_q = [stmt](int idx, const QString& val) -> bool {
+            const QString t = val.trimmed();
+            if (t.isEmpty()) {
+                return sqlite3_bind_null(stmt, idx) == SQLITE_OK;
+            }
+            const QByteArray u = t.toUtf8();
+            return bind_utf8(stmt, idx,
+                             std::string_view(u.constData(), static_cast<std::size_t>(u.size())));
+        };
+
+        QString authors_json;
+        const QString auth_trimmed = item.authors_display.trimmed();
+        if (!auth_trimmed.isEmpty()) {
+            QJsonObject aobj;
+            aobj.insert(QStringLiteral("first_name"), QString());
+            aobj.insert(QStringLiteral("last_name"), auth_trimmed);
+            QJsonArray arr;
+            arr.append(aobj);
+            authors_json = QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+        }
+
+        const bool ok =
+            bind_opt_q(1, doi_trimmed) &&
+            bind_opt_q(2, item.title) &&
+            bind_opt_q(3, authors_json) &&
+            (item.year.has_value() ? (sqlite3_bind_int(stmt, 4, *item.year) == SQLITE_OK)
+                                   : (sqlite3_bind_null(stmt, 4) == SQLITE_OK)) &&
+            bind_opt_q(5, item.venue);
+        if (!ok || sqlite3_step(stmt) != SQLITE_DONE) {
+            return std::unexpected(std::string("SQLite update error: ") + sqlite3_errmsg(db.get()));
+        }
+        total_updated += sqlite3_changes(db.get());
+    }
+
+    if (sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to commit transaction: " + msg);
+    }
+    committed = true;
+    return total_updated;
 }
 
 std::expected<void, std::string> Database::apply_crossref_metadata(
@@ -2229,19 +2805,27 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     const bool has_status_col = column_exists(db.get(), "documents", "processing_status");
     const bool has_volume_col = column_exists(db.get(), "documents", "volume");
     const bool has_pages_col = column_exists(db.get(), "documents", "pages");
+    const bool has_arxiv_col = column_exists(db.get(), "documents", "arxiv_id");
+    const bool has_doc_type_col = column_exists(db.get(), "documents", "document_type");
     const bool has_updated_at_col = column_exists(db.get(), "documents", "updated_at");
 
     QString existing_title;
     QString existing_abs;
     QString existing_fulltext;
     QString existing_tags_raw;
+    QString existing_doi;
+    QString existing_arxiv_id;
+    QString existing_doc_type;
     int existing_has_et_al = 0;
     {
         const std::string sel_sql =
             std::string("SELECT COALESCE(title, ''), COALESCE(abstract_text, ''), "
                         "COALESCE(NULLIF(fulltext_content, ''), pdftotext_content, ''), "
                         "has_et_al, ") +
-            (has_tags_col ? "COALESCE(tags, '[]') " : "'[]' ") +
+            (has_tags_col ? "COALESCE(tags, '[]'), " : "'[]', ") +
+            "COALESCE(doi, ''), " +
+            (has_arxiv_col ? "COALESCE(arxiv_id, ''), " : "'', ") +
+            (has_doc_type_col ? "COALESCE(document_type, 'document') " : "'document' ") +
             "FROM documents WHERE id = ?1 LIMIT 1";
         auto sel_stmt = prepare_stmt(db.get(), sel_sql);
         if (!sel_stmt) {
@@ -2258,6 +2842,9 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
         existing_fulltext = column_qstring(sel_stmt->get(), 2);
         existing_has_et_al = sqlite3_column_int(sel_stmt->get(), 3);
         existing_tags_raw = column_qstring(sel_stmt->get(), 4);
+        existing_doi = column_qstring(sel_stmt->get(), 5);
+        existing_arxiv_id = column_qstring(sel_stmt->get(), 6);
+        existing_doc_type = column_qstring(sel_stmt->get(), 7);
     }
 
     QStringList updated_tags;
@@ -2292,6 +2879,10 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     const QString tags_json =
         QString::fromUtf8(QJsonDocument(tags_arr).toJson(QJsonDocument::Compact));
 
+    const QString final_doi =
+        work.doi.trimmed().isEmpty() ? existing_doi.trimmed() : work.doi.trimmed();
+    const QString final_arxiv_id =
+        work.arxiv_id.trimmed().isEmpty() ? existing_arxiv_id.trimmed() : work.arxiv_id.trimmed();
     const QString final_title =
         work.title.trimmed().isEmpty() ? existing_title : work.title.trimmed();
     const QString final_abs =
@@ -2299,9 +2890,11 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
          !work.abstract_text.trimmed().isEmpty())
             ? work.abstract_text.trimmed()
             : existing_abs;
-    const QString final_doc_type = work.document_type.trimmed().isEmpty()
-                                       ? QStringLiteral("document")
-                                       : work.document_type.trimmed();
+    const QString final_doc_type =
+        work.document_type.trimmed().isEmpty()
+            ? (existing_doc_type.trimmed().isEmpty() ? QStringLiteral("document")
+                                                     : existing_doc_type.trimmed())
+            : work.document_type.trimmed();
     const int final_has_et_al = work.authors.empty() ? existing_has_et_al : 0;
 
     std::string upd_sql =
@@ -2318,6 +2911,7 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     int tags_param = -1;
     int vol_param = -1;
     int pages_param = -1;
+    int arxiv_param = -1;
     if (has_tags_col) {
         upd_sql += ", tags = ?" + std::to_string(next_param);
         tags_param = next_param++;
@@ -2329,6 +2923,10 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     if (has_pages_col) {
         upd_sql += ", pages = ?" + std::to_string(next_param);
         pages_param = next_param++;
+    }
+    if (has_arxiv_col) {
+        upd_sql += ", arxiv_id = ?" + std::to_string(next_param);
+        arxiv_param = next_param++;
     }
     const int id_param = next_param++;
     upd_sql += " WHERE id = ?" + std::to_string(id_param);
@@ -2350,7 +2948,7 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
             return bind_qstr(idx, val.trimmed());
         };
 
-        bool ok = bind_opt_qstr(1, work.doi) &&
+        bool ok = bind_opt_qstr(1, final_doi) &&
                   bind_qstr(2, final_title) &&
                   (work.year.has_value()
                        ? (sqlite3_bind_int(s, 3, *work.year) == SQLITE_OK)
@@ -2370,6 +2968,9 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
         }
         if (pages_param > 0) {
             ok = ok && bind_opt_qstr(pages_param, work.pages);
+        }
+        if (arxiv_param > 0) {
+            ok = ok && bind_opt_qstr(arxiv_param, final_arxiv_id);
         }
         ok = ok && bind_utf8(s, id_param, doc_id);
         if (!ok) {
@@ -2428,6 +3029,42 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
             if (bind_utf8(q_stmt->get(), 1, doc_id) &&
                 sqlite3_step(q_stmt->get()) == SQLITE_ROW) {
                 display_authors = column_qstring(q_stmt->get(), 0).trimmed();
+            }
+        }
+    }
+
+    if (!work.keywords.empty() && table_exists(db.get(), "document_keywords")) {
+        int existing_kw_count = 0;
+        if (auto cnt_stmt = prepare_stmt(
+                db.get(), "SELECT COUNT(*) FROM document_keywords WHERE document_id = ?1")) {
+            if (bind_utf8(cnt_stmt->get(), 1, doc_id) &&
+                sqlite3_step(cnt_stmt->get()) == SQLITE_ROW) {
+                existing_kw_count = sqlite3_column_int(cnt_stmt->get(), 0);
+            }
+        }
+        if (existing_kw_count == 0) {
+            QStringList seen_kw;
+            for (const QString& raw_kw : work.keywords) {
+                const QString kw = raw_kw.trimmed();
+                if (kw.isEmpty() || seen_kw.contains(kw, Qt::CaseInsensitive)) {
+                    continue;
+                }
+                seen_kw.append(kw);
+                auto ins_kw = prepare_stmt(
+                    db.get(),
+                    "INSERT INTO document_keywords (document_id, keyword) VALUES (?1, ?2)");
+                if (!ins_kw) {
+                    return std::unexpected(ins_kw.error());
+                }
+                const QByteArray kwb = kw.toUtf8();
+                const bool ok =
+                    bind_utf8(ins_kw->get(), 1, doc_id) &&
+                    bind_utf8(ins_kw->get(), 2,
+                              std::string_view(kwb.constData(), static_cast<std::size_t>(kwb.size())));
+                if (!ok || sqlite3_step(ins_kw->get()) != SQLITE_DONE) {
+                    return std::unexpected(std::string("Failed to insert keyword: ") +
+                                           sqlite3_errmsg(db.get()));
+                }
             }
         }
     }

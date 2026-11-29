@@ -1,6 +1,7 @@
 #include "pdf_viewer_tab.hpp"
 #ifdef MOUSE_HAS_MUPDF
 #include "mupdf_document.hpp"
+#include "mupdf_pdf_view.hpp"
 #endif
 
 #include <QAbstractScrollArea>
@@ -12,6 +13,8 @@
 #include <QImage>
 #include <QLineEdit>
 #include <QPainter>
+#include <QScrollBar>
+#include <cmath>
 #include <cstdlib>
 #include <chrono>
 #include <filesystem>
@@ -66,6 +69,59 @@ void write_minimal_pdf(const std::filesystem::path& pdf_path, const std::string&
         std::ostringstream s;
         s << "5 0 obj\n<< /Length " << stream_body.size() << " >>\nstream\n"
           << stream_body << "endstream\nendobj\n";
+        objs.push_back(s.str());
+    }
+
+    std::ostringstream out;
+    out << "%PDF-1.4\n";
+    std::vector<std::size_t> offsets(objs.size() + 1, 0);
+    for (std::size_t i = 0; i < objs.size(); ++i) {
+        offsets[i + 1] = static_cast<std::size_t>(out.tellp());
+        out << objs[i];
+    }
+    const std::size_t xref_pos = static_cast<std::size_t>(out.tellp());
+    out << "xref\n0 " << (objs.size() + 1) << "\n";
+    out << "0000000000 65535 f \n";
+    for (std::size_t i = 1; i <= objs.size(); ++i) {
+        out << std::setw(10) << std::setfill('0') << offsets[i] << " 00000 n \n";
+    }
+    out << "trailer\n<< /Size " << (objs.size() + 1) << " /Root 1 0 R >>\n";
+    out << "startxref\n" << xref_pos << "\n%%EOF\n";
+
+    std::ofstream file(pdf_path, std::ios::binary);
+    const std::string data = out.str();
+    file.write(data.data(), static_cast<std::streamsize>(data.size()));
+}
+
+void write_two_page_pdf(const std::filesystem::path& pdf_path,
+                        const std::string& page1_text,
+                        const std::string& page2_text) {
+    const std::string stream1 =
+        "BT /F1 14 Tf 72 700 Td (" + page1_text + ") Tj ET\n";
+    const std::string stream2 =
+        "BT /F1 14 Tf 72 300 Td (" + page2_text + ") Tj ET\n";
+
+    std::vector<std::string> objs;
+    objs.emplace_back("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    objs.emplace_back("2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n");
+    objs.emplace_back(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n");
+    objs.emplace_back(
+        "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>\nendobj\n");
+    objs.emplace_back(
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+    {
+        std::ostringstream s;
+        s << "6 0 obj\n<< /Length " << stream1.size() << " >>\nstream\n"
+          << stream1 << "endstream\nendobj\n";
+        objs.push_back(s.str());
+    }
+    {
+        std::ostringstream s;
+        s << "7 0 obj\n<< /Length " << stream2.size() << " >>\nstream\n"
+          << stream2 << "endstream\nendobj\n";
         objs.push_back(s.str());
     }
 
@@ -161,6 +217,107 @@ bool test_compute_content_bounds() {
     return true;
 }
 
+#ifdef MOUSE_HAS_MUPDF
+bool test_select_best_search_hit() {
+    using mouse::PdfSearchHit;
+    using mouse::PdfViewerTab;
+
+    // 1. Empty hits returns -1.
+    {
+        const std::vector<PdfSearchHit> empty;
+        if (PdfViewerTab::select_best_search_hit(empty, 0, QStringLiteral("anything")) != -1) {
+            return false;
+        }
+    }
+
+    // 2. Empty context_hint falls back to clamped target_occurrence.
+    {
+        std::vector<PdfSearchHit> hits(3);
+        hits[0].page = 0;
+        hits[1].page = 1;
+        hits[2].page = 2;
+        if (PdfViewerTab::select_best_search_hit(hits, -5, QString()) != 0 ||
+            PdfViewerTab::select_best_search_hit(hits, 1, QStringLiteral("   ")) != 1 ||
+            PdfViewerTab::select_best_search_hit(hits, 99, QString()) != 2) {
+            std::cerr << "Fallback clamping test failed\n";
+            return false;
+        }
+    }
+
+    // 3. Multi-hit context disambiguation across pages.
+    {
+        std::vector<PdfSearchHit> hits(3);
+        hits[0].page = 0;
+        hits[0].context = QStringLiteral("Introduction to attention mechanism in standard encoders");
+        hits[1].page = 2;
+        hits[1].context = QStringLiteral("Sparse attention improves long-context memory efficiency");
+        hits[2].page = 5;
+        hits[2].context = QStringLiteral("Conclusion regarding attention layers and future work");
+
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 0, QStringLiteral("sparse attention improves long context memory")) != 1) {
+            std::cerr << "Cross-page disambiguation (hit 1) failed\n";
+            return false;
+        }
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 0, QStringLiteral("conclusion layers future work")) != 2) {
+            std::cerr << "Cross-page disambiguation (hit 2) failed\n";
+            return false;
+        }
+        // Unmatched context falls back to clamped target_occurrence.
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 2, QStringLiteral("quantum entanglement spectroscopy")) != 2) {
+            std::cerr << "Zero-overlap fallback failed\n";
+            return false;
+        }
+    }
+
+    // 4. Ordered bigram overlap breaks unigram ties.
+    {
+        std::vector<PdfSearchHit> hits(2);
+        hits[0].page = 0;
+        hits[0].context = QStringLiteral("method optimization with gradient");
+        hits[1].page = 1;
+        hits[1].context = QStringLiteral("optimization method with gradient");
+
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 0, QStringLiteral("optimization method")) != 1) {
+            std::cerr << "Ordered bigram preference test failed\n";
+            return false;
+        }
+    }
+
+    // 5. Equal-score tie-breaking by minimal |i - target_occurrence|.
+    {
+        std::vector<PdfSearchHit> hits(3);
+        hits[0].page = 0;
+        hits[0].context = QStringLiteral("neural network weights converged");
+        hits[1].page = 1;
+        hits[1].context = QStringLiteral("unrelated appendix table");
+        hits[2].page = 3;
+        hits[2].context = QStringLiteral("neural network weights converged");
+
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 2, QStringLiteral("neural network weights")) != 2) {
+            std::cerr << "Tie-breaking toward target_occurrence=2 failed\n";
+            return false;
+        }
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 0, QStringLiteral("neural network weights")) != 0) {
+            std::cerr << "Tie-breaking toward target_occurrence=0 failed\n";
+            return false;
+        }
+        if (PdfViewerTab::select_best_search_hit(
+                hits, 1, QStringLiteral("neural network weights")) != 0) {
+            std::cerr << "Equidistant tie-breaking failed\n";
+            return false;
+        }
+    }
+
+    return true;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -168,6 +325,9 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
 
     MOUSE_REQUIRE(test_compute_content_bounds());
+#ifdef MOUSE_HAS_MUPDF
+    MOUSE_REQUIRE(test_select_best_search_hit());
+#endif
 
     TempDir dir;
     const auto pdf_path = dir.path / "sample.pdf";
@@ -289,6 +449,70 @@ int main(int argc, char* argv[]) {
     const auto hits = mupdf->search_page(0, QStringLiteral("Selection"));
     MOUSE_REQUIRE(!hits.empty());
     MOUSE_REQUIRE(!hits.front().quads_pt.empty());
+    MOUSE_REQUIRE(hits.front().context.contains(QStringLiteral("Hello Mouse PDF Selection")));
+
+    // Multi-page context extraction, disambiguated find_and_jump, cached re-jump, and 25% scroll.
+    {
+        const auto multi_path = dir.path / "multi.pdf";
+        write_two_page_pdf(multi_path,
+                           "Gaussian radial basis kernel approximation",
+                           "Epanechnikov density kernel estimator");
+
+        auto multi_doc = mouse::MuPdfDocument::open(QString::fromStdString(multi_path.string()));
+        MOUSE_REQUIRE(multi_doc != nullptr);
+        MOUSE_REQUIRE(multi_doc->page_count() == 2);
+
+        const auto p0_hits = multi_doc->search_page(0, QStringLiteral("kernel"));
+        const auto p1_hits = multi_doc->search_page(1, QStringLiteral("kernel"));
+        MOUSE_REQUIRE(p0_hits.size() == 1);
+        MOUSE_REQUIRE(p1_hits.size() == 1);
+        MOUSE_REQUIRE(p0_hits[0].context.contains(QStringLiteral("Gaussian radial basis kernel")));
+        MOUSE_REQUIRE(p1_hits[0].context.contains(QStringLiteral("Epanechnikov density kernel")));
+
+        auto* multi_tab = new mouse::PdfViewerTab(
+            QStringLiteral("multi_doc"),
+            QStringLiteral("Multi Paper"),
+            QString::fromStdString(multi_path.string()),
+            mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0},
+            mouse::PdfColorMode::Normal,
+            false);
+        multi_tab->resize(800, 600);
+        multi_tab->show();
+        QCoreApplication::processEvents();
+
+        multi_tab->find_and_jump(QStringLiteral("kernel"), 0,
+                                 QStringLiteral("Epanechnikov density kernel estimator"));
+        QElapsedTimer jump_timer;
+        jump_timer.start();
+        while (jump_timer.elapsed() < 3000 && multi_tab->reading_state().page != 2) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_REQUIRE(multi_tab->reading_state().page == 2);
+
+        // Second find_and_jump with the same query uses cached search_hits_ immediately.
+        multi_tab->find_and_jump(QStringLiteral("KERNEL"), 0,
+                                 QStringLiteral("Gaussian radial basis kernel approximation"));
+        MOUSE_REQUIRE(multi_tab->reading_state().page == 1);
+
+        // Verify jump_to ~25% viewport offset and resize preservation.
+        auto* view = multi_tab->findChild<mouse::MuPdfView*>();
+        MOUSE_REQUIRE(view != nullptr);
+        view->jump_to(1, QPointF(72.0, 492.0), false);
+        QCoreApplication::processEvents();
+        auto* vbar = view->verticalScrollBar();
+        MOUSE_REQUIRE(vbar != nullptr);
+        const int scroll_before_resize = vbar->value();
+        MOUSE_REQUIRE(scroll_before_resize > 0);
+        MOUSE_REQUIRE(view->current_page() == 1);
+
+        multi_tab->resize(920, 720);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(view->current_page() == 1);
+        MOUSE_REQUIRE(vbar->value() > 0);
+
+        delete multi_tab;
+        QCoreApplication::processEvents();
+    }
 #endif
 
     // Verify clean destruction (no dangling worker callbacks or Qt6 warnings).

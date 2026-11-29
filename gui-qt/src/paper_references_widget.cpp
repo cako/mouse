@@ -1,4 +1,5 @@
 #include "paper_references_widget.hpp"
+#include "database.hpp"
 #include "icons.hpp"
 #include "theme.hpp"
 
@@ -15,18 +16,24 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPainter>
+#include <QRegularExpression>
 #include <QShowEvent>
 #include <QStringList>
 #include <QStyle>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <utility>
 
 namespace mouse {
 
@@ -96,17 +103,88 @@ public:
     }
 };
 
+[[nodiscard]] QString strip_html_tags(const QString& input) {
+    QString out = input;
+    static const QRegularExpression tag_re(QStringLiteral("<[^>]*>"));
+    out.remove(tag_re);
+    return out.simplified();
+}
+
+[[nodiscard]] bool is_bare_doi_text(const QString& raw, const QString& doi) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) {
+        return true;
+    }
+    static const QRegularExpression bare_doi_re(
+        QStringLiteral(R"(^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?10\.\d{4,9}/\S+$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (bare_doi_re.match(trimmed).hasMatch()) {
+        return true;
+    }
+    if (!doi.trimmed().isEmpty()) {
+        const QString norm_raw = normalize_doi(trimmed);
+        const QString norm_doi = normalize_doi(doi);
+        if (!norm_raw.isEmpty() && norm_raw.compare(norm_doi, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] ResolvedRefMetadata crossref_work_to_resolved(const CrossRefWork& work,
+                                                          const QString& fallback_doi) {
+    ResolvedRefMetadata item;
+    item.doi = work.doi.isEmpty() ? normalize_doi(fallback_doi) : normalize_doi(work.doi);
+    item.title = work.title.simplified();
+    item.year = work.year;
+    item.venue = !work.venue.trimmed().isEmpty() ? work.venue.trimmed() : work.venue_short.trimmed();
+
+    QStringList author_names;
+    bool has_more = false;
+    for (const AuthorName& a : work.authors) {
+        const QString disp = a.display_name();
+        if (disp.isEmpty()) {
+            continue;
+        }
+        if (author_names.size() < 3) {
+            author_names.append(disp);
+        } else {
+            has_more = true;
+            break;
+        }
+    }
+    if (!author_names.isEmpty()) {
+        item.authors_display = author_names.join(QStringLiteral(", "));
+        if (has_more) {
+            item.authors_display.append(QStringLiteral(" et al."));
+        }
+    }
+    return item;
+}
+
 [[nodiscard]] QString build_ref_display_text(const PaperReference& ref) {
     QString text;
-    if (!ref.authors_display.isEmpty()) {
-        text.append(ref.authors_display);
-    }
-    if (!ref.title.isEmpty()) {
-        if (!text.isEmpty()) {
-            text.append(QStringLiteral("\n"));
+    const bool no_structured = ref.authors_display.trimmed().isEmpty() &&
+                               ref.title.trimmed().isEmpty() &&
+                               ref.venue.trimmed().isEmpty();
+
+    if (no_structured) {
+        const QString raw_clean = strip_html_tags(ref.raw_citation);
+        if (!raw_clean.isEmpty() && !is_bare_doi_text(raw_clean, ref.doi)) {
+            text.append(raw_clean);
         }
-        text.append(ref.title);
+    } else {
+        if (!ref.authors_display.isEmpty()) {
+            text.append(ref.authors_display);
+        }
+        if (!ref.title.isEmpty()) {
+            if (!text.isEmpty()) {
+                text.append(QStringLiteral("\n"));
+            }
+            text.append(ref.title);
+        }
     }
+
     QStringList tail;
     if (!ref.venue.isEmpty()) {
         tail.append(ref.venue);
@@ -159,8 +237,16 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
     in_library_btn_->setFocusPolicy(Qt::NoFocus);
     in_library_btn_->setToolTip(QStringLiteral("Show only references present in your library"));
 
+    resolve_dois_btn_ = new QToolButton(this);
+    resolve_dois_btn_->setObjectName(QStringLiteral("filterChipButton"));
+    resolve_dois_btn_->setFocusPolicy(Qt::NoFocus);
+    resolve_dois_btn_->setToolTip(QStringLiteral(
+        "Resolve titles, authors, and venues for bare-DOI references via OpenAlex and CrossRef"));
+    resolve_dois_btn_->hide();
+
     filter_row->addWidget(filter_edit_, 1);
     filter_row->addWidget(in_library_btn_);
+    filter_row->addWidget(resolve_dois_btn_);
     root->addLayout(filter_row);
 
     summary_label_ = new QLabel(QStringLiteral("0 references"), this);
@@ -210,11 +296,28 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
     connect(tree_, &QTreeWidget::customContextMenuRequested, this,
             &PaperReferencesWidget::show_context_menu);
 
+    nam_ = new QNetworkAccessManager(this);
+    crossref_step_timer_ = new QTimer(this);
+    crossref_step_timer_->setSingleShot(true);
+    connect(crossref_step_timer_, &QTimer::timeout, this,
+            [this]() { start_next_crossref_step(resolve_generation_); });
+
+    connect(resolve_dois_btn_, &QToolButton::clicked, this,
+            [this]() { start_doi_resolution(true); });
+
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
             &PaperReferencesWidget::refresh_icons);
     refresh_icons();
 
     clear();
+}
+
+PaperReferencesWidget::~PaperReferencesWidget() {
+    abort_active_resolution();
+}
+
+void PaperReferencesWidget::set_database_path(std::filesystem::path db_path) {
+    db_path_ = std::move(db_path);
 }
 
 void PaperReferencesWidget::refresh_icons() {
@@ -228,10 +331,18 @@ void PaperReferencesWidget::refresh_icons() {
 }
 
 void PaperReferencesWidget::set_references(std::vector<PaperReference> refs) {
+    abort_active_resolution();
     references_ = std::move(refs);
+    auto_resolve_attempted_for_current_refs_ = false;
+    update_resolve_button();
+
     if (isVisible()) {
         tree_dirty_ = false;
         rebuild_tree();
+        if (!db_path_.empty() && count_unresolved_doi_refs() > 0) {
+            auto_resolve_attempted_for_current_refs_ = true;
+            start_doi_resolution(false);
+        }
         return;
     }
 
@@ -259,8 +370,11 @@ void PaperReferencesWidget::set_references(std::vector<PaperReference> refs) {
 }
 
 void PaperReferencesWidget::clear() {
+    abort_active_resolution();
     tree_dirty_ = false;
+    auto_resolve_attempted_for_current_refs_ = false;
     references_.clear();
+    update_resolve_button();
     tree_->clear();
     tree_->hide();
     empty_label_->setText(QStringLiteral("Select a paper to view references."));
@@ -273,6 +387,11 @@ void PaperReferencesWidget::showEvent(QShowEvent* event) {
     if (tree_dirty_) {
         tree_dirty_ = false;
         rebuild_tree();
+    }
+    if (!auto_resolve_attempted_for_current_refs_ && !db_path_.empty() &&
+        count_unresolved_doi_refs() > 0) {
+        auto_resolve_attempted_for_current_refs_ = true;
+        start_doi_resolution(false);
     }
 }
 
@@ -471,12 +590,286 @@ void PaperReferencesWidget::apply_font(const QFont& base_font) {
     setFont(base_font);
     filter_edit_->setFont(base_font);
     in_library_btn_->setFont(base_font);
+    if (resolve_dois_btn_ != nullptr) {
+        resolve_dois_btn_->setFont(base_font);
+    }
     summary_label_->setFont(base_font);
     tree_->setFont(base_font);
     tree_->header()->setFont(base_font);
     empty_label_->setFont(base_font);
     const QFontMetrics fm(base_font);
     tree_->setColumnWidth(0, std::max(68, fm.horizontalAdvance(QStringLiteral("In Lib")) + 24));
+}
+
+int PaperReferencesWidget::count_unresolved_doi_refs() const {
+    int count = 0;
+    for (const PaperReference& ref : references_) {
+        if (ref.title.trimmed().isEmpty() && !ref.doi.trimmed().isEmpty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void PaperReferencesWidget::update_resolve_button() {
+    if (resolve_dois_btn_ == nullptr) {
+        return;
+    }
+    if (resolution_in_progress_) {
+        resolve_dois_btn_->setEnabled(false);
+        resolve_dois_btn_->setText(QStringLiteral("Resolving DOIs..."));
+        resolve_dois_btn_->show();
+        return;
+    }
+    const int unresolved = count_unresolved_doi_refs();
+    if (unresolved > 0) {
+        resolve_dois_btn_->setEnabled(true);
+        resolve_dois_btn_->setText(QStringLiteral("Resolve %1 DOIs").arg(unresolved));
+        resolve_dois_btn_->show();
+    } else {
+        resolve_dois_btn_->hide();
+    }
+}
+
+void PaperReferencesWidget::abort_active_resolution() {
+    ++resolve_generation_;
+    if (crossref_step_timer_ != nullptr) {
+        crossref_step_timer_->stop();
+    }
+    pending_crossref_dois_.clear();
+    if (active_reply_ != nullptr) {
+        QNetworkReply* reply = active_reply_;
+        active_reply_ = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    resolution_in_progress_ = false;
+}
+
+void PaperReferencesWidget::apply_resolved_metadata(
+    const std::vector<ResolvedRefMetadata>& resolved,
+    bool persist_to_db) {
+    if (resolved.empty()) {
+        return;
+    }
+
+    for (const ResolvedRefMetadata& item : resolved) {
+        const QString item_doi = normalize_doi(item.doi);
+        if (item_doi.isEmpty()) {
+            continue;
+        }
+        for (PaperReference& ref : references_) {
+            if (normalize_doi(ref.doi).compare(item_doi, Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            if (ref.title.trimmed().isEmpty() && !item.title.trimmed().isEmpty()) {
+                ref.title = item.title.trimmed();
+            }
+            if (ref.authors_display.trimmed().isEmpty() &&
+                !item.authors_display.trimmed().isEmpty()) {
+                ref.authors_display = item.authors_display.trimmed();
+            }
+            if (!ref.year.has_value() && item.year.has_value()) {
+                ref.year = item.year;
+            }
+            if (ref.venue.trimmed().isEmpty() && !item.venue.trimmed().isEmpty()) {
+                ref.venue = item.venue.trimmed();
+            }
+        }
+    }
+
+    if (persist_to_db && !db_path_.empty()) {
+        const auto db_res = Database::update_references_by_doi(db_path_, resolved);
+        if (!db_res) {
+            emit status_message(
+                QStringLiteral("Failed to persist resolved reference metadata: %1")
+                    .arg(QString::fromStdString(db_res.error())));
+        }
+    }
+    update_resolve_button();
+}
+
+void PaperReferencesWidget::start_doi_resolution(bool manual_trigger) {
+    if (resolution_in_progress_ || nam_ == nullptr) {
+        return;
+    }
+
+    auto collect_batch = [this](bool ignore_attempted) {
+        std::vector<QString> batch;
+        QSet<QString> seen;
+        for (const PaperReference& ref : references_) {
+            if (!ref.title.trimmed().isEmpty() || ref.doi.trimmed().isEmpty()) {
+                continue;
+            }
+            const QString norm = normalize_doi(ref.doi);
+            if (!is_valid_doi(norm)) {
+                continue;
+            }
+            const QString key = norm.toLower();
+            if (seen.contains(key)) {
+                continue;
+            }
+            if (!ignore_attempted && attempted_dois_.contains(key)) {
+                continue;
+            }
+            seen.insert(key);
+            batch.push_back(norm);
+            if (batch.size() >= 50) {
+                break;
+            }
+        }
+        return batch;
+    };
+
+    std::vector<QString> batch_dois = collect_batch(false);
+    if (batch_dois.empty() && manual_trigger) {
+        batch_dois = collect_batch(true);
+    }
+    if (batch_dois.empty()) {
+        update_resolve_button();
+        return;
+    }
+
+    for (const QString& d : batch_dois) {
+        attempted_dois_.insert(d.toLower());
+    }
+
+    resolution_in_progress_ = true;
+    update_resolve_button();
+    const std::uint64_t generation = ++resolve_generation_;
+
+    QStringList oa_filters;
+    oa_filters.reserve(static_cast<qsizetype>(batch_dois.size()));
+    for (const QString& d : batch_dois) {
+        oa_filters.append(QStringLiteral("https://doi.org/") +
+                          QString::fromUtf8(QUrl::toPercentEncoding(d, "/")));
+    }
+
+    const QString url_str =
+        QStringLiteral("https://api.openalex.org/works?filter=doi:%1&per-page=50"
+                       "&select=doi,title,publication_year,authorships,primary_location")
+            .arg(oa_filters.join(QLatin1Char('|')));
+    QNetworkRequest req{QUrl(url_str)};
+    req.setRawHeader(
+        "User-Agent",
+        "Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)");
+    req.setTransferTimeout(15000);
+
+    QNetworkReply* reply = nam_->get(req);
+    active_reply_ = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, batch_dois]() {
+        if (generation != resolve_generation_) {
+            reply->deleteLater();
+            return;
+        }
+        if (active_reply_ == reply) {
+            active_reply_ = nullptr;
+        }
+        const bool ok = (reply->error() == QNetworkReply::NoError);
+        const QByteArray payload = ok ? reply->readAll() : QByteArray{};
+        reply->deleteLater();
+
+        if (ok) {
+            const std::vector<ResolvedRefMetadata> resolved =
+                parse_openalex_works_batch_json(payload);
+            if (!resolved.empty()) {
+                apply_resolved_metadata(resolved, !db_path_.empty());
+                if (isVisible()) {
+                    tree_dirty_ = false;
+                    rebuild_tree();
+                } else {
+                    tree_dirty_ = true;
+                }
+            }
+        }
+
+        pending_crossref_dois_.clear();
+        for (const QString& d : batch_dois) {
+            bool still_unresolved = false;
+            for (const PaperReference& ref : references_) {
+                if (ref.title.trimmed().isEmpty() && !ref.doi.trimmed().isEmpty() &&
+                    normalize_doi(ref.doi).compare(d, Qt::CaseInsensitive) == 0) {
+                    still_unresolved = true;
+                    break;
+                }
+            }
+            if (still_unresolved) {
+                pending_crossref_dois_.push_back(d);
+                if (pending_crossref_dois_.size() >= 10) {
+                    break;
+                }
+            }
+        }
+
+        if (!pending_crossref_dois_.empty() && crossref_step_timer_ != nullptr) {
+            crossref_step_timer_->start(250);
+        } else {
+            resolution_in_progress_ = false;
+            update_resolve_button();
+        }
+    });
+}
+
+void PaperReferencesWidget::start_next_crossref_step(std::uint64_t generation) {
+    if (generation != resolve_generation_ || nam_ == nullptr) {
+        return;
+    }
+    if (pending_crossref_dois_.empty()) {
+        resolution_in_progress_ = false;
+        update_resolve_button();
+        return;
+    }
+
+    const QString doi = pending_crossref_dois_.front();
+    pending_crossref_dois_.erase(pending_crossref_dois_.begin());
+
+    const QString url_str = QStringLiteral("https://api.crossref.org/works/") +
+                            QString::fromUtf8(QUrl::toPercentEncoding(doi, "/"));
+    QNetworkRequest req{QUrl(url_str)};
+    req.setRawHeader(
+        "User-Agent",
+        "Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)");
+    req.setTransferTimeout(15000);
+
+    QNetworkReply* reply = nam_->get(req);
+    active_reply_ = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, doi]() {
+        if (generation != resolve_generation_) {
+            reply->deleteLater();
+            return;
+        }
+        if (active_reply_ == reply) {
+            active_reply_ = nullptr;
+        }
+        const bool ok = (reply->error() == QNetworkReply::NoError);
+        const QByteArray payload = ok ? reply->readAll() : QByteArray{};
+        reply->deleteLater();
+
+        if (ok) {
+            const auto parsed = parse_crossref_work_json(payload);
+            if (parsed.has_value()) {
+                const ResolvedRefMetadata item = crossref_work_to_resolved(*parsed, doi);
+                if (!item.title.isEmpty() || !item.authors_display.isEmpty() ||
+                    item.year.has_value() || !item.venue.isEmpty()) {
+                    apply_resolved_metadata({item}, !db_path_.empty());
+                    if (isVisible()) {
+                        tree_dirty_ = false;
+                        rebuild_tree();
+                    } else {
+                        tree_dirty_ = true;
+                    }
+                }
+            }
+        }
+
+        if (!pending_crossref_dois_.empty() && crossref_step_timer_ != nullptr) {
+            crossref_step_timer_->start(250);
+        } else {
+            resolution_in_progress_ = false;
+            update_resolve_button();
+        }
+    });
 }
 
 }  // namespace mouse

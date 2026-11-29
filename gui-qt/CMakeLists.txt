@@ -148,7 +148,7 @@ add_executable(mouse_qt_ui_tests
     src/paper_table_model.hpp
     src/paper_table_model.cpp
 )
-target_link_libraries(mouse_qt_ui_tests PRIVATE mouse_qt_style)
+target_link_libraries(mouse_qt_ui_tests PRIVATE mouse_qt_style Qt6::Network)
 mouse_configure_warnings(mouse_qt_ui_tests)
 add_test(NAME ui_test COMMAND mouse_qt_ui_tests)
 set_tests_properties(ui_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

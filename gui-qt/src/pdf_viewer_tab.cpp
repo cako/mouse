@@ -35,6 +35,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -52,6 +53,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 #ifdef MOUSE_HAS_QT_PDF
 #include <QPdfBookmarkModel>
@@ -99,6 +101,25 @@ namespace {
 constexpr int kOutlinePageRole = Qt::UserRole + 1;
 constexpr int kOutlineLocRole = Qt::UserRole + 2;
 constexpr int kOutlineUriRole = Qt::UserRole + 3;
+
+[[nodiscard]] std::vector<QString> tokenize_context_words(const QString& text) {
+    std::vector<QString> tokens;
+    QString current;
+    for (const QChar ch : text) {
+        if (ch.isLetterOrNumber()) {
+            current.append(ch.toLower());
+        } else if (!current.isEmpty()) {
+            if (current.size() >= 2) {
+                tokens.push_back(std::move(current));
+            }
+            current.clear();
+        }
+    }
+    if (current.size() >= 2) {
+        tokens.push_back(std::move(current));
+    }
+    return tokens;
+}
 
 void append_outline_items(QStandardItem* parent, const std::vector<PdfOutlineNode>& nodes) {
     for (const PdfOutlineNode& node : nodes) {
@@ -315,7 +336,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     connect(mupdf_view_, &MuPdfView::status_message, this,
             &PdfViewerTab::status_message);
     connect(mupdf_view_, &MuPdfView::find_in_pdf_requested, this,
-            &PdfViewerTab::find_and_jump);
+            [this](const QString& text) { find_and_jump(text); });
     connect(mupdf_view_, &MuPdfView::search_in_library_requested, this,
             &PdfViewerTab::search_in_library_requested);
     connect(mupdf_view_, &MuPdfView::zoom_by_wheel_requested, this,
@@ -398,6 +419,9 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             QTimer::singleShot(0, this, [this]() {
                 if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
                     apply_fit_content(false);
+                    if (search_result_idx_ >= 0) {
+                        jump_to_search_result(search_result_idx_);
+                    }
                 }
             });
         } else {
@@ -409,8 +433,12 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         }
         if (!pending_find_term_.isEmpty()) {
             const QString pending = pending_find_term_;
+            const int pending_occ = pending_target_occurrence_;
+            const QString pending_hint = pending_context_hint_;
             pending_find_term_.clear();
-            find_and_jump(pending);
+            pending_target_occurrence_ = 0;
+            pending_context_hint_.clear();
+            find_and_jump(pending, pending_occ, pending_hint);
         }
     } else {
         emit status_message(
@@ -427,7 +455,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     connect(pdf_view_, &SelectablePdfView::status_message, this,
             &PdfViewerTab::status_message);
     connect(pdf_view_, &SelectablePdfView::find_in_pdf_requested, this,
-            &PdfViewerTab::find_and_jump);
+            [this](const QString& text) { find_and_jump(text); });
     connect(pdf_view_, &SelectablePdfView::search_in_library_requested, this,
             &PdfViewerTab::search_in_library_requested);
 
@@ -501,7 +529,10 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         }
         if (total > 0 && search_result_idx_ < 0) {
             pending_fallback_token_.clear();
-            jump_to_search_result(0);
+            const int target_idx = std::clamp(pending_target_occurrence_, 0, total - 1);
+            pending_target_occurrence_ = 0;
+            pending_context_hint_.clear();
+            jump_to_search_result(target_idx);
         } else {
             update_find_status();
         }
@@ -544,8 +575,12 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
 
             if (!pending_find_term_.isEmpty()) {
                 const QString pending = pending_find_term_;
+                const int pending_occ = pending_target_occurrence_;
+                const QString pending_hint = pending_context_hint_;
                 pending_find_term_.clear();
-                find_and_jump(pending);
+                pending_target_occurrence_ = 0;
+                pending_context_hint_.clear();
+                find_and_jump(pending, pending_occ, pending_hint);
             }
         } else if (st == QPdfDocument::Status::Error) {
             emit status_message(
@@ -952,6 +987,8 @@ void PdfViewerTab::setup_find_bar(QWidget* parent_bar) {
 
     connect(find_edit_, &QLineEdit::textChanged, this, [this]() {
         pending_fallback_token_.clear();
+        pending_target_occurrence_ = 0;
+        pending_context_hint_.clear();
         find_timer_->start();
     });
     connect(find_prev_btn_, &QPushButton::clicked, this, &PdfViewerTab::find_prev);
@@ -1082,11 +1119,15 @@ void PdfViewerTab::open_find_bar() {
 void PdfViewerTab::close_find_bar() {
     find_timer_->stop();
     pending_fallback_token_.clear();
+    pending_target_occurrence_ = 0;
+    pending_context_hint_.clear();
     find_bar_->hide();
 #ifdef MOUSE_HAS_MUPDF
     if (search_generation_) {
         search_generation_->fetch_add(1, std::memory_order_relaxed);
     }
+    search_in_flight_ = false;
+    last_completed_query_.clear();
     search_hits_.clear();
     search_result_idx_ = -1;
     if (mupdf_view_ != nullptr) {
@@ -1106,7 +1147,9 @@ void PdfViewerTab::close_find_bar() {
     update_find_status();
 }
 
-void PdfViewerTab::find_and_jump(const QString& term) {
+void PdfViewerTab::find_and_jump(const QString& term,
+                                 int target_occurrence,
+                                 const QString& context_hint) {
     const QString cleaned = term.simplified();
     if (cleaned.isEmpty()) {
         return;
@@ -1114,6 +1157,8 @@ void PdfViewerTab::find_and_jump(const QString& term) {
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
     if (!doc_ready_) {
         pending_find_term_ = cleaned;
+        pending_target_occurrence_ = target_occurrence;
+        pending_context_hint_ = context_hint;
         return;
     }
 #endif
@@ -1125,6 +1170,22 @@ void PdfViewerTab::find_and_jump(const QString& term) {
         find_edit_->setText(cleaned);
     }
     find_edit_->setFocus();
+#ifdef MOUSE_HAS_MUPDF
+    if (!search_in_flight_ && !search_hits_.empty() &&
+        last_completed_query_.compare(cleaned, Qt::CaseInsensitive) == 0) {
+        pending_fallback_token_.clear();
+        pending_target_occurrence_ = 0;
+        pending_context_hint_.clear();
+        const int best_idx =
+            select_best_search_hit(search_hits_, target_occurrence, context_hint);
+        if (best_idx >= 0) {
+            jump_to_search_result(best_idx);
+        }
+        return;
+    }
+#endif
+    pending_target_occurrence_ = target_occurrence;
+    pending_context_hint_ = context_hint;
     run_find();
 }
 
@@ -1169,6 +1230,8 @@ void PdfViewerTab::run_find() {
     const uint64_t gen = search_generation_->fetch_add(1, std::memory_order_relaxed) + 1;
     search_hits_.clear();
     search_result_idx_ = -1;
+    last_completed_query_.clear();
+    search_in_flight_ = false;
     if (mupdf_view_ != nullptr) {
         mupdf_view_->clear_search_hits();
     }
@@ -1183,13 +1246,15 @@ void PdfViewerTab::run_find() {
         find_status_label_->setText(QStringLiteral("Searching..."));
     }
 
+    search_in_flight_ = true;
     auto* task = new AsyncPdfSearchTask(
         QPointer<PdfViewerTab>(this), mupdf_doc_, search_generation_, gen, trimmed,
-        [this](uint64_t done_gen, std::vector<PdfSearchHit> hits) {
+        [this, trimmed](uint64_t done_gen, std::vector<PdfSearchHit> hits) {
             if (!search_generation_ ||
                 done_gen != search_generation_->load(std::memory_order_relaxed)) {
                 return;
             }
+            search_in_flight_ = false;
             if (hits.empty() && !pending_fallback_token_.isEmpty()) {
                 const QString retry = pending_fallback_token_;
                 pending_fallback_token_.clear();
@@ -1199,15 +1264,20 @@ void PdfViewerTab::run_find() {
                 return;
             }
             pending_fallback_token_.clear();
+            last_completed_query_ = trimmed;
             search_hits_ = std::move(hits);
             if (mupdf_view_ != nullptr) {
                 mupdf_view_->set_search_hits(search_hits_);
             }
             if (!search_hits_.empty()) {
-                jump_to_search_result(0);
+                const int best_idx = select_best_search_hit(
+                    search_hits_, pending_target_occurrence_, pending_context_hint_);
+                jump_to_search_result(best_idx);
             } else {
                 update_find_status();
             }
+            pending_target_occurrence_ = 0;
+            pending_context_hint_.clear();
         });
     QThreadPool::globalInstance()->start(task);
 #elif defined(MOUSE_HAS_QT_PDF)
@@ -1590,15 +1660,97 @@ void PdfViewerTab::populate_outline() {
     }
 }
 
+int PdfViewerTab::select_best_search_hit(const std::vector<PdfSearchHit>& hits,
+                                         int target_occurrence,
+                                         const QString& context_hint) {
+    if (hits.empty()) {
+        return -1;
+    }
+    const int fallback_idx = std::clamp(target_occurrence, 0, static_cast<int>(hits.size()) - 1);
+    if (context_hint.trimmed().isEmpty()) {
+        return fallback_idx;
+    }
+
+    const std::vector<QString> hint_words = tokenize_context_words(context_hint);
+    if (hint_words.empty()) {
+        return fallback_idx;
+    }
+
+    QSet<QString> hint_unigrams;
+    hint_unigrams.reserve(static_cast<qsizetype>(hint_words.size()));
+    for (const QString& w : hint_words) {
+        hint_unigrams.insert(w);
+    }
+
+    QSet<QString> hint_bigrams;
+    if (hint_words.size() >= 2) {
+        hint_bigrams.reserve(static_cast<qsizetype>(hint_words.size() - 1));
+        for (std::size_t k = 0; k + 1 < hint_words.size(); ++k) {
+            hint_bigrams.insert(hint_words[k] + QChar(0x001F) + hint_words[k + 1]);
+        }
+    }
+
+    int best_idx = -1;
+    int best_score = 0;
+    int best_dist = std::numeric_limits<int>::max();
+
+    for (int i = 0; i < static_cast<int>(hits.size()); ++i) {
+        const std::vector<QString> hit_words =
+            tokenize_context_words(hits[static_cast<std::size_t>(i)].context);
+        if (hit_words.empty()) {
+            continue;
+        }
+
+        QSet<QString> hit_unigrams;
+        hit_unigrams.reserve(static_cast<qsizetype>(hit_words.size()));
+        for (const QString& w : hit_words) {
+            hit_unigrams.insert(w);
+        }
+
+        int score = 0;
+        for (const QString& w : hit_unigrams) {
+            if (hint_unigrams.contains(w)) {
+                ++score;
+            }
+        }
+
+        if (!hint_bigrams.isEmpty() && hit_words.size() >= 2) {
+            QSet<QString> hit_bigrams;
+            hit_bigrams.reserve(static_cast<qsizetype>(hit_words.size() - 1));
+            for (std::size_t k = 0; k + 1 < hit_words.size(); ++k) {
+                hit_bigrams.insert(hit_words[k] + QChar(0x001F) + hit_words[k + 1]);
+            }
+            for (const QString& bg : hit_bigrams) {
+                if (hint_bigrams.contains(bg)) {
+                    score += 2;
+                }
+            }
+        }
+
+        const int dist = std::abs(i - target_occurrence);
+        if (score > best_score || (score == best_score && dist < best_dist)) {
+            best_score = score;
+            best_dist = dist;
+            best_idx = i;
+        }
+    }
+
+    if (best_score > 0 && best_idx >= 0) {
+        return best_idx;
+    }
+    return fallback_idx;
+}
+
 void PdfViewerTab::jump_to_search_result(int idx) {
     const int total = static_cast<int>(search_hits_.size());
     if (idx < 0 || idx >= total || mupdf_view_ == nullptr) {
         return;
     }
+    const bool record_history = (idx != search_result_idx_);
     search_result_idx_ = idx;
     mupdf_view_->set_current_search_hit(idx);
     const PdfSearchHit& hit = search_hits_[static_cast<std::size_t>(idx)];
-    mupdf_view_->jump_to(hit.page, hit.location_pt, true);
+    mupdf_view_->jump_to(hit.page, hit.location_pt, record_history);
     update_find_status();
 }
 

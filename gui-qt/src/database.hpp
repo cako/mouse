@@ -11,6 +11,7 @@
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace mouse {
@@ -98,6 +99,21 @@ using StmtPtr = std::unique_ptr<sqlite3_stmt, StmtFinalizer>;
 /// Read-only SQLite + FTS5 accessor for `~/.mouse/mouse.db`.
 class Database {
 public:
+    /// Probed schema capabilities for a Mouse SQLite database.
+    struct SchemaCaps {
+        bool has_enrichment_cols = false;
+        bool has_references_graph = false;
+        bool has_document_embeddings = false;
+        bool has_document_authors = false;
+        bool has_document_keywords = false;
+        bool has_documents_fts = false;
+        bool has_journal_vol_pages = false;
+        bool has_ref_full_cols = false;
+        bool has_arxiv_id_col = false;
+        bool has_updated_at_col = false;
+        bool has_ref_ext_cols = false;
+    };
+
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
     Database(Database&&) noexcept = default;
@@ -107,9 +123,20 @@ public:
     /// Returns `$HOME/.mouse/mouse.db` (or `./mouse.db` if `HOME` is unset).
     [[nodiscard]] static std::filesystem::path default_db_path();
 
-    /// Opens an existing SQLite database in read-only mode.
+    /// Opens an existing SQLite database in read-only mode, probing schema and caching enrichment status.
     [[nodiscard]] static std::expected<Database, std::string> open_readonly(
         const std::filesystem::path& path);
+
+    /// Opens a read-only connection using pre-probed `SchemaCaps` without scanning enrichment status.
+    [[nodiscard]] static std::expected<Database, std::string> open_readonly_lightweight(
+        const std::filesystem::path& path,
+        const SchemaCaps& caps);
+
+    /// Returns the cached schema capabilities probed on open.
+    [[nodiscard]] const SchemaCaps& schema_caps() const noexcept { return caps_; }
+
+    /// Attaches cached enrichment statuses to `papers` if the cache is populated.
+    void attach_enrichment_status(std::vector<Paper>& papers) const;
 
     /// Parses optional inline prefixes (`author:`, `title:`, `abstract:`, `abs:`, `text:`).
     [[nodiscard]] static ParsedSearch parse_search_input(std::string_view raw_input,
@@ -178,13 +205,24 @@ public:
         std::string_view doc_id,
         std::string_view raw_query,
         SearchField fields,
-        int max_snippets = 3) const;
+        int max_snippets = 50) const;
 
     /// Atomically updates a document's DOI on a short-lived read-write connection.
     [[nodiscard]] static std::expected<void, std::string> update_document_doi(
         const std::filesystem::path& db_path,
         std::string_view doc_id,
         std::string_view normalized_doi);
+
+    /// Atomically updates a document's arXiv ID on a short-lived read-write connection.
+    [[nodiscard]] static std::expected<void, std::string> update_document_arxiv_id(
+        const std::filesystem::path& db_path,
+        std::string_view doc_id,
+        std::string_view normalized_arxiv_id);
+
+    /// Atomically updates missing metadata on `references_graph` rows matching normalized DOIs.
+    [[nodiscard]] static std::expected<int, std::string> update_references_by_doi(
+        const std::filesystem::path& db_path,
+        const std::vector<ResolvedRefMetadata>& resolved);
 
     /// Atomically updates manually edited bibliographic metadata, authors, keywords, and FTS5 index.
     [[nodiscard]] static std::expected<void, std::string> update_document_metadata(
@@ -201,10 +239,13 @@ public:
         bool overwrite_abstract);
 
 private:
-    explicit Database(SqlitePtr db, bool has_enrichment_cols) noexcept
-        : db_(std::move(db)), has_enrichment_cols_(has_enrichment_cols) {}
-
-    void attach_enrichment_status(std::vector<Paper>& papers) const;
+    explicit Database(
+        SqlitePtr db,
+        SchemaCaps caps,
+        std::shared_ptr<const std::unordered_map<std::string, EnrichmentStatus>> enrichment_cache) noexcept
+        : db_(std::move(db)),
+          caps_(caps),
+          enrichment_status_cache_(std::move(enrichment_cache)) {}
 
     [[nodiscard]] std::expected<std::vector<Paper>, std::string> search_keywords_only(
         const std::vector<SearchTerm>& terms,
@@ -226,7 +267,8 @@ private:
         int limit) const;
 
     SqlitePtr db_;
-    bool has_enrichment_cols_ = false;
+    SchemaCaps caps_;
+    std::shared_ptr<const std::unordered_map<std::string, EnrichmentStatus>> enrichment_status_cache_;
 };
 
 }  // namespace mouse

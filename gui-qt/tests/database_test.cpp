@@ -900,6 +900,360 @@ void test_manual_metadata_edit() {
     }
 }
 
+void test_snippets_phrase_and_close_occurrences() {
+    TempDir dir;
+    const auto db_path = dir.path / "snippets_phrase.db";
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            year INTEGER,
+            venue TEXT,
+            doi TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            pdftotext_content TEXT,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            tags TEXT
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+    )sql");
+
+    const char* fulltext =
+        "First we inspect spin alone and harmonics alone. "
+        "Section 1 introduces spin harmonics in a smooth spherical harmonic basis. "
+        "Section 2 tests spin harmonics right here, followed closely by spin harmonics within fifty chars. "
+        "Section 3 revisits spin alone before spin harmonics enter the regularized inverse problem. "
+        "Section 4 evaluates spin harmonics across higher angular momentum channels. "
+        "Section 5 demonstrates that spin harmonics converge rapidly on refined grids. "
+        "Section 6 concludes with spin harmonics stability bounds for noisy observations.";
+
+    {
+        sqlite3_stmt* stmt = nullptr;
+        assert(sqlite3_prepare_v2(
+                   db.get(),
+                   "INSERT INTO documents (id, file_path, file_name, title, abstract_text, "
+                   "fulltext_content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                   -1, &stmt, nullptr) == SQLITE_OK);
+        mouse::StmtPtr guard(stmt);
+        assert(sqlite3_bind_text(stmt, 1, "snip_doc", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 2, "/tmp/snip.pdf", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 3, "snip.pdf", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 4, "Spin Harmonics Study", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 5, "", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 6, fulltext, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+    }
+    {
+        sqlite3_stmt* stmt = nullptr;
+        assert(sqlite3_prepare_v2(
+                   db.get(),
+                   "INSERT INTO documents_fts (id, title, authors, abstract_text, "
+                   "fulltext_content, tags) VALUES (?1, ?2, '', '', ?3, '[]')",
+                   -1, &stmt, nullptr) == SQLITE_OK);
+        mouse::StmtPtr guard(stmt);
+        assert(sqlite3_bind_text(stmt, 1, "snip_doc", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 2, "Spin Harmonics Study", -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(stmt, 3, fulltext, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_step(stmt) == SQLITE_DONE);
+    }
+    db.reset();
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    const auto snippets =
+        opened->get_search_snippets("snip_doc", "spin harmonics", mouse::SearchField::Text, 50);
+    assert(snippets.size() == 7);
+    for (std::size_t i = 0; i < snippets.size(); ++i) {
+        assert(snippets[i].field == QStringLiteral("Text"));
+        assert(!snippets[i].context_plain.isEmpty());
+        assert(!snippets[i].html.isEmpty());
+        assert(snippets[i].search_term == QStringLiteral("spin harmonics"));
+        assert(snippets[i].occurrence_index == static_cast<int>(i));
+    }
+
+    assert(mouse::Database::exact_word_match("... spin\nharmonics ...", "spin harmonics"));
+    assert(!mouse::Database::exact_word_match("... spin\nharmonic ...", "spin harmonics"));
+}
+
+void test_reference_coalescing_and_batch_doi_update() {
+    TempDir dir;
+    const auto db_path = dir.path / "ref_coalesce.db";
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            volume TEXT,
+            pages TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            pdftotext_content TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            tags TEXT,
+            document_type TEXT NOT NULL DEFAULT 'document',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            title TEXT,
+            authors_json TEXT,
+            year INTEGER,
+            venue TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id)
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, year, venue, doi, processing_status)
+        VALUES
+            ('lib_ref', '/tmp/lib_ref.pdf', 'lib_ref.pdf', 'In-Library Title', 2019,
+             'J. Library', '10.1000/in-lib', 'Enriched'),
+            ('other_paper', '/tmp/other.pdf', 'other.pdf', 'Other Citing Paper', 2023,
+             'Conf', '10.1000/other', 'Enriched'),
+            ('target', '/tmp/target.pdf', 'target.pdf', 'Target Citing Paper', 2024,
+             'Conf', '10.1000/target', 'Enriched');
+
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('lib_ref', 0, 'Alice', 'Smith');
+
+        INSERT INTO references_graph
+            (id, source_document_id, raw_citation, title, authors_json, year, venue, doi,
+             resolved_document_id)
+        VALUES
+            ('sib_0', 'other_paper', 'White (2021) Shared Title', 'Shared Sibling Title',
+             '[{"first_name":"Carol","last_name":"White"}]', 2021, 'IEEE Trans.',
+             '10.1000/shared-doi', NULL),
+            ('ref_0', 'target', '', '', NULL, NULL, '', '10.1000/in-lib', NULL),
+            ('ref_1', 'target', '', '', NULL, NULL, '', '10.1000/shared-doi', NULL),
+            ('ref_2', 'target', '', '', NULL, NULL, '', '10.1000/needs-api', NULL);
+    )sql");
+    db.reset();
+
+    mouse::Database::SchemaCaps caps;
+    auto find_by_doi = [](const std::vector<mouse::PaperReference>& refs, const QString& doi)
+        -> const mouse::PaperReference& {
+        for (const auto& r : refs) {
+            if (r.doi == doi) {
+                return r;
+            }
+        }
+        std::abort();
+    };
+
+    {
+        auto opened = mouse::Database::open_readonly(db_path);
+        assert(opened.has_value());
+        caps = opened->schema_caps();
+
+        const auto refs_res = opened->get_paper_references("target");
+        assert(refs_res.has_value() && refs_res->size() == 3);
+
+        const auto& r_lib = find_by_doi(*refs_res, QStringLiteral("10.1000/in-lib"));
+        assert(r_lib.resolved_document_id == QStringLiteral("lib_ref"));
+        assert(r_lib.title == QStringLiteral("In-Library Title"));
+        assert(r_lib.authors_display == QStringLiteral("Alice Smith"));
+        assert(r_lib.year == 2019);
+        assert(r_lib.venue == QStringLiteral("J. Library"));
+
+        const auto& r_sib = find_by_doi(*refs_res, QStringLiteral("10.1000/shared-doi"));
+        assert(r_sib.resolved_document_id.isEmpty());
+        assert(r_sib.title == QStringLiteral("Shared Sibling Title"));
+        assert(r_sib.authors_display == QStringLiteral("Carol White"));
+        assert(r_sib.year == 2021);
+        assert(r_sib.venue == QStringLiteral("IEEE Trans."));
+
+        const auto& r_api = find_by_doi(*refs_res, QStringLiteral("10.1000/needs-api"));
+        assert(r_api.title.isEmpty());
+    }
+
+    const auto batch_res = mouse::Database::update_references_by_doi(
+        db_path,
+        {mouse::ResolvedRefMetadata{QStringLiteral("10.1000/needs-api"),
+                                    QStringLiteral("Resolved From API"),
+                                    QStringLiteral("Bob Jones"),
+                                    2022,
+                                    QStringLiteral("SIAM J.")}});
+    assert(batch_res.has_value() && *batch_res == 1);
+
+    auto reopened = mouse::Database::open_readonly_lightweight(db_path, caps);
+    assert(reopened.has_value());
+    const auto refs_after = reopened->get_paper_references("target");
+    assert(refs_after.has_value() && refs_after->size() == 3);
+
+    const auto& r_api_after = find_by_doi(*refs_after, QStringLiteral("10.1000/needs-api"));
+    assert(r_api_after.title == QStringLiteral("Resolved From API"));
+    assert(r_api_after.authors_display == QStringLiteral("Bob Jones"));
+    assert(r_api_after.year == 2022);
+    assert(r_api_after.venue == QStringLiteral("SIAM J."));
+}
+
+void test_arxiv_id_update_preserves_doi() {
+    TempDir dir;
+    const auto db_path = dir.path / "arxiv_preserve_doi.db";
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            volume TEXT,
+            pages TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            pdftotext_content TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            tags TEXT,
+            document_type TEXT NOT NULL DEFAULT 'document',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            title TEXT,
+            authors_json TEXT,
+            year INTEGER,
+            venue TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id)
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, doi, arxiv_id,
+                               abstract_text, fulltext_content, processing_status, tags)
+        VALUES
+            ('target', '/tmp/target.pdf', 'target.pdf', 'Original Paper',
+             '10.1190/existing', NULL, '', 'body text', 'Parsed', '["extracted:local"]'),
+            ('doc_meta', '/tmp/doc_meta.pdf', 'doc_meta.pdf', 'Second Paper',
+             '10.1190/existing', NULL, '', 'second body', 'Parsed', '["extracted:local"]');
+
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        VALUES
+            ('target', 'Original Paper', '', '', 'body text', '["extracted:local"]'),
+            ('doc_meta', 'Second Paper', '', '', 'second body', '["extracted:local"]');
+    )sql");
+    db.reset();
+
+    const auto arxiv_res =
+        mouse::Database::update_document_arxiv_id(db_path, "target", "2401.12345");
+    assert(arxiv_res.has_value());
+
+    {
+        auto opened = mouse::Database::open_readonly(db_path);
+        assert(opened.has_value());
+        const auto det = opened->get_paper_details("target");
+        assert(det.has_value() && det->has_value());
+        assert((*det)->arxiv_id == QStringLiteral("2401.12345"));
+        assert((*det)->doi == QStringLiteral("10.1190/existing"));
+    }
+
+    mouse::CrossRefWork work;
+    work.arxiv_id = QStringLiteral("2401.12345");
+    work.doi = QString();
+    work.title = QStringLiteral("arXiv Enriched Paper");
+    work.year = 2024;
+    work.keywords = {QStringLiteral("math.NA"), QStringLiteral("cs.LG")};
+
+    const auto apply_target =
+        mouse::Database::apply_crossref_metadata(db_path, "target", work, false, false);
+    assert(apply_target.has_value());
+
+    const auto apply_meta =
+        mouse::Database::apply_crossref_metadata(db_path, "doc_meta", work, false, false);
+    assert(apply_meta.has_value());
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+    for (const char* id : {"target", "doc_meta"}) {
+        const auto det = opened->get_paper_details(id);
+        assert(det.has_value() && det->has_value());
+        assert((*det)->doi == QStringLiteral("10.1190/existing"));
+        assert((*det)->arxiv_id == QStringLiteral("2401.12345"));
+        assert((*det)->keyword_list.size() == 2);
+        assert((*det)->keyword_list[0] == QStringLiteral("math.NA"));
+        assert((*det)->keyword_list[1] == QStringLiteral("cs.LG"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -914,6 +1268,9 @@ int main() {
     test_mean_centered_anisotropic_similarity();
     test_doi_and_crossref_writes();
     test_manual_metadata_edit();
+    test_snippets_phrase_and_close_occurrences();
+    test_reference_coalescing_and_batch_doi_update();
+    test_arxiv_id_update_preserves_doi();
     std::cout << "All mouse_qt_tests passed.\n";
     return 0;
 }

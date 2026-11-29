@@ -120,6 +120,10 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
         return {};
     }
 
+    if (role == RoleIsAiSimilarity && index.column() == ColSimilarity) {
+        return paper->z_score.has_value() || paper->raw_similarity.has_value();
+    }
+
     const ThemeTokens& t = ThemeManager::instance().tokens();
 
     if (role == Qt::DecorationRole && index.column() == ColTitle) {
@@ -159,45 +163,6 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
         if (index.column() == ColYear) {
             return static_cast<int>(Qt::AlignCenter);
         }
-    }
-
-    if (role == Qt::ToolTipRole) {
-        QString tip = QStringLiteral("%1\n%2").arg(paper->title, paper->file_path);
-        if (paper->similarity.has_value()) {
-            const double s = std::clamp(*paper->similarity, 0.0, 1.0);
-            const int pct = static_cast<int>(std::lround(s * 100.0));
-            QString tier = QStringLiteral("Weak / distant");
-            if (s >= 0.65) {
-                tier = QStringLiteral("Very close");
-            } else if (s >= 0.40) {
-                tier = QStringLiteral("Close");
-            } else if (s >= 0.20) {
-                tier = QStringLiteral("Related");
-            }
-            if (paper->z_score.has_value()) {
-                const double z = *paper->z_score;
-                const QString z_str =
-                    (z >= 0.0) ? QStringLiteral("+%1").arg(z, 0, 'f', 1)
-                               : QString::number(z, 'f', 1);
-                tip.append(QStringLiteral("\nMatch: %1% (%2 · %3σ above library avg)")
-                               .arg(pct)
-                               .arg(tier, z_str));
-            } else {
-                tip.append(QStringLiteral("\nLexical match: %1% (%2)").arg(pct).arg(tier));
-            }
-            if (paper->raw_similarity.has_value()) {
-                tip.append(QStringLiteral("  |  Raw cosine: %1%")
-                               .arg(*paper->raw_similarity * 100.0, 0, 'f', 1));
-            }
-        }
-        if (paper->enrichment_status == EnrichmentStatus::Unresolved) {
-            tip.append(QStringLiteral(
-                "\nStatus: Unresolved (enrichment attempted — verify metadata)"));
-        } else if (paper->enrichment_status == EnrichmentStatus::Pending) {
-            tip.append(QStringLiteral(
-                "\nStatus: Pending enrichment (local extraction only)"));
-        }
-        return tip;
     }
 
     return {};
@@ -500,6 +465,7 @@ void SimilarityDelegate::paint(QPainter* painter,
     }
 
     const double score = std::clamp(score_var.toDouble(), 0.0, 1.0);
+    const bool is_ai = index.data(PaperTableModel::RoleIsAiSimilarity).toBool();
     const ThemeTokens& t = ThemeManager::instance().tokens();
     const bool selected = (option.state & QStyle::State_Selected) != 0;
     const bool active = (option.state & QStyle::State_Active) != 0;
@@ -525,44 +491,72 @@ void SimilarityDelegate::paint(QPainter* painter,
         painter->fillRect(accent_bar, t.accent);
     }
 
-    QColor fill_color = t.status_neutral;
-    if (score >= 0.65) {
-        fill_color = t.status_success;
-    } else if (score >= 0.40) {
-        fill_color = t.status_info;
-    } else if (score >= 0.20) {
-        fill_color = t.status_warning;
-    }
-
     ensure_mono_cache(option.font.pointSizeF());
-    const int label_w = std::max(34, cached_mono_fm_.horizontalAdvance(QStringLiteral("100%")) + 4);
+    const int label_w =
+        std::max(34, cached_mono_fm_.horizontalAdvance(
+                         is_ai ? QStringLiteral("100%") : QStringLiteral("~100%")) +
+                         6);
     const int bar_h = 5;
     const int bar_y = option.rect.top() + (option.rect.height() - bar_h) / 2;
     const int bar_x = option.rect.left() + 8;
     const int bar_w = std::max(14, option.rect.width() - label_w - 18);
     const QRectF track_rect(bar_x, bar_y, bar_w, bar_h);
 
-    const QColor track_color = t.is_dark ? QColor(255, 255, 255, 24) : t.border_subtle;
-    painter->setPen(Qt::NoPen);
-    painter->setBrush(track_color);
-    painter->drawRoundedRect(track_rect, 2.5, 2.5);
+    if (is_ai) {
+        QColor fill_color = t.status_neutral;
+        if (score >= 0.65) {
+            fill_color = t.status_success;
+        } else if (score >= 0.40) {
+            fill_color = t.status_info;
+        } else if (score >= 0.20) {
+            fill_color = t.status_warning;
+        }
 
-    if (score > 0.005) {
-        const double fill_w = std::max(3.0, static_cast<double>(bar_w) * score);
-        const QRectF fill_rect(bar_x, bar_y, std::min(fill_w, static_cast<double>(bar_w)), bar_h);
-        painter->setBrush(fill_color);
-        painter->drawRoundedRect(fill_rect, 2.5, 2.5);
+        const QColor track_color = t.is_dark ? QColor(255, 255, 255, 24) : t.border_subtle;
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(track_color);
+        painter->drawRoundedRect(track_rect, 2.5, 2.5);
+
+        if (score > 0.005) {
+            const double fill_w = std::max(3.0, static_cast<double>(bar_w) * score);
+            const QRectF fill_rect(bar_x, bar_y, std::min(fill_w, static_cast<double>(bar_w)),
+                                   bar_h);
+            painter->setBrush(fill_color);
+            painter->drawRoundedRect(fill_rect, 2.5, 2.5);
+        }
+    } else {
+        // Lexical BM25 fallback: hollow warning-outlined track with a muted amber tint
+        // so users can distinguish lexical matches from AI vector similarity at a glance.
+        QColor outline_color = t.status_warning;
+        outline_color.setAlpha(t.is_dark ? 150 : 170);
+
+        if (score > 0.005) {
+            QColor fill_tint = t.status_warning;
+            fill_tint.setAlpha(t.is_dark ? 105 : 115);
+            const double fill_w = std::max(3.0, static_cast<double>(bar_w) * score);
+            const QRectF fill_rect(bar_x, bar_y, std::min(fill_w, static_cast<double>(bar_w)),
+                                   bar_h);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(fill_tint);
+            painter->drawRoundedRect(fill_rect, 2.5, 2.5);
+        }
+
+        painter->setPen(QPen(outline_color, 1.0));
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRoundedRect(track_rect.adjusted(0.5, 0.5, -0.5, -0.5), 2.5, 2.5);
     }
 
-    const QColor text_color = selected ? (active ? t.text_selected : t.text_primary) : t.text_secondary;
+    const QColor text_color = selected ? (active ? t.text_selected : t.text_primary)
+                                       : (is_ai ? t.text_secondary : t.text_muted);
     painter->setPen(text_color);
     painter->setFont(cached_mono_font_);
     const QRect text_rect(bar_x + bar_w + 4, option.rect.top(),
                           std::max(26, option.rect.right() - (bar_x + bar_w + 10)),
                           option.rect.height());
     const int pct = static_cast<int>(std::lround(score * 100.0));
-    painter->drawText(text_rect, Qt::AlignRight | Qt::AlignVCenter | Qt::TextSingleLine,
-                      QStringLiteral("%1%").arg(pct));
+    const QString label =
+        is_ai ? QStringLiteral("%1%").arg(pct) : QStringLiteral("~%1%").arg(pct);
+    painter->drawText(text_rect, Qt::AlignRight | Qt::AlignVCenter | Qt::TextSingleLine, label);
 
     painter->restore();
 }
