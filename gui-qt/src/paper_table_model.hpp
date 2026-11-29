@@ -3,7 +3,12 @@
 #include "paper.hpp"
 
 #include <QAbstractTableModel>
+#include <QFont>
+#include <QFontMetrics>
+#include <QHash>
+#include <QString>
 #include <QStyledItemDelegate>
+#include <cstdint>
 #include <vector>
 
 namespace mouse {
@@ -33,6 +38,7 @@ public:
 
     [[nodiscard]] const Paper* paper_at(int row) const noexcept;
     [[nodiscard]] int row_for_id(const QString& doc_id) const noexcept;
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
 
     [[nodiscard]] int rowCount(const QModelIndex& parent = QModelIndex()) const override;
     [[nodiscard]] int columnCount(const QModelIndex& parent = QModelIndex()) const override;
@@ -45,9 +51,40 @@ public:
 private:
     std::vector<Paper> papers_;
     QString metric_header_ = QStringLiteral("Sim");
+    std::uint64_t generation_ = 0;
 };
 
-/// Draws a visual horizontal heat-bar + percentage inside `ColSimilarity` cells.
+/// Direct fast-path item delegate bypassing QStyleSheetStyle item matching on QTableView.
+class PaperItemDelegate final : public QStyledItemDelegate {
+    Q_OBJECT
+
+public:
+    explicit PaperItemDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+
+    void initStyleOption(QStyleOptionViewItem* option,
+                         const QModelIndex& index) const override;
+    void paint(QPainter* painter,
+               const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override;
+
+private:
+    void ensure_font_cache(double pt) const;
+
+    mutable double cached_pt_ = -1.0;
+    mutable QString cached_ui_fam_;
+    mutable QString cached_mono_fam_;
+    mutable QFont cached_base_font_;
+    mutable QFont cached_title_font_;
+    mutable QFont cached_mono_font_;
+    mutable QFontMetrics cached_base_fm_{cached_base_font_};
+    mutable QFontMetrics cached_title_fm_{cached_title_font_};
+    mutable QFontMetrics cached_mono_fm_{cached_mono_font_};
+    mutable const PaperTableModel* cached_model_ = nullptr;
+    mutable std::uint64_t cached_generation_ = 0;
+    mutable QHash<std::uint64_t, QString> elide_cache_;
+};
+
+/// Draws a sleek horizontal pill bar + JetBrains Mono percentage inside `ColSimilarity` cells.
 class SimilarityDelegate final : public QStyledItemDelegate {
     Q_OBJECT
 
@@ -57,6 +94,14 @@ public:
     void paint(QPainter* painter,
                const QStyleOptionViewItem& option,
                const QModelIndex& index) const override;
+
+private:
+    void ensure_mono_cache(double pt) const;
+
+    mutable double cached_pt_ = -1.0;
+    mutable QString cached_mono_fam_;
+    mutable QFont cached_mono_font_;
+    mutable QFontMetrics cached_mono_fm_{cached_mono_font_};
 };
 
 }  // namespace mouse

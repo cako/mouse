@@ -8,6 +8,7 @@
 #include <optional>
 
 class QCheckBox;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QNetworkAccessManager;
@@ -38,6 +39,9 @@ public:
 
     [[nodiscard]] Outcome outcome() const noexcept { return outcome_; }
 
+signals:
+    void fetching_changed(bool fetching);
+
 private slots:
     void on_doi_text_changed(const QString& text);
     void on_unlock_toggled(bool unlocked);
@@ -59,6 +63,7 @@ private:
 
     QLabel* file_label_ = nullptr;
     QLabel* title_label_ = nullptr;
+    QFrame* lock_callout_ = nullptr;
     QLabel* lock_warning_label_ = nullptr;
     QLineEdit* doi_edit_ = nullptr;
     QCheckBox* unlock_cb_ = nullptr;

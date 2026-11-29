@@ -1,4 +1,5 @@
 #include "selectable_pdf_view.hpp"
+#include "theme.hpp"
 
 #ifdef MOUSE_HAS_QT_PDF
 #include <QApplication>
@@ -289,11 +290,11 @@ void SelectablePdfView::paintEvent(QPaintEvent* event) {
         return;
     }
 
-    QColor highlight = palette().color(QPalette::Highlight);
+    QColor highlight = ThemeManager::instance().tokens().accent;
     if (!highlight.isValid()) {
-        highlight = QColor(0x1A, 0x73, 0xE8);
+        highlight = palette().color(QPalette::Highlight);
     }
-    highlight.setAlpha(95);
+    highlight.setAlpha(90);
 
     QPainter painter(viewport());
     painter.setRenderHint(QPainter::Antialiasing, true);

@@ -1,10 +1,10 @@
 #include "pdf_thumbnail_widget.hpp"
+#include "theme.hpp"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QLabel>
-#include <QMouseEvent>
+#include <QPainter>
 #include <QProcess>
 #include <QResizeEvent>
 #include <QTimer>
@@ -50,6 +50,143 @@ namespace {
 
 }  // namespace
 
+/// Zero-allocation live-resize canvas: fast blits during splitter drags, deferred HiDPI smooth scale after settle.
+class ThumbnailCanvas final : public QWidget {
+public:
+    explicit ThumbnailCanvas(QWidget* parent = nullptr) : QWidget(parent) {
+        setAttribute(Qt::WA_OpaquePaintEvent, true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setMinimumHeight(220);
+
+        hi_res_timer_ = new QTimer(this);
+        hi_res_timer_->setSingleShot(true);
+        hi_res_timer_->setInterval(180);
+        connect(hi_res_timer_, &QTimer::timeout, this, &ThumbnailCanvas::rebuild_hi_res);
+    }
+
+    void set_live_resize_active(bool active) {
+        if (live_resize_active_ == active) {
+            return;
+        }
+        live_resize_active_ = active;
+        if (!active && !full_pixmap_.isNull()) {
+            hi_res_timer_->stop();
+            rebuild_hi_res();
+        }
+    }
+
+    void set_pixmap(const QPixmap& pm) {
+        full_pixmap_ = pm;
+        fast_pixmap_ = (!pm.isNull() && pm.width() > 260)
+                           ? pm.scaledToWidth(260, Qt::SmoothTransformation)
+                           : pm;
+        placeholder_text_.clear();
+        hi_res_pixmap_ = QPixmap();
+        hi_res_target_size_ = QSize();
+        rebuild_hi_res();
+        update();
+    }
+
+    void show_placeholder(const QString& text) {
+        hi_res_timer_->stop();
+        full_pixmap_ = QPixmap();
+        fast_pixmap_ = QPixmap();
+        hi_res_pixmap_ = QPixmap();
+        hi_res_target_size_ = QSize();
+        placeholder_text_ = text;
+        update();
+    }
+
+    [[nodiscard]] bool has_pixmap() const noexcept { return !full_pixmap_.isNull(); }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        if (!full_pixmap_.isNull() && !live_resize_active_) {
+            hi_res_timer_->start();
+        }
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        const ThemeTokens& t = ThemeManager::instance().tokens();
+        painter.fillRect(rect(), t.bg_well);
+
+        if (full_pixmap_.isNull()) {
+            painter.setPen(t.text_muted);
+            painter.setFont(font());
+            painter.drawText(contentsRect(), Qt::AlignCenter | Qt::TextWordWrap, placeholder_text_);
+            return;
+        }
+
+        const QRect target = target_rect();
+        if (target.isEmpty()) {
+            return;
+        }
+
+        const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+        if (!hi_res_pixmap_.isNull() && hi_res_target_size_ == target.size() &&
+            qFuzzyCompare(hi_res_dpr_, dpr)) {
+            painter.drawPixmap(target.topLeft(), hi_res_pixmap_);
+        } else {
+            // Instant low-bandwidth blit while splitter is actively dragging.
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            painter.drawPixmap(target, fast_pixmap_.isNull() ? full_pixmap_ : fast_pixmap_);
+        }
+
+        painter.setPen(QPen(t.border, 1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(target.adjusted(0, 0, -1, -1));
+    }
+
+private:
+    [[nodiscard]] QRect target_rect() const {
+        const QRect avail = contentsRect().adjusted(1, 1, -1, -1);
+        if (avail.width() <= 4 || avail.height() <= 4 || full_pixmap_.isNull()) {
+            return {};
+        }
+        const QSize fitted = full_pixmap_.size().scaled(avail.size(), Qt::KeepAspectRatio);
+        if (fitted.width() <= 0 || fitted.height() <= 0) {
+            return {};
+        }
+        const int x = avail.left() + (avail.width() - fitted.width()) / 2;
+        const int y = avail.top() + (avail.height() - fitted.height()) / 2;
+        return QRect(x, y, fitted.width(), fitted.height());
+    }
+
+    void rebuild_hi_res() {
+        if (full_pixmap_.isNull()) {
+            return;
+        }
+        const QRect target = target_rect();
+        if (target.isEmpty()) {
+            return;
+        }
+        const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+        if (!hi_res_pixmap_.isNull() && hi_res_target_size_ == target.size() &&
+            qFuzzyCompare(hi_res_dpr_, dpr)) {
+            return;
+        }
+        const QSize phys_target(std::max(1, static_cast<int>(target.width() * dpr)),
+                                std::max(1, static_cast<int>(target.height() * dpr)));
+        hi_res_pixmap_ =
+            full_pixmap_.scaled(phys_target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        hi_res_pixmap_.setDevicePixelRatio(dpr);
+        hi_res_target_size_ = target.size();
+        hi_res_dpr_ = dpr;
+        update();
+    }
+
+    QPixmap full_pixmap_;
+    QPixmap fast_pixmap_;
+    QPixmap hi_res_pixmap_;
+    QSize hi_res_target_size_;
+    qreal hi_res_dpr_ = 1.0;
+    QString placeholder_text_;
+    QTimer* hi_res_timer_ = nullptr;
+    bool live_resize_active_ = false;
+};
+
 PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
     setObjectName(QStringLiteral("pdfThumbnailFrame"));
     setFrameShape(QFrame::StyledPanel);
@@ -57,28 +194,20 @@ PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
     setMinimumWidth(220);
 
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(6, 6, 6, 6);
-    layout->setSpacing(4);
+    layout->setContentsMargins(10, 8, 10, 8);
+    layout->setSpacing(6);
 
-    image_label_ = new QLabel(this);
-    image_label_->setObjectName(QStringLiteral("pdfThumbnailImage"));
-    image_label_->setAlignment(Qt::AlignCenter);
-    image_label_->setMinimumHeight(290);
-    image_label_->setWordWrap(true);
-    image_label_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    canvas_ = new ThumbnailCanvas(this);
+    canvas_->setObjectName(QStringLiteral("pdfThumbnailImage"));
 
-    caption_label_ = new QLabel(this);
-    caption_label_->setObjectName(QStringLiteral("pdfThumbnailCaption"));
-    caption_label_->setAlignment(Qt::AlignCenter);
-    caption_label_->setWordWrap(false);
-
-    layout->addWidget(image_label_, 1);
-    layout->addWidget(caption_label_);
+    layout->addWidget(canvas_, 1);
 
     debounce_timer_ = new QTimer(this);
     debounce_timer_->setSingleShot(true);
     debounce_timer_->setInterval(60);
     connect(debounce_timer_, &QTimer::timeout, this, &PdfThumbnailWidget::start_pending_preview);
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, canvas_,
+            qOverload<>(&QWidget::update));
 
     clear();
 }
@@ -89,7 +218,7 @@ PdfThumbnailWidget::~PdfThumbnailWidget() {
 
 void PdfThumbnailWidget::set_paper(const QString& doc_id, const QString& file_path) {
     if (doc_id == pending_doc_id_ && file_path == pending_path_ &&
-        (!full_pixmap_.isNull() || render_proc_ != nullptr)) {
+        (canvas_->has_pixmap() || render_proc_ != nullptr)) {
         return;
     }
 
@@ -104,17 +233,18 @@ void PdfThumbnailWidget::clear() {
     pending_doc_id_.clear();
     pending_path_.clear();
     active_doc_id_.clear();
-    full_pixmap_ = QPixmap();
-    has_valid_pdf_ = false;
-    setCursor(Qt::ArrowCursor);
-    show_placeholder(QStringLiteral("Select a paper"));
-    caption_label_->setText(QStringLiteral("Preview"));
+    canvas_->show_placeholder(QStringLiteral("Select a paper"));
 }
 
 void PdfThumbnailWidget::apply_font(const QFont& base_font) {
     setFont(base_font);
-    image_label_->setFont(base_font);
-    caption_label_->setFont(base_font);
+    canvas_->setFont(base_font);
+}
+
+void PdfThumbnailWidget::set_live_resize_active(bool active) {
+    if (canvas_ != nullptr) {
+        canvas_->set_live_resize_active(active);
+    }
 }
 
 void PdfThumbnailWidget::start_pending_preview() {
@@ -122,34 +252,24 @@ void PdfThumbnailWidget::start_pending_preview() {
     const QString resolved = expand_home_path(pending_path_);
 
     active_doc_id_ = doc_id;
-    full_pixmap_ = QPixmap();
 
     if (resolved.isEmpty() || !QFileInfo::exists(resolved) ||
         !resolved.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
         cancel_render(false);
-        has_valid_pdf_ = false;
-        setCursor(Qt::ArrowCursor);
         show_placeholder(QStringLiteral("No PDF preview"));
-        caption_label_->setText(QStringLiteral("No PDF"));
         return;
     }
-
-    has_valid_pdf_ = true;
-    setCursor(Qt::PointingHandCursor);
 
     const QString cache_path = thumbnail_cache_path(doc_id);
     QPixmap cached;
     if (QFileInfo::exists(cache_path) && cached.load(cache_path)) {
         cancel_render(false);
-        full_pixmap_ = cached;
-        update_scaled_pixmap();
-        caption_label_->setText(QStringLiteral("Page 1  (click to open)"));
+        canvas_->set_pixmap(cached);
         return;
     }
 
     cancel_render(false);
     show_placeholder(QStringLiteral("Rendering preview..."));
-    caption_label_->setText(QStringLiteral("Loading..."));
 
     in_flight_doc_id_ = doc_id;
     in_flight_cache_path_ = cache_path;
@@ -176,13 +296,9 @@ void PdfThumbnailWidget::start_pending_preview() {
                     if (out.open(QIODevice::WriteOnly)) {
                         out.write(png_bytes);
                     }
-                    full_pixmap_ = rendered;
-                    update_scaled_pixmap();
-                    caption_label_->setText(QStringLiteral("Page 1  (click to open)"));
+                    canvas_->set_pixmap(rendered);
                 } else {
-                    full_pixmap_ = QPixmap();
                     show_placeholder(QStringLiteral("Preview unavailable"));
-                    caption_label_->setText(QStringLiteral("Page 1 unavailable"));
                 }
             });
 
@@ -192,9 +308,7 @@ void PdfThumbnailWidget::start_pending_preview() {
         }
         proc->deleteLater();
         if (doc_id == active_doc_id_) {
-            full_pixmap_ = QPixmap();
             show_placeholder(QStringLiteral("pdftoppm unavailable"));
-            caption_label_->setText(QStringLiteral("Preview unavailable"));
         }
     });
 
@@ -225,40 +339,8 @@ void PdfThumbnailWidget::cancel_render(bool deleting) {
     }
 }
 
-void PdfThumbnailWidget::update_scaled_pixmap() {
-    if (full_pixmap_.isNull()) {
-        return;
-    }
-    const QSize target = image_label_->contentsRect().size();
-    if (target.width() <= 4 || target.height() <= 4) {
-        return;
-    }
-    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
-    const QSize phys_target(static_cast<int>(target.width() * dpr),
-                            static_cast<int>(target.height() * dpr));
-    QPixmap scaled = full_pixmap_.scaled(phys_target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    scaled.setDevicePixelRatio(dpr);
-    image_label_->setText(QString());
-    image_label_->setPixmap(scaled);
-}
-
 void PdfThumbnailWidget::show_placeholder(const QString& text) {
-    image_label_->setPixmap(QPixmap());
-    image_label_->setText(text);
-}
-
-void PdfThumbnailWidget::resizeEvent(QResizeEvent* event) {
-    QFrame::resizeEvent(event);
-    update_scaled_pixmap();
-}
-
-void PdfThumbnailWidget::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && has_valid_pdf_) {
-        emit activated();
-        event->accept();
-        return;
-    }
-    QFrame::mousePressEvent(event);
+    canvas_->show_placeholder(text);
 }
 
 }  // namespace mouse

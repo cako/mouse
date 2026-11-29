@@ -1,12 +1,15 @@
 #include "doi_crossref_dialog.hpp"
 
 #include "database.hpp"
+#include "icons.hpp"
+#include "theme.hpp"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
 #include <QColor>
 #include <QFont>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -17,6 +20,7 @@
 #include <QNetworkRequest>
 #include <QPushButton>
 #include <QStringList>
+#include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
@@ -96,22 +100,24 @@ DoiCrossRefDialog::~DoiCrossRefDialog() {
 
 void DoiCrossRefDialog::setup_ui() {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(14, 14, 14, 12);
-    root->setSpacing(10);
+    root->setContentsMargins(18, 16, 18, 16);
+    root->setSpacing(12);
 
     auto* info_form = new QFormLayout();
-    info_form->setHorizontalSpacing(10);
-    info_form->setVerticalSpacing(4);
+    info_form->setHorizontalSpacing(12);
+    info_form->setVerticalSpacing(6);
 
     file_label_ = new QLabel(details_.file_name.isEmpty() ? details_.file_path : details_.file_name,
                              this);
+    file_label_->setObjectName(QStringLiteral("detailsMetaLabel"));
+    file_label_->setFont(ThemeManager::instance().mono_font());
     file_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     file_label_->setWordWrap(true);
 
     title_label_ =
         new QLabel(details_.title.isEmpty() ? QStringLiteral("(Untitled)") : details_.title, this);
     QFont title_font = title_label_->font();
-    title_font.setBold(true);
+    title_font.setWeight(QFont::DemiBold);
     title_label_->setFont(title_font);
     title_label_->setWordWrap(true);
     title_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -120,24 +126,32 @@ void DoiCrossRefDialog::setup_ui() {
     info_form->addRow(QStringLiteral("Current Title:"), title_label_);
     root->addLayout(info_form);
 
-    lock_warning_label_ = new QLabel(this);
-    lock_warning_label_->setObjectName(QStringLiteral("detailsUnresolvedBadge"));
+    lock_callout_ = new QFrame(this);
+    lock_callout_->setObjectName(QStringLiteral("calloutWarning"));
+    auto* callout_layout = new QHBoxLayout(lock_callout_);
+    callout_layout->setContentsMargins(6, 4, 6, 4);
+    callout_layout->setSpacing(8);
+
+    lock_warning_label_ = new QLabel(lock_callout_);
+    lock_warning_label_->setObjectName(QStringLiteral("calloutWarningLabel"));
     lock_warning_label_->setWordWrap(true);
+    callout_layout->addWidget(lock_warning_label_, 1);
     if (!original_doi_.isEmpty()) {
         lock_warning_label_->setText(
             QStringLiteral("Locked: this paper already has DOI \"%1\". Check \"Unlock DOI\" "
                            "only if you intentionally want to replace it.")
                 .arg(original_doi_));
     } else {
-        lock_warning_label_->hide();
+        lock_callout_->hide();
     }
-    root->addWidget(lock_warning_label_);
+    root->addWidget(lock_callout_);
 
     auto* doi_row = new QHBoxLayout();
     doi_row->setSpacing(8);
 
     auto* doi_lbl = new QLabel(QStringLiteral("DOI:"), this);
     doi_edit_ = new QLineEdit(original_doi_, this);
+    doi_edit_->setFont(ThemeManager::instance().mono_font());
     doi_edit_->setPlaceholderText(QStringLiteral("10.xxxx/... or https://doi.org/10.xxxx/..."));
 
     unlock_cb_ = new QCheckBox(QStringLiteral("Unlock DOI"), this);
@@ -151,9 +165,11 @@ void DoiCrossRefDialog::setup_ui() {
     }
 
     fetch_btn_ = new QPushButton(QStringLiteral("Fetch from CrossRef"), this);
-    fetch_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    fetch_btn_->setObjectName(QStringLiteral("secondaryButton"));
+    fetch_btn_->setIcon(
+        icon(IconId::Search, ThemeManager::instance().tokens().text_secondary, 14));
     save_doi_btn_ = new QPushButton(QStringLiteral("Save DOI Only"), this);
-    save_doi_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    save_doi_btn_->setObjectName(QStringLiteral("secondaryButton"));
 
     doi_row->addWidget(doi_lbl);
     doi_row->addWidget(doi_edit_, 1);
@@ -173,14 +189,14 @@ void DoiCrossRefDialog::setup_ui() {
     diff_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     diff_table_->setSelectionMode(QAbstractItemView::NoSelection);
     diff_table_->setWordWrap(true);
-    diff_table_->setAlternatingRowColors(true);
+    diff_table_->setAlternatingRowColors(false);
     diff_table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     diff_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     diff_table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     root->addWidget(diff_table_, 1);
 
     auto* opts_row = new QHBoxLayout();
-    opts_row->setSpacing(12);
+    opts_row->setSpacing(14);
     replace_refs_cb_ = new QCheckBox(QStringLiteral("Replace parsed references from CrossRef"), this);
     replace_refs_cb_->setChecked(true);
     replace_refs_cb_->setEnabled(false);
@@ -197,15 +213,17 @@ void DoiCrossRefDialog::setup_ui() {
         QStringLiteral("Enter or verify the DOI, click \"Fetch from CrossRef\" to preview changes, "
                        "then click \"Apply CrossRef Update\"."),
         this);
+    fetch_status_label_->setObjectName(QStringLiteral("dialogStatusLabel"));
+    fetch_status_label_->setProperty("error", false);
     fetch_status_label_->setWordWrap(true);
     root->addWidget(fetch_status_label_);
 
     auto* btn_row = new QHBoxLayout();
     btn_row->setSpacing(8);
     cancel_btn_ = new QPushButton(QStringLiteral("Cancel"), this);
-    cancel_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    cancel_btn_->setObjectName(QStringLiteral("ghostButton"));
     apply_btn_ = new QPushButton(QStringLiteral("Apply CrossRef Update"), this);
-    apply_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    apply_btn_->setObjectName(QStringLiteral("primaryButton"));
     apply_btn_->setEnabled(false);
 
     btn_row->addStretch(1);
@@ -219,6 +237,11 @@ void DoiCrossRefDialog::setup_ui() {
     connect(save_doi_btn_, &QPushButton::clicked, this, &DoiCrossRefDialog::save_doi_only);
     connect(apply_btn_, &QPushButton::clicked, this, &DoiCrossRefDialog::apply_crossref_update);
     connect(cancel_btn_, &QPushButton::clicked, this, &QDialog::reject);
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
+        const ThemeTokens& t = ThemeManager::instance().tokens();
+        const bool busy = (active_reply_ != nullptr);
+        fetch_btn_->setIcon(icon(busy ? IconId::Hourglass : IconId::Search, t.text_secondary, 14));
+    });
 }
 
 void DoiCrossRefDialog::on_doi_text_changed(const QString&) {
@@ -262,6 +285,10 @@ void DoiCrossRefDialog::update_action_states() {
     doi_edit_->setEnabled(!busy);
     unlock_cb_->setEnabled(!busy);
     fetch_btn_->setEnabled(!busy && valid);
+    fetch_btn_->setText(busy ? QStringLiteral("Fetching...")
+                             : QStringLiteral("Fetch from CrossRef"));
+    fetch_btn_->setIcon(icon(busy ? IconId::Hourglass : IconId::Search,
+                             ThemeManager::instance().tokens().text_secondary, 14));
     save_doi_btn_->setEnabled(!busy && unlocked && valid && changed);
     apply_btn_->setEnabled(!busy && fetched_work_.has_value());
 
@@ -281,11 +308,9 @@ void DoiCrossRefDialog::update_action_states() {
 
 void DoiCrossRefDialog::set_status(const QString& text, bool is_error) {
     fetch_status_label_->setText(text);
-    if (is_error) {
-        fetch_status_label_->setStyleSheet(QStringLiteral("color: #E05D44; font-weight: 600;"));
-    } else {
-        fetch_status_label_->setStyleSheet(QString());
-    }
+    fetch_status_label_->setProperty("error", is_error);
+    fetch_status_label_->style()->unpolish(fetch_status_label_);
+    fetch_status_label_->style()->polish(fetch_status_label_);
 }
 
 void DoiCrossRefDialog::populate_preview_table(const CrossRefWork* work) {
@@ -339,26 +364,35 @@ void DoiCrossRefDialog::populate_preview_table(const CrossRefWork* work) {
          QString::number(details_.total_references_count), new_refs},
     };
 
+    const ThemeTokens& t = ThemeManager::instance().tokens();
     diff_table_->setRowCount(static_cast<int>(rows.size()));
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
         const auto& row = rows[static_cast<std::size_t>(r)];
         auto* f_item = new QTableWidgetItem(row.field);
         QFont bf = f_item->font();
-        bf.setBold(true);
+        bf.setWeight(QFont::DemiBold);
         f_item->setFont(bf);
+        f_item->setForeground(t.text_secondary);
 
         auto* cur_item =
             new QTableWidgetItem(row.current.isEmpty() ? QStringLiteral("—") : row.current);
+        if (row.current.isEmpty()) {
+            cur_item->setForeground(t.text_muted);
+        }
         auto* new_item =
             new QTableWidgetItem(work == nullptr
                                      ? QStringLiteral("(not fetched)")
                                      : (row.incoming.isEmpty() ? QStringLiteral("—") : row.incoming));
 
-        if (work != nullptr && !row.incoming.isEmpty() &&
-            row.current.simplified().compare(row.incoming.simplified(), Qt::CaseInsensitive) != 0) {
+        if (work == nullptr || row.incoming.isEmpty()) {
+            new_item->setForeground(t.text_muted);
+        } else if (row.current.simplified().compare(row.incoming.simplified(),
+                                                    Qt::CaseInsensitive) != 0) {
             QFont inc_font = new_item->font();
-            inc_font.setBold(true);
+            inc_font.setWeight(QFont::DemiBold);
             new_item->setFont(inc_font);
+            new_item->setBackground(t.status_success_bg);
+            new_item->setForeground(t.status_success);
         }
 
         diff_table_->setItem(r, 0, f_item);
@@ -375,6 +409,7 @@ void DoiCrossRefDialog::fetch_from_crossref() {
         return;
     }
 
+    const bool was_busy = (active_reply_ != nullptr);
     if (active_reply_ != nullptr) {
         disconnect(active_reply_, nullptr, this, nullptr);
         active_reply_->abort();
@@ -398,10 +433,14 @@ void DoiCrossRefDialog::fetch_from_crossref() {
 
     active_reply_ = nam_->get(req);
     update_action_states();
+    if (!was_busy) {
+        emit fetching_changed(true);
+    }
 
     connect(active_reply_, &QNetworkReply::finished, this, [this]() {
         QNetworkReply* reply = active_reply_;
         active_reply_ = nullptr;
+        emit fetching_changed(false);
         if (reply == nullptr) {
             update_action_states();
             return;

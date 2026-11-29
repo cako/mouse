@@ -58,9 +58,12 @@ struct AppSettings {
     static constexpr int kFactoryZoomLevel = 0;
 
     ThemeMode theme = ThemeMode::System;
+    QString theme_id;
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Normal;
     bool pdf_outline_visible = false;
+    PdfZoomMode pdf_zoom_mode = PdfZoomMode::FitWidth;
+    double pdf_zoom_factor = 1.0;
     int zoom_level = kFactoryZoomLevel;
     WindowGeometry window;
     std::vector<int> column_widths;

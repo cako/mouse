@@ -29,6 +29,8 @@ void test_factory_defaults() {
     const mouse::AppSettings defaults;
     assert(defaults.theme == mouse::ThemeMode::System);
     assert(defaults.pdf_open_mode == mouse::PdfOpenMode::InApp);
+    assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
+    assert(defaults.pdf_zoom_factor == 1.0);
     assert(defaults.zoom_level == 0);
     assert(mouse::AppSettings::kFactoryZoomLevel == 0);
 }
@@ -47,9 +49,12 @@ void test_round_trip_and_clamping() {
 
     mouse::AppSettings s;
     s.theme = mouse::ThemeMode::Dark;
+    s.theme_id = QStringLiteral("warm_dark");
     s.pdf_open_mode = mouse::PdfOpenMode::External;
     s.pdf_color_mode = mouse::PdfColorMode::Sepia;
     s.pdf_outline_visible = true;
+    s.pdf_zoom_mode = mouse::PdfZoomMode::Custom;
+    s.pdf_zoom_factor = 1.65;
     s.zoom_level = 3;
     s.pdf_positions["doc_a"] = mouse::PdfReadingState{12, mouse::PdfZoomMode::FitContent, 1.45};
     s.pdf_positions["doc_b"] = mouse::PdfReadingState{-5, mouse::PdfZoomMode::Custom, 9.5};
@@ -61,9 +66,12 @@ void test_round_trip_and_clamping() {
 
     const auto loaded = mouse::load_settings(cfg_path);
     assert(loaded.theme == mouse::ThemeMode::Dark);
+    assert(loaded.theme_id == QStringLiteral("warm_dark"));
     assert(loaded.pdf_open_mode == mouse::PdfOpenMode::External);
     assert(loaded.pdf_color_mode == mouse::PdfColorMode::Sepia);
     assert(loaded.pdf_outline_visible);
+    assert(loaded.pdf_zoom_mode == mouse::PdfZoomMode::Custom);
+    assert(loaded.pdf_zoom_factor > 1.64 && loaded.pdf_zoom_factor < 1.66);
     assert(loaded.zoom_level == 3);
     assert(loaded.pdf_positions.at("doc_a").page == 12);
     assert(loaded.pdf_positions.at("doc_a").zoom_mode == mouse::PdfZoomMode::FitContent);
@@ -78,20 +86,26 @@ void test_round_trip_and_clamping() {
 
     s.theme = mouse::ThemeMode::Light;
     s.pdf_open_mode = mouse::PdfOpenMode::InApp;
+    s.pdf_zoom_mode = mouse::PdfZoomMode::FitContent;
+    s.pdf_zoom_factor = 9.5;
     s.zoom_level = 999;
     assert(mouse::save_settings(cfg_path, s));
     const auto clamped_high = mouse::load_settings(cfg_path);
     assert(clamped_high.theme == mouse::ThemeMode::Light);
     assert(clamped_high.pdf_open_mode == mouse::PdfOpenMode::InApp);
+    assert(clamped_high.pdf_zoom_mode == mouse::PdfZoomMode::FitContent);
+    assert(clamped_high.pdf_zoom_factor == 4.0);
     assert(clamped_high.zoom_level == mouse::AppSettings::kMaxZoomLevel);
 
     assert(mouse::pdf_open_mode_from_string("unknown") == mouse::PdfOpenMode::InApp);
 
     s.theme = mouse::ThemeMode::System;
+    s.pdf_zoom_factor = 0.01;
     s.zoom_level = -999;
     assert(mouse::save_settings(cfg_path, s));
     const auto clamped_low = mouse::load_settings(cfg_path);
     assert(clamped_low.theme == mouse::ThemeMode::System);
+    assert(clamped_low.pdf_zoom_factor == 0.25);
     assert(clamped_low.zoom_level == mouse::AppSettings::kMinZoomLevel);
 }
 
@@ -156,6 +170,7 @@ void test_window_geometry_and_layout() {
     }
     const auto min_loaded = mouse::load_settings(minimal_path);
     assert(min_loaded.theme == mouse::ThemeMode::Dark);
+    assert(min_loaded.theme_id.isEmpty());
     assert(min_loaded.zoom_level == 3);
     assert(min_loaded.column_widths.empty());
     assert(!min_loaded.window.width.has_value());

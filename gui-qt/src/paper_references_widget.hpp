@@ -6,9 +6,12 @@
 #include <QWidget>
 #include <vector>
 
+class QAction;
 class QFont;
+class QHideEvent;
 class QLabel;
 class QLineEdit;
+class QShowEvent;
 class QToolButton;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -33,19 +36,26 @@ signals:
     void search_title_requested(const QString& title);
     void status_message(const QString& msg);
 
+protected:
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
+
 private:
     void rebuild_tree();
+    void refresh_icons();
     void activate_item(QTreeWidgetItem* item);
     void show_context_menu(const QPoint& pos);
     [[nodiscard]] const PaperReference* ref_for_item(const QTreeWidgetItem* item) const noexcept;
 
     QLineEdit* filter_edit_ = nullptr;
+    QAction* filter_icon_action_ = nullptr;
     QToolButton* in_library_btn_ = nullptr;
     QLabel* summary_label_ = nullptr;
     QTreeWidget* tree_ = nullptr;
     QLabel* empty_label_ = nullptr;
 
     std::vector<PaperReference> references_;
+    bool tree_dirty_ = false;
 };
 
 }  // namespace mouse

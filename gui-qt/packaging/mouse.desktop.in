@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Mouse
+Comment=AI-first research paper manager and PDF reader
+Exec=@MOUSE_DESKTOP_EXEC@ %F
+Icon=mouseion
+Terminal=false
+Categories=Education;Science;Office;
+StartupWMClass=mouse

@@ -173,6 +173,9 @@ AppSettings load_settings(const std::filesystem::path& path) {
     if (obj.contains(QStringLiteral("theme")) && obj.value(QStringLiteral("theme")).isString()) {
         settings.theme = theme_mode_from_string(obj.value(QStringLiteral("theme")).toString());
     }
+    if (obj.contains(QStringLiteral("theme_id")) && obj.value(QStringLiteral("theme_id")).isString()) {
+        settings.theme_id = obj.value(QStringLiteral("theme_id")).toString().trimmed();
+    }
     if (obj.contains(QStringLiteral("pdf_open_mode")) &&
         obj.value(QStringLiteral("pdf_open_mode")).isString()) {
         settings.pdf_open_mode =
@@ -185,6 +188,15 @@ AppSettings load_settings(const std::filesystem::path& path) {
     }
     if (obj.value(QStringLiteral("pdf_outline_visible")).isBool()) {
         settings.pdf_outline_visible = obj.value(QStringLiteral("pdf_outline_visible")).toBool();
+    }
+    if (obj.value(QStringLiteral("pdf_zoom_mode")).isString()) {
+        settings.pdf_zoom_mode =
+            pdf_zoom_mode_from_string(obj.value(QStringLiteral("pdf_zoom_mode")).toString());
+    }
+    if (obj.value(QStringLiteral("pdf_zoom_factor")).isDouble()) {
+        settings.pdf_zoom_factor =
+            std::clamp(obj.value(QStringLiteral("pdf_zoom_factor")).toDouble(1.0),
+                       kMinPdfZoomFactor, kMaxPdfZoomFactor);
     }
     if (obj.contains(QStringLiteral("zoom_level")) &&
         obj.value(QStringLiteral("zoom_level")).isDouble()) {
@@ -292,9 +304,15 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
 
     QJsonObject obj;
     obj.insert(QStringLiteral("theme"), theme_mode_to_string(settings.theme));
+    if (!settings.theme_id.isEmpty()) {
+        obj.insert(QStringLiteral("theme_id"), settings.theme_id);
+    }
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
     obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);
+    obj.insert(QStringLiteral("pdf_zoom_mode"), pdf_zoom_mode_to_string(settings.pdf_zoom_mode));
+    obj.insert(QStringLiteral("pdf_zoom_factor"),
+               std::clamp(settings.pdf_zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
     obj.insert(QStringLiteral("zoom_level"),
                std::clamp(settings.zoom_level, AppSettings::kMinZoomLevel,
                           AppSettings::kMaxZoomLevel));

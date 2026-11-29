@@ -1,0 +1,34 @@
+<RCC>
+    <qresource prefix="/fonts">
+        <file alias="Inter-Regular.ttf">resources/fonts/Inter-Regular.ttf</file>
+        <file alias="Inter-Medium.ttf">resources/fonts/Inter-Medium.ttf</file>
+        <file alias="Inter-SemiBold.ttf">resources/fonts/Inter-SemiBold.ttf</file>
+        <file alias="Inter-Bold.ttf">resources/fonts/Inter-Bold.ttf</file>
+        <file alias="JetBrainsMono-Regular.ttf">resources/fonts/JetBrainsMono-Regular.ttf</file>
+    </qresource>
+    <qresource prefix="/icons/dark">
+        <file alias="mouse-icon-16.png">resources/icons/dark/mouse-icon-16.png</file>
+        <file alias="mouse-icon-24.png">resources/icons/dark/mouse-icon-24.png</file>
+        <file alias="mouse-icon-32.png">resources/icons/dark/mouse-icon-32.png</file>
+        <file alias="mouse-icon-48.png">resources/icons/dark/mouse-icon-48.png</file>
+        <file alias="mouse-icon-64.png">resources/icons/dark/mouse-icon-64.png</file>
+        <file alias="mouse-icon-128.png">resources/icons/dark/mouse-icon-128.png</file>
+        <file alias="mouse-icon-256.png">resources/icons/dark/mouse-icon-256.png</file>
+    </qresource>
+    <qresource prefix="/icons/light">
+        <file alias="mouse-icon-16.png">resources/icons/light/mouse-icon-16.png</file>
+        <file alias="mouse-icon-24.png">resources/icons/light/mouse-icon-24.png</file>
+        <file alias="mouse-icon-32.png">resources/icons/light/mouse-icon-32.png</file>
+        <file alias="mouse-icon-48.png">resources/icons/light/mouse-icon-48.png</file>
+        <file alias="mouse-icon-64.png">resources/icons/light/mouse-icon-64.png</file>
+        <file alias="mouse-icon-128.png">resources/icons/light/mouse-icon-128.png</file>
+        <file alias="mouse-icon-256.png">resources/icons/light/mouse-icon-256.png</file>
+    </qresource>
+    <qresource prefix="/themes">
+        <file alias="base.qss">themes/base.qss</file>
+        <file alias="slate_dark.json">themes/slate_dark.json</file>
+        <file alias="slate_light.json">themes/slate_light.json</file>
+        <file alias="warm_dark.json">themes/warm_dark.json</file>
+        <file alias="warm_light.json">themes/warm_light.json</file>
+    </qresource>
+</RCC>

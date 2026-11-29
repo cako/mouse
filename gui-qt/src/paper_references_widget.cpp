@@ -1,16 +1,26 @@
 #include "paper_references_widget.hpp"
+#include "icons.hpp"
+#include "theme.hpp"
 
 #include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QDesktopServices>
 #include <QFont>
+#include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QPainter>
+#include <QShowEvent>
 #include <QStringList>
+#include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -23,6 +33,68 @@ namespace mouse {
 namespace {
 
 constexpr int kRoleRefIndex = Qt::UserRole;
+constexpr int kRoleInLibrary = Qt::UserRole + 1;
+constexpr int kRoleYearText = Qt::UserRole + 2;
+
+class ReferenceBadgeDelegate final : public QStyledItemDelegate {
+public:
+    explicit ReferenceBadgeDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+
+    void paint(QPainter* painter,
+               const QStyleOptionViewItem& option,
+               const QModelIndex& index) const override {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        QStyle* style = opt.widget ? opt.widget->style() : QApplication::style();
+        opt.text.clear();
+        style->drawPrimitive(QStyle::PE_PanelItemViewItem, &opt, painter, opt.widget);
+
+        const ThemeTokens& t = ThemeManager::instance().tokens();
+        const bool in_lib = index.data(kRoleInLibrary).toBool();
+        const QString year_text = index.data(kRoleYearText).toString();
+        const double base_pt = opt.font.pointSizeF();
+        const QFont mono = ThemeManager::instance().mono_font(
+            base_pt > 1.0 ? std::max(7.5, base_pt - 0.5) : -1.0);
+        const QFontMetrics mono_fm(mono);
+
+        if (in_lib) {
+            QFont badge_font = ThemeManager::instance().ui_font(
+                base_pt > 2.0 ? std::max(7.0, base_pt - 1.8) : -1.0, QFont::DemiBold);
+            const QFontMetrics badge_fm(badge_font);
+            const QString badge_text = QStringLiteral("In Lib");
+            const int badge_w = std::min(opt.rect.width() - 8, badge_fm.horizontalAdvance(badge_text) + 12);
+            const int badge_h = badge_fm.height() + 4;
+            const int top_y = opt.rect.top() + 5;
+            const QRectF pill_rect(opt.rect.left() + (opt.rect.width() - badge_w) / 2.0,
+                                   top_y, badge_w, badge_h);
+
+            painter->setPen(QPen(t.status_success_border, 1.0));
+            painter->setBrush(t.status_success_bg);
+            painter->drawRoundedRect(pill_rect, 4.0, 4.0);
+
+            painter->setPen(t.status_success);
+            painter->setFont(badge_font);
+            painter->drawText(pill_rect, Qt::AlignCenter, badge_text);
+
+            const QRect year_rect(opt.rect.left(), top_y + badge_h + 2,
+                                  opt.rect.width(), mono_fm.height() + 2);
+            painter->setPen(t.text_muted);
+            painter->setFont(mono);
+            painter->drawText(year_rect, Qt::AlignHCenter | Qt::AlignTop, year_text);
+        } else {
+            const QRect year_rect = opt.rect.adjusted(4, 5, -4, -4);
+            painter->setPen(t.text_muted);
+            painter->setFont(mono);
+            painter->drawText(year_rect, Qt::AlignHCenter | Qt::AlignTop, year_text);
+        }
+
+        painter->restore();
+    }
+};
 
 [[nodiscard]] QString build_ref_display_text(const PaperReference& ref) {
     QString text;
@@ -68,18 +140,20 @@ constexpr int kRoleRefIndex = Qt::UserRole;
 
 PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(8, 8, 8, 8);
-    root->setSpacing(6);
+    root->setContentsMargins(12, 12, 12, 12);
+    root->setSpacing(8);
 
     auto* filter_row = new QHBoxLayout();
     filter_row->setSpacing(6);
 
     filter_edit_ = new QLineEdit(this);
+    filter_edit_->setObjectName(QStringLiteral("searchInput"));
     filter_edit_->setClearButtonEnabled(true);
     filter_edit_->setPlaceholderText(QStringLiteral("Filter references..."));
+    filter_icon_action_ = filter_edit_->addAction(QIcon(), QLineEdit::LeadingPosition);
 
     in_library_btn_ = new QToolButton(this);
-    in_library_btn_->setObjectName(QStringLiteral("scopeButton"));
+    in_library_btn_->setObjectName(QStringLiteral("filterChipButton"));
     in_library_btn_->setText(QStringLiteral("In Library"));
     in_library_btn_->setCheckable(true);
     in_library_btn_->setFocusPolicy(Qt::NoFocus);
@@ -97,14 +171,15 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
     tree_->setColumnCount(2);
     tree_->setHeaderLabels({QStringLiteral("Ref"), QStringLiteral("Reference")});
     tree_->setRootIsDecorated(false);
-    tree_->setAlternatingRowColors(true);
+    tree_->setAlternatingRowColors(false);
     tree_->setWordWrap(true);
     tree_->setUniformRowHeights(false);
     tree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tree_->setSelectionMode(QAbstractItemView::SingleSelection);
     tree_->setContextMenuPolicy(Qt::CustomContextMenu);
     tree_->header()->setStretchLastSection(true);
-    tree_->setColumnWidth(0, 72);
+    tree_->setColumnWidth(0, 74);
+    tree_->setItemDelegateForColumn(0, new ReferenceBadgeDelegate(tree_));
     root->addWidget(tree_, 1);
 
     empty_label_ = new QLabel(QStringLiteral("No parsed references for this paper."), this);
@@ -112,8 +187,22 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
     empty_label_->setAlignment(Qt::AlignCenter);
     root->addWidget(empty_label_, 1);
 
-    connect(filter_edit_, &QLineEdit::textChanged, this, [this]() { rebuild_tree(); });
-    connect(in_library_btn_, &QToolButton::toggled, this, [this]() { rebuild_tree(); });
+    connect(filter_edit_, &QLineEdit::textChanged, this, [this]() {
+        if (isVisible()) {
+            tree_dirty_ = false;
+            rebuild_tree();
+        } else {
+            tree_dirty_ = true;
+        }
+    });
+    connect(in_library_btn_, &QToolButton::toggled, this, [this]() {
+        if (isVisible()) {
+            tree_dirty_ = false;
+            rebuild_tree();
+        } else {
+            tree_dirty_ = true;
+        }
+    });
     connect(tree_, &QTreeWidget::itemDoubleClicked, this,
             [this](QTreeWidgetItem* item, int) { activate_item(item); });
     connect(tree_, &QTreeWidget::itemActivated, this,
@@ -121,21 +210,79 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
     connect(tree_, &QTreeWidget::customContextMenuRequested, this,
             &PaperReferencesWidget::show_context_menu);
 
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
+            &PaperReferencesWidget::refresh_icons);
+    refresh_icons();
+
     clear();
+}
+
+void PaperReferencesWidget::refresh_icons() {
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    if (filter_icon_action_ != nullptr) {
+        filter_icon_action_->setIcon(icon(IconId::Search, t.text_muted, 14));
+    }
+    if (tree_ != nullptr && tree_->viewport() != nullptr) {
+        tree_->viewport()->update();
+    }
 }
 
 void PaperReferencesWidget::set_references(std::vector<PaperReference> refs) {
     references_ = std::move(refs);
-    rebuild_tree();
+    if (isVisible()) {
+        tree_dirty_ = false;
+        rebuild_tree();
+        return;
+    }
+
+    tree_dirty_ = true;
+    if (tree_->topLevelItemCount() > 0) {
+        tree_->clear();
+    }
+    tree_->hide();
+    if (references_.empty()) {
+        summary_label_->setText(QStringLiteral("0 references"));
+        empty_label_->setText(QStringLiteral("No parsed references for this paper."));
+        empty_label_->show();
+    } else {
+        int total_in_lib = 0;
+        for (const PaperReference& ref : references_) {
+            if (!ref.resolved_document_id.isEmpty()) {
+                ++total_in_lib;
+            }
+        }
+        summary_label_->setText(QStringLiteral("%1 references (%2 in library)")
+                                    .arg(references_.size())
+                                    .arg(total_in_lib));
+        empty_label_->hide();
+    }
 }
 
 void PaperReferencesWidget::clear() {
+    tree_dirty_ = false;
     references_.clear();
     tree_->clear();
     tree_->hide();
     empty_label_->setText(QStringLiteral("Select a paper to view references."));
     empty_label_->show();
     summary_label_->setText(QStringLiteral("0 references"));
+}
+
+void PaperReferencesWidget::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    if (tree_dirty_) {
+        tree_dirty_ = false;
+        rebuild_tree();
+    }
+}
+
+void PaperReferencesWidget::hideEvent(QHideEvent* event) {
+    QWidget::hideEvent(event);
+    if (tree_->topLevelItemCount() > 0) {
+        tree_->clear();
+        tree_->hide();
+        tree_dirty_ = true;
+    }
 }
 
 void PaperReferencesWidget::rebuild_tree() {
@@ -165,7 +312,8 @@ void PaperReferencesWidget::rebuild_tree() {
         }
 
         const QString display = build_ref_display_text(ref);
-        const QString year_str = ref.year.has_value() ? QString::number(*ref.year) : QStringLiteral("-");
+        const QString year_str =
+            ref.year.has_value() ? QString::number(*ref.year) : QStringLiteral("-");
         if (!needle.isEmpty()) {
             const bool matches =
                 display.contains(needle, Qt::CaseInsensitive) ||
@@ -178,14 +326,13 @@ void PaperReferencesWidget::rebuild_tree() {
 
         auto* item = new QTreeWidgetItem(tree_);
         item->setData(0, kRoleRefIndex, static_cast<int>(i));
-        item->setText(0, in_lib ? QStringLiteral("[Lib]\n%1").arg(year_str) : year_str);
+        item->setData(0, kRoleInLibrary, in_lib);
+        item->setData(0, kRoleYearText, year_str);
+        item->setText(0, in_lib ? QStringLiteral("In Lib\n%1").arg(year_str) : year_str);
         item->setTextAlignment(0, Qt::AlignHCenter | Qt::AlignTop);
         item->setText(1, display);
 
         if (in_lib) {
-            QFont f = tree_->font();
-            f.setBold(true);
-            item->setFont(0, f);
             item->setToolTip(1, QStringLiteral("In Library — double-click to select paper"));
         } else if (!ref.doi.isEmpty() || !ref.arxiv_id.isEmpty()) {
             item->setToolTip(1, QStringLiteral("Double-click to open link in browser"));
@@ -329,7 +476,7 @@ void PaperReferencesWidget::apply_font(const QFont& base_font) {
     tree_->header()->setFont(base_font);
     empty_label_->setFont(base_font);
     const QFontMetrics fm(base_font);
-    tree_->setColumnWidth(0, std::max(64, fm.horizontalAdvance(QStringLiteral("[Lib]")) + 24));
+    tree_->setColumnWidth(0, std::max(68, fm.horizontalAdvance(QStringLiteral("In Lib")) + 24));
 }
 
 }  // namespace mouse
