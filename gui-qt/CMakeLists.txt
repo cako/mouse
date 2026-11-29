@@ -1,17 +1,25 @@
 cmake_minimum_required(VERSION 3.24)
 project(mouse-qt VERSION 0.1.0 LANGUAGES CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MOUSE_ENABLE_SANITIZERS "Enable ASan/UBSan in debug builds" OFF)
 
+find_package(Threads REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
 find_package(Qt6 QUIET COMPONENTS Pdf PdfWidgets)
 find_package(SQLite3 REQUIRED)
+find_path(MUPDF_INCLUDE_DIR NAMES mupdf/fitz.h)
+find_library(MUPDF_LIBRARY NAMES mupdf)
 
 function(mouse_configure_warnings target_name)
     target_compile_options(${target_name} PRIVATE
@@ -41,12 +49,26 @@ target_include_directories(mouse_qt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mouse_qt_core PUBLIC Qt6::Core SQLite::SQLite3)
 mouse_configure_warnings(mouse_qt_core)
 
+add_library(mouse_qt_style STATIC
+    src/icons.hpp
+    src/icons.cpp
+    src/theme.hpp
+    src/theme.cpp
+    resources.qrc
+)
+target_link_libraries(mouse_qt_style PUBLIC mouse_qt_core Qt6::Widgets)
+mouse_configure_warnings(mouse_qt_style)
+
 add_executable(mouse-qt
     src/main.cpp
     src/doi_crossref_dialog.hpp
     src/doi_crossref_dialog.cpp
     src/main_window.hpp
     src/main_window.cpp
+    src/mupdf_document.hpp
+    src/mupdf_document.cpp
+    src/mupdf_pdf_view.hpp
+    src/mupdf_pdf_view.cpp
     src/paper_details_widget.hpp
     src/paper_details_widget.cpp
     src/paper_references_widget.hpp
@@ -59,18 +81,24 @@ add_executable(mouse-qt
     src/pdf_viewer_tab.cpp
     src/selectable_pdf_view.hpp
     src/selectable_pdf_view.cpp
-    src/theme.hpp
-    src/theme.cpp
     src/url_opener.hpp
     src/url_opener.cpp
 )
-target_link_libraries(mouse-qt PRIVATE mouse_qt_core Qt6::Widgets Qt6::Network)
-if(Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND)
+if(WIN32)
+    target_sources(mouse-qt PRIVATE resources/mouse.rc)
+endif()
+target_link_libraries(mouse-qt PRIVATE mouse_qt_style Qt6::Network)
+if(MUPDF_INCLUDE_DIR AND MUPDF_LIBRARY)
+    target_include_directories(mouse-qt SYSTEM PRIVATE ${MUPDF_INCLUDE_DIR})
+    target_link_libraries(mouse-qt PRIVATE ${MUPDF_LIBRARY} Threads::Threads)
+    target_compile_definitions(mouse-qt PRIVATE MOUSE_HAS_MUPDF=1)
+    message(STATUS "Mouse Qt: building with MuPDF (${MUPDF_LIBRARY})")
+elseif(Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND)
     target_link_libraries(mouse-qt PRIVATE Qt6::Pdf Qt6::PdfWidgets)
     target_compile_definitions(mouse-qt PRIVATE MOUSE_HAS_QT_PDF=1)
     message(STATUS "Mouse Qt: building with native Qt6::PdfWidgets (QPdfView)")
 else()
-    message(STATUS "Mouse Qt: Qt6PdfWidgets not found; using pdftoppm page-viewer fallback (install qt6-pdf-dev for native QPdfView)")
+    message(STATUS "Mouse Qt: MuPDF and Qt6PdfWidgets not found; using pdftoppm page-viewer fallback")
 endif()
 mouse_configure_warnings(mouse-qt)
 
@@ -103,18 +131,74 @@ target_link_libraries(mouse_qt_crossref_tests PRIVATE mouse_qt_core)
 mouse_configure_warnings(mouse_qt_crossref_tests)
 add_test(NAME crossref_test COMMAND mouse_qt_crossref_tests)
 
-if(Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND)
+add_executable(mouse_qt_theme_tests
+    tests/theme_test.cpp
+)
+target_link_libraries(mouse_qt_theme_tests PRIVATE mouse_qt_style)
+mouse_configure_warnings(mouse_qt_theme_tests)
+add_test(NAME theme_test COMMAND mouse_qt_theme_tests)
+set_tests_properties(theme_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(mouse_qt_ui_tests
+    tests/ui_test.cpp
+    src/paper_details_widget.hpp
+    src/paper_details_widget.cpp
+    src/paper_references_widget.hpp
+    src/paper_references_widget.cpp
+    src/paper_table_model.hpp
+    src/paper_table_model.cpp
+)
+target_link_libraries(mouse_qt_ui_tests PRIVATE mouse_qt_style)
+mouse_configure_warnings(mouse_qt_ui_tests)
+add_test(NAME ui_test COMMAND mouse_qt_ui_tests)
+set_tests_properties(ui_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+if((MUPDF_INCLUDE_DIR AND MUPDF_LIBRARY) OR (Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND))
     add_executable(mouse_qt_pdf_viewer_tests
         tests/pdf_viewer_test.cpp
+        src/mupdf_document.hpp
+        src/mupdf_document.cpp
+        src/mupdf_pdf_view.hpp
+        src/mupdf_pdf_view.cpp
         src/pdf_viewer_tab.hpp
         src/pdf_viewer_tab.cpp
         src/selectable_pdf_view.hpp
         src/selectable_pdf_view.cpp
     )
-    target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE
-        mouse_qt_core Qt6::Widgets Qt6::Pdf Qt6::PdfWidgets)
-    target_compile_definitions(mouse_qt_pdf_viewer_tests PRIVATE MOUSE_HAS_QT_PDF=1)
+    target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE mouse_qt_style)
+    if(MUPDF_INCLUDE_DIR AND MUPDF_LIBRARY)
+        target_include_directories(mouse_qt_pdf_viewer_tests SYSTEM PRIVATE ${MUPDF_INCLUDE_DIR})
+        target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE ${MUPDF_LIBRARY} Threads::Threads)
+        target_compile_definitions(mouse_qt_pdf_viewer_tests PRIVATE MOUSE_HAS_MUPDF=1)
+    else()
+        target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE Qt6::Pdf Qt6::PdfWidgets)
+        target_compile_definitions(mouse_qt_pdf_viewer_tests PRIVATE MOUSE_HAS_QT_PDF=1)
+    endif()
     mouse_configure_warnings(mouse_qt_pdf_viewer_tests)
     add_test(NAME pdf_viewer_test COMMAND mouse_qt_pdf_viewer_tests)
     set_tests_properties(pdf_viewer_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+include(GNUInstallDirs)
+set(MOUSE_DESKTOP_EXEC "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/mouse-qt")
+configure_file(packaging/mouse.desktop.in "${CMAKE_CURRENT_BINARY_DIR}/mouse.desktop" @ONLY)
+
+install(TARGETS mouse-qt RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(UNIX AND NOT APPLE)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/mouse.desktop"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    foreach(_sz 16 24 32 48 64 128 256)
+        install(FILES "resources/icons/dark/mouse-icon-${_sz}.png"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${_sz}x${_sz}/apps"
+                RENAME "mouseion.png")
+        install(FILES "resources/icons/light/mouse-icon-${_sz}.png"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${_sz}x${_sz}/apps"
+                RENAME "mouseion-light.png")
+    endforeach()
+    install(FILES "resources/icons/mouse-icon-dark.svg"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
+            RENAME "mouseion.svg")
+    install(FILES "resources/icons/mouse-icon-light.svg"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
+            RENAME "mouseion-light.svg")
 endif()

@@ -1,6 +1,7 @@
 #include "main_window.hpp"
 
 #include "doi_crossref_dialog.hpp"
+#include "icons.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
 #include "paper_table_model.hpp"
@@ -25,13 +26,16 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMouseEvent>
 #include <QMoveEvent>
+#include <QPointer>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QSplitterHandle>
 #include <QStatusBar>
 #include <QTabBar>
 #include <QTabWidget>
@@ -64,7 +68,7 @@ constexpr std::array<int, 4> kPersistentColumns{{
 
 [[nodiscard]] QString placeholder_for_fields(SearchField fields) {
     const std::string label = search_fields_label(fields);
-    return QStringLiteral("Search %1...  [\"exact\" | keyword:... | Click: solo, Ctrl+Click: multi]")
+    return QStringLiteral("Search %1...  (Ctrl+F)")
         .arg(QString::fromUtf8(label.data(), static_cast<int>(label.size())));
 }
 
@@ -153,58 +157,76 @@ void MainWindow::setup_ui() {
     base_font_pt_ = (app_pt > 0.0) ? app_pt : 10.0;
 
     workspace_tabs_ = new QTabWidget(this);
+    workspace_tabs_->setObjectName(QStringLiteral("workspaceTabs"));
     workspace_tabs_->setTabsClosable(true);
     workspace_tabs_->setDocumentMode(true);
     setCentralWidget(workspace_tabs_);
 
     library_page_ = new QWidget(workspace_tabs_);
+    library_page_->setObjectName(QStringLiteral("libraryPage"));
     auto* layout = new QVBoxLayout(library_page_);
-    layout->setContentsMargins(8, 8, 8, 4);
-    layout->setSpacing(6);
+    layout->setContentsMargins(12, 10, 12, 8);
+    layout->setSpacing(8);
 
     auto* search_row = new QHBoxLayout();
-    search_row->setSpacing(4);
+    search_row->setSpacing(8);
 
     search_edit_ = new QLineEdit(library_page_);
+    search_edit_->setObjectName(QStringLiteral("searchInput"));
     search_edit_->setClearButtonEnabled(true);
     search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
+    search_edit_->setToolTip(QStringLiteral(
+        "Syntax: \"exact phrase\" | keyword:term | Click scope: solo, Ctrl+Click: multi-select"));
+    search_icon_action_ = search_edit_->addAction(QIcon(), QLineEdit::LeadingPosition);
     search_edit_->installEventFilter(this);
     search_row->addWidget(search_edit_, 1);
+
+    scope_frame_ = new QFrame(library_page_);
+    scope_frame_->setObjectName(QStringLiteral("segmentedControl"));
+    auto* scope_layout = new QHBoxLayout(scope_frame_);
+    scope_layout->setContentsMargins(2, 2, 2, 2);
+    scope_layout->setSpacing(2);
 
     struct ScopeDef {
         SearchField field;
         const char* label;
         const char* shortcut_hint;
+        const char* position;
     };
     constexpr std::array<ScopeDef, 4> kScopes{{
-        {SearchField::Author, "Author", "Alt+1"},
-        {SearchField::Title, "Title", "Alt+2"},
-        {SearchField::Abstract, "Abstract", "Alt+3"},
-        {SearchField::Text, "Text", "Alt+4"},
+        {SearchField::Author, "Author", "Alt+1", "first"},
+        {SearchField::Title, "Title", "Alt+2", "middle"},
+        {SearchField::Abstract, "Abstract", "Alt+3", "middle"},
+        {SearchField::Text, "Text", "Alt+4", "last"},
     }};
 
     for (std::size_t i = 0; i < kScopes.size(); ++i) {
         const auto& scope = kScopes[i];
-        auto* btn = new QToolButton(library_page_);
+        auto* btn = new QToolButton(scope_frame_);
         btn->setText(QString::fromLatin1(scope.label));
         btn->setToolTip(QStringLiteral("Search %1 (Click: solo, Ctrl+Click: toggle, %2)")
                             .arg(scope.label, scope.shortcut_hint));
         btn->setCheckable(true);
         btn->setAutoRaise(false);
         btn->setFocusPolicy(Qt::NoFocus);
+        btn->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
         btn->setObjectName(QStringLiteral("scopeButton"));
+        btn->setProperty("position", QString::fromLatin1(scope.position));
 
         const SearchField field = scope.field;
         connect(btn, &QToolButton::clicked, this,
                 [this, field]() { on_scope_button_clicked(field); });
 
         scope_buttons_[i] = ScopeButton{field, btn};
-        search_row->addWidget(btn);
+        scope_layout->addWidget(btn);
     }
     sync_scope_buttons();
+    search_row->addWidget(scope_frame_);
 
     unresolved_btn_ = new QToolButton(library_page_);
     unresolved_btn_->setText(QStringLiteral("Unresolved"));
+    unresolved_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    unresolved_btn_->setIconSize(QSize(14, 14));
     unresolved_btn_->setToolTip(
         QStringLiteral("Filter to unresolved and pending papers — press F5 to refresh"));
     unresolved_btn_->setCheckable(true);
@@ -228,7 +250,7 @@ void MainWindow::setup_ui() {
     relation_banner_ = new QFrame(library_page_);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
     auto* banner_layout = new QHBoxLayout(relation_banner_);
-    banner_layout->setContentsMargins(10, 4, 6, 4);
+    banner_layout->setContentsMargins(12, 6, 8, 6);
     banner_layout->setSpacing(8);
 
     relation_label_ = new QLabel(relation_banner_);
@@ -236,7 +258,8 @@ void MainWindow::setup_ui() {
     relation_label_->setWordWrap(false);
 
     relation_clear_btn_ = new QPushButton(QStringLiteral("Clear (Esc)"), relation_banner_);
-    relation_clear_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    relation_clear_btn_->setObjectName(QStringLiteral("ghostButton"));
+    relation_clear_btn_->setIconSize(QSize(13, 13));
     relation_clear_btn_->setFocusPolicy(Qt::NoFocus);
     connect(relation_clear_btn_, &QPushButton::clicked, this, &MainWindow::clear_relation_mode);
 
@@ -250,16 +273,23 @@ void MainWindow::setup_ui() {
 
     table_view_ = new QTableView(main_splitter_);
     table_view_->setModel(model_);
+    table_view_->setItemDelegate(new PaperItemDelegate(table_view_));
     table_view_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_view_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     table_view_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table_view_->setAlternatingRowColors(true);
+    table_view_->setAlternatingRowColors(false);
     table_view_->setShowGrid(false);
     table_view_->setWordWrap(false);
+    table_view_->setTextElideMode(Qt::ElideRight);
     table_view_->setSortingEnabled(true);
     table_view_->setContextMenuPolicy(Qt::CustomContextMenu);
     table_view_->verticalHeader()->setVisible(false);
-    table_view_->verticalHeader()->setDefaultSectionSize(26);
+    table_view_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    table_view_->verticalHeader()->setDefaultSectionSize(
+        ThemeManager::instance().tokens().table_row_height);
+    if (table_view_->viewport() != nullptr) {
+        table_view_->viewport()->setAttribute(Qt::WA_Hover, true);
+    }
     table_view_->installEventFilter(this);
 
     auto* header = table_view_->horizontalHeader();
@@ -268,8 +298,9 @@ void MainWindow::setup_ui() {
     header->setSectionResizeMode(PaperTableModel::ColAuthors, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColTitle, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColVenue, QHeaderView::Interactive);
+    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     header->setStretchLastSection(true);
-    table_view_->setColumnWidth(PaperTableModel::ColSimilarity, 104);
+    table_view_->setColumnWidth(PaperTableModel::ColSimilarity, 108);
     table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     table_view_->setItemDelegateForColumn(PaperTableModel::ColSimilarity,
                                           new SimilarityDelegate(table_view_));
@@ -282,6 +313,7 @@ void MainWindow::setup_ui() {
     right_splitter_ = new QSplitter(Qt::Vertical, main_splitter_);
 
     inspector_tabs_ = new QTabWidget(right_splitter_);
+    inspector_tabs_->setObjectName(QStringLiteral("inspectorTabs"));
     details_widget_ = new PaperDetailsWidget(inspector_tabs_);
     references_widget_ = new PaperReferencesWidget(inspector_tabs_);
     inspector_tabs_->addTab(details_widget_, QStringLiteral("Details"));
@@ -301,6 +333,13 @@ void MainWindow::setup_ui() {
     main_splitter_->setStretchFactor(1, 0);
     main_splitter_->setSizes({860, 410});
 
+    if (QSplitterHandle* main_handle = main_splitter_->handle(1)) {
+        main_handle->installEventFilter(this);
+    }
+    if (QSplitterHandle* right_handle = right_splitter_->handle(1)) {
+        right_handle->installEventFilter(this);
+    }
+
     layout->addLayout(search_row);
     layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
@@ -311,6 +350,15 @@ void MainWindow::setup_ui() {
     connect(workspace_tabs_, &QTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
     connect(workspace_tabs_, &QTabWidget::currentChanged, this,
             [this](int) { schedule_layout_save(); });
+
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
+        refresh_theme_icons();
+        apply_zoom(false);
+        if (table_view_ != nullptr && table_view_->viewport() != nullptr) {
+            table_view_->viewport()->update();
+        }
+    });
+    refresh_theme_icons();
 
     search_timer_ = new QTimer(this);
     search_timer_->setSingleShot(true);
@@ -368,10 +416,6 @@ void MainWindow::setup_ui() {
             [this](const QModelIndex& current, const QModelIndex&) {
                 update_inspector_for_row(current.isValid() ? current.row() : -1);
             });
-    connect(thumbnail_widget_, &PdfThumbnailWidget::activated, this,
-            &MainWindow::open_selected_paper);
-    connect(details_widget_, &PaperDetailsWidget::open_pdf_requested, this,
-            &MainWindow::open_selected_paper);
     connect(details_widget_, &PaperDetailsWidget::find_similar_requested, this,
             [this]() { show_similar_for_row(selected_row()); });
     connect(details_widget_, &PaperDetailsWidget::find_references_requested, this,
@@ -395,6 +439,21 @@ void MainWindow::setup_ui() {
     connect(details_widget_, &PaperDetailsWidget::crossref_search_requested, this,
             [this](const QString& candidate_doi) {
                 edit_doi_for_row(selected_row(), candidate_doi, true);
+            });
+    connect(details_widget_, &PaperDetailsWidget::metadata_save_requested, this,
+            [this](const QString& doc_id, const EditablePaperMetadata& metadata) {
+                const auto res = Database::update_document_metadata(
+                    db_path_, doc_id.toUtf8().toStdString(), metadata);
+                if (!res) {
+                    statusBar()->showMessage(
+                        QStringLiteral("Failed to save metadata: %1")
+                            .arg(QString::fromStdString(res.error())),
+                        5000);
+                    return;
+                }
+                reload_database();
+                select_paper_by_id(doc_id);
+                statusBar()->showMessage(QStringLiteral("Saved metadata changes"), 3000);
             });
     connect(details_widget_, &PaperDetailsWidget::status_message, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 2500); });
@@ -458,32 +517,48 @@ void MainWindow::setup_menu_bar() {
 
     settings_menu_ = menuBar()->addMenu(QStringLiteral("&Settings"));
 
-    QAction* theme_hdr = settings_menu_->addAction(QStringLiteral("Theme"));
-    theme_hdr->setEnabled(false);
-
-    auto* theme_group = new QActionGroup(settings_menu_);
+    theme_menu_ = settings_menu_->addMenu(QStringLiteral("Theme"));
+    auto* theme_group = new QActionGroup(theme_menu_);
     theme_group->setExclusive(true);
 
-    struct ThemeDef {
-        ThemeMode mode;
-        const char* label;
-    };
-    constexpr std::array<ThemeDef, 3> kThemes{{
-        {ThemeMode::Dark, "Dark"},
-        {ThemeMode::Light, "Light"},
-        {ThemeMode::System, "System"},
-    }};
+    theme_auto_action_ = theme_menu_->addAction(QStringLiteral("Auto (Follow System)"));
+    theme_auto_action_->setCheckable(true);
+    theme_group->addAction(theme_auto_action_);
+    connect(theme_auto_action_, &QAction::triggered, this,
+            [this]() { set_theme_id(QStringLiteral("auto")); });
 
-    for (std::size_t i = 0; i < kThemes.size(); ++i) {
-        QAction* act = settings_menu_->addAction(QString::fromLatin1(kThemes[i].label));
+    theme_native_action_ = theme_menu_->addAction(QStringLiteral("Native OS"));
+    theme_native_action_->setCheckable(true);
+    theme_group->addAction(theme_native_action_);
+    connect(theme_native_action_, &QAction::triggered, this,
+            [this]() { set_theme_id(QStringLiteral("native")); });
+
+    theme_menu_->addSeparator();
+
+    theme_id_actions_.clear();
+    for (const ThemeDescriptor& desc : ThemeManager::instance().available_themes()) {
+        QAction* act = theme_menu_->addAction(desc.name);
         act->setCheckable(true);
-        act->setChecked(settings_.theme == kThemes[i].mode);
         theme_group->addAction(act);
-        theme_actions_[i] = act;
+        theme_id_actions_.emplace_back(desc.id, act);
 
-        const ThemeMode mode = kThemes[i].mode;
-        connect(act, &QAction::triggered, this, [this, mode]() { set_theme_mode(mode); });
+        const QString id_copy = desc.id;
+        connect(act, &QAction::triggered, this, [this, id_copy]() { set_theme_id(id_copy); });
     }
+    sync_theme_menu_checks();
+
+    theme_menu_->addSeparator();
+    QAction* reload_theme_act = theme_menu_->addAction(QStringLiteral("Reload Theme Files"));
+    reload_theme_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
+    connect(reload_theme_act, &QAction::triggered, this, [this]() {
+        if (qApp != nullptr) {
+            ThemeManager::instance().reload(*qApp);
+            statusBar()->showMessage(
+                QStringLiteral("Reloaded theme: %1")
+                    .arg(ThemeManager::instance().tokens().name),
+                2000);
+        }
+    });
 
     settings_menu_->addSeparator();
 
@@ -685,21 +760,72 @@ void MainWindow::sync_scope_buttons() {
     }
 }
 
-void MainWindow::set_theme_mode(ThemeMode mode) {
-    settings_.theme = mode;
+void MainWindow::set_theme_id(const QString& theme_id) {
+    const QString trimmed = theme_id.trimmed();
+    settings_.theme_id = trimmed;
+    if (trimmed.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0 ||
+        trimmed.compare(QStringLiteral("native"), Qt::CaseInsensitive) == 0) {
+        settings_.theme = ThemeMode::System;
+    } else if (trimmed.contains(QStringLiteral("light"), Qt::CaseInsensitive)) {
+        settings_.theme = ThemeMode::Light;
+    } else {
+        settings_.theme = ThemeMode::Dark;
+    }
+
     if (qApp != nullptr) {
-        apply_mouse_theme(*qApp, mode);
+        apply_mouse_theme(*qApp, settings_.theme, settings_.theme_id);
     }
 
-    const int idx = (mode == ThemeMode::Dark) ? 0 : (mode == ThemeMode::Light ? 1 : 2);
-    if (theme_actions_[static_cast<std::size_t>(idx)] != nullptr) {
-        theme_actions_[static_cast<std::size_t>(idx)]->setChecked(true);
-    }
-
-    apply_zoom(false);
+    sync_theme_menu_checks();
     persist_settings();
     statusBar()->showMessage(
-        QStringLiteral("Theme: %1").arg(theme_mode_to_string(mode)), 2000);
+        QStringLiteral("Theme: %1").arg(ThemeManager::instance().tokens().name), 2000);
+}
+
+void MainWindow::sync_theme_menu_checks() {
+    const QString active_id = ThemeManager::instance().active_theme_id();
+    if (theme_auto_action_ != nullptr) {
+        theme_auto_action_->setChecked(
+            active_id.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0);
+    }
+    if (theme_native_action_ != nullptr) {
+        theme_native_action_->setChecked(
+            active_id.compare(QStringLiteral("native"), Qt::CaseInsensitive) == 0);
+    }
+    for (const auto& [id, act] : theme_id_actions_) {
+        if (act != nullptr) {
+            act->setChecked(active_id.compare(id, Qt::CaseInsensitive) == 0);
+        }
+    }
+}
+
+void MainWindow::refresh_theme_icons() {
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    const QIcon win_icon = app_icon();
+    setWindowIcon(win_icon);
+    if (qApp != nullptr) {
+        qApp->setWindowIcon(win_icon);
+    }
+    if (search_icon_action_ != nullptr) {
+        search_icon_action_->setIcon(icon(IconId::Search, t.text_muted, 15));
+    }
+    if (unresolved_btn_ != nullptr) {
+        unresolved_btn_->setIcon(icon(IconId::AlertTriangle, t.status_warning, 14));
+    }
+    if (relation_clear_btn_ != nullptr) {
+        relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
+    }
+    if (workspace_tabs_ != nullptr) {
+        workspace_tabs_->setTabIcon(0, icon(IconId::Library, t.text_secondary, 14));
+        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+            workspace_tabs_->setTabIcon(i, icon(IconId::FileText, t.text_secondary, 14));
+            if (auto* close_btn = qobject_cast<QToolButton*>(
+                    workspace_tabs_->tabBar()->tabButton(i, QTabBar::RightSide))) {
+                close_btn->setIcon(icon(IconId::Close, t.text_muted, 11));
+            }
+        }
+    }
+    sync_theme_menu_checks();
 }
 
 void MainWindow::set_pdf_open_mode(PdfOpenMode mode) {
@@ -776,8 +902,7 @@ void MainWindow::reset_zoom() {
 void MainWindow::apply_zoom(bool show_status) {
     const double pt =
         std::clamp(base_font_pt_ + static_cast<double>(settings_.zoom_level), 6.0, 28.0);
-    QFont zoomed = font();
-    zoomed.setPointSizeF(pt);
+    QFont zoomed = ThemeManager::instance().ui_font(pt);
 
     setFont(zoomed);
     menuBar()->setFont(zoomed);
@@ -786,6 +911,9 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (settings_menu_ != nullptr) {
         settings_menu_->setFont(zoomed);
+    }
+    if (theme_menu_ != nullptr) {
+        theme_menu_->setFont(zoomed);
     }
     if (zoom_menu_label_ != nullptr) {
         zoom_menu_label_->setFont(zoomed);
@@ -827,7 +955,16 @@ void MainWindow::apply_zoom(bool show_status) {
     }
 
     const QFontMetrics fm(zoomed);
-    table_view_->verticalHeader()->setDefaultSectionSize(std::max(20, fm.height() + 10));
+    const int ctrl_h = std::max(30, fm.height() + 14);
+    search_edit_->setFixedHeight(ctrl_h);
+    if (scope_frame_ != nullptr) {
+        scope_frame_->setFixedHeight(ctrl_h);
+    }
+    if (unresolved_btn_ != nullptr) {
+        unresolved_btn_->setFixedHeight(ctrl_h);
+    }
+    const int min_row_h = ThemeManager::instance().tokens().table_row_height;
+    table_view_->verticalHeader()->setDefaultSectionSize(std::max(min_row_h, fm.height() + 14));
     const int min_sim_w =
         std::max(104, fm.horizontalAdvance(QStringLiteral("100%")) + 62);
     if (table_view_->columnWidth(PaperTableModel::ColSimilarity) < min_sim_w) {
@@ -1272,6 +1409,22 @@ void MainWindow::clear_relation_mode() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if ((main_splitter_ != nullptr && watched == main_splitter_->handle(1)) ||
+        (right_splitter_ != nullptr && watched == right_splitter_->handle(1))) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+            if (mouse_ev->button() == Qt::LeftButton) {
+                details_widget_->set_live_resize_active(true);
+                thumbnail_widget_->set_live_resize_active(true);
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+            if (mouse_ev->button() == Qt::LeftButton) {
+                details_widget_->set_live_resize_active(false);
+                thumbnail_widget_->set_live_resize_active(false);
+            }
+        }
+    }
     if (event->type() == QEvent::KeyPress) {
         const auto* key_event = static_cast<const QKeyEvent*>(event);
         if (watched == search_edit_ && key_event->key() == Qt::Key_Down) {
@@ -1473,7 +1626,11 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         }
     }
 
-    PdfReadingState saved_state;
+    PdfReadingState saved_state{
+        1,
+        settings_.pdf_zoom_mode,
+        std::clamp(settings_.pdf_zoom_factor, 0.25, 4.0),
+    };
     if (const auto it = settings_.pdf_positions.find(doc_id.toUtf8().toStdString());
         it != settings_.pdf_positions.end()) {
         saved_state = it->second;
@@ -1488,6 +1645,12 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
     connect(tab, &PdfViewerTab::reading_state_changed, this,
             [this](const QString& changed_id, PdfReadingState state) {
                 settings_.pdf_positions[changed_id.toUtf8().toStdString()] = state;
+                schedule_layout_save();
+            });
+    connect(tab, &PdfViewerTab::zoom_state_changed, this,
+            [this](PdfZoomMode mode, double factor) {
+                settings_.pdf_zoom_mode = mode;
+                settings_.pdf_zoom_factor = std::clamp(factor, 0.25, 4.0);
                 schedule_layout_save();
             });
     connect(tab, &PdfViewerTab::color_mode_changed, this, [this](PdfColorMode mode) {
@@ -1518,8 +1681,31 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         run_query();
     });
 
-    const int tab_idx = workspace_tabs_->addTab(tab, format_tab_title(title));
+    const int tab_idx = workspace_tabs_->addTab(
+        tab, icon(IconId::FileText, ThemeManager::instance().tokens().text_secondary, 14),
+        format_tab_title(title));
     workspace_tabs_->setTabToolTip(tab_idx, title);
+
+    auto* close_btn = new QToolButton(workspace_tabs_->tabBar());
+    close_btn->setObjectName(QStringLiteral("tabCloseButton"));
+    close_btn->setAutoRaise(true);
+    close_btn->setFocusPolicy(Qt::NoFocus);
+    close_btn->setFixedSize(20, 20);
+    close_btn->setIconSize(QSize(11, 11));
+    close_btn->setIcon(icon(IconId::Close, ThemeManager::instance().tokens().text_muted, 11));
+    close_btn->setToolTip(QStringLiteral("Close tab (Ctrl+W)"));
+    QPointer<QWidget> tab_ptr(tab);
+    connect(close_btn, &QToolButton::clicked, this, [this, tab_ptr]() {
+        if (workspace_tabs_ == nullptr || tab_ptr.isNull()) {
+            return;
+        }
+        const int idx = workspace_tabs_->indexOf(tab_ptr);
+        if (idx > 0) {
+            close_tab(idx);
+        }
+    });
+    workspace_tabs_->tabBar()->setTabButton(tab_idx, QTabBar::RightSide, close_btn);
+
     if (switch_to_tab) {
         workspace_tabs_->setCurrentIndex(tab_idx);
     }
@@ -1873,7 +2059,11 @@ void MainWindow::edit_doi_for_row(int row, const QString& candidate_doi, bool au
     }
 
     DoiCrossRefDialog dlg(db_path_, **details_res, candidate_doi, auto_fetch, this);
-    if (dlg.exec() != QDialog::Accepted) {
+    connect(&dlg, &DoiCrossRefDialog::fetching_changed, details_widget_,
+            &PaperDetailsWidget::set_doi_fetching);
+    const int res = dlg.exec();
+    details_widget_->set_doi_fetching(false);
+    if (res != QDialog::Accepted) {
         return;
     }
 

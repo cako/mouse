@@ -81,7 +81,9 @@ private:
     void set_search_fields(SearchField fields);
     void sync_scope_buttons();
     void refresh_unresolved_badge_count();
-    void set_theme_mode(ThemeMode mode);
+    void set_theme_id(const QString& theme_id);
+    void sync_theme_menu_checks();
+    void refresh_theme_icons();
     void set_pdf_open_mode(PdfOpenMode mode);
     void set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs = true);
     void set_zoom_level(int level, bool show_status);
@@ -143,6 +145,7 @@ private:
     QTabWidget* workspace_tabs_ = nullptr;
     QWidget* library_page_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
+    QFrame* scope_frame_ = nullptr;
     std::array<ScopeButton, 4> scope_buttons_{};
     QToolButton* unresolved_btn_ = nullptr;
     QFrame* relation_banner_ = nullptr;
@@ -150,7 +153,11 @@ private:
     QPushButton* relation_clear_btn_ = nullptr;
     QMenu* file_menu_ = nullptr;
     QMenu* settings_menu_ = nullptr;
-    std::array<QAction*, 3> theme_actions_{};
+    QMenu* theme_menu_ = nullptr;
+    QAction* theme_auto_action_ = nullptr;
+    QAction* theme_native_action_ = nullptr;
+    std::vector<std::pair<QString, QAction*>> theme_id_actions_;
+    QAction* search_icon_action_ = nullptr;
     std::array<QAction*, 2> pdf_open_actions_{};
     std::array<QAction*, 3> pdf_color_actions_{};
     QLabel* zoom_menu_label_ = nullptr;
