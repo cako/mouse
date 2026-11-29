@@ -1,0 +1,804 @@
+#include "mupdf_document.hpp"
+
+#include <QByteArray>
+#include <QColor>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace mouse {
+
+void apply_pdf_color_mode(QImage& img, PdfColorMode mode) {
+    if (img.isNull() || mode == PdfColorMode::Normal) {
+        return;
+    }
+    if (img.format() != QImage::Format_ARGB32 &&
+        img.format() != QImage::Format_ARGB32_Premultiplied) {
+        img = img.convertToFormat(QImage::Format_ARGB32);
+    }
+    const int w = img.width();
+    const int h = img.height();
+
+    if (mode == PdfColorMode::Sepia) {
+        for (int y = 0; y < h; ++y) {
+            auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = line[x];
+                const int a = qAlpha(px);
+                const int r = (qRed(px) * 250) / 255;
+                const int g = (qGreen(px) * 237) / 255;
+                const int b = (qBlue(px) * 209) / 255;
+                line[x] = qRgba(r, g, b, a);
+            }
+        }
+    } else if (mode == PdfColorMode::Dark) {
+        // Hue-preserving lightness inversion mapped into [24, 232] for dark reading.
+        for (int y = 0; y < h; ++y) {
+            auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = line[x];
+                const int a = qAlpha(px);
+                const int r = qRed(px);
+                const int g = qGreen(px);
+                const int b = qBlue(px);
+                const int max_c = std::max({r, g, b});
+                const int min_c = std::min({r, g, b});
+                const int sum_mm = max_c + min_c;
+                const int inv_r = std::clamp(255 - sum_mm + r, 0, 255);
+                const int inv_g = std::clamp(255 - sum_mm + g, 0, 255);
+                const int inv_b = std::clamp(255 - sum_mm + b, 0, 255);
+                const int out_r = 24 + (inv_r * 208) / 255;
+                const int out_g = 24 + (inv_g * 208) / 255;
+                const int out_b = 24 + (inv_b * 208) / 255;
+                line[x] = qRgba(out_r, out_g, out_b, a);
+            }
+        }
+    }
+}
+
+#ifdef MOUSE_HAS_MUPDF
+
+namespace {
+
+constexpr int kMaxSelectionQuads = 4096;
+constexpr int kMaxSearchHitsPerPage = 512;
+constexpr size_t kMuPdfStoreBytes = 128u << 20;
+
+// Small C-frame wrappers around fz_try/fz_catch prevent GCC -Wclobbered warnings
+// on C++ objects (std::vector, std::shared_ptr, loop variables) in outer frames.
+bool try_open_document(fz_context* ctx,
+                       const char* utf8_path,
+                       fz_document** doc_out,
+                       int* pages_out,
+                       const char** err_out) {
+    fz_document* volatile opened = nullptr;
+    int volatile count = 0;
+    const char* volatile err = nullptr;
+
+    fz_try(ctx) {
+        fz_register_document_handlers(ctx);
+        opened = fz_open_document(ctx, utf8_path);
+        count = fz_count_pages(ctx, opened);
+    }
+    fz_catch(ctx) {
+        err = fz_caught_message(ctx);
+        if (opened != nullptr) {
+            fz_drop_document(ctx, opened);
+            opened = nullptr;
+        }
+        count = 0;
+    }
+
+    *doc_out = opened;
+    *pages_out = count;
+    *err_out = err;
+    return opened != nullptr && count > 0;
+}
+
+fz_rect try_bound_page(fz_context* ctx, fz_document* doc, int page) {
+    fz_page* volatile pg = nullptr;
+    float volatile x0 = 0.0f;
+    float volatile y0 = 0.0f;
+    float volatile x1 = 612.0f;
+    float volatile y1 = 792.0f;
+    fz_try(ctx) {
+        pg = fz_load_page(ctx, doc, page);
+        const fz_rect r = fz_bound_page(ctx, pg);
+        x0 = r.x0;
+        y0 = r.y0;
+        x1 = r.x1;
+        y1 = r.y1;
+    }
+    fz_always(ctx) {
+        if (pg != nullptr) {
+            fz_drop_page(ctx, pg);
+        }
+    }
+    fz_catch(ctx) {
+        x0 = 0.0f;
+        y0 = 0.0f;
+        x1 = 612.0f;
+        y1 = 792.0f;
+    }
+    if ((x1 - x0) <= 1.0f || (y1 - y0) <= 1.0f) {
+        return fz_make_rect(0, 0, 612, 792);
+    }
+    return fz_make_rect(x0, y0, x1, y1);
+}
+
+fz_display_list* try_create_display_list(fz_context* ctx, fz_document* doc, int page) {
+    fz_page* volatile pg = nullptr;
+    fz_display_list* volatile list = nullptr;
+    fz_try(ctx) {
+        pg = fz_load_page(ctx, doc, page);
+        list = fz_new_display_list_from_page(ctx, pg);
+    }
+    fz_always(ctx) {
+        if (pg != nullptr) {
+            fz_drop_page(ctx, pg);
+        }
+    }
+    fz_catch(ctx) {
+        if (list != nullptr) {
+            fz_drop_display_list(ctx, list);
+            list = nullptr;
+        }
+    }
+    return list;
+}
+
+fz_stext_page* try_create_stext_page(fz_context* ctx, fz_display_list* list) {
+    fz_stext_page* volatile st = nullptr;
+    fz_stext_options opts = {};
+    fz_try(ctx) {
+        st = fz_new_stext_page_from_display_list(ctx, list, &opts);
+    }
+    fz_always(ctx) {
+        fz_drop_display_list(ctx, list);
+    }
+    fz_catch(ctx) {
+        if (st != nullptr) {
+            fz_drop_stext_page(ctx, st);
+            st = nullptr;
+        }
+    }
+    return st;
+}
+
+fz_outline* try_load_outline(fz_context* ctx, fz_document* doc) {
+    fz_outline* volatile outline = nullptr;
+    fz_try(ctx) {
+        outline = fz_load_outline(ctx, doc);
+    }
+    fz_catch(ctx) {
+        outline = nullptr;
+    }
+    return outline;
+}
+
+fz_link* try_load_links(fz_context* ctx, fz_document* doc, int page) {
+    fz_page* volatile pg = nullptr;
+    fz_link* volatile raw_links = nullptr;
+    fz_try(ctx) {
+        pg = fz_load_page(ctx, doc, page);
+        raw_links = fz_load_links(ctx, pg);
+    }
+    fz_always(ctx) {
+        if (pg != nullptr) {
+            fz_drop_page(ctx, pg);
+        }
+    }
+    fz_catch(ctx) {
+        if (raw_links != nullptr) {
+            fz_drop_link(ctx, raw_links);
+            raw_links = nullptr;
+        }
+    }
+    return raw_links;
+}
+
+int try_resolve_link_page(fz_context* ctx,
+                          fz_document* doc,
+                          const char* uri,
+                          float* tx,
+                          float* ty) {
+    int volatile dest_page = -1;
+    fz_try(ctx) {
+        const fz_location loc = fz_resolve_link(ctx, doc, uri, tx, ty);
+        dest_page = fz_page_number_from_location(ctx, doc, loc);
+    }
+    fz_catch(ctx) {
+        dest_page = -1;
+    }
+    return dest_page;
+}
+
+bool try_render_display_list(fz_context* ctx,
+                             fz_display_list* list,
+                             int w,
+                             int h,
+                             unsigned char* bits,
+                             fz_matrix ctm) {
+    fz_pixmap* volatile pix = nullptr;
+    fz_device* volatile dev = nullptr;
+    fz_cookie cookie = {};
+    bool volatile ok = true;
+
+    fz_try(ctx) {
+        const fz_irect bbox = fz_make_irect(0, 0, w, h);
+        pix = fz_new_pixmap_with_bbox_and_data(
+            ctx, fz_device_bgr(ctx), bbox, nullptr, 1, bits);
+        fz_clear_pixmap_with_value(ctx, pix, 255);
+        dev = fz_new_draw_device(ctx, fz_identity, pix);
+        fz_run_display_list(ctx, list, dev, ctm, fz_infinite_rect, &cookie);
+        fz_close_device(ctx, dev);
+    }
+    fz_always(ctx) {
+        if (dev != nullptr) {
+            fz_drop_device(ctx, dev);
+        }
+        if (pix != nullptr) {
+            fz_drop_pixmap(ctx, pix);
+        }
+        fz_drop_display_list(ctx, list);
+    }
+    fz_catch(ctx) {
+        ok = false;
+    }
+    return ok;
+}
+
+int try_highlight_and_copy(fz_context* ctx,
+                           fz_stext_page* st,
+                           fz_point fa,
+                           fz_point fb,
+                           fz_quad* quads,
+                           int max_quads,
+                           char** copied_out) {
+    int volatile count = 0;
+    char* volatile copied = nullptr;
+    fz_try(ctx) {
+        count = fz_highlight_selection(ctx, st, fa, fb, quads, max_quads);
+        copied = fz_copy_selection(ctx, st, fa, fb, 0);
+    }
+    fz_always(ctx) {
+        fz_drop_stext_page(ctx, st);
+    }
+    fz_catch(ctx) {
+        count = 0;
+        if (copied != nullptr) {
+            fz_free(ctx, copied);
+            copied = nullptr;
+        }
+    }
+    *copied_out = copied;
+    return count;
+}
+
+int try_snap_word_and_copy(fz_context* ctx,
+                           fz_stext_page* st,
+                           fz_point pt,
+                           fz_quad* quads,
+                           int max_quads,
+                           char** copied_out) {
+    fz_point fa = pt;
+    fz_point fb = pt;
+    int volatile count = 0;
+    char* volatile copied = nullptr;
+    fz_try(ctx) {
+        (void)fz_snap_selection(ctx, st, &fa, &fb, FZ_SELECT_WORDS);
+        count = fz_highlight_selection(ctx, st, fa, fb, quads, max_quads);
+        copied = fz_copy_selection(ctx, st, fa, fb, 0);
+    }
+    fz_always(ctx) {
+        fz_drop_stext_page(ctx, st);
+    }
+    fz_catch(ctx) {
+        count = 0;
+        if (copied != nullptr) {
+            fz_free(ctx, copied);
+            copied = nullptr;
+        }
+    }
+    *copied_out = copied;
+    return count;
+}
+
+bool try_search_stext(fz_context* ctx,
+                      fz_stext_page* st,
+                      const char* needle,
+                      fz_search_callback_fn* cb,
+                      void* opaque) {
+    bool volatile ok = true;
+    fz_try(ctx) {
+        fz_search_stext_page_cb(ctx, st, needle, cb, opaque);
+    }
+    fz_always(ctx) {
+        fz_drop_stext_page(ctx, st);
+    }
+    fz_catch(ctx) {
+        ok = false;
+    }
+    return ok;
+}
+
+[[nodiscard]] QPolygonF quad_to_polygon(const fz_quad& q, QPointF origin) {
+    QPolygonF poly;
+    poly.reserve(4);
+    poly.append(QPointF(q.ul.x - origin.x(), q.ul.y - origin.y()));
+    poly.append(QPointF(q.ur.x - origin.x(), q.ur.y - origin.y()));
+    poly.append(QPointF(q.lr.x - origin.x(), q.lr.y - origin.y()));
+    poly.append(QPointF(q.ll.x - origin.x(), q.ll.y - origin.y()));
+    return poly;
+}
+
+void convert_outline_list(fz_context* ctx,
+                          fz_document* doc,
+                          const fz_outline* item,
+                          const std::vector<fz_rect>& page_bounds,
+                          std::vector<PdfOutlineNode>& out) {
+    for (const fz_outline* cur = item; cur != nullptr; cur = cur->next) {
+        PdfOutlineNode node;
+        if (cur->title != nullptr) {
+            node.title = QString::fromUtf8(cur->title);
+        }
+        int page_num = fz_page_number_from_location(ctx, doc, cur->page);
+        float px = cur->x;
+        float py = cur->y;
+
+        if (cur->uri != nullptr && *cur->uri != '\0') {
+            if (fz_is_external_link(ctx, cur->uri)) {
+                node.uri = QString::fromUtf8(cur->uri);
+            } else if (page_num < 0) {
+                page_num = try_resolve_link_page(ctx, doc, cur->uri, &px, &py);
+            }
+        }
+
+        if (page_num >= 0 && page_num < static_cast<int>(page_bounds.size())) {
+            node.page = page_num;
+            const fz_rect& b = page_bounds[static_cast<std::size_t>(page_num)];
+            const double lx = std::isfinite(px) ? std::max(0.0, static_cast<double>(px - b.x0)) : 0.0;
+            const double ly = std::isfinite(py) ? std::max(0.0, static_cast<double>(py - b.y0)) : 0.0;
+            node.location_pt = QPointF(lx, ly);
+        }
+
+        if (cur->down != nullptr) {
+            convert_outline_list(ctx, doc, cur->down, page_bounds, node.children);
+        }
+        out.push_back(std::move(node));
+    }
+}
+
+struct SearchCallbackState {
+    std::vector<PdfSearchHit>* hits = nullptr;
+    int page = 0;
+    QPointF origin;
+};
+
+int on_mupdf_search_hit(fz_context*,
+                        void* opaque,
+                        int num_quads,
+                        fz_quad* hit_bbox) {
+    auto* state = static_cast<SearchCallbackState*>(opaque);
+    if (state == nullptr || state->hits == nullptr || num_quads <= 0 || hit_bbox == nullptr) {
+        return 0;
+    }
+    if (static_cast<int>(state->hits->size()) >= kMaxSearchHitsPerPage) {
+        return 1;
+    }
+    PdfSearchHit hit;
+    hit.page = state->page;
+    hit.quads_pt.reserve(static_cast<std::size_t>(num_quads));
+    for (int i = 0; i < num_quads; ++i) {
+        hit.quads_pt.push_back(quad_to_polygon(hit_bbox[i], state->origin));
+    }
+    hit.location_pt = QPointF(std::max(0.0, static_cast<double>(hit_bbox[0].ul.x) - state->origin.x()),
+                              std::max(0.0, static_cast<double>(hit_bbox[0].ul.y) - state->origin.y()));
+    state->hits->push_back(std::move(hit));
+    return 0;
+}
+
+}  // namespace
+
+void MuPdfDocument::lock_mutex(void* user, int lock) {
+    if (user == nullptr || lock < 0 || lock >= FZ_LOCK_MAX) {
+        return;
+    }
+    auto* arr = static_cast<std::array<std::mutex, FZ_LOCK_MAX>*>(user);
+    (*arr)[static_cast<std::size_t>(lock)].lock();
+}
+
+void MuPdfDocument::unlock_mutex(void* user, int lock) {
+    if (user == nullptr || lock < 0 || lock >= FZ_LOCK_MAX) {
+        return;
+    }
+    auto* arr = static_cast<std::array<std::mutex, FZ_LOCK_MAX>*>(user);
+    (*arr)[static_cast<std::size_t>(lock)].unlock();
+}
+
+MuPdfDocument::~MuPdfDocument() {
+    if (base_ctx_ == nullptr) {
+        return;
+    }
+    for (fz_stext_page* st : stext_pages_) {
+        if (st != nullptr) {
+            fz_drop_stext_page(base_ctx_, st);
+        }
+    }
+    stext_pages_.clear();
+
+    for (fz_display_list* list : display_lists_) {
+        if (list != nullptr) {
+            fz_drop_display_list(base_ctx_, list);
+        }
+    }
+    display_lists_.clear();
+
+    if (doc_ != nullptr) {
+        fz_drop_document(base_ctx_, doc_);
+        doc_ = nullptr;
+    }
+
+    fz_drop_context(base_ctx_);
+    base_ctx_ = nullptr;
+}
+
+std::shared_ptr<MuPdfDocument> MuPdfDocument::open(const QString& file_path, QString* error_out) {
+    if (file_path.isEmpty()) {
+        if (error_out != nullptr) {
+            *error_out = QStringLiteral("Empty PDF file path");
+        }
+        return nullptr;
+    }
+
+    auto instance = std::shared_ptr<MuPdfDocument>(new MuPdfDocument());
+    instance->locks_ctx_.user = &instance->locks_;
+    instance->locks_ctx_.lock = &MuPdfDocument::lock_mutex;
+    instance->locks_ctx_.unlock = &MuPdfDocument::unlock_mutex;
+
+    instance->base_ctx_ = fz_new_context(nullptr, &instance->locks_ctx_, kMuPdfStoreBytes);
+    if (instance->base_ctx_ == nullptr) {
+        if (error_out != nullptr) {
+            *error_out = QStringLiteral("Failed to create MuPDF context");
+        }
+        return nullptr;
+    }
+
+    const QByteArray utf8_path = file_path.toUtf8();
+    const char* err_msg = nullptr;
+    fz_document* opened_doc = nullptr;
+    int pages = 0;
+
+    if (!try_open_document(instance->base_ctx_, utf8_path.constData(), &opened_doc, &pages, &err_msg)) {
+        if (error_out != nullptr) {
+            *error_out = err_msg ? QString::fromUtf8(err_msg)
+                                 : QStringLiteral("Document has no pages");
+        }
+        return nullptr;
+    }
+
+    instance->doc_ = opened_doc;
+    instance->page_count_ = pages;
+    instance->page_bounds_.resize(static_cast<std::size_t>(pages), fz_make_rect(0, 0, 612, 792));
+    instance->display_lists_.assign(static_cast<std::size_t>(pages), nullptr);
+    instance->stext_pages_.assign(static_cast<std::size_t>(pages), nullptr);
+    instance->links_loaded_.assign(static_cast<std::size_t>(pages), false);
+    instance->links_cache_.resize(static_cast<std::size_t>(pages));
+
+    for (int i = 0; i < pages; ++i) {
+        instance->page_bounds_[static_cast<std::size_t>(i)] =
+            try_bound_page(instance->base_ctx_, opened_doc, i);
+    }
+
+    return instance;
+}
+
+QSizeF MuPdfDocument::page_point_size(int page) const {
+    if (page < 0 || page >= page_count_) {
+        return {};
+    }
+    const fz_rect& b = page_bounds_[static_cast<std::size_t>(page)];
+    return QSizeF(static_cast<double>(b.x1 - b.x0), static_cast<double>(b.y1 - b.y0));
+}
+
+QPointF MuPdfDocument::page_origin_pt(int page) const noexcept {
+    if (page < 0 || page >= page_count_) {
+        return {};
+    }
+    const fz_rect& b = page_bounds_[static_cast<std::size_t>(page)];
+    return QPointF(static_cast<double>(b.x0), static_cast<double>(b.y0));
+}
+
+fz_display_list* MuPdfDocument::retain_display_list(int page) const {
+    if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(doc_mutex_);
+    const std::size_t idx = static_cast<std::size_t>(page);
+    if (display_lists_[idx] != nullptr) {
+        return fz_keep_display_list(base_ctx_, display_lists_[idx]);
+    }
+
+    fz_display_list* list = try_create_display_list(base_ctx_, doc_, page);
+    if (list == nullptr) {
+        return nullptr;
+    }
+    display_lists_[idx] = list;
+    return fz_keep_display_list(base_ctx_, list);
+}
+
+fz_stext_page* MuPdfDocument::retain_stext_page(int page) const {
+    if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(stext_mutex_);
+        const std::size_t idx = static_cast<std::size_t>(page);
+        if (stext_pages_[idx] != nullptr) {
+            return fz_keep_stext_page(base_ctx_, stext_pages_[idx]);
+        }
+    }
+
+    fz_display_list* list = retain_display_list(page);
+    if (list == nullptr) {
+        return nullptr;
+    }
+
+    fz_context* ctx = fz_clone_context(base_ctx_);
+    if (ctx == nullptr) {
+        std::lock_guard<std::mutex> lock(doc_mutex_);
+        fz_drop_display_list(base_ctx_, list);
+        return nullptr;
+    }
+
+    fz_stext_page* st = try_create_stext_page(ctx, list);
+    fz_drop_context(ctx);
+
+    if (st == nullptr) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(stext_mutex_);
+    const std::size_t idx = static_cast<std::size_t>(page);
+    if (stext_pages_[idx] == nullptr) {
+        stext_pages_[idx] = st;
+    } else {
+        fz_drop_stext_page(base_ctx_, st);
+    }
+    return fz_keep_stext_page(base_ctx_, stext_pages_[idx]);
+}
+
+std::vector<PdfOutlineNode> MuPdfDocument::load_outline() const {
+    std::vector<PdfOutlineNode> nodes;
+    if (base_ctx_ == nullptr || doc_ == nullptr) {
+        return nodes;
+    }
+
+    std::lock_guard<std::mutex> lock(doc_mutex_);
+    fz_outline* outline = try_load_outline(base_ctx_, doc_);
+    if (outline != nullptr) {
+        convert_outline_list(base_ctx_, doc_, outline, page_bounds_, nodes);
+        fz_drop_outline(base_ctx_, outline);
+    }
+    return nodes;
+}
+
+std::vector<PdfPageLink> MuPdfDocument::page_links(int page) const {
+    if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
+        return {};
+    }
+
+    std::lock_guard<std::mutex> lock(doc_mutex_);
+    const std::size_t idx = static_cast<std::size_t>(page);
+    if (links_loaded_[idx]) {
+        return links_cache_[idx];
+    }
+    links_loaded_[idx] = true;
+
+    fz_link* raw_links = try_load_links(base_ctx_, doc_, page);
+    const fz_rect& b = page_bounds_[idx];
+    std::vector<PdfPageLink> parsed;
+    for (fz_link* cur = raw_links; cur != nullptr; cur = cur->next) {
+        if (cur->uri == nullptr || *cur->uri == '\0') {
+            continue;
+        }
+        PdfPageLink entry;
+        entry.rect_pt = QRectF(static_cast<double>(cur->rect.x0 - b.x0),
+                               static_cast<double>(cur->rect.y0 - b.y0),
+                               static_cast<double>(cur->rect.x1 - cur->rect.x0),
+                               static_cast<double>(cur->rect.y1 - cur->rect.y0));
+        if (fz_is_external_link(base_ctx_, cur->uri)) {
+            entry.external_uri = QString::fromUtf8(cur->uri);
+            parsed.push_back(std::move(entry));
+        } else {
+            float tx = 0.0f;
+            float ty = 0.0f;
+            const int dest_page = try_resolve_link_page(base_ctx_, doc_, cur->uri, &tx, &ty);
+            if (dest_page >= 0 && dest_page < page_count_) {
+                entry.dest_page = dest_page;
+                const fz_rect& db = page_bounds_[static_cast<std::size_t>(dest_page)];
+                const double dx = std::isfinite(tx) ? std::max(0.0, static_cast<double>(tx - db.x0)) : 0.0;
+                const double dy = std::isfinite(ty) ? std::max(0.0, static_cast<double>(ty - db.y0)) : 0.0;
+                entry.dest_pt = QPointF(dx, dy);
+                parsed.push_back(std::move(entry));
+            }
+        }
+    }
+    if (raw_links != nullptr) {
+        fz_drop_link(base_ctx_, raw_links);
+    }
+
+    links_cache_[idx] = parsed;
+    return parsed;
+}
+
+QImage MuPdfDocument::render_page(int page,
+                                  QSize target_px,
+                                  PdfColorMode color_mode,
+                                  std::atomic<bool>* abort_flag) const {
+    if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_ ||
+        target_px.width() <= 0 || target_px.height() <= 0) {
+        return {};
+    }
+    if (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed)) {
+        return {};
+    }
+
+    fz_display_list* list = retain_display_list(page);
+    if (list == nullptr) {
+        return {};
+    }
+
+    fz_context* ctx = fz_clone_context(base_ctx_);
+    if (ctx == nullptr) {
+        std::lock_guard<std::mutex> lock(doc_mutex_);
+        fz_drop_display_list(base_ctx_, list);
+        return {};
+    }
+
+    const fz_rect& bounds = page_bounds_[static_cast<std::size_t>(page)];
+    const double pt_w = std::max(1.0, static_cast<double>(bounds.x1 - bounds.x0));
+    const double pt_h = std::max(1.0, static_cast<double>(bounds.y1 - bounds.y0));
+    const float sx = static_cast<float>(static_cast<double>(target_px.width()) / pt_w);
+    const float sy = static_cast<float>(static_cast<double>(target_px.height()) / pt_h);
+    const fz_matrix ctm =
+        fz_concat(fz_translate(-bounds.x0, -bounds.y0), fz_scale(sx, sy));
+
+    QImage img(target_px, QImage::Format_ARGB32);
+    if (img.isNull()) {
+        fz_drop_display_list(ctx, list);
+        fz_drop_context(ctx);
+        return {};
+    }
+
+    const bool ok = try_render_display_list(
+        ctx, list, target_px.width(), target_px.height(), img.bits(), ctm);
+    fz_drop_context(ctx);
+
+    if (!ok || (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed))) {
+        return {};
+    }
+
+    apply_pdf_color_mode(img, color_mode);
+    return img;
+}
+
+PdfTextSelection MuPdfDocument::select_range(int page, QPointF a_pt, QPointF b_pt) const {
+    PdfTextSelection result;
+    fz_stext_page* st = retain_stext_page(page);
+    if (st == nullptr) {
+        return result;
+    }
+
+    fz_context* ctx = fz_clone_context(base_ctx_);
+    if (ctx == nullptr) {
+        std::lock_guard<std::mutex> lock(stext_mutex_);
+        fz_drop_stext_page(base_ctx_, st);
+        return result;
+    }
+
+    const QPointF origin = page_origin_pt(page);
+    const fz_point fa = fz_make_point(static_cast<float>(a_pt.x() + origin.x()),
+                                      static_cast<float>(a_pt.y() + origin.y()));
+    const fz_point fb = fz_make_point(static_cast<float>(b_pt.x() + origin.x()),
+                                      static_cast<float>(b_pt.y() + origin.y()));
+
+    std::vector<fz_quad> quads(static_cast<std::size_t>(kMaxSelectionQuads));
+    char* copied = nullptr;
+    const int count = try_highlight_and_copy(
+        ctx, st, fa, fb, quads.data(), kMaxSelectionQuads, &copied);
+
+    if (copied != nullptr) {
+        result.text = QString::fromUtf8(copied);
+        fz_free(ctx, copied);
+    }
+    fz_drop_context(ctx);
+
+    const int n = std::clamp(count, 0, kMaxSelectionQuads);
+    result.quads_pt.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        result.quads_pt.push_back(quad_to_polygon(quads[static_cast<std::size_t>(i)], origin));
+    }
+    return result;
+}
+
+PdfTextSelection MuPdfDocument::select_word_at(int page, QPointF pt) const {
+    PdfTextSelection result;
+    fz_stext_page* st = retain_stext_page(page);
+    if (st == nullptr) {
+        return result;
+    }
+
+    fz_context* ctx = fz_clone_context(base_ctx_);
+    if (ctx == nullptr) {
+        std::lock_guard<std::mutex> lock(stext_mutex_);
+        fz_drop_stext_page(base_ctx_, st);
+        return result;
+    }
+
+    const QPointF origin = page_origin_pt(page);
+    const fz_point fpt = fz_make_point(static_cast<float>(pt.x() + origin.x()),
+                                       static_cast<float>(pt.y() + origin.y()));
+
+    std::vector<fz_quad> quads(64);
+    char* copied = nullptr;
+    const int count = try_snap_word_and_copy(ctx, st, fpt, quads.data(), 64, &copied);
+
+    if (copied != nullptr) {
+        result.text = QString::fromUtf8(copied).trimmed();
+        fz_free(ctx, copied);
+    }
+    fz_drop_context(ctx);
+
+    const int n = std::clamp(count, 0, 64);
+    result.quads_pt.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        result.quads_pt.push_back(quad_to_polygon(quads[static_cast<std::size_t>(i)], origin));
+    }
+    return result;
+}
+
+PdfTextSelection MuPdfDocument::select_all_text(int page) const {
+    const QSizeF sz = page_point_size(page);
+    if (!sz.isValid()) {
+        return {};
+    }
+    return select_range(page, QPointF(0.0, 0.0), QPointF(sz.width(), sz.height()));
+}
+
+std::vector<PdfSearchHit> MuPdfDocument::search_page(int page, const QString& query) const {
+    std::vector<PdfSearchHit> hits;
+    const QString cleaned = query.trimmed();
+    if (cleaned.isEmpty()) {
+        return hits;
+    }
+
+    fz_stext_page* st = retain_stext_page(page);
+    if (st == nullptr) {
+        return hits;
+    }
+
+    fz_context* ctx = fz_clone_context(base_ctx_);
+    if (ctx == nullptr) {
+        std::lock_guard<std::mutex> lock(stext_mutex_);
+        fz_drop_stext_page(base_ctx_, st);
+        return hits;
+    }
+
+    const QByteArray needle = cleaned.toUtf8();
+    SearchCallbackState cb_state;
+    cb_state.hits = &hits;
+    cb_state.page = page;
+    cb_state.origin = page_origin_pt(page);
+
+    if (!try_search_stext(ctx, st, needle.constData(), &on_mupdf_search_hit, &cb_state)) {
+        hits.clear();
+    }
+
+    fz_drop_context(ctx);
+    return hits;
+}
+
+#endif
+
+}  // namespace mouse

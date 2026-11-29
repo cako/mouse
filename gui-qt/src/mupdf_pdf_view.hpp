@@ -1,0 +1,197 @@
+#pragma once
+
+#include "mupdf_document.hpp"
+#include "settings.hpp"
+
+#include <QAbstractScrollArea>
+#include <QElapsedTimer>
+#include <QImage>
+#include <QPixmap>
+#include <QPoint>
+#include <QPointF>
+#include <QPolygonF>
+#include <QRectF>
+#include <QSize>
+#include <QSizeF>
+#include <QString>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+class QContextMenuEvent;
+class QKeyEvent;
+class QMouseEvent;
+class QPaintEvent;
+class QResizeEvent;
+class QTimer;
+class QWheelEvent;
+
+namespace mouse {
+
+#ifdef MOUSE_HAS_MUPDF
+/// High-performance, multi-threaded MuPDF viewport with 200 MB LRU page cache,
+/// ±2 page prefetching, baked reading tones, smooth wheel scrolling, text selection,
+/// search highlighting, and clickable PDF links.
+class MuPdfView final : public QAbstractScrollArea {
+    Q_OBJECT
+
+public:
+    explicit MuPdfView(QWidget* parent = nullptr);
+    ~MuPdfView() override;
+
+    void set_document(std::shared_ptr<MuPdfDocument> doc);
+    [[nodiscard]] std::shared_ptr<MuPdfDocument> document() const noexcept { return doc_; }
+
+    void set_zoom_mode(PdfZoomMode mode);
+    [[nodiscard]] PdfZoomMode zoom_mode() const noexcept { return zoom_mode_; }
+
+    void set_zoom_factor(double factor);
+    [[nodiscard]] double zoom_factor() const noexcept { return zoom_factor_; }
+    [[nodiscard]] double effective_zoom_factor() const;
+    void set_zoom_anchored(double new_factor, const QPointF& viewport_anchor);
+
+    void set_color_mode(PdfColorMode mode);
+    [[nodiscard]] PdfColorMode color_mode() const noexcept { return color_mode_; }
+
+    [[nodiscard]] int current_page() const noexcept { return current_page_; }
+    void jump_to(int zero_page, const QPointF& page_pt = {}, bool record_history = true);
+    void navigate_back();
+
+    void set_search_hits(std::vector<PdfSearchHit> hits);
+    void set_current_search_hit(int idx);
+    void clear_search_hits();
+
+    [[nodiscard]] bool has_selection() const noexcept;
+    [[nodiscard]] QString selected_text() const;
+    void copy_selection();
+    void clear_selection();
+    void select_current_page();
+
+signals:
+    void current_page_changed(int zero_page);
+    void zoom_by_wheel_requested(double factor_multiplier, QPointF viewport_anchor);
+    void status_message(const QString& msg);
+    void find_in_pdf_requested(const QString& text);
+    void search_in_library_requested(const QString& text);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void scrollContentsBy(int dx, int dy) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
+
+private:
+    struct PageGeometry {
+        int page = 0;
+        QRectF doc_rect;
+        QSizeF pt_size;
+        double scale_x = 1.0;
+        double scale_y = 1.0;
+    };
+
+    struct PageHit {
+        int page = 0;
+        QPointF page_pt;
+    };
+
+    struct PageSelection {
+        int page = 0;
+        PdfTextSelection sel;
+    };
+
+    struct CacheEntry {
+        QPixmap pixmap;
+        QSize phys_size;
+        PdfColorMode mode = PdfColorMode::Normal;
+        std::size_t bytes = 0;
+        uint64_t last_used = 0;
+    };
+
+    struct NavLocation {
+        int page = 0;
+        QPointF page_pt;
+    };
+
+    void rebuild_layout();
+    void invalidate_renders();
+    [[nodiscard]] std::pair<int, int> visible_page_range() const;
+    [[nodiscard]] QSize target_render_size(const PageGeometry& geom, qreal dpr) const;
+    void schedule_renders(int first_vis, int last_vis);
+    void enqueue_render(int page, const QSize& phys_size, qreal dpr, int priority);
+    void on_page_rendered(uint64_t epoch,
+                          int page,
+                          const QSize& phys_size,
+                          qreal dpr,
+                          PdfColorMode mode,
+                          const QImage& image);
+    void evict_cache_if_needed(int first_vis, int last_vis);
+    void update_current_page();
+    void stop_smooth_scroll();
+    void on_smooth_scroll_tick();
+
+    [[nodiscard]] bool hit_test(const QPointF& vp_pos,
+                                bool clamp_to_nearest,
+                                PageHit& out) const;
+    [[nodiscard]] const PdfPageLink* link_at(const PageHit& hit) const;
+    void update_drag_selection(const PageHit& cur);
+
+    std::shared_ptr<MuPdfDocument> doc_;
+    PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
+    double zoom_factor_ = 1.0;
+    PdfColorMode color_mode_ = PdfColorMode::Normal;
+
+    std::vector<PageGeometry> layout_;
+    int total_doc_w_ = 0;
+    int total_doc_h_ = 0;
+    int current_page_ = 0;
+
+    std::shared_ptr<std::atomic<bool>> cancel_token_;
+    uint64_t render_epoch_ = 1;
+    uint64_t cache_tick_ = 0;
+    std::size_t cache_bytes_ = 0;
+    std::unordered_map<int, CacheEntry> page_cache_;
+    std::unordered_map<int, QPixmap> fallback_cache_;
+    std::unordered_set<int> in_flight_pages_;
+
+    QTimer* smooth_scroll_timer_ = nullptr;
+    QElapsedTimer smooth_clock_;
+    double smooth_pos_x_ = 0.0;
+    double smooth_pos_y_ = 0.0;
+    double smooth_target_x_ = 0.0;
+    double smooth_target_y_ = 0.0;
+    bool applying_smooth_scroll_ = false;
+
+    bool panning_ = false;
+    QPoint pan_last_pos_;
+
+    QPointF press_pos_vp_;
+    int anchor_page_ = -1;
+    QPointF anchor_pt_;
+    bool dragging_ = false;
+    std::vector<PageSelection> selections_;
+
+    std::vector<PdfSearchHit> search_hits_;
+    std::unordered_map<int, std::vector<std::size_t>> search_hits_by_page_;
+    int current_search_hit_ = -1;
+
+    std::vector<NavLocation> nav_history_;
+};
+#else
+class MuPdfView final : public QAbstractScrollArea {
+    Q_OBJECT
+
+public:
+    explicit MuPdfView(QWidget* parent = nullptr) : QAbstractScrollArea(parent) {}
+};
+#endif
+
+}  // namespace mouse

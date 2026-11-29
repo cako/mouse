@@ -1,9 +1,18 @@
 #include "pdf_viewer_tab.hpp"
+#ifdef MOUSE_HAS_MUPDF
+#include "mupdf_document.hpp"
+#endif
 
+#include <QAbstractScrollArea>
 #include <QApplication>
+#include <QColor>
 #include <QCoreApplication>
 #include <QElapsedTimer>
-#include <cassert>
+#include <QGraphicsEffect>
+#include <QImage>
+#include <QLineEdit>
+#include <QPainter>
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +23,15 @@
 #include <vector>
 
 namespace {
+
+#define MOUSE_REQUIRE(cond)                                                               \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            std::cerr << "Assertion failed: " << #cond << " at " << __FILE__ << ":"       \
+                      << __LINE__ << "\n";                                                \
+            return 1;                                                                     \
+        }                                                                                 \
+    } while (false)
 
 struct TempDir {
     std::filesystem::path path;
@@ -72,11 +90,84 @@ void write_minimal_pdf(const std::filesystem::path& pdf_path, const std::string&
     file.write(data.data(), static_cast<std::streamsize>(data.size()));
 }
 
+void fill_text_block(QImage& img, int x0, int y0, int x1, int y1, int row_step = 4) {
+    QPainter p(&img);
+    p.setPen(QColor(25, 25, 25));
+    for (int y = y0; y <= y1; y += row_step) {
+        p.drawLine(x0, y, x1, y);
+        if (y + 1 <= y1) {
+            p.drawLine(x0, y + 1, x1, y + 1);
+        }
+    }
+}
+
+bool test_compute_content_bounds() {
+    // 1. Vertical left-margin watermark / download stamp should be trimmed.
+    {
+        QImage img(320, 420, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        fill_text_block(img, 12, 80, 18, 300, 10);
+        fill_text_block(img, 50, 50, 270, 370, 4);
+        const auto b = mouse::PdfViewerTab::compute_content_bounds(img);
+        if (!b.valid || b.left_frac < 0.12 || b.right_frac < 0.84 || b.right_frac > 0.88) {
+            std::cerr << "Watermark test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+
+    // 2. Running header/footer corner page number should be ignored.
+    {
+        QImage img(320, 420, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        fill_text_block(img, 290, 8, 305, 16, 2);
+        fill_text_block(img, 50, 50, 265, 370, 4);
+        const auto b = mouse::PdfViewerTab::compute_content_bounds(img);
+        if (!b.valid || b.left_frac < 0.12 || b.left_frac > 0.17 || b.right_frac > 0.88) {
+            std::cerr << "Header/footer test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+
+    // 3. Two-column academic layout should preserve both columns.
+    {
+        QImage img(320, 420, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        fill_text_block(img, 40, 50, 150, 370, 4);
+        fill_text_block(img, 170, 50, 280, 370, 4);
+        const auto b = mouse::PdfViewerTab::compute_content_bounds(img);
+        if (!b.valid || b.left_frac > 0.14 || b.right_frac < 0.86) {
+            std::cerr << "Two-column test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+
+    // 4. Left-margin line numbers + right-margin stray text should both be trimmed.
+    {
+        QImage img(320, 420, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        fill_text_block(img, 14, 60, 22, 340, 12);
+        fill_text_block(img, 60, 50, 250, 370, 4);
+        fill_text_block(img, 292, 120, 302, 220, 14);
+        const auto b = mouse::PdfViewerTab::compute_content_bounds(img);
+        if (!b.valid || b.left_frac < 0.15 || b.right_frac > 0.83) {
+            std::cerr << "Margin noise test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
+
+    MOUSE_REQUIRE(test_compute_content_bounds());
 
     TempDir dir;
     const auto pdf_path = dir.path / "sample.pdf";
@@ -92,6 +183,12 @@ int main(int argc, char* argv[]) {
     tab->resize(800, 600);
     tab->show();
 
+    std::vector<std::pair<mouse::PdfZoomMode, double>> emitted_zooms;
+    QObject::connect(tab, &mouse::PdfViewerTab::zoom_state_changed,
+                     [&emitted_zooms](mouse::PdfZoomMode mode, double factor) {
+                         emitted_zooms.emplace_back(mode, factor);
+                     });
+
     QElapsedTimer timer;
     timer.start();
     while (timer.elapsed() < 3000) {
@@ -102,13 +199,99 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    assert(tab->has_text_selection());
-    assert(tab->selected_text().contains(QStringLiteral("Hello Mouse PDF Selection")));
+    MOUSE_REQUIRE(tab->has_text_selection());
+    MOUSE_REQUIRE(tab->selected_text().contains(QStringLiteral("Hello Mouse PDF Selection")));
+
+    tab->zoom_in();
+    MOUSE_REQUIRE(!emitted_zooms.empty());
+    MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::Custom);
+    MOUSE_REQUIRE(emitted_zooms.back().second > 0.25 && emitted_zooms.back().second <= 4.0);
+
+    tab->fit_to_content();
+    MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::FitContent);
+
+    tab->fit_to_width();
+    MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::FitWidth);
+    MOUSE_REQUIRE(emitted_zooms.back().second == 1.0);
+
+    // Manual zoom editing via QLineEdit#pdfZoomInput and set_custom_zoom().
+    auto* zoom_input = tab->findChild<QLineEdit*>(QStringLiteral("pdfZoomInput"));
+    MOUSE_REQUIRE(zoom_input != nullptr);
+    zoom_input->setText(QStringLiteral("135%"));
+    emit zoom_input->returnPressed();
+    QCoreApplication::processEvents();
+    MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::Custom);
+    MOUSE_REQUIRE(emitted_zooms.back().second > 1.34 && emitted_zooms.back().second < 1.36);
+    MOUSE_REQUIRE(zoom_input->text() == QStringLiteral("135%"));
+
+    zoom_input->setText(QStringLiteral("999"));
+    emit zoom_input->returnPressed();
+    QCoreApplication::processEvents();
+    MOUSE_REQUIRE(emitted_zooms.back().second == 4.0);
+    MOUSE_REQUIRE(zoom_input->text() == QStringLiteral("400%"));
+
+    zoom_input->setText(QStringLiteral("10"));
+    emit zoom_input->returnPressed();
+    QCoreApplication::processEvents();
+    MOUSE_REQUIRE(emitted_zooms.back().second == 0.25);
+    MOUSE_REQUIRE(zoom_input->text() == QStringLiteral("25%"));
+
+    tab->set_custom_zoom(1.6);
+    QCoreApplication::processEvents();
+    MOUSE_REQUIRE(zoom_input->text() == QStringLiteral("160%"));
 
     tab->clear_text_selection();
-    assert(!tab->has_text_selection());
+    MOUSE_REQUIRE(!tab->has_text_selection());
 
-    // Verify clean destruction (previously triggered Qt6 qobjectdefs_impl.h assert).
+    tab->set_color_mode(mouse::PdfColorMode::Sepia);
+    tab->set_color_mode(mouse::PdfColorMode::Dark);
+#ifdef MOUSE_HAS_MUPDF
+    // Verify no QGraphicsEffect is attached anywhere under MuPdfView.
+    for (QWidget* w : tab->findChildren<QWidget*>()) {
+        MOUSE_REQUIRE(w->graphicsEffect() == nullptr);
+    }
+
+    tab->find_and_jump(QStringLiteral("Selection"));
+    MOUSE_REQUIRE(tab->is_find_bar_visible());
+    QElapsedTimer search_timer;
+    search_timer.start();
+    while (search_timer.elapsed() < 2000) {
+        QCoreApplication::processEvents();
+    }
+
+    auto mupdf = mouse::MuPdfDocument::open(QString::fromStdString(pdf_path.string()));
+    MOUSE_REQUIRE(mupdf != nullptr);
+    MOUSE_REQUIRE(mupdf->page_count() == 1);
+
+    const QImage normal_img = mupdf->render_page(0, QSize(300, 390), mouse::PdfColorMode::Normal);
+    MOUSE_REQUIRE(!normal_img.isNull());
+    bool has_dark_ink = false;
+    for (int y = 0; y < normal_img.height() && !has_dark_ink; ++y) {
+        for (int x = 0; x < normal_img.width(); ++x) {
+            if (qRed(normal_img.pixel(x, y)) < 128) {
+                has_dark_ink = true;
+                break;
+            }
+        }
+    }
+    MOUSE_REQUIRE(has_dark_ink);
+
+    const QImage sepia_img = mupdf->render_page(0, QSize(300, 390), mouse::PdfColorMode::Sepia);
+    const QImage dark_img = mupdf->render_page(0, QSize(300, 390), mouse::PdfColorMode::Dark);
+    MOUSE_REQUIRE(!sepia_img.isNull());
+    MOUSE_REQUIRE(!dark_img.isNull());
+    // Sepia background should be warm-tinted (R > B); Dark background should be dark (< 40).
+    const QRgb sepia_bg = sepia_img.pixel(5, 5);
+    const QRgb dark_bg = dark_img.pixel(5, 5);
+    MOUSE_REQUIRE(qRed(sepia_bg) > qBlue(sepia_bg));
+    MOUSE_REQUIRE(qRed(dark_bg) < 40 && qGreen(dark_bg) < 40 && qBlue(dark_bg) < 40);
+
+    const auto hits = mupdf->search_page(0, QStringLiteral("Selection"));
+    MOUSE_REQUIRE(!hits.empty());
+    MOUSE_REQUIRE(!hits.front().quads_pt.empty());
+#endif
+
+    // Verify clean destruction (no dangling worker callbacks or Qt6 warnings).
     delete tab;
     QCoreApplication::processEvents();
 

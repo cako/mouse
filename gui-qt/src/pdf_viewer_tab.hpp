@@ -3,12 +3,21 @@
 #include "settings.hpp"
 
 #include <QPixmap>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
+#ifdef MOUSE_HAS_MUPDF
+#include "mupdf_document.hpp"
+#endif
+
+class QAction;
 class QEvent;
 class QFont;
 class QImage;
@@ -20,7 +29,9 @@ class QResizeEvent;
 class QScrollArea;
 class QSpinBox;
 class QSplitter;
+class QStandardItemModel;
 class QTimer;
+class QToolButton;
 class QTreeView;
 
 #ifdef MOUSE_HAS_QT_PDF
@@ -31,6 +42,7 @@ class QPdfSearchModel;
 
 namespace mouse {
 
+class MuPdfView;
 class PdfToneEffect;
 class SelectablePdfView;
 
@@ -58,9 +70,18 @@ public:
     [[nodiscard]] PdfColorMode color_mode() const noexcept { return color_mode_; }
     [[nodiscard]] PdfReadingState reading_state() const noexcept;
 
+    struct ContentBounds {
+        double left_frac = 0.0;
+        double right_frac = 1.0;
+        bool valid = false;
+    };
+
+    [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
+
     void zoom_in();
     void zoom_out();
     void reset_zoom();
+    void set_custom_zoom(double factor);
     void fit_to_width();
     void fit_to_content();
     void open_find_bar();
@@ -78,6 +99,7 @@ signals:
     void search_in_library_requested(const QString& text);
     void status_message(const QString& msg);
     void reading_state_changed(const QString& doc_id, PdfReadingState state);
+    void zoom_state_changed(PdfZoomMode mode, double zoom_factor);
     void color_mode_changed(PdfColorMode mode);
     void outline_visibility_changed(bool visible);
 
@@ -86,17 +108,14 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
 
 private:
-    struct ContentBounds {
-        double left_frac = 0.0;
-        double right_frac = 1.0;
-        bool valid = false;
-    };
-
     void setup_toolbar(QWidget* parent_bar);
     void setup_find_bar(QWidget* parent_bar);
+    void refresh_icons();
     void go_to_page(int one_based_page);
     void update_nav_state();
     void update_zoom_label();
+    void commit_zoom_edit();
+    [[nodiscard]] double displayed_zoom_factor() const;
     void update_tone_button();
     void apply_fit_content(bool user_initiated);
     void schedule_state_emit();
@@ -105,29 +124,28 @@ private:
     void find_prev();
     void update_find_status();
 
-    [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
-
     QString doc_id_;
     QString title_;
     QString resolved_path_;
     QString file_path_;
 
-    QPushButton* outline_btn_ = nullptr;
-    QPushButton* prev_btn_ = nullptr;
+    QToolButton* outline_btn_ = nullptr;
+    QToolButton* prev_btn_ = nullptr;
     QSpinBox* page_spin_ = nullptr;
     QLabel* page_total_label_ = nullptr;
-    QPushButton* next_btn_ = nullptr;
-    QPushButton* zoom_out_btn_ = nullptr;
-    QLabel* zoom_label_ = nullptr;
-    QPushButton* zoom_in_btn_ = nullptr;
-    QPushButton* fit_width_btn_ = nullptr;
-    QPushButton* fit_content_btn_ = nullptr;
-    QPushButton* tone_btn_ = nullptr;
-    QPushButton* find_btn_ = nullptr;
-    QPushButton* open_external_btn_ = nullptr;
+    QToolButton* next_btn_ = nullptr;
+    QToolButton* zoom_out_btn_ = nullptr;
+    QLineEdit* zoom_edit_ = nullptr;
+    QToolButton* zoom_in_btn_ = nullptr;
+    QToolButton* fit_width_btn_ = nullptr;
+    QToolButton* fit_content_btn_ = nullptr;
+    QToolButton* tone_btn_ = nullptr;
+    QToolButton* find_btn_ = nullptr;
+    QToolButton* open_external_btn_ = nullptr;
 
     QWidget* find_bar_ = nullptr;
     QLineEdit* find_edit_ = nullptr;
+    QAction* find_icon_action_ = nullptr;
     QPushButton* find_prev_btn_ = nullptr;
     QPushButton* find_next_btn_ = nullptr;
     QLabel* find_status_label_ = nullptr;
@@ -147,9 +165,27 @@ private:
     QString pending_find_term_;
     QString pending_fallback_token_;
 
-    PdfToneEffect* tone_effect_ = nullptr;
+#ifdef MOUSE_HAS_MUPDF
+    [[nodiscard]] ContentBounds probe_page_bounds(int zero_page);
+    [[nodiscard]] ContentBounds effective_content_bounds(int zero_page);
+    void populate_outline();
+    void jump_to_search_result(int idx);
+    void apply_anchored_zoom(double multiplier, QPointF anchor);
 
-#ifdef MOUSE_HAS_QT_PDF
+    QSplitter* reader_splitter_ = nullptr;
+    QWidget* outline_panel_ = nullptr;
+    QTreeView* outline_view_ = nullptr;
+    QLabel* outline_empty_label_ = nullptr;
+    QStandardItemModel* outline_model_ = nullptr;
+    std::shared_ptr<MuPdfDocument> mupdf_doc_;
+    MuPdfView* mupdf_view_ = nullptr;
+    std::vector<PdfSearchHit> search_hits_;
+    int search_result_idx_ = -1;
+    std::shared_ptr<std::atomic<uint64_t>> search_generation_;
+    std::unordered_map<int, ContentBounds> content_bounds_cache_;
+#elif defined(MOUSE_HAS_QT_PDF)
+    PdfToneEffect* tone_effect_ = nullptr;
+    [[nodiscard]] double effective_fit_width_zoom() const;
     [[nodiscard]] ContentBounds probe_page_bounds(int zero_page);
     [[nodiscard]] ContentBounds effective_content_bounds(int zero_page);
     void update_outline_state();
@@ -166,6 +202,7 @@ private:
     int search_result_idx_ = -1;
     std::unordered_map<int, ContentBounds> content_bounds_cache_;
 #else
+    PdfToneEffect* tone_effect_ = nullptr;
     void probe_page_count();
     void render_current_page();
     void update_fallback_pixmap();

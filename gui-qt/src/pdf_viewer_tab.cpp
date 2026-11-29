@@ -1,11 +1,23 @@
 #include "pdf_viewer_tab.hpp"
+#include "icons.hpp"
+#include "theme.hpp"
+
+#ifdef MOUSE_HAS_MUPDF
+#include "mupdf_pdf_view.hpp"
+#elif defined(MOUSE_HAS_QT_PDF)
 #include "selectable_pdf_view.hpp"
+#endif
 
 #include <QAbstractItemView>
+#include <QAbstractSpinBox>
+#include <QAction>
+#include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontMetrics>
+#include <QFrame>
 #include <QGraphicsEffect>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -13,20 +25,28 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMetaObject>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QRunnable>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QStandardItem>
+#include <QStandardItemModel>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
+#include <QToolButton>
 #include <QTransform>
 #include <QTreeView>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <algorithm>
@@ -40,7 +60,7 @@
 #include <QPdfPageNavigator>
 #include <QPdfSearchModel>
 #include <QPdfView>
-#else
+#elif !defined(MOUSE_HAS_MUPDF)
 #include <QProcess>
 #endif
 
@@ -75,8 +95,85 @@ namespace {
     return best;
 }
 
+#ifdef MOUSE_HAS_MUPDF
+constexpr int kOutlinePageRole = Qt::UserRole + 1;
+constexpr int kOutlineLocRole = Qt::UserRole + 2;
+constexpr int kOutlineUriRole = Qt::UserRole + 3;
+
+void append_outline_items(QStandardItem* parent, const std::vector<PdfOutlineNode>& nodes) {
+    for (const PdfOutlineNode& node : nodes) {
+        auto* item = new QStandardItem(
+            node.title.isEmpty() ? QStringLiteral("(Untitled)") : node.title);
+        item->setData(node.page, kOutlinePageRole);
+        item->setData(node.location_pt, kOutlineLocRole);
+        item->setData(node.uri, kOutlineUriRole);
+        append_outline_items(item, node.children);
+        parent->appendRow(item);
+    }
+}
+
+class AsyncPdfSearchTask final : public QRunnable {
+public:
+    AsyncPdfSearchTask(QPointer<PdfViewerTab> owner,
+                       std::shared_ptr<MuPdfDocument> doc,
+                       std::shared_ptr<std::atomic<uint64_t>> gen_counter,
+                       uint64_t gen,
+                       QString query,
+                       std::function<void(uint64_t, std::vector<PdfSearchHit>)> on_done)
+        : owner_(std::move(owner)),
+          doc_(std::move(doc)),
+          gen_counter_(std::move(gen_counter)),
+          gen_(gen),
+          query_(std::move(query)),
+          on_done_(std::move(on_done)) {
+        setAutoDelete(true);
+    }
+
+    void run() override {
+        if (!doc_ || !gen_counter_ ||
+            gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        }
+        std::vector<PdfSearchHit> all_hits;
+        const int pages = doc_->page_count();
+        for (int p = 0; p < pages; ++p) {
+            if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+                return;
+            }
+            std::vector<PdfSearchHit> page_hits = doc_->search_page(p, query_);
+            all_hits.insert(all_hits.end(),
+                            std::make_move_iterator(page_hits.begin()),
+                            std::make_move_iterator(page_hits.end()));
+        }
+        if (gen_counter_->load(std::memory_order_relaxed) != gen_ || owner_.isNull()) {
+            return;
+        }
+        QPointer<PdfViewerTab> target = owner_;
+        auto cb = std::move(on_done_);
+        const uint64_t g = gen_;
+        QMetaObject::invokeMethod(
+            target,
+            [target, g, hits = std::move(all_hits), cb = std::move(cb)]() mutable {
+                if (!target.isNull() && cb) {
+                    cb(g, std::move(hits));
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+private:
+    QPointer<PdfViewerTab> owner_;
+    std::shared_ptr<MuPdfDocument> doc_;
+    std::shared_ptr<std::atomic<uint64_t>> gen_counter_;
+    uint64_t gen_ = 0;
+    QString query_;
+    std::function<void(uint64_t, std::vector<PdfSearchHit>)> on_done_;
+};
+#endif
+
 }  // namespace
 
+#ifndef MOUSE_HAS_MUPDF
 class PdfToneEffect final : public QGraphicsEffect {
 public:
     explicit PdfToneEffect(QObject* parent = nullptr) : QGraphicsEffect(parent) {
@@ -159,6 +256,7 @@ protected:
 private:
     PdfColorMode mode_ = PdfColorMode::Normal;
 };
+#endif
 
 PdfViewerTab::PdfViewerTab(QString doc_id,
                            QString title,
@@ -179,16 +277,19 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
       pending_initial_state_(initial_state) {
     pending_initial_state_.page = std::max(1, pending_initial_state_.page);
     pending_initial_state_.zoom_factor = std::clamp(pending_initial_state_.zoom_factor, 0.25, 4.0);
+    setObjectName(QStringLiteral("pdfViewerTab"));
 
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, 6, 0, 0);
-    layout->setSpacing(6);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
 
-    auto* toolbar = new QWidget(this);
+    auto* toolbar = new QFrame(this);
+    toolbar->setObjectName(QStringLiteral("pdfToolbar"));
     setup_toolbar(toolbar);
     layout->addWidget(toolbar);
 
-    find_bar_ = new QWidget(this);
+    find_bar_ = new QFrame(this);
+    find_bar_->setObjectName(QStringLiteral("pdfFindBar"));
     setup_find_bar(find_bar_);
     find_bar_->hide();
     layout->addWidget(find_bar_);
@@ -205,7 +306,117 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         emit reading_state_changed(doc_id_, reading_state());
     });
 
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    search_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
+
+    mupdf_view_ = new MuPdfView(this);
+    mupdf_view_->set_color_mode(color_mode_);
+
+    connect(mupdf_view_, &MuPdfView::status_message, this,
+            &PdfViewerTab::status_message);
+    connect(mupdf_view_, &MuPdfView::find_in_pdf_requested, this,
+            &PdfViewerTab::find_and_jump);
+    connect(mupdf_view_, &MuPdfView::search_in_library_requested, this,
+            &PdfViewerTab::search_in_library_requested);
+    connect(mupdf_view_, &MuPdfView::zoom_by_wheel_requested, this,
+            &PdfViewerTab::apply_anchored_zoom);
+    connect(mupdf_view_, &MuPdfView::current_page_changed, this, [this](int zero_page) {
+        const int next_page = std::clamp(zero_page + 1, 1, page_count_);
+        if (next_page != current_page_) {
+            current_page_ = next_page;
+            update_nav_state();
+            if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
+                apply_fit_content(false);
+            }
+            schedule_state_emit();
+        }
+    });
+
+    outline_model_ = new QStandardItemModel(this);
+    outline_panel_ = new QWidget(this);
+    auto* outline_layout = new QVBoxLayout(outline_panel_);
+    outline_layout->setContentsMargins(4, 0, 0, 0);
+    outline_layout->setSpacing(4);
+
+    outline_view_ = new QTreeView(outline_panel_);
+    outline_view_->setModel(outline_model_);
+    outline_view_->setHeaderHidden(true);
+    outline_view_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    outline_view_->setUniformRowHeights(true);
+    outline_view_->setAnimated(true);
+
+    outline_empty_label_ =
+        new QLabel(QStringLiteral("No outline in this PDF."), outline_panel_);
+    outline_empty_label_->setAlignment(Qt::AlignCenter);
+    outline_empty_label_->setObjectName(QStringLiteral("detailsMetaLabel"));
+    outline_empty_label_->hide();
+
+    outline_layout->addWidget(outline_view_, 1);
+    outline_layout->addWidget(outline_empty_label_);
+    outline_panel_->setVisible(outline_visible_);
+
+    reader_splitter_ = new QSplitter(Qt::Horizontal, this);
+    reader_splitter_->addWidget(outline_panel_);
+    reader_splitter_->addWidget(mupdf_view_);
+    reader_splitter_->setStretchFactor(0, 0);
+    reader_splitter_->setStretchFactor(1, 1);
+    reader_splitter_->setSizes({240, 800});
+    layout->addWidget(reader_splitter_, 1);
+
+    auto jump_bookmark = [this](const QModelIndex& idx) {
+        if (!idx.isValid() || mupdf_view_ == nullptr) {
+            return;
+        }
+        const int page = idx.data(kOutlinePageRole).toInt();
+        const QPointF loc = idx.data(kOutlineLocRole).toPointF();
+        const QString uri = idx.data(kOutlineUriRole).toString();
+        if (!uri.isEmpty()) {
+            QDesktopServices::openUrl(QUrl(uri));
+        } else if (page >= 0) {
+            mupdf_view_->jump_to(page, loc, true);
+        }
+    };
+    connect(outline_view_, &QTreeView::clicked, this, jump_bookmark);
+    connect(outline_view_, &QTreeView::activated, this, jump_bookmark);
+
+    QString open_err;
+    mupdf_doc_ = MuPdfDocument::open(resolved_path_, &open_err);
+    if (mupdf_doc_) {
+        doc_ready_ = true;
+        page_count_ = std::max(1, mupdf_doc_->page_count());
+        current_page_ = std::clamp(pending_initial_state_.page, 1, page_count_);
+        zoom_mode_ = pending_initial_state_.zoom_mode;
+        zoom_factor_ = pending_initial_state_.zoom_factor;
+
+        mupdf_view_->set_document(mupdf_doc_);
+        populate_outline();
+
+        if (zoom_mode_ == PdfZoomMode::Custom) {
+            mupdf_view_->set_zoom_factor(zoom_factor_);
+        } else if (zoom_mode_ == PdfZoomMode::FitContent) {
+            apply_fit_content(false);
+            QTimer::singleShot(0, this, [this]() {
+                if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
+                    apply_fit_content(false);
+                }
+            });
+        } else {
+            mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+        }
+
+        if (current_page_ > 1) {
+            mupdf_view_->jump_to(current_page_ - 1, QPointF{}, false);
+        }
+        if (!pending_find_term_.isEmpty()) {
+            const QString pending = pending_find_term_;
+            pending_find_term_.clear();
+            find_and_jump(pending);
+        }
+    } else {
+        emit status_message(
+            QStringLiteral("Failed to load PDF: %1 (%2)").arg(resolved_path_, open_err));
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     pdf_doc_ = new QPdfDocument(this);
     pdf_view_ = new SelectablePdfView(this);
     pdf_view_->setDocument(pdf_doc_);
@@ -360,7 +571,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
 #else
     if (outline_btn_ != nullptr) {
         outline_btn_->setEnabled(false);
-        outline_btn_->setToolTip(QStringLiteral("Outline requires Qt6 PdfWidgets"));
+        outline_btn_->setToolTip(QStringLiteral("Outline requires MuPDF or Qt6 PdfWidgets"));
     }
 
     scroll_area_ = new QScrollArea(this);
@@ -392,6 +603,9 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     update_nav_state();
     update_zoom_label();
     update_tone_button();
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
+            &PdfViewerTab::refresh_icons);
+    refresh_icons();
 }
 
 PdfViewerTab::~PdfViewerTab() {
@@ -401,7 +615,24 @@ PdfViewerTab::~PdfViewerTab() {
     if (save_state_timer_ != nullptr) {
         save_state_timer_->stop();
     }
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (search_generation_) {
+        search_generation_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (outline_view_ != nullptr) {
+        disconnect(outline_view_, nullptr, this, nullptr);
+    }
+    if (mupdf_view_ != nullptr) {
+        disconnect(mupdf_view_, nullptr, this, nullptr);
+    }
+    delete reader_splitter_;
+    reader_splitter_ = nullptr;
+    mupdf_view_ = nullptr;
+    outline_view_ = nullptr;
+    outline_panel_ = nullptr;
+    outline_empty_label_ = nullptr;
+    mupdf_doc_.reset();
+#elif defined(MOUSE_HAS_QT_PDF)
     // Disconnect and destroy observer widgets/models BEFORE pdf_doc_ so ~QPdfDocument
     // has zero attached observers and we never pass nullptr into setDocument(nullptr)
     // (which in Qt6 emits invalid nullptr QObject::connect warnings).
@@ -455,7 +686,9 @@ bool PdfViewerTab::is_find_bar_visible() const noexcept {
 }
 
 bool PdfViewerTab::has_text_selection() const noexcept {
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    return mupdf_view_ != nullptr && mupdf_view_->has_selection();
+#elif defined(MOUSE_HAS_QT_PDF)
     return pdf_view_ != nullptr && pdf_view_->has_selection();
 #else
     return false;
@@ -463,7 +696,9 @@ bool PdfViewerTab::has_text_selection() const noexcept {
 }
 
 QString PdfViewerTab::selected_text() const {
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    return mupdf_view_ != nullptr ? mupdf_view_->selected_text() : QString();
+#elif defined(MOUSE_HAS_QT_PDF)
     return pdf_view_ != nullptr ? pdf_view_->selected_text() : QString();
 #else
     return {};
@@ -471,7 +706,11 @@ QString PdfViewerTab::selected_text() const {
 }
 
 void PdfViewerTab::clear_text_selection() {
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->clear_selection();
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     if (pdf_view_ != nullptr) {
         pdf_view_->clear_selection();
     }
@@ -479,7 +718,11 @@ void PdfViewerTab::clear_text_selection() {
 }
 
 void PdfViewerTab::select_current_page_text() {
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->select_current_page();
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     if (pdf_view_ != nullptr) {
         pdf_view_->select_current_page();
     }
@@ -496,86 +739,166 @@ PdfReadingState PdfViewerTab::reading_state() const noexcept {
 
 void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     auto* row = new QHBoxLayout(parent_bar);
-    row->setContentsMargins(4, 0, 4, 0);
+    row->setContentsMargins(10, 5, 10, 5);
     row->setSpacing(6);
 
-    outline_btn_ = new QPushButton(QStringLiteral("Outline"), parent_bar);
-    outline_btn_->setCheckable(true);
+    auto make_group = [parent_bar](QHBoxLayout*& out_layout) -> QFrame* {
+        auto* grp = new QFrame(parent_bar);
+        grp->setObjectName(QStringLiteral("pdfControlGroup"));
+        out_layout = new QHBoxLayout(grp);
+        out_layout->setContentsMargins(2, 2, 2, 2);
+        out_layout->setSpacing(2);
+        return grp;
+    };
+
+    auto make_divider = [parent_bar]() {
+        auto* div = new QFrame(parent_bar);
+        div->setObjectName(QStringLiteral("toolbarDivider"));
+        div->setFixedWidth(1);
+        div->setFixedHeight(18);
+        return div;
+    };
+
+    auto configure_tool_btn = [](QToolButton* btn,
+                                 const char* obj_name,
+                                 Qt::ToolButtonStyle style,
+                                 bool checkable = false) {
+        btn->setObjectName(QString::fromLatin1(obj_name));
+        btn->setToolButtonStyle(style);
+        btn->setAutoRaise(false);
+        btn->setCheckable(checkable);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setIconSize(QSize(14, 14));
+    };
+
+    outline_btn_ = new QToolButton(parent_bar);
+    outline_btn_->setText(QStringLiteral("Outline"));
+    configure_tool_btn(outline_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon, true);
     outline_btn_->setChecked(outline_visible_);
     outline_btn_->setToolTip(QStringLiteral("Toggle Document Outline (Ctrl+B)"));
 
-    prev_btn_ = new QPushButton(QStringLiteral("Prev"), parent_bar);
-    page_spin_ = new QSpinBox(parent_bar);
+    // Page navigation group: [<] [page] / N [>]
+    QHBoxLayout* page_grp_layout = nullptr;
+    QFrame* page_group = make_group(page_grp_layout);
+
+    prev_btn_ = new QToolButton(page_group);
+    configure_tool_btn(prev_btn_, "pdfGroupBtn", Qt::ToolButtonIconOnly);
+    prev_btn_->setToolTip(QStringLiteral("Previous page"));
+
+    page_spin_ = new QSpinBox(page_group);
+    page_spin_->setObjectName(QStringLiteral("pdfPageSpin"));
+    page_spin_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    page_spin_->setAlignment(Qt::AlignCenter);
     page_spin_->setRange(1, 1);
     page_spin_->setValue(1);
-    page_total_label_ = new QLabel(QStringLiteral("/ 1"), parent_bar);
-    next_btn_ = new QPushButton(QStringLiteral("Next"), parent_bar);
+    page_spin_->setFixedWidth(44);
+    page_spin_->setToolTip(QStringLiteral("Jump to page number"));
 
-    zoom_out_btn_ = new QPushButton(QStringLiteral("-"), parent_bar);
-    zoom_label_ = new QLabel(QStringLiteral("Fit Width"), parent_bar);
-    zoom_in_btn_ = new QPushButton(QStringLiteral("+"), parent_bar);
-    fit_width_btn_ = new QPushButton(QStringLiteral("Fit Width"), parent_bar);
-    fit_content_btn_ = new QPushButton(QStringLiteral("Fit Content"), parent_bar);
+    page_total_label_ = new QLabel(QStringLiteral("/ 1"), page_group);
+    page_total_label_->setObjectName(QStringLiteral("detailsMetaLabel"));
+    page_total_label_->setContentsMargins(0, 0, 4, 0);
+
+    next_btn_ = new QToolButton(page_group);
+    configure_tool_btn(next_btn_, "pdfGroupBtn", Qt::ToolButtonIconOnly);
+    next_btn_->setToolTip(QStringLiteral("Next page"));
+
+    page_grp_layout->addWidget(prev_btn_);
+    page_grp_layout->addWidget(page_spin_);
+    page_grp_layout->addWidget(page_total_label_);
+    page_grp_layout->addWidget(next_btn_);
+
+    // Editable zoom group: [-] [ 125% ] [+]
+    QHBoxLayout* zoom_grp_layout = nullptr;
+    QFrame* zoom_group = make_group(zoom_grp_layout);
+
+    zoom_out_btn_ = new QToolButton(zoom_group);
+    configure_tool_btn(zoom_out_btn_, "pdfGroupBtn", Qt::ToolButtonIconOnly);
+    zoom_out_btn_->setToolTip(QStringLiteral("Zoom out"));
+
+    zoom_edit_ = new QLineEdit(QStringLiteral("100%"), zoom_group);
+    zoom_edit_->setObjectName(QStringLiteral("pdfZoomInput"));
+    zoom_edit_->setAlignment(Qt::AlignCenter);
+    zoom_edit_->setFixedWidth(58);
+    zoom_edit_->setToolTip(QStringLiteral("Type zoom percentage (25%–400%) and press Enter"));
+    zoom_edit_->installEventFilter(this);
+
+    zoom_in_btn_ = new QToolButton(zoom_group);
+    configure_tool_btn(zoom_in_btn_, "pdfGroupBtn", Qt::ToolButtonIconOnly);
+    zoom_in_btn_->setToolTip(QStringLiteral("Zoom in"));
+
+    zoom_grp_layout->addWidget(zoom_out_btn_);
+    zoom_grp_layout->addWidget(zoom_edit_);
+    zoom_grp_layout->addWidget(zoom_in_btn_);
+
+    // Fit mode segmented control: [ Width | Content ]
+    QHBoxLayout* fit_grp_layout = nullptr;
+    QFrame* fit_group = make_group(fit_grp_layout);
+
+    fit_width_btn_ = new QToolButton(fit_group);
+    fit_width_btn_->setText(QStringLiteral("Width"));
+    configure_tool_btn(fit_width_btn_, "pdfSegmentBtn", Qt::ToolButtonTextBesideIcon, true);
+    fit_width_btn_->setToolTip(QStringLiteral("Fit Page Width"));
+
+    fit_content_btn_ = new QToolButton(fit_group);
+    fit_content_btn_->setText(QStringLiteral("Content"));
+    configure_tool_btn(fit_content_btn_, "pdfSegmentBtn", Qt::ToolButtonTextBesideIcon, true);
     fit_content_btn_->setToolTip(
         QStringLiteral("Zoom to crop empty PDF page margins around content"));
-    tone_btn_ = new QPushButton(QStringLiteral("Tone: Normal"), parent_bar);
-    tone_btn_->setToolTip(QStringLiteral("Cycle reading tone: Normal / Sepia / Dark"));
-    find_btn_ = new QPushButton(QStringLiteral("Find"), parent_bar);
-    find_btn_->setToolTip(QStringLiteral("Find in PDF (Ctrl+F)"));
-    open_external_btn_ = new QPushButton(QStringLiteral("Open External"), parent_bar);
 
-    const std::array<QPushButton*, 10> btns{{
-        outline_btn_,
-        prev_btn_,
-        next_btn_,
-        zoom_out_btn_,
-        zoom_in_btn_,
-        fit_width_btn_,
-        fit_content_btn_,
-        tone_btn_,
-        find_btn_,
-        open_external_btn_,
-    }};
-    for (QPushButton* b : btns) {
-        b->setObjectName(QStringLiteral("detailsActionButton"));
-        b->setFocusPolicy(Qt::NoFocus);
-    }
+    fit_grp_layout->addWidget(fit_width_btn_);
+    fit_grp_layout->addWidget(fit_content_btn_);
+
+    // Right-side reading tools
+    tone_btn_ = new QToolButton(parent_bar);
+    tone_btn_->setText(QStringLiteral("Normal"));
+    configure_tool_btn(tone_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
+    tone_btn_->setToolTip(QStringLiteral("Cycle reading tone: Normal / Sepia / Dark"));
+
+    find_btn_ = new QToolButton(parent_bar);
+    find_btn_->setText(QStringLiteral("Find"));
+    configure_tool_btn(find_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
+    find_btn_->setToolTip(QStringLiteral("Find in PDF (Ctrl+F)"));
+
+    open_external_btn_ = new QToolButton(parent_bar);
+    open_external_btn_->setText(QStringLiteral("External"));
+    configure_tool_btn(open_external_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
+    open_external_btn_->setToolTip(QStringLiteral("Open in External PDF Viewer"));
 
     row->addWidget(outline_btn_);
-    row->addSpacing(4);
-    row->addWidget(prev_btn_);
-    row->addWidget(page_spin_);
-    row->addWidget(page_total_label_);
-    row->addWidget(next_btn_);
-    row->addSpacing(8);
-    row->addWidget(zoom_out_btn_);
-    row->addWidget(zoom_label_);
-    row->addWidget(zoom_in_btn_);
-    row->addWidget(fit_width_btn_);
-    row->addWidget(fit_content_btn_);
-    row->addSpacing(6);
+    row->addWidget(page_group);
+    row->addWidget(zoom_group);
+    row->addWidget(fit_group);
+    row->addStretch(1);
     row->addWidget(tone_btn_);
     row->addWidget(find_btn_);
-    row->addStretch(1);
+    row->addWidget(make_divider());
     row->addWidget(open_external_btn_);
 
-    connect(outline_btn_, &QPushButton::clicked, this, [this](bool checked) {
+    connect(outline_btn_, &QToolButton::clicked, this, [this](bool checked) {
         set_outline_visible(checked);
     });
-    connect(prev_btn_, &QPushButton::clicked, this, [this]() {
+    connect(prev_btn_, &QToolButton::clicked, this, [this]() {
         go_to_page(current_page_ - 1);
     });
-    connect(next_btn_, &QPushButton::clicked, this, [this]() {
+    connect(next_btn_, &QToolButton::clicked, this, [this]() {
         go_to_page(current_page_ + 1);
     });
     connect(page_spin_, &QSpinBox::valueChanged, this, [this](int val) {
         go_to_page(val);
     });
-    connect(zoom_out_btn_, &QPushButton::clicked, this, &PdfViewerTab::zoom_out);
-    connect(zoom_in_btn_, &QPushButton::clicked, this, &PdfViewerTab::zoom_in);
-    connect(fit_width_btn_, &QPushButton::clicked, this, &PdfViewerTab::fit_to_width);
-    connect(fit_content_btn_, &QPushButton::clicked, this, &PdfViewerTab::fit_to_content);
-    connect(tone_btn_, &QPushButton::clicked, this, [this]() {
+    connect(zoom_out_btn_, &QToolButton::clicked, this, &PdfViewerTab::zoom_out);
+    connect(zoom_in_btn_, &QToolButton::clicked, this, &PdfViewerTab::zoom_in);
+    connect(zoom_edit_, &QLineEdit::returnPressed, this, &PdfViewerTab::commit_zoom_edit);
+    connect(zoom_edit_, &QLineEdit::editingFinished, this, [this]() {
+        if (zoom_edit_ != nullptr && zoom_edit_->isModified()) {
+            commit_zoom_edit();
+        } else {
+            update_zoom_label();
+        }
+    });
+    connect(fit_width_btn_, &QToolButton::clicked, this, &PdfViewerTab::fit_to_width);
+    connect(fit_content_btn_, &QToolButton::clicked, this, &PdfViewerTab::fit_to_content);
+    connect(tone_btn_, &QToolButton::clicked, this, [this]() {
         PdfColorMode next = PdfColorMode::Normal;
         if (color_mode_ == PdfColorMode::Normal) {
             next = PdfColorMode::Sepia;
@@ -587,30 +910,37 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
         set_color_mode(next);
         emit color_mode_changed(next);
     });
-    connect(find_btn_, &QPushButton::clicked, this, &PdfViewerTab::open_find_bar);
-    connect(open_external_btn_, &QPushButton::clicked, this, [this]() {
+    connect(find_btn_, &QToolButton::clicked, this, &PdfViewerTab::open_find_bar);
+    connect(open_external_btn_, &QToolButton::clicked, this, [this]() {
         emit open_external_requested(file_path_);
     });
 }
 
 void PdfViewerTab::setup_find_bar(QWidget* parent_bar) {
     auto* row = new QHBoxLayout(parent_bar);
-    row->setContentsMargins(4, 0, 4, 0);
+    row->setContentsMargins(10, 6, 10, 6);
     row->setSpacing(6);
 
     find_edit_ = new QLineEdit(parent_bar);
+    find_edit_->setObjectName(QStringLiteral("searchInput"));
     find_edit_->setClearButtonEnabled(true);
     find_edit_->setPlaceholderText(
         QStringLiteral("Find in PDF...  [Enter: next, Shift+Enter: prev, Esc: close]"));
+    find_icon_action_ = find_edit_->addAction(QIcon(), QLineEdit::LeadingPosition);
     find_edit_->installEventFilter(this);
 
-    find_prev_btn_ = new QPushButton(QStringLiteral("Prev"), parent_bar);
-    find_next_btn_ = new QPushButton(QStringLiteral("Next"), parent_bar);
+    find_prev_btn_ = new QPushButton(parent_bar);
+    find_prev_btn_->setToolTip(QStringLiteral("Previous match (Shift+Enter)"));
+    find_next_btn_ = new QPushButton(parent_bar);
+    find_next_btn_->setToolTip(QStringLiteral("Next match (Enter)"));
     find_status_label_ = new QLabel(QStringLiteral("0 matches"), parent_bar);
-    find_close_btn_ = new QPushButton(QStringLiteral("Close"), parent_bar);
+    find_status_label_->setObjectName(QStringLiteral("detailsMetaLabel"));
+    find_close_btn_ = new QPushButton(parent_bar);
+    find_close_btn_->setToolTip(QStringLiteral("Close find bar (Esc)"));
 
     for (QPushButton* b : {find_prev_btn_, find_next_btn_, find_close_btn_}) {
-        b->setObjectName(QStringLiteral("detailsActionButton"));
+        b->setObjectName(QStringLiteral("ghostButton"));
+        b->setIconSize(QSize(14, 14));
         b->setFocusPolicy(Qt::NoFocus);
     }
 
@@ -629,7 +959,54 @@ void PdfViewerTab::setup_find_bar(QWidget* parent_bar) {
     connect(find_close_btn_, &QPushButton::clicked, this, &PdfViewerTab::close_find_bar);
 }
 
+void PdfViewerTab::refresh_icons() {
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    if (outline_btn_ != nullptr) {
+        outline_btn_->setIcon(icon(IconId::Sidebar, t.text_secondary, 14));
+    }
+    if (prev_btn_ != nullptr) {
+        prev_btn_->setIcon(icon(IconId::ChevronLeft, t.text_secondary, 14));
+    }
+    if (next_btn_ != nullptr) {
+        next_btn_->setIcon(icon(IconId::ChevronRight, t.text_secondary, 14));
+    }
+    if (zoom_out_btn_ != nullptr) {
+        zoom_out_btn_->setIcon(icon(IconId::Minus, t.text_secondary, 14));
+    }
+    if (zoom_in_btn_ != nullptr) {
+        zoom_in_btn_->setIcon(icon(IconId::Plus, t.text_secondary, 14));
+    }
+    if (fit_width_btn_ != nullptr) {
+        fit_width_btn_->setIcon(icon(IconId::FitWidth, t.text_secondary, 14));
+    }
+    if (fit_content_btn_ != nullptr) {
+        fit_content_btn_->setIcon(icon(IconId::FitContent, t.text_secondary, 14));
+    }
+    if (tone_btn_ != nullptr) {
+        tone_btn_->setIcon(icon(IconId::Tone, t.text_secondary, 14));
+    }
+    if (find_btn_ != nullptr) {
+        find_btn_->setIcon(icon(IconId::Search, t.text_secondary, 14));
+    }
+    if (open_external_btn_ != nullptr) {
+        open_external_btn_->setIcon(icon(IconId::ExternalLink, t.text_secondary, 14));
+    }
+    if (find_icon_action_ != nullptr) {
+        find_icon_action_->setIcon(icon(IconId::Search, t.text_muted, 14));
+    }
+    if (find_prev_btn_ != nullptr) {
+        find_prev_btn_->setIcon(icon(IconId::ChevronLeft, t.text_secondary, 14));
+    }
+    if (find_next_btn_ != nullptr) {
+        find_next_btn_->setIcon(icon(IconId::ChevronRight, t.text_secondary, 14));
+    }
+    if (find_close_btn_ != nullptr) {
+        find_close_btn_->setIcon(icon(IconId::Close, t.text_secondary, 14));
+    }
+}
+
 bool PdfViewerTab::eventFilter(QObject* watched, QEvent* event) {
+#if !defined(MOUSE_HAS_MUPDF)
     if (event->type() == QEvent::Wheel) {
 #ifdef MOUSE_HAS_QT_PDF
         const bool is_pdf_viewport = (pdf_view_ != nullptr && watched == pdf_view_->viewport());
@@ -647,7 +1024,34 @@ bool PdfViewerTab::eventFilter(QObject* watched, QEvent* event) {
                 return true;
             }
         }
-    } else if (event->type() == QEvent::KeyPress && watched == find_edit_) {
+    }
+#endif
+    if (watched == zoom_edit_) {
+        if (event->type() == QEvent::FocusIn) {
+            QTimer::singleShot(0, zoom_edit_, &QLineEdit::selectAll);
+        } else if (event->type() == QEvent::KeyPress) {
+            const auto* key = static_cast<const QKeyEvent*>(event);
+            if (key->key() == Qt::Key_Escape) {
+                zoom_edit_->setModified(false);
+                update_zoom_label();
+#ifdef MOUSE_HAS_MUPDF
+                if (mupdf_view_ != nullptr) {
+                    mupdf_view_->setFocus();
+                }
+#elif defined(MOUSE_HAS_QT_PDF)
+                if (pdf_view_ != nullptr) {
+                    pdf_view_->setFocus();
+                }
+#else
+                if (scroll_area_ != nullptr) {
+                    scroll_area_->setFocus();
+                }
+#endif
+                return true;
+            }
+        }
+    }
+    if (event->type() == QEvent::KeyPress && watched == find_edit_) {
         const auto* key = static_cast<const QKeyEvent*>(event);
         if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) {
             find_timer_->stop();
@@ -679,7 +1083,17 @@ void PdfViewerTab::close_find_bar() {
     find_timer_->stop();
     pending_fallback_token_.clear();
     find_bar_->hide();
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (search_generation_) {
+        search_generation_->fetch_add(1, std::memory_order_relaxed);
+    }
+    search_hits_.clear();
+    search_result_idx_ = -1;
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->clear_search_hits();
+        mupdf_view_->setFocus();
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     search_result_idx_ = -1;
     search_model_->setSearchString(QString());
     pdf_view_->setCurrentSearchResultIndex(-1);
@@ -697,7 +1111,7 @@ void PdfViewerTab::find_and_jump(const QString& term) {
     if (cleaned.isEmpty()) {
         return;
     }
-#ifdef MOUSE_HAS_QT_PDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
     if (!doc_ready_) {
         pending_find_term_ = cleaned;
         return;
@@ -716,9 +1130,15 @@ void PdfViewerTab::find_and_jump(const QString& term) {
 
 void PdfViewerTab::set_color_mode(PdfColorMode mode) {
     color_mode_ = mode;
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->set_color_mode(mode);
+    }
+#else
     if (tone_effect_ != nullptr) {
         tone_effect_->set_mode(mode);
     }
+#endif
     update_tone_button();
 }
 
@@ -728,7 +1148,7 @@ void PdfViewerTab::set_outline_visible(bool visible) {
         const QSignalBlocker blocker(outline_btn_);
         outline_btn_->setChecked(visible);
     }
-#ifdef MOUSE_HAS_QT_PDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
     if (outline_panel_ != nullptr) {
         outline_panel_->setVisible(visible);
     }
@@ -745,7 +1165,52 @@ void PdfViewerTab::toggle_outline() {
 
 void PdfViewerTab::run_find() {
     const QString query = find_edit_->text();
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    const uint64_t gen = search_generation_->fetch_add(1, std::memory_order_relaxed) + 1;
+    search_hits_.clear();
+    search_result_idx_ = -1;
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->clear_search_hits();
+    }
+
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty() || !mupdf_doc_) {
+        update_find_status();
+        return;
+    }
+
+    if (find_status_label_ != nullptr) {
+        find_status_label_->setText(QStringLiteral("Searching..."));
+    }
+
+    auto* task = new AsyncPdfSearchTask(
+        QPointer<PdfViewerTab>(this), mupdf_doc_, search_generation_, gen, trimmed,
+        [this](uint64_t done_gen, std::vector<PdfSearchHit> hits) {
+            if (!search_generation_ ||
+                done_gen != search_generation_->load(std::memory_order_relaxed)) {
+                return;
+            }
+            if (hits.empty() && !pending_fallback_token_.isEmpty()) {
+                const QString retry = pending_fallback_token_;
+                pending_fallback_token_.clear();
+                const QSignalBlocker blocker(find_edit_);
+                find_edit_->setText(retry);
+                run_find();
+                return;
+            }
+            pending_fallback_token_.clear();
+            search_hits_ = std::move(hits);
+            if (mupdf_view_ != nullptr) {
+                mupdf_view_->set_search_hits(search_hits_);
+            }
+            if (!search_hits_.empty()) {
+                jump_to_search_result(0);
+            } else {
+                update_find_status();
+            }
+        });
+    QThreadPool::globalInstance()->start(task);
+#elif defined(MOUSE_HAS_QT_PDF)
     search_result_idx_ = -1;
     pdf_view_->setCurrentSearchResultIndex(-1);
     search_model_->setSearchString(query);
@@ -785,7 +1250,15 @@ void PdfViewerTab::run_find() {
 }
 
 void PdfViewerTab::find_next() {
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    const int total = static_cast<int>(search_hits_.size());
+    if (total <= 0) {
+        run_find();
+        return;
+    }
+    const int next_idx = (search_result_idx_ + 1) % total;
+    jump_to_search_result(next_idx);
+#elif defined(MOUSE_HAS_QT_PDF)
     const int total = search_model_->rowCount(QModelIndex{});
     if (total <= 0) {
         run_find();
@@ -808,7 +1281,15 @@ void PdfViewerTab::find_next() {
 }
 
 void PdfViewerTab::find_prev() {
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    const int total = static_cast<int>(search_hits_.size());
+    if (total <= 0) {
+        run_find();
+        return;
+    }
+    const int prev_idx = (search_result_idx_ <= 0) ? (total - 1) : (search_result_idx_ - 1);
+    jump_to_search_result(prev_idx);
+#elif defined(MOUSE_HAS_QT_PDF)
     const int total = search_model_->rowCount(QModelIndex{});
     if (total <= 0) {
         run_find();
@@ -840,7 +1321,17 @@ void PdfViewerTab::update_find_status() {
         find_status_label_->setText(QStringLiteral("0 matches"));
         return;
     }
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    const int total = static_cast<int>(search_hits_.size());
+    if (total <= 0) {
+        find_status_label_->setText(QStringLiteral("0 matches"));
+    } else if (search_result_idx_ >= 0 && search_result_idx_ < total) {
+        find_status_label_->setText(
+            QStringLiteral("%1 / %2").arg(search_result_idx_ + 1).arg(total));
+    } else {
+        find_status_label_->setText(QStringLiteral("%1 matches").arg(total));
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     const int total = search_model_->rowCount(QModelIndex{});
     if (total <= 0) {
         find_status_label_->setText(QStringLiteral("0 matches"));
@@ -877,33 +1368,137 @@ PdfViewerTab::ContentBounds PdfViewerTab::compute_content_bounds(const QImage& i
     const QImage gray = img.convertToFormat(QImage::Format_Grayscale8);
     const int w = gray.width();
     const int h = gray.height();
-    std::vector<int> dark_counts(static_cast<std::size_t>(w), 0);
 
-    for (int y = 0; y < h; ++y) {
-        const uchar* row = gray.constScanLine(y);
-        for (int x = 0; x < w; ++x) {
-            if (row[x] < 245) {
-                ++dark_counts[static_cast<std::size_t>(x)];
+    auto collect_columns = [&](int y_top, int y_bot, int x_pad, std::vector<int>& col_ink) -> int {
+        std::fill(col_ink.begin(), col_ink.end(), 0);
+        int total = 0;
+        const int x_end = std::max(x_pad, w - x_pad);
+        for (int y = y_top; y < y_bot; ++y) {
+            const uchar* row = gray.constScanLine(y);
+            for (int x = x_pad; x < x_end; ++x) {
+                if (row[x] < 225) {
+                    ++col_ink[static_cast<std::size_t>(x)];
+                    ++total;
+                }
             }
         }
-    }
-
-    auto find_span = [&](int min_ink) -> std::pair<int, int> {
-        int min_x = w;
-        int max_x = -1;
-        for (int x = 0; x < w; ++x) {
-            if (dark_counts[static_cast<std::size_t>(x)] >= min_ink) {
-                min_x = std::min(min_x, x);
-                max_x = std::max(max_x, x);
-            }
-        }
-        return {min_x, max_x};
+        return total;
     };
 
-    auto [min_x, max_x] = find_span(2);
-    if (max_x < min_x) {
-        std::tie(min_x, max_x) = find_span(1);
+    int y_top = std::clamp(static_cast<int>(std::lround(h * 0.07)), 0, h - 1);
+    int y_bot = std::clamp(static_cast<int>(std::lround(h * 0.93)), y_top + 1, h);
+    int x_pad = std::max(1, static_cast<int>(std::floor(w * 0.01)));
+    std::vector<int> col_ink(static_cast<std::size_t>(w), 0);
+
+    int total_ink_in_band = collect_columns(y_top, y_bot, x_pad, col_ink);
+    if (total_ink_in_band < std::max(16, w / 4)) {
+        y_top = std::clamp(static_cast<int>(std::lround(h * 0.02)), 0, h - 1);
+        y_bot = std::clamp(static_cast<int>(std::lround(h * 0.98)), y_top + 1, h);
+        x_pad = 0;
+        total_ink_in_band = collect_columns(y_top, y_bot, x_pad, col_ink);
+        if (total_ink_in_band == 0) {
+            return bounds;
+        }
     }
+
+    const int body_h = std::max(1, y_bot - y_top);
+    const int primary_thresh = std::max(3, static_cast<int>(std::lround(body_h * 0.012)));
+
+    auto has_active_col = [&](int min_ink) -> bool {
+        for (int x = 0; x < w; ++x) {
+            if (col_ink[static_cast<std::size_t>(x)] >= min_ink) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    int active_thresh = primary_thresh;
+    if (!has_active_col(active_thresh)) {
+        active_thresh = has_active_col(2) ? 2 : 1;
+    }
+
+    struct HorizontalRun {
+        int start_x = 0;
+        int end_x = 0;
+        int ink_sum = 0;
+    };
+    const int bridge_px = std::max(2, static_cast<int>(std::lround(w * 0.012)));
+    std::vector<HorizontalRun> runs;
+    int run_start = -1;
+    int run_end = -1;
+    int run_ink = 0;
+    int gap = 0;
+
+    for (int x = 0; x < w; ++x) {
+        const int c = col_ink[static_cast<std::size_t>(x)];
+        if (c >= active_thresh) {
+            if (run_start < 0) {
+                run_start = x;
+                run_end = x;
+                run_ink = c;
+            } else {
+                run_end = x;
+                run_ink += c;
+            }
+            gap = 0;
+        } else if (run_start >= 0) {
+            ++gap;
+            if (gap > bridge_px) {
+                runs.push_back(HorizontalRun{run_start, run_end, run_ink});
+                run_start = -1;
+                run_end = -1;
+                run_ink = 0;
+                gap = 0;
+            }
+        }
+    }
+    if (run_start >= 0) {
+        runs.push_back(HorizontalRun{run_start, run_end, run_ink});
+    }
+    if (runs.empty()) {
+        return bounds;
+    }
+
+    auto should_trim_edge = [w](const HorizontalRun& edge,
+                               const HorizontalRun& neighbor,
+                               int total_ink) -> bool {
+        const int gap_px = (edge.end_x < neighbor.start_x)
+                               ? (neighbor.start_x - edge.end_x - 1)
+                               : (edge.start_x - neighbor.end_x - 1);
+        const double gap_frac = static_cast<double>(gap_px) / static_cast<double>(w);
+        if (gap_frac < 0.018) {
+            return false;
+        }
+        const double width_frac =
+            static_cast<double>(edge.end_x - edge.start_x + 1) / static_cast<double>(w);
+        const double ink_frac =
+            static_cast<double>(edge.ink_sum) / static_cast<double>(std::max(1, total_ink));
+        return (width_frac <= 0.09 && ink_frac <= 0.07) ||
+               (width_frac <= 0.14 && ink_frac <= 0.03);
+    };
+
+    while (runs.size() > 1) {
+        int total_ink = 0;
+        for (const HorizontalRun& r : runs) {
+            total_ink += r.ink_sum;
+        }
+        bool trimmed = false;
+        if (should_trim_edge(runs.front(), runs[1], total_ink)) {
+            runs.erase(runs.begin());
+            trimmed = true;
+        }
+        if (runs.size() > 1 && should_trim_edge(runs.back(), runs[runs.size() - 2], total_ink)) {
+            runs.pop_back();
+            trimmed = true;
+        }
+        if (!trimmed) {
+            break;
+        }
+    }
+
+    const int min_x = runs.front().start_x;
+    const int max_x = runs.back().end_x;
     if (max_x < min_x) {
         return bounds;
     }
@@ -915,13 +1510,113 @@ PdfViewerTab::ContentBounds PdfViewerTab::compute_content_bounds(const QImage& i
 
     const double raw_left = static_cast<double>(min_x) / static_cast<double>(w);
     const double raw_right = static_cast<double>(max_x + 1) / static_cast<double>(w);
-    bounds.left_frac = std::clamp(raw_left - 0.02, 0.0, 1.0);
-    bounds.right_frac = std::clamp(raw_right + 0.02, 0.0, 1.0);
+    bounds.left_frac = std::clamp(raw_left - 0.015, 0.0, 1.0);
+    bounds.right_frac = std::clamp(raw_right + 0.015, 0.0, 1.0);
     bounds.valid = (bounds.right_frac - bounds.left_frac) >= 0.15;
     return bounds;
 }
 
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+PdfViewerTab::ContentBounds PdfViewerTab::probe_page_bounds(int zero_page) {
+    if (!mupdf_doc_ || !doc_ready_ || zero_page < 0 || zero_page >= page_count_) {
+        return {};
+    }
+    if (const auto it = content_bounds_cache_.find(zero_page); it != content_bounds_cache_.end()) {
+        return it->second;
+    }
+
+    const QSizeF pt = mupdf_doc_->page_point_size(zero_page);
+    if (!pt.isValid() || pt.width() <= 1.0 || pt.height() <= 1.0) {
+        ContentBounds invalid;
+        content_bounds_cache_.emplace(zero_page, invalid);
+        return invalid;
+    }
+
+    constexpr int kProbeWidth = 320;
+    const int probe_height =
+        std::clamp(static_cast<int>(std::lround(kProbeWidth * (pt.height() / pt.width()))), 120, 900);
+    const QImage rendered =
+        mupdf_doc_->render_page(zero_page, QSize(kProbeWidth, probe_height), PdfColorMode::Normal);
+    const ContentBounds bounds = compute_content_bounds(rendered);
+    content_bounds_cache_.emplace(zero_page, bounds);
+    return bounds;
+}
+
+PdfViewerTab::ContentBounds PdfViewerTab::effective_content_bounds(int zero_page) {
+    ContentBounds primary = probe_page_bounds(zero_page);
+    if (primary.valid) {
+        return primary;
+    }
+
+    const std::array<int, 3> candidates{{zero_page + 1, zero_page + 2, zero_page - 1}};
+    ContentBounds merged;
+    bool found_any = false;
+    for (int cand : candidates) {
+        if (cand < 0 || cand >= page_count_) {
+            continue;
+        }
+        const ContentBounds b = probe_page_bounds(cand);
+        if (!b.valid) {
+            continue;
+        }
+        if (!found_any) {
+            merged = b;
+            found_any = true;
+        } else {
+            merged.left_frac = std::min(merged.left_frac, b.left_frac);
+            merged.right_frac = std::max(merged.right_frac, b.right_frac);
+        }
+    }
+    if (found_any) {
+        merged.valid = true;
+        return merged;
+    }
+    return ContentBounds{0.0, 1.0, false};
+}
+
+void PdfViewerTab::populate_outline() {
+    if (!mupdf_doc_ || outline_model_ == nullptr || outline_view_ == nullptr ||
+        outline_empty_label_ == nullptr) {
+        return;
+    }
+    outline_model_->clear();
+    const std::vector<PdfOutlineNode> nodes = mupdf_doc_->load_outline();
+    append_outline_items(outline_model_->invisibleRootItem(), nodes);
+    const bool has_bookmarks = outline_model_->rowCount() > 0;
+    outline_view_->setVisible(has_bookmarks);
+    outline_empty_label_->setVisible(!has_bookmarks);
+    if (has_bookmarks) {
+        outline_view_->expandToDepth(1);
+    }
+}
+
+void PdfViewerTab::jump_to_search_result(int idx) {
+    const int total = static_cast<int>(search_hits_.size());
+    if (idx < 0 || idx >= total || mupdf_view_ == nullptr) {
+        return;
+    }
+    search_result_idx_ = idx;
+    mupdf_view_->set_current_search_hit(idx);
+    const PdfSearchHit& hit = search_hits_[static_cast<std::size_t>(idx)];
+    mupdf_view_->jump_to(hit.page, hit.location_pt, true);
+    update_find_status();
+}
+
+void PdfViewerTab::apply_anchored_zoom(double multiplier, QPointF anchor) {
+    if (mupdf_view_ == nullptr) {
+        return;
+    }
+    if (zoom_mode_ == PdfZoomMode::FitWidth) {
+        zoom_factor_ = mupdf_view_->effective_zoom_factor();
+    }
+    zoom_mode_ = PdfZoomMode::Custom;
+    zoom_factor_ = std::clamp(zoom_factor_ * multiplier, 0.25, 4.0);
+    mupdf_view_->set_zoom_anchored(zoom_factor_, anchor);
+    update_zoom_label();
+    emit zoom_state_changed(zoom_mode_, zoom_factor_);
+    schedule_state_emit();
+}
+#elif defined(MOUSE_HAS_QT_PDF)
 PdfViewerTab::ContentBounds PdfViewerTab::probe_page_bounds(int zero_page) {
     if (pdf_doc_ == nullptr || !doc_ready_ || zero_page < 0 || zero_page >= page_count_) {
         return {};
@@ -1005,6 +1700,25 @@ void PdfViewerTab::jump_to_search_result(int idx) {
     }
     update_find_status();
 }
+
+double PdfViewerTab::effective_fit_width_zoom() const {
+    if (pdf_doc_ == nullptr || pdf_view_ == nullptr || !doc_ready_ ||
+        pdf_view_->viewport() == nullptr) {
+        return 1.0;
+    }
+    const int zero_page = std::clamp(current_page_ - 1, 0, std::max(0, page_count_ - 1));
+    const QSizeF page_pt = pdf_doc_->pagePointSize(zero_page);
+    if (!page_pt.isValid() || page_pt.width() <= 1.0) {
+        return 1.0;
+    }
+    const QMargins margins = pdf_view_->documentMargins();
+    const int avail_w =
+        std::max(120, pdf_view_->viewport()->width() - margins.left() - margins.right());
+    const QScreen* screen = QGuiApplication::primaryScreen();
+    const double dpi = screen ? std::max<double>(72.0, screen->logicalDotsPerInch()) : 96.0;
+    const double page_w_at_1 = page_pt.width() * (dpi / 72.0);
+    return std::clamp(static_cast<double>(avail_w) / page_w_at_1, 0.25, 4.0);
+}
 #endif
 
 void PdfViewerTab::go_to_page(int one_based_page) {
@@ -1016,7 +1730,14 @@ void PdfViewerTab::go_to_page(int one_based_page) {
     update_nav_state();
     schedule_state_emit();
 
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->jump_to(current_page_ - 1, QPointF{}, false);
+    }
+    if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
+        apply_fit_content(false);
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     if (auto* nav = pdf_view_->pageNavigator()) {
         nav->jump(current_page_ - 1, QPointF{});
     }
@@ -1030,57 +1751,54 @@ void PdfViewerTab::go_to_page(int one_based_page) {
 
 void PdfViewerTab::zoom_in() {
     if (zoom_mode_ == PdfZoomMode::FitWidth) {
-#ifdef MOUSE_HAS_QT_PDF
-        zoom_factor_ = std::max(0.5, pdf_view_->zoomFactor());
-#else
-        zoom_factor_ = 1.0;
-#endif
+        zoom_factor_ = displayed_zoom_factor();
     }
-    zoom_mode_ = PdfZoomMode::Custom;
-    zoom_factor_ = std::clamp(zoom_factor_ * 1.15, 0.25, 4.0);
-#ifdef MOUSE_HAS_QT_PDF
-    pdf_view_->setZoomMode(QPdfView::ZoomMode::Custom);
-    pdf_view_->setZoomFactor(zoom_factor_);
-#else
-    render_current_page();
-#endif
-    update_zoom_label();
-    schedule_state_emit();
+    set_custom_zoom(zoom_factor_ * 1.15);
 }
 
 void PdfViewerTab::zoom_out() {
     if (zoom_mode_ == PdfZoomMode::FitWidth) {
-#ifdef MOUSE_HAS_QT_PDF
-        zoom_factor_ = std::max(0.5, pdf_view_->zoomFactor());
-#else
-        zoom_factor_ = 1.0;
-#endif
+        zoom_factor_ = displayed_zoom_factor();
     }
-    zoom_mode_ = PdfZoomMode::Custom;
-    zoom_factor_ = std::clamp(zoom_factor_ / 1.15, 0.25, 4.0);
-#ifdef MOUSE_HAS_QT_PDF
-    pdf_view_->setZoomMode(QPdfView::ZoomMode::Custom);
-    pdf_view_->setZoomFactor(zoom_factor_);
-#else
-    render_current_page();
-#endif
-    update_zoom_label();
-    schedule_state_emit();
+    set_custom_zoom(zoom_factor_ / 1.15);
 }
 
 void PdfViewerTab::reset_zoom() {
     fit_to_width();
 }
 
+void PdfViewerTab::set_custom_zoom(double factor) {
+    zoom_mode_ = PdfZoomMode::Custom;
+    zoom_factor_ = std::clamp(factor, 0.25, 4.0);
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->set_zoom_factor(zoom_factor_);
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
+    pdf_view_->setZoomMode(QPdfView::ZoomMode::Custom);
+    pdf_view_->setZoomFactor(zoom_factor_);
+#else
+    render_current_page();
+#endif
+    update_zoom_label();
+    emit zoom_state_changed(zoom_mode_, zoom_factor_);
+    schedule_state_emit();
+}
+
 void PdfViewerTab::fit_to_width() {
     zoom_mode_ = PdfZoomMode::FitWidth;
     zoom_factor_ = 1.0;
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
     pdf_view_->setZoomMode(QPdfView::ZoomMode::FitToWidth);
 #else
     update_fallback_pixmap();
 #endif
     update_zoom_label();
+    emit zoom_state_changed(zoom_mode_, zoom_factor_);
     schedule_state_emit();
 }
 
@@ -1090,7 +1808,63 @@ void PdfViewerTab::fit_to_content() {
 
 void PdfViewerTab::apply_fit_content(bool user_initiated) {
     zoom_mode_ = PdfZoomMode::FitContent;
-#ifdef MOUSE_HAS_QT_PDF
+#ifdef MOUSE_HAS_MUPDF
+    if (!mupdf_doc_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
+        !doc_ready_) {
+        update_zoom_label();
+        return;
+    }
+
+    const int zero_page = std::clamp(current_page_ - 1, 0, std::max(0, page_count_ - 1));
+    const QSizeF page_pt = mupdf_doc_->page_point_size(zero_page);
+    if (!page_pt.isValid() || page_pt.width() <= 1.0) {
+        mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+        update_zoom_label();
+        return;
+    }
+
+    const ContentBounds bounds = effective_content_bounds(zero_page);
+    const int avail_w = std::max(120, mupdf_view_->viewport()->width() - 32);
+    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    const double dpi_x = scr ? std::max<double>(72.0, scr->logicalDotsPerInch()) : 96.0;
+    const double page_w_at_1 = page_pt.width() * (dpi_x / 72.0);
+    const double span = std::clamp(bounds.right_frac - bounds.left_frac, 0.35, 1.0);
+    const double target_zoom =
+        std::clamp(static_cast<double>(avail_w) / (page_w_at_1 * span), 0.25, 4.0);
+    const double center = 0.5 * (bounds.left_frac + bounds.right_frac);
+
+    const bool zoom_changed = std::abs(target_zoom - zoom_factor_) > 0.03;
+    const bool center_changed = std::abs(center - last_content_center_) > 0.02;
+
+    if (user_initiated || zoom_changed || mupdf_view_->zoom_mode() != PdfZoomMode::Custom) {
+        zoom_factor_ = target_zoom;
+        mupdf_view_->set_zoom_factor(zoom_factor_);
+    }
+
+    if (user_initiated || zoom_changed || center_changed) {
+        last_content_center_ = center;
+        QTimer::singleShot(0, this, [this, center]() {
+            if (mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr) {
+                return;
+            }
+            if (auto* hbar = mupdf_view_->horizontalScrollBar()) {
+                const int min_v = hbar->minimum();
+                const int max_v = hbar->maximum();
+                if (max_v > min_v) {
+                    const double total_w =
+                        static_cast<double>(mupdf_view_->viewport()->width()) +
+                        static_cast<double>(max_v - min_v);
+                    const double desired =
+                        center * total_w -
+                        0.5 * static_cast<double>(mupdf_view_->viewport()->width());
+                    hbar->setValue(
+                        std::clamp(static_cast<int>(std::lround(desired)), min_v, max_v));
+                }
+            }
+        });
+    }
+    update_zoom_label();
+#elif defined(MOUSE_HAS_QT_PDF)
     if (pdf_doc_ == nullptr || pdf_view_ == nullptr || !doc_ready_) {
         update_zoom_label();
         return;
@@ -1152,6 +1926,7 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
     update_zoom_label();
 #endif
     if (user_initiated) {
+        emit zoom_state_changed(zoom_mode_, zoom_factor_);
         schedule_state_emit();
     }
 }
@@ -1167,20 +1942,56 @@ void PdfViewerTab::apply_ui_font(const QFont& base_font) {
     for (QPushButton* b : findChildren<QPushButton*>()) {
         b->setFont(base_font);
     }
+    for (QToolButton* b : findChildren<QToolButton*>()) {
+        b->setFont(base_font);
+    }
     for (QLabel* l : findChildren<QLabel*>()) {
         l->setFont(base_font);
     }
+
+    const QFontMetrics fm(base_font);
+    const int ctrl_h = std::max(28, fm.height() + 10);
+    const int inner_h = std::max(22, ctrl_h - 6);
+
+    for (QFrame* grp : findChildren<QFrame*>(QStringLiteral("pdfControlGroup"))) {
+        grp->setFixedHeight(ctrl_h);
+    }
+    for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("pdfToolbarBtn"))) {
+        b->setFixedHeight(ctrl_h);
+    }
+    for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("pdfGroupBtn"))) {
+        b->setFixedSize(inner_h, inner_h);
+    }
+    for (QToolButton* b : findChildren<QToolButton*>(QStringLiteral("pdfSegmentBtn"))) {
+        b->setFixedHeight(inner_h);
+    }
+
+    const QFont mono = ThemeManager::instance().mono_font(
+        base_font.pointSizeF() > 0.0 ? base_font.pointSizeF() - 0.5 : -1.0);
     if (page_spin_ != nullptr) {
-        page_spin_->setFont(base_font);
+        page_spin_->setFont(mono);
+        page_spin_->setFixedHeight(inner_h);
+    }
+    if (page_total_label_ != nullptr) {
+        page_total_label_->setFont(mono);
+    }
+    if (zoom_edit_ != nullptr) {
+        zoom_edit_->setFont(mono);
+        zoom_edit_->setFixedHeight(inner_h);
+        zoom_edit_->setFixedWidth(std::max(54, QFontMetrics(mono).horizontalAdvance(QStringLiteral("400%")) + 16));
+    }
+    if (find_status_label_ != nullptr) {
+        find_status_label_->setFont(mono);
     }
     if (find_edit_ != nullptr) {
         find_edit_->setFont(base_font);
     }
-#ifdef MOUSE_HAS_QT_PDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
     if (outline_view_ != nullptr) {
         outline_view_->setFont(base_font);
     }
 #endif
+    refresh_icons();
 }
 
 void PdfViewerTab::update_nav_state() {
@@ -1200,23 +2011,69 @@ void PdfViewerTab::update_nav_state() {
     }
 }
 
-void PdfViewerTab::update_zoom_label() {
-    if (zoom_label_ == nullptr) {
+double PdfViewerTab::displayed_zoom_factor() const {
+    if (zoom_mode_ == PdfZoomMode::FitWidth) {
+#ifdef MOUSE_HAS_MUPDF
+        return mupdf_view_ ? mupdf_view_->effective_zoom_factor() : 1.0;
+#elif defined(MOUSE_HAS_QT_PDF)
+        return effective_fit_width_zoom();
+#else
+        return 1.0;
+#endif
+    }
+    return zoom_factor_;
+}
+
+void PdfViewerTab::commit_zoom_edit() {
+    if (zoom_edit_ == nullptr) {
         return;
     }
-    if (zoom_mode_ == PdfZoomMode::FitWidth) {
-        zoom_label_->setText(QStringLiteral("Fit Width"));
-    } else if (zoom_mode_ == PdfZoomMode::FitContent) {
-#ifdef MOUSE_HAS_QT_PDF
-        const int pct = static_cast<int>(std::lround(zoom_factor_ * 100.0));
-        zoom_label_->setText(QStringLiteral("Fit Content (%1%)").arg(pct));
-#else
-        zoom_label_->setText(QStringLiteral("Fit Content"));
-#endif
-    } else {
-        const int pct = static_cast<int>(std::lround(zoom_factor_ * 100.0));
-        zoom_label_->setText(QStringLiteral("%1%").arg(pct));
+    QString raw = zoom_edit_->text().trimmed();
+    if (raw.endsWith(QLatin1Char('%'))) {
+        raw.chop(1);
+        raw = raw.trimmed();
     }
+    bool ok = false;
+    const double pct = raw.toDouble(&ok);
+    if (!ok || pct <= 0.0) {
+        zoom_edit_->setModified(false);
+        update_zoom_label();
+        return;
+    }
+
+    zoom_edit_->setModified(false);
+    set_custom_zoom(pct / 100.0);
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->setFocus();
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
+    if (pdf_view_ != nullptr) {
+        pdf_view_->setFocus();
+    }
+#else
+    if (scroll_area_ != nullptr) {
+        scroll_area_->setFocus();
+    }
+#endif
+}
+
+void PdfViewerTab::update_zoom_label() {
+    if (fit_width_btn_ != nullptr) {
+        const QSignalBlocker b(fit_width_btn_);
+        fit_width_btn_->setChecked(zoom_mode_ == PdfZoomMode::FitWidth);
+    }
+    if (fit_content_btn_ != nullptr) {
+        const QSignalBlocker b(fit_content_btn_);
+        fit_content_btn_->setChecked(zoom_mode_ == PdfZoomMode::FitContent);
+    }
+    if (zoom_edit_ == nullptr || zoom_edit_->hasFocus()) {
+        return;
+    }
+    const int pct = static_cast<int>(std::lround(displayed_zoom_factor() * 100.0));
+    const QSignalBlocker blocker(zoom_edit_);
+    zoom_edit_->setText(QStringLiteral("%1%").arg(pct));
+    zoom_edit_->setModified(false);
 }
 
 void PdfViewerTab::update_tone_button() {
@@ -1229,14 +2086,16 @@ void PdfViewerTab::update_tone_button() {
     } else if (color_mode_ == PdfColorMode::Dark) {
         label = QStringLiteral("Dark");
     }
-    tone_btn_->setText(QStringLiteral("Tone: %1").arg(label));
+    tone_btn_->setText(label);
 }
 
 void PdfViewerTab::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-#ifdef MOUSE_HAS_QT_PDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
     if (zoom_mode_ == PdfZoomMode::FitContent && doc_ready_) {
         apply_fit_content(false);
+    } else if (zoom_mode_ == PdfZoomMode::FitWidth && doc_ready_) {
+        update_zoom_label();
     }
 #else
     if (zoom_mode_ == PdfZoomMode::FitWidth || zoom_mode_ == PdfZoomMode::FitContent) {
@@ -1245,7 +2104,7 @@ void PdfViewerTab::resizeEvent(QResizeEvent* event) {
 #endif
 }
 
-#ifndef MOUSE_HAS_QT_PDF
+#if !defined(MOUSE_HAS_MUPDF) && !defined(MOUSE_HAS_QT_PDF)
 void PdfViewerTab::probe_page_count() {
     info_proc_ = new QProcess(this);
     QProcess* proc = info_proc_;

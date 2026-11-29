@@ -1,0 +1,1307 @@
+#include "mupdf_pdf_view.hpp"
+#include "theme.hpp"
+
+#ifdef MOUSE_HAS_MUPDF
+#include <QApplication>
+#include <QClipboard>
+#include <QContextMenuEvent>
+#include <QDesktopServices>
+#include <QGuiApplication>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMetaObject>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPaintEvent>
+#include <QPointer>
+#include <QResizeEvent>
+#include <QRunnable>
+#include <QScreen>
+#include <QScrollBar>
+#include <QStringList>
+#include <QThread>
+#include <QThreadPool>
+#include <QTimer>
+#include <QToolTip>
+#include <QUrl>
+#include <QWheelEvent>
+#include <algorithm>
+#include <cmath>
+
+namespace mouse {
+
+namespace {
+
+constexpr int kPageSpacing = 12;
+constexpr int kDocMargin = 16;
+constexpr int kPrefetchPages = 2;
+constexpr int kMaxRenderDimPx = 3600;
+constexpr std::size_t kMaxCacheBytes = 200ull * 1024ull * 1024ull;
+constexpr double kSmoothWheelStepPx = 120.0;
+constexpr double kSmoothScrollRate = 18.0;
+
+QThreadPool* mupdf_render_pool() {
+    static QThreadPool* pool = []() {
+        auto* p = new QThreadPool();
+        const int cores = std::max(2, QThread::idealThreadCount());
+        p->setMaxThreadCount(std::clamp(cores / 2, 2, 4));
+        return p;
+    }();
+    return pool;
+}
+
+class PageRenderTask final : public QRunnable {
+public:
+    PageRenderTask(QPointer<MuPdfView> view,
+                   std::shared_ptr<MuPdfDocument> doc,
+                   std::shared_ptr<std::atomic<bool>> cancel_token,
+                   uint64_t epoch,
+                   int page,
+                   QSize phys_size,
+                   qreal dpr,
+                   PdfColorMode mode,
+                   std::function<void(uint64_t, int, QSize, qreal, PdfColorMode, QImage)> callback)
+        : view_(std::move(view)),
+          doc_(std::move(doc)),
+          cancel_token_(std::move(cancel_token)),
+          epoch_(epoch),
+          page_(page),
+          phys_size_(phys_size),
+          dpr_(dpr),
+          mode_(mode),
+          callback_(std::move(callback)) {
+        setAutoDelete(true);
+    }
+
+    void run() override {
+        if (!doc_ || !cancel_token_ || cancel_token_->load(std::memory_order_relaxed)) {
+            return;
+        }
+        QImage img = doc_->render_page(page_, phys_size_, mode_, cancel_token_.get());
+        if (img.isNull() || cancel_token_->load(std::memory_order_relaxed)) {
+            return;
+        }
+        QPointer<MuPdfView> target = view_;
+        if (target.isNull()) {
+            return;
+        }
+        auto cb = std::move(callback_);
+        const uint64_t epoch = epoch_;
+        const int page = page_;
+        const QSize sz = phys_size_;
+        const qreal dpr = dpr_;
+        const PdfColorMode mode = mode_;
+        QMetaObject::invokeMethod(
+            target,
+            [target, epoch, page, sz, dpr, mode, img = std::move(img),
+             cb = std::move(cb)]() mutable {
+                if (!target.isNull() && cb) {
+                    cb(epoch, page, sz, dpr, mode, img);
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+private:
+    QPointer<MuPdfView> view_;
+    std::shared_ptr<MuPdfDocument> doc_;
+    std::shared_ptr<std::atomic<bool>> cancel_token_;
+    uint64_t epoch_ = 0;
+    int page_ = 0;
+    QSize phys_size_;
+    qreal dpr_ = 1.0;
+    PdfColorMode mode_ = PdfColorMode::Normal;
+    std::function<void(uint64_t, int, QSize, qreal, PdfColorMode, QImage)> callback_;
+};
+
+}  // namespace
+
+MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
+    setMouseTracking(true);
+    if (viewport() != nullptr) {
+        viewport()->setMouseTracking(true);
+        viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
+    }
+    setFocusPolicy(Qt::StrongFocus);
+    setFrameShape(QFrame::NoFrame);
+
+    cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+
+    smooth_scroll_timer_ = new QTimer(this);
+    smooth_scroll_timer_->setTimerType(Qt::PreciseTimer);
+    smooth_scroll_timer_->setInterval(8);
+    connect(smooth_scroll_timer_, &QTimer::timeout, this, &MuPdfView::on_smooth_scroll_tick);
+
+    if (auto* vbar = verticalScrollBar()) {
+        connect(vbar, &QScrollBar::sliderPressed, this, &MuPdfView::stop_smooth_scroll);
+    }
+    if (auto* hbar = horizontalScrollBar()) {
+        connect(hbar, &QScrollBar::sliderPressed, this, &MuPdfView::stop_smooth_scroll);
+    }
+}
+
+MuPdfView::~MuPdfView() {
+    stop_smooth_scroll();
+    if (cancel_token_) {
+        cancel_token_->store(true, std::memory_order_relaxed);
+    }
+    page_cache_.clear();
+    fallback_cache_.clear();
+}
+
+void MuPdfView::set_document(std::shared_ptr<MuPdfDocument> doc) {
+    stop_smooth_scroll();
+    doc_ = std::move(doc);
+    current_page_ = 0;
+    selections_.clear();
+    search_hits_.clear();
+    search_hits_by_page_.clear();
+    current_search_hit_ = -1;
+    nav_history_.clear();
+    fallback_cache_.clear();
+    invalidate_renders();
+    rebuild_layout();
+    if (verticalScrollBar() != nullptr) {
+        verticalScrollBar()->setValue(0);
+    }
+    if (horizontalScrollBar() != nullptr) {
+        horizontalScrollBar()->setValue(0);
+    }
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::set_zoom_mode(PdfZoomMode mode) {
+    if (zoom_mode_ == mode) {
+        return;
+    }
+    zoom_mode_ = mode;
+    invalidate_renders();
+    rebuild_layout();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::set_zoom_factor(double factor) {
+    const double clamped = std::clamp(factor, 0.25, 4.0);
+    if (zoom_mode_ == PdfZoomMode::Custom && std::abs(zoom_factor_ - clamped) < 1e-4) {
+        return;
+    }
+    zoom_mode_ = PdfZoomMode::Custom;
+    zoom_factor_ = clamped;
+    invalidate_renders();
+    rebuild_layout();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+double MuPdfView::effective_zoom_factor() const {
+    if (zoom_mode_ != PdfZoomMode::FitWidth || !doc_ || doc_->page_count() <= 0 ||
+        viewport() == nullptr) {
+        return zoom_factor_;
+    }
+    const int page = std::clamp(current_page_, 0, doc_->page_count() - 1);
+    const QSizeF pt = doc_->page_point_size(page);
+    if (!pt.isValid() || pt.width() <= 1.0) {
+        return zoom_factor_;
+    }
+    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    const double dpi = scr ? std::max(72.0, scr->logicalDotsPerInch()) : 96.0;
+    const double avail_w = static_cast<double>(std::max(120, viewport()->width() - 2 * kDocMargin));
+    const double page_w_at_1 = pt.width() * (dpi / 72.0);
+    return std::clamp(avail_w / page_w_at_1, 0.25, 4.0);
+}
+
+void MuPdfView::set_zoom_anchored(double new_factor, const QPointF& viewport_anchor) {
+    const double clamped = std::clamp(new_factor, 0.25, 4.0);
+    if (layout_.empty() || viewport() == nullptr) {
+        set_zoom_factor(clamped);
+        return;
+    }
+
+    stop_smooth_scroll();
+    PageHit hit;
+    double rel_x = 0.5;
+    double rel_y = 0.0;
+    int anchor_page = current_page_;
+    if (hit_test(viewport_anchor, true, hit) &&
+        hit.page >= 0 && hit.page < static_cast<int>(layout_.size())) {
+        const PageGeometry& g = layout_[static_cast<std::size_t>(hit.page)];
+        anchor_page = hit.page;
+        rel_x = std::clamp(hit.page_pt.x() / std::max(1.0, g.pt_size.width()), 0.0, 1.0);
+        rel_y = std::clamp(hit.page_pt.y() / std::max(1.0, g.pt_size.height()), 0.0, 1.0);
+    }
+
+    zoom_mode_ = PdfZoomMode::Custom;
+    zoom_factor_ = clamped;
+    invalidate_renders();
+    rebuild_layout();
+
+    if (anchor_page >= 0 && anchor_page < static_cast<int>(layout_.size())) {
+        const PageGeometry& ng = layout_[static_cast<std::size_t>(anchor_page)];
+        const double target_doc_x = ng.doc_rect.left() + rel_x * ng.doc_rect.width();
+        const double target_doc_y = ng.doc_rect.top() + rel_y * ng.doc_rect.height();
+        if (auto* hbar = horizontalScrollBar()) {
+            hbar->setValue(static_cast<int>(std::lround(target_doc_x - viewport_anchor.x())));
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+        if (auto* vbar = verticalScrollBar()) {
+            vbar->setValue(static_cast<int>(std::lround(target_doc_y - viewport_anchor.y())));
+            smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+        }
+    }
+    update_current_page();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::set_color_mode(PdfColorMode mode) {
+    if (color_mode_ == mode) {
+        return;
+    }
+    color_mode_ = mode;
+    invalidate_renders();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::jump_to(int zero_page, const QPointF& page_pt, bool record_history) {
+    if (layout_.empty()) {
+        return;
+    }
+    const int target = std::clamp(zero_page, 0, static_cast<int>(layout_.size()) - 1);
+
+    if (record_history && viewport() != nullptr) {
+        PageHit cur_hit;
+        if (hit_test(QPointF(viewport()->width() * 0.5, 24.0), true, cur_hit)) {
+            if (cur_hit.page != target ||
+                (cur_hit.page_pt - page_pt).manhattanLength() > 24.0) {
+                nav_history_.push_back(NavLocation{cur_hit.page, cur_hit.page_pt});
+                if (nav_history_.size() > 64) {
+                    nav_history_.erase(nav_history_.begin());
+                }
+            }
+        }
+    }
+
+    stop_smooth_scroll();
+    const PageGeometry& g = layout_[static_cast<std::size_t>(target)];
+    const int sy = static_cast<int>(
+        std::lround(g.doc_rect.top() + page_pt.y() * g.scale_y - 12.0));
+    if (auto* vbar = verticalScrollBar()) {
+        vbar->setValue(std::clamp(sy, vbar->minimum(), vbar->maximum()));
+        smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+    }
+    if (page_pt.x() > 1.0) {
+        if (auto* hbar = horizontalScrollBar()) {
+            if (hbar->maximum() > 0) {
+                const int sx = static_cast<int>(
+                    std::lround(g.doc_rect.left() + page_pt.x() * g.scale_x - 40.0));
+                hbar->setValue(std::clamp(sx, hbar->minimum(), hbar->maximum()));
+                smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+            }
+        }
+    }
+
+    if (current_page_ != target) {
+        current_page_ = target;
+        emit current_page_changed(current_page_);
+    } else {
+        update_current_page();
+    }
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::navigate_back() {
+    if (nav_history_.empty()) {
+        return;
+    }
+    const NavLocation prev = nav_history_.back();
+    nav_history_.pop_back();
+    jump_to(prev.page, prev.page_pt, false);
+}
+
+void MuPdfView::set_search_hits(std::vector<PdfSearchHit> hits) {
+    search_hits_ = std::move(hits);
+    search_hits_by_page_.clear();
+    for (std::size_t i = 0; i < search_hits_.size(); ++i) {
+        search_hits_by_page_[search_hits_[i].page].push_back(i);
+    }
+    current_search_hit_ = -1;
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::set_current_search_hit(int idx) {
+    current_search_hit_ =
+        (idx >= 0 && idx < static_cast<int>(search_hits_.size())) ? idx : -1;
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::clear_search_hits() {
+    if (search_hits_.empty() && current_search_hit_ < 0) {
+        return;
+    }
+    search_hits_.clear();
+    search_hits_by_page_.clear();
+    current_search_hit_ = -1;
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+bool MuPdfView::has_selection() const noexcept {
+    for (const PageSelection& entry : selections_) {
+        if (!entry.sel.text.isEmpty() && !entry.sel.quads_pt.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString MuPdfView::selected_text() const {
+    QStringList parts;
+    for (const PageSelection& entry : selections_) {
+        if (!entry.sel.text.isEmpty()) {
+            parts.append(entry.sel.text);
+        }
+    }
+    return parts.join(QStringLiteral("\n"));
+}
+
+void MuPdfView::copy_selection() {
+    const QString text = selected_text();
+    if (text.isEmpty()) {
+        return;
+    }
+    QApplication::clipboard()->setText(text);
+    emit status_message(QStringLiteral("Copied %1 characters").arg(text.size()));
+}
+
+void MuPdfView::clear_selection() {
+    if (selections_.empty()) {
+        return;
+    }
+    selections_.clear();
+    anchor_page_ = -1;
+    dragging_ = false;
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::select_current_page() {
+    if (!doc_ || doc_->page_count() <= 0) {
+        return;
+    }
+    const int page = std::clamp(current_page_, 0, doc_->page_count() - 1);
+    PdfTextSelection all = doc_->select_all_text(page);
+    selections_.clear();
+    if (!all.text.isEmpty()) {
+        selections_.push_back(PageSelection{page, std::move(all)});
+    }
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::rebuild_layout() {
+    const double prev_ratio_y =
+        (verticalScrollBar() && verticalScrollBar()->maximum() > 0)
+            ? static_cast<double>(verticalScrollBar()->value()) /
+                  static_cast<double>(verticalScrollBar()->maximum())
+            : 0.0;
+
+    layout_.clear();
+    total_doc_w_ = 0;
+    total_doc_h_ = 0;
+
+    if (!doc_ || doc_->page_count() <= 0 || viewport() == nullptr) {
+        if (verticalScrollBar() != nullptr) {
+            verticalScrollBar()->setRange(0, 0);
+        }
+        if (horizontalScrollBar() != nullptr) {
+            horizontalScrollBar()->setRange(0, 0);
+        }
+        return;
+    }
+
+    const int count = doc_->page_count();
+    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    const double dpi = scr ? std::max(72.0, scr->logicalDotsPerInch()) : 96.0;
+    const double screen_res = dpi / 72.0;
+
+    const QSize vp_size = viewport()->size();
+    const int avail_w = std::max(120, vp_size.width() - 2 * kDocMargin);
+
+    struct RawSize {
+        int page = 0;
+        QSize px_size;
+        QSizeF pt_size;
+    };
+    std::vector<RawSize> sizes;
+    sizes.reserve(static_cast<std::size_t>(count));
+
+    int max_page_w = 0;
+    for (int p = 0; p < count; ++p) {
+        const QSizeF pt = doc_->page_point_size(p);
+        if (!pt.isValid() || pt.width() <= 0.0 || pt.height() <= 0.0) {
+            continue;
+        }
+        QSize px;
+        if (zoom_mode_ == PdfZoomMode::Custom) {
+            px = QSize(static_cast<int>(std::lround(pt.width() * zoom_factor_ * screen_res)),
+                       static_cast<int>(std::lround(pt.height() * zoom_factor_ * screen_res)));
+        } else {
+            const int w = avail_w;
+            const int h = static_cast<int>(std::lround(pt.height() * w / pt.width()));
+            px = QSize(w, std::max(1, h));
+        }
+        px.setWidth(std::max(1, px.width()));
+        px.setHeight(std::max(1, px.height()));
+        max_page_w = std::max(max_page_w, px.width());
+        sizes.push_back(RawSize{p, px, pt});
+    }
+
+    if (sizes.empty()) {
+        return;
+    }
+
+    total_doc_w_ = std::max(vp_size.width(), max_page_w + 2 * kDocMargin);
+    const int content_w = total_doc_w_ - 2 * kDocMargin;
+
+    int y = kDocMargin;
+    layout_.reserve(sizes.size());
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        const RawSize& rs = sizes[i];
+        const double x =
+            static_cast<double>(kDocMargin) + 0.5 * static_cast<double>(content_w - rs.px_size.width());
+        PageGeometry g;
+        g.page = rs.page;
+        g.doc_rect = QRectF(x, static_cast<double>(y), static_cast<double>(rs.px_size.width()),
+                            static_cast<double>(rs.px_size.height()));
+        g.pt_size = rs.pt_size;
+        g.scale_x = static_cast<double>(rs.px_size.width()) / rs.pt_size.width();
+        g.scale_y = static_cast<double>(rs.px_size.height()) / rs.pt_size.height();
+        layout_.push_back(g);
+
+        y += rs.px_size.height() + (i + 1 < sizes.size() ? kPageSpacing : 0);
+    }
+    total_doc_h_ = std::max(vp_size.height(), y + kDocMargin);
+
+    if (auto* hbar = horizontalScrollBar()) {
+        const int max_x = std::max(0, total_doc_w_ - vp_size.width());
+        hbar->setRange(0, max_x);
+        hbar->setPageStep(vp_size.width());
+        hbar->setSingleStep(40);
+        if (hbar->value() > max_x) {
+            hbar->setValue(max_x);
+        }
+        smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+    }
+    if (auto* vbar = verticalScrollBar()) {
+        const int max_y = std::max(0, total_doc_h_ - vp_size.height());
+        vbar->setRange(0, max_y);
+        vbar->setPageStep(vp_size.height());
+        vbar->setSingleStep(48);
+        if (max_y > 0 && prev_ratio_y > 0.0) {
+            vbar->setValue(std::clamp(static_cast<int>(std::lround(prev_ratio_y * max_y)), 0, max_y));
+        }
+        smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+    }
+}
+
+void MuPdfView::invalidate_renders() {
+    if (cancel_token_) {
+        cancel_token_->store(true, std::memory_order_relaxed);
+    }
+    cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+    ++render_epoch_;
+    in_flight_pages_.clear();
+    page_cache_.clear();
+    cache_bytes_ = 0;
+}
+
+std::pair<int, int> MuPdfView::visible_page_range() const {
+    if (layout_.empty() || viewport() == nullptr) {
+        return {0, -1};
+    }
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const double vp_top = sy;
+    const double vp_bot = sy + static_cast<double>(viewport()->height());
+
+    auto it = std::lower_bound(
+        layout_.begin(), layout_.end(), vp_top,
+        [](const PageGeometry& g, double top) { return g.doc_rect.bottom() < top; });
+    if (it == layout_.end()) {
+        return {0, -1};
+    }
+    const int first = static_cast<int>(std::distance(layout_.begin(), it));
+    int last = first;
+    while (last + 1 < static_cast<int>(layout_.size()) &&
+           layout_[static_cast<std::size_t>(last + 1)].doc_rect.top() <= vp_bot) {
+        ++last;
+    }
+    return {first, last};
+}
+
+QSize MuPdfView::target_render_size(const PageGeometry& geom, qreal dpr) const {
+    int pw = std::max(1, static_cast<int>(std::lround(geom.doc_rect.width() * dpr)));
+    int ph = std::max(1, static_cast<int>(std::lround(geom.doc_rect.height() * dpr)));
+    const int max_side = std::max(pw, ph);
+    if (max_side > kMaxRenderDimPx) {
+        const double s = static_cast<double>(kMaxRenderDimPx) / static_cast<double>(max_side);
+        pw = std::max(1, static_cast<int>(std::lround(pw * s)));
+        ph = std::max(1, static_cast<int>(std::lround(ph * s)));
+    }
+    return QSize(pw, ph);
+}
+
+void MuPdfView::schedule_renders(int first_vis, int last_vis) {
+    if (!doc_ || layout_.empty() || last_vis < first_vis) {
+        return;
+    }
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    const int max_page = static_cast<int>(layout_.size()) - 1;
+
+    for (int p = first_vis; p <= last_vis; ++p) {
+        const QSize phys = target_render_size(layout_[static_cast<std::size_t>(p)], dpr);
+        enqueue_render(p, phys, dpr, 1);
+    }
+    for (int offset = 1; offset <= kPrefetchPages; ++offset) {
+        const int after = last_vis + offset;
+        if (after <= max_page) {
+            const QSize phys = target_render_size(layout_[static_cast<std::size_t>(after)], dpr);
+            enqueue_render(after, phys, dpr, 0);
+        }
+        const int before = first_vis - offset;
+        if (before >= 0) {
+            const QSize phys = target_render_size(layout_[static_cast<std::size_t>(before)], dpr);
+            enqueue_render(before, phys, dpr, 0);
+        }
+    }
+}
+
+void MuPdfView::enqueue_render(int page, const QSize& phys_size, qreal dpr, int priority) {
+    if (!doc_ || page < 0 || page >= static_cast<int>(layout_.size())) {
+        return;
+    }
+    if (const auto it = page_cache_.find(page); it != page_cache_.end()) {
+        if (it->second.phys_size == phys_size && it->second.mode == color_mode_) {
+            it->second.last_used = ++cache_tick_;
+            return;
+        }
+    }
+    if (in_flight_pages_.contains(page)) {
+        return;
+    }
+    in_flight_pages_.insert(page);
+
+    auto* task = new PageRenderTask(
+        QPointer<MuPdfView>(this), doc_, cancel_token_, render_epoch_, page, phys_size, dpr,
+        color_mode_,
+        [this](uint64_t epoch, int p, QSize sz, qreal r_dpr, PdfColorMode mode, QImage img) {
+            on_page_rendered(epoch, p, sz, r_dpr, mode, img);
+        });
+    mupdf_render_pool()->start(task, priority);
+}
+
+void MuPdfView::on_page_rendered(uint64_t epoch,
+                                 int page,
+                                 const QSize& phys_size,
+                                 qreal dpr,
+                                 PdfColorMode mode,
+                                 const QImage& image) {
+    if (image.isNull()) {
+        if (epoch == render_epoch_) {
+            in_flight_pages_.erase(page);
+        }
+        return;
+    }
+
+    QPixmap pix = QPixmap::fromImage(image);
+    pix.setDevicePixelRatio(dpr);
+
+    if (epoch != render_epoch_ || mode != color_mode_) {
+        if (mode == color_mode_ && !fallback_cache_.contains(page)) {
+            fallback_cache_[page] = pix;
+        }
+        return;
+    }
+
+    in_flight_pages_.erase(page);
+    fallback_cache_[page] = pix;
+
+    const std::size_t bytes = static_cast<std::size_t>(image.sizeInBytes());
+    if (const auto old = page_cache_.find(page); old != page_cache_.end()) {
+        cache_bytes_ -= std::min(cache_bytes_, old->second.bytes);
+    }
+    page_cache_[page] = CacheEntry{std::move(pix), phys_size, mode, bytes, ++cache_tick_};
+    cache_bytes_ += bytes;
+
+    const auto [first_vis, last_vis] = visible_page_range();
+    evict_cache_if_needed(first_vis, last_vis);
+
+    if (viewport() != nullptr && page >= 0 && page < static_cast<int>(layout_.size())) {
+        const double sx = horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
+        const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+        const QRectF vp_rect = layout_[static_cast<std::size_t>(page)].doc_rect.translated(-sx, -sy);
+        viewport()->update(vp_rect.toAlignedRect().adjusted(-4, -4, 4, 4));
+    }
+}
+
+void MuPdfView::evict_cache_if_needed(int first_vis, int last_vis) {
+    while (cache_bytes_ > kMaxCacheBytes && !page_cache_.empty()) {
+        int victim = -1;
+        uint64_t oldest_tick = UINT64_MAX;
+        for (const auto& [pg, entry] : page_cache_) {
+            const bool keep_warm = (pg >= first_vis - kPrefetchPages && pg <= last_vis + kPrefetchPages);
+            if (keep_warm) {
+                continue;
+            }
+            if (entry.last_used < oldest_tick) {
+                oldest_tick = entry.last_used;
+                victim = pg;
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        cache_bytes_ -= std::min(cache_bytes_, page_cache_[victim].bytes);
+        page_cache_.erase(victim);
+    }
+}
+
+void MuPdfView::update_current_page() {
+    if (layout_.empty() || viewport() == nullptr) {
+        return;
+    }
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const double probe_y = sy + static_cast<double>(viewport()->height()) * 0.35;
+
+    auto it = std::lower_bound(
+        layout_.begin(), layout_.end(), probe_y,
+        [](const PageGeometry& g, double y) { return g.doc_rect.bottom() < y; });
+    int next_page = current_page_;
+    if (it != layout_.end()) {
+        next_page = it->page;
+    } else {
+        next_page = layout_.back().page;
+    }
+    if (next_page != current_page_) {
+        current_page_ = next_page;
+        emit current_page_changed(current_page_);
+    }
+}
+
+void MuPdfView::stop_smooth_scroll() {
+    if (smooth_scroll_timer_ != nullptr && smooth_scroll_timer_->isActive()) {
+        smooth_scroll_timer_->stop();
+    }
+    if (auto* hbar = horizontalScrollBar()) {
+        smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+    }
+    if (auto* vbar = verticalScrollBar()) {
+        smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+    }
+}
+
+void MuPdfView::on_smooth_scroll_tick() {
+    const double dt = std::clamp(static_cast<double>(smooth_clock_.restart()) / 1000.0, 0.001, 0.05);
+    const double alpha = 1.0 - std::exp(-dt * kSmoothScrollRate);
+
+    const double dx_rem = smooth_target_x_ - smooth_pos_x_;
+    const double dy_rem = smooth_target_y_ - smooth_pos_y_;
+    const bool done_x = std::abs(dx_rem) < 0.5;
+    const bool done_y = std::abs(dy_rem) < 0.5;
+
+    smooth_pos_x_ = done_x ? smooth_target_x_ : (smooth_pos_x_ + dx_rem * alpha);
+    smooth_pos_y_ = done_y ? smooth_target_y_ : (smooth_pos_y_ + dy_rem * alpha);
+
+    applying_smooth_scroll_ = true;
+    if (auto* hbar = horizontalScrollBar()) {
+        hbar->setValue(static_cast<int>(std::lround(smooth_pos_x_)));
+    }
+    if (auto* vbar = verticalScrollBar()) {
+        vbar->setValue(static_cast<int>(std::lround(smooth_pos_y_)));
+    }
+    applying_smooth_scroll_ = false;
+
+    if (done_x && done_y && smooth_scroll_timer_ != nullptr) {
+        smooth_scroll_timer_->stop();
+    }
+}
+
+bool MuPdfView::hit_test(const QPointF& vp_pos, bool clamp_to_nearest, PageHit& out) const {
+    if (layout_.empty()) {
+        return false;
+    }
+    const double sx = horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const QPointF doc_pos(vp_pos.x() + sx, vp_pos.y() + sy);
+
+    auto it = std::lower_bound(
+        layout_.begin(), layout_.end(), doc_pos.y(),
+        [](const PageGeometry& g, double y) { return g.doc_rect.bottom() < y; });
+
+    const PageGeometry* chosen = nullptr;
+    if (it != layout_.end() && it->doc_rect.contains(doc_pos)) {
+        chosen = &(*it);
+    } else if (clamp_to_nearest) {
+        if (it == layout_.end()) {
+            chosen = &layout_.back();
+        } else if (it == layout_.begin()) {
+            chosen = &layout_.front();
+        } else {
+            const auto prev = std::prev(it);
+            const double d_prev = std::abs(doc_pos.y() - prev->doc_rect.bottom());
+            const double d_cur = std::abs(it->doc_rect.top() - doc_pos.y());
+            chosen = (d_prev <= d_cur) ? &(*prev) : &(*it);
+        }
+    }
+
+    if (chosen == nullptr || chosen->scale_x <= 0.0 || chosen->scale_y <= 0.0) {
+        return false;
+    }
+
+    const double clamped_x = std::clamp(doc_pos.x(), chosen->doc_rect.left(), chosen->doc_rect.right());
+    const double clamped_y = std::clamp(doc_pos.y(), chosen->doc_rect.top(), chosen->doc_rect.bottom());
+    out.page = chosen->page;
+    out.page_pt = QPointF((clamped_x - chosen->doc_rect.left()) / chosen->scale_x,
+                          (clamped_y - chosen->doc_rect.top()) / chosen->scale_y);
+    return true;
+}
+
+const PdfPageLink* MuPdfView::link_at(const PageHit& hit) const {
+    if (!doc_) {
+        return nullptr;
+    }
+    // Note: page_links returns cached vector by value; store in thread_local or lookup cleanly.
+    static thread_local std::vector<PdfPageLink> scratch;
+    scratch = doc_->page_links(hit.page);
+    for (const PdfPageLink& link : scratch) {
+        if (link.rect_pt.contains(hit.page_pt)) {
+            return &link;
+        }
+    }
+    return nullptr;
+}
+
+void MuPdfView::update_drag_selection(const PageHit& cur) {
+    if (!doc_ || anchor_page_ < 0) {
+        return;
+    }
+    selections_.clear();
+    if (cur.page == anchor_page_) {
+        PdfTextSelection s = doc_->select_range(cur.page, anchor_pt_, cur.page_pt);
+        if (!s.text.isEmpty() || !s.quads_pt.empty()) {
+            selections_.push_back(PageSelection{cur.page, std::move(s)});
+        }
+    } else {
+        int start_page = anchor_page_;
+        QPointF start_pt = anchor_pt_;
+        int end_page = cur.page;
+        QPointF end_pt = cur.page_pt;
+        if (end_page < start_page) {
+            std::swap(start_page, end_page);
+            std::swap(start_pt, end_pt);
+        }
+        for (int p = start_page; p <= end_page; ++p) {
+            const QSizeF pt_sz = doc_->page_point_size(p);
+            if (p == start_page) {
+                PdfTextSelection s =
+                    doc_->select_range(p, start_pt, QPointF(pt_sz.width(), pt_sz.height()));
+                if (!s.text.isEmpty() || !s.quads_pt.empty()) {
+                    selections_.push_back(PageSelection{p, std::move(s)});
+                }
+            } else if (p == end_page) {
+                PdfTextSelection s = doc_->select_range(p, QPointF(0.0, 0.0), end_pt);
+                if (!s.text.isEmpty() || !s.quads_pt.empty()) {
+                    selections_.push_back(PageSelection{p, std::move(s)});
+                }
+            } else {
+                PdfTextSelection s = doc_->select_all_text(p);
+                if (!s.text.isEmpty() || !s.quads_pt.empty()) {
+                    selections_.push_back(PageSelection{p, std::move(s)});
+                }
+            }
+        }
+    }
+
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::paintEvent(QPaintEvent* event) {
+    if (viewport() == nullptr) {
+        return;
+    }
+    QPainter painter(viewport());
+    const ThemeTokens& tokens = ThemeManager::instance().tokens();
+
+    QColor bg = tokens.bg_well;
+    if (!bg.isValid()) {
+        bg = palette().color(QPalette::Window);
+    }
+    if (color_mode_ == PdfColorMode::Dark) {
+        bg = bg.darker(150);
+    }
+    const QRect update_rect = event ? event->rect() : viewport()->rect();
+    painter.fillRect(update_rect, bg);
+
+    if (layout_.empty()) {
+        return;
+    }
+
+    const auto [first_vis, last_vis] = visible_page_range();
+    if (last_vis < first_vis) {
+        return;
+    }
+
+    schedule_renders(first_vis, last_vis);
+
+    const double sx = horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+
+    QColor placeholder_fill(Qt::white);
+    if (color_mode_ == PdfColorMode::Sepia) {
+        placeholder_fill = QColor(250, 237, 209);
+    } else if (color_mode_ == PdfColorMode::Dark) {
+        placeholder_fill = QColor(24, 24, 24);
+    }
+
+    QColor border_col = tokens.border_subtle.isValid() ? tokens.border_subtle : QColor(0, 0, 0, 40);
+    QColor shadow_col(0, 0, 0, tokens.is_dark ? 70 : 28);
+
+    QColor sel_fill = tokens.accent.isValid() ? tokens.accent : palette().color(QPalette::Highlight);
+    sel_fill.setAlpha(90);
+
+    QColor hit_fill(255, 193, 7, 95);
+    QColor active_hit_fill(255, 120, 0, 135);
+    QColor active_hit_border(230, 81, 0, 220);
+
+    for (int p = first_vis; p <= last_vis; ++p) {
+        const PageGeometry& geom = layout_[static_cast<std::size_t>(p)];
+        const QRectF vp_rect = geom.doc_rect.translated(-sx, -sy);
+        if (!vp_rect.intersects(QRectF(update_rect))) {
+            continue;
+        }
+
+        const QRect page_px_rect = vp_rect.toAlignedRect();
+        painter.fillRect(page_px_rect.translated(2, 3), shadow_col);
+
+        const QSize target_phys = target_render_size(geom, dpr);
+        const auto cache_it = page_cache_.find(p);
+        if (cache_it != page_cache_.end() && cache_it->second.phys_size == target_phys &&
+            cache_it->second.mode == color_mode_) {
+            cache_it->second.last_used = ++cache_tick_;
+            painter.drawPixmap(page_px_rect, cache_it->second.pixmap);
+        } else if (const auto fb_it = fallback_cache_.find(p); fb_it != fallback_cache_.end()) {
+            painter.save();
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            painter.drawPixmap(page_px_rect, fb_it->second);
+            painter.restore();
+        } else {
+            painter.fillRect(page_px_rect, placeholder_fill);
+        }
+
+        painter.setPen(border_col);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(page_px_rect);
+
+        if (const auto hit_it = search_hits_by_page_.find(p);
+            hit_it != search_hits_by_page_.end()) {
+            painter.save();
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            for (std::size_t hit_idx : hit_it->second) {
+                const bool is_active = (static_cast<int>(hit_idx) == current_search_hit_);
+                painter.setPen(is_active ? QPen(active_hit_border, 1.5) : Qt::NoPen);
+                painter.setBrush(is_active ? active_hit_fill : hit_fill);
+                for (const QPolygonF& poly : search_hits_[hit_idx].quads_pt) {
+                    QPolygonF mapped;
+                    mapped.reserve(poly.size());
+                    for (const QPointF& pt : poly) {
+                        mapped.append(QPointF(vp_rect.left() + pt.x() * geom.scale_x,
+                                              vp_rect.top() + pt.y() * geom.scale_y));
+                    }
+                    painter.drawPolygon(mapped);
+                }
+            }
+            painter.restore();
+        }
+
+        for (const PageSelection& entry : selections_) {
+            if (entry.page != p) {
+                continue;
+            }
+            painter.save();
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(sel_fill);
+            for (const QPolygonF& poly : entry.sel.quads_pt) {
+                QPolygonF mapped;
+                mapped.reserve(poly.size());
+                for (const QPointF& pt : poly) {
+                    mapped.append(QPointF(vp_rect.left() + pt.x() * geom.scale_x,
+                                          vp_rect.top() + pt.y() * geom.scale_y));
+                }
+                painter.drawPolygon(mapped);
+            }
+            painter.restore();
+        }
+    }
+}
+
+void MuPdfView::resizeEvent(QResizeEvent* event) {
+    QAbstractScrollArea::resizeEvent(event);
+    rebuild_layout();
+    update_current_page();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::scrollContentsBy(int dx, int dy) {
+    QAbstractScrollArea::scrollContentsBy(dx, dy);
+    if (!applying_smooth_scroll_ &&
+        (smooth_scroll_timer_ == nullptr || !smooth_scroll_timer_->isActive())) {
+        if (auto* hbar = horizontalScrollBar()) {
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+        if (auto* vbar = verticalScrollBar()) {
+            smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+        }
+    }
+    update_current_page();
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::wheelEvent(QWheelEvent* event) {
+    if ((event->modifiers() & Qt::ControlModifier) != 0) {
+        const int dy = event->angleDelta().y();
+        const int py = event->pixelDelta().y();
+        double mult = 1.0;
+        if (dy != 0) {
+            mult = std::pow(1.15, static_cast<double>(dy) / 120.0);
+        } else if (py != 0) {
+            mult = std::pow(1.15, static_cast<double>(py) / 40.0);
+        }
+        if (std::abs(mult - 1.0) > 1e-4) {
+            mult = std::clamp(mult, 0.75, 1.35);
+            emit zoom_by_wheel_requested(mult, event->position());
+        }
+        event->accept();
+        return;
+    }
+
+    const QPoint px_delta = event->pixelDelta();
+    if (!px_delta.isNull()) {
+        stop_smooth_scroll();
+        const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+        const int dx = shift && px_delta.x() == 0 ? px_delta.y() : px_delta.x();
+        const int dy = shift && px_delta.x() == 0 ? 0 : px_delta.y();
+        if (auto* hbar = horizontalScrollBar(); hbar != nullptr && dx != 0) {
+            hbar->setValue(hbar->value() - dx);
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+        if (auto* vbar = verticalScrollBar(); vbar != nullptr && dy != 0) {
+            vbar->setValue(vbar->value() - dy);
+            smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+        }
+        event->accept();
+        return;
+    }
+
+    const QPoint ang = event->angleDelta();
+    if (ang.isNull()) {
+        QAbstractScrollArea::wheelEvent(event);
+        return;
+    }
+
+    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+    const double delta_x =
+        shift && ang.x() == 0 ? static_cast<double>(ang.y()) : static_cast<double>(ang.x());
+    const double delta_y =
+        shift && ang.x() == 0 ? 0.0 : static_cast<double>(ang.y());
+
+    if (smooth_scroll_timer_ == nullptr || !smooth_scroll_timer_->isActive()) {
+        smooth_pos_x_ = smooth_target_x_ =
+            horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
+        smooth_pos_y_ = smooth_target_y_ =
+            verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+        smooth_clock_.start();
+    }
+
+    if (auto* hbar = horizontalScrollBar(); hbar != nullptr && delta_x != 0.0) {
+        smooth_target_x_ = std::clamp(
+            smooth_target_x_ - (delta_x / 120.0) * kSmoothWheelStepPx,
+            static_cast<double>(hbar->minimum()), static_cast<double>(hbar->maximum()));
+    }
+    if (auto* vbar = verticalScrollBar(); vbar != nullptr && delta_y != 0.0) {
+        smooth_target_y_ = std::clamp(
+            smooth_target_y_ - (delta_y / 120.0) * kSmoothWheelStepPx,
+            static_cast<double>(vbar->minimum()), static_cast<double>(vbar->maximum()));
+    }
+    if (smooth_scroll_timer_ != nullptr && !smooth_scroll_timer_->isActive()) {
+        smooth_scroll_timer_->start();
+    }
+    event->accept();
+}
+
+void MuPdfView::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::BackButton) {
+        navigate_back();
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::MiddleButton) {
+        stop_smooth_scroll();
+        panning_ = true;
+        pan_last_pos_ = event->pos();
+        if (viewport() != nullptr) {
+            viewport()->setCursor(Qt::ClosedHandCursor);
+        }
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton) {
+        setFocus();
+        PageHit hit;
+        if (hit_test(event->position(), false, hit)) {
+            press_pos_vp_ = event->position();
+            clear_selection();
+            anchor_page_ = hit.page;
+            anchor_pt_ = hit.page_pt;
+            dragging_ = false;
+        } else {
+            clear_selection();
+        }
+        event->accept();
+        return;
+    }
+    QAbstractScrollArea::mousePressEvent(event);
+}
+
+void MuPdfView::mouseMoveEvent(QMouseEvent* event) {
+    if (panning_) {
+        const QPoint delta = event->pos() - pan_last_pos_;
+        pan_last_pos_ = event->pos();
+        if (auto* hbar = horizontalScrollBar()) {
+            hbar->setValue(hbar->value() - delta.x());
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+        if (auto* vbar = verticalScrollBar()) {
+            vbar->setValue(vbar->value() - delta.y());
+            smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+        }
+        event->accept();
+        return;
+    }
+
+    if ((event->buttons() & Qt::LeftButton) != 0 && anchor_page_ >= 0) {
+        if (!dragging_ && (event->position() - press_pos_vp_).manhattanLength() >= 4.0) {
+            dragging_ = true;
+        }
+        if (dragging_) {
+            PageHit hit;
+            if (hit_test(event->position(), true, hit)) {
+                update_drag_selection(hit);
+            }
+            if (viewport() != nullptr) {
+                viewport()->setCursor(Qt::IBeamCursor);
+            }
+            event->accept();
+            return;
+        }
+    }
+
+    if (viewport() != nullptr) {
+        PageHit hit;
+        if (hit_test(event->position(), false, hit)) {
+            if (const PdfPageLink* link = link_at(hit)) {
+                viewport()->setCursor(Qt::PointingHandCursor);
+                if (!link->external_uri.isEmpty()) {
+                    QToolTip::showText(event->globalPosition().toPoint(), link->external_uri,
+                                       viewport());
+                } else if (link->dest_page >= 0) {
+                    QToolTip::showText(event->globalPosition().toPoint(),
+                                       QStringLiteral("Page %1").arg(link->dest_page + 1),
+                                       viewport());
+                }
+            } else {
+                viewport()->setCursor(Qt::IBeamCursor);
+                QToolTip::hideText();
+            }
+        } else {
+            viewport()->unsetCursor();
+            QToolTip::hideText();
+        }
+    }
+    event->accept();
+}
+
+void MuPdfView::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::MiddleButton && panning_) {
+        panning_ = false;
+        if (viewport() != nullptr) {
+            viewport()->unsetCursor();
+        }
+        event->accept();
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton) {
+        const bool was_dragging = dragging_;
+        dragging_ = false;
+        anchor_page_ = -1;
+        if (!was_dragging && (event->position() - press_pos_vp_).manhattanLength() < 4.0) {
+            PageHit hit;
+            if (hit_test(event->position(), false, hit)) {
+                if (const PdfPageLink* link = link_at(hit)) {
+                    if (!link->external_uri.isEmpty()) {
+                        QDesktopServices::openUrl(QUrl(link->external_uri));
+                    } else if (link->dest_page >= 0) {
+                        jump_to(link->dest_page, link->dest_pt, true);
+                    }
+                }
+            }
+        }
+        event->accept();
+        return;
+    }
+    QAbstractScrollArea::mouseReleaseEvent(event);
+}
+
+void MuPdfView::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() != Qt::LeftButton || !doc_) {
+        QAbstractScrollArea::mouseDoubleClickEvent(event);
+        return;
+    }
+
+    PageHit hit;
+    if (!hit_test(event->position(), false, hit)) {
+        return;
+    }
+
+    PdfTextSelection word = doc_->select_word_at(hit.page, hit.page_pt);
+    selections_.clear();
+    if (!word.text.isEmpty() && !word.quads_pt.empty()) {
+        selections_.push_back(PageSelection{hit.page, std::move(word)});
+    }
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+    event->accept();
+}
+
+void MuPdfView::keyPressEvent(QKeyEvent* event) {
+    if (event->matches(QKeySequence::Copy)) {
+        if (has_selection()) {
+            copy_selection();
+            event->accept();
+            return;
+        }
+    } else if (event->matches(QKeySequence::SelectAll)) {
+        select_current_page();
+        event->accept();
+        return;
+    } else if (event->key() == Qt::Key_Escape) {
+        if (has_selection()) {
+            clear_selection();
+            event->accept();
+            return;
+        }
+    } else if (event->key() == Qt::Key_Left &&
+               (event->modifiers() & Qt::AltModifier) != 0) {
+        navigate_back();
+        event->accept();
+        return;
+    } else if (event->key() == Qt::Key_Space) {
+        if (auto* vbar = verticalScrollBar()) {
+            const int step = std::max(80, vbar->pageStep() - 40);
+            const int dir = (event->modifiers() & Qt::ShiftModifier) ? -1 : 1;
+            stop_smooth_scroll();
+            vbar->setValue(vbar->value() + dir * step);
+            event->accept();
+            return;
+        }
+    } else if (event->key() == Qt::Key_Home) {
+        stop_smooth_scroll();
+        if (auto* vbar = verticalScrollBar()) {
+            vbar->setValue(vbar->minimum());
+        }
+        event->accept();
+        return;
+    } else if (event->key() == Qt::Key_End) {
+        stop_smooth_scroll();
+        if (auto* vbar = verticalScrollBar()) {
+            vbar->setValue(vbar->maximum());
+        }
+        event->accept();
+        return;
+    }
+    QAbstractScrollArea::keyPressEvent(event);
+}
+
+void MuPdfView::contextMenuEvent(QContextMenuEvent* event) {
+    QMenu menu(this);
+    QAction* copy_act = nullptr;
+    QAction* find_act = nullptr;
+    QAction* lib_act = nullptr;
+    QAction* clear_act = nullptr;
+    QAction* select_page_act = nullptr;
+    QAction* back_act = nullptr;
+
+    const QString sel_text = selected_text().simplified();
+    if (!sel_text.isEmpty()) {
+        copy_act = menu.addAction(QStringLiteral("Copy (Ctrl+C)"));
+        find_act = menu.addAction(QStringLiteral("Find Selected Text in PDF"));
+        lib_act = menu.addAction(QStringLiteral("Search Selected Text in Library"));
+        menu.addSeparator();
+        clear_act = menu.addAction(QStringLiteral("Clear Selection"));
+    } else {
+        select_page_act = menu.addAction(QStringLiteral("Select Page Text (Ctrl+A)"));
+    }
+    if (!nav_history_.empty()) {
+        menu.addSeparator();
+        back_act = menu.addAction(QStringLiteral("Back to Previous Location (Alt+Left)"));
+    }
+
+    QAction* chosen = menu.exec(event->globalPos());
+    if (chosen == nullptr) {
+        return;
+    }
+    if (chosen == copy_act) {
+        copy_selection();
+    } else if (chosen == find_act) {
+        emit find_in_pdf_requested(sel_text.left(120));
+    } else if (chosen == lib_act) {
+        emit search_in_library_requested(sel_text.left(120));
+    } else if (chosen == clear_act) {
+        clear_selection();
+    } else if (chosen == select_page_act) {
+        select_current_page();
+    } else if (chosen == back_act) {
+        navigate_back();
+    }
+}
+
+}  // namespace mouse
+#else
+namespace mouse {
+}  // namespace mouse
+#endif
