@@ -51,6 +51,14 @@
 !/gui-qt/**/*.cpp
 !/gui-qt/**/*.md
 !/gui-qt/**/*.json
+!/gui-qt/**/*.qss
+!/gui-qt/**/*.qrc
+!/gui-qt/**/*.ttf
+!/gui-qt/**/*.png
+!/gui-qt/**/*.ico
+!/gui-qt/**/*.rc
+!/gui-qt/**/*.svg
+!/gui-qt/**/*.desktop.in
 
 # Re-ignore build artifacts, local caches, and secrets
 **/target/
