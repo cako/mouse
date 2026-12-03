@@ -703,3 +703,120 @@ fn test_book_real_sample_extraction_if_present() {
         assert!(toc_idx.len() < 100_000);
     }
 }
+
+#[test]
+fn test_extract_fulltext_detailed_missing_file() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let missing = dir.path().join("does_not_exist.pdf");
+    let res = extract_fulltext_detailed(&missing);
+    assert_eq!(res, Err(FulltextExtractionError::FileMissing));
+    assert_eq!(res.unwrap_err().to_string(), "file not found on disk");
+}
+
+#[test]
+fn test_extract_fulltext_detailed_html_disguised_as_pdf() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let html_pdf = dir.path().join("paywall.pdf");
+    std::fs::write(
+        &html_pdf,
+        b"<!DOCTYPE html><html><head><title>Paywall</title></head><body>Access Denied</body></html>",
+    )
+    .expect("write html file");
+
+    let err = extract_fulltext_detailed(&html_pdf).expect_err("HTML disguised as PDF should fail");
+    match &err {
+        FulltextExtractionError::InvalidFileHeader { expected, .. } => {
+            assert_eq!(*expected, "PDF");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert!(err.to_string().contains("HTML/XML"));
+}
+
+#[test]
+fn test_extract_fulltext_detailed_small_invalid_djvu() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let bad_djvu = dir.path().join("broken.djvu");
+    std::fs::write(&bad_djvu, b"NOT_A_DJVU_FILE_HEADER_PADDING_OVER_32_BYTES")
+        .expect("write bad djvu");
+
+    let err = extract_fulltext_detailed(&bad_djvu).expect_err("invalid djvu header should fail");
+    match &err {
+        FulltextExtractionError::InvalidFileHeader { expected, detail } => {
+            assert_eq!(*expected, "DjVu");
+            assert!(detail.contains("AT&TFORM"));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+}
+
+#[test]
+fn test_extract_fulltext_detailed_textless_djvu_returns_no_text_layer() {
+    if !djvulibre_tools_available() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let ppm = dir.path().join("blank_detailed.ppm");
+    let djvu = dir.path().join("blank_detailed.djvu");
+    write_test_ppm(&ppm);
+
+    assert!(std::process::Command::new("c44")
+        .arg(&ppm)
+        .arg(&djvu)
+        .status()
+        .unwrap()
+        .success());
+
+    let err = extract_fulltext_detailed(&djvu).expect_err("textless djvu should fail");
+    assert_eq!(err, FulltextExtractionError::NoTextLayer { format: "DjVu" });
+    assert!(err.to_string().contains("no embedded text layer"));
+}
+
+#[test]
+fn test_extract_pdftotext_only_tags_corrupted_and_clears_on_recovery() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pdf_path = dir.path().join("fake_article.pdf");
+    std::fs::write(
+        &pdf_path,
+        b"<!DOCTYPE html><html><title>Paywall</title><body>Login required</body></html>",
+    )
+    .expect("write html-as-pdf");
+
+    let db = Database::open_in_memory().expect("open in-memory db");
+    let engine = MetadataEngine::new(db.clone());
+
+    let mut doc = mock_document("corrupt_test_1", "Paywall Article");
+    doc.file_path = pdf_path.clone();
+    doc.file_name = "fake_article.pdf".to_string();
+    db.upsert_document(&doc).expect("insert doc");
+
+    let err = engine
+        .extract_pdftotext_only(&doc)
+        .expect_err("should fail on HTML disguised as PDF");
+    let msg = err.to_string();
+    assert!(msg.contains("invalid PDF header"), "msg was: {msg}");
+    assert!(msg.contains("HTML/XML"), "msg was: {msg}");
+
+    let reloaded = db
+        .get_document("corrupt_test_1")
+        .expect("query doc")
+        .expect("doc exists");
+    assert!(reloaded.is_tagged_corrupted());
+    assert!(!reloaded.has_no_local_text_layer());
+
+    // Verify apply_local_fulltext_outcome_tags transitions:
+    // NoTextLayer adds fulltext:no_text_layer and removes file:corrupted;
+    // None clears both tags on recovery.
+    let mut tagged = reloaded.clone();
+    assert!(apply_local_fulltext_outcome_tags(
+        &mut tagged,
+        Some(&FulltextExtractionError::NoTextLayer { format: "DjVu" }),
+    ));
+    assert!(!tagged.is_tagged_corrupted());
+    assert!(tagged.has_no_local_text_layer());
+
+    assert!(apply_local_fulltext_outcome_tags(&mut tagged, None));
+    assert!(!tagged.is_tagged_corrupted());
+    assert!(!tagged.has_no_local_text_layer());
+}

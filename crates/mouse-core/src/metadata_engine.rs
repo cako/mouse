@@ -43,6 +43,141 @@ impl From<crate::db::DbError> for EngineError {
     }
 }
 
+/// Structured error describing why local fulltext extraction failed for a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FulltextExtractionError {
+    FileMissing,
+    InvalidFileHeader {
+        expected: &'static str,
+        detail: String,
+    },
+    NoTextLayer {
+        format: &'static str,
+    },
+    ExtractorFailed {
+        tool: &'static str,
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for FulltextExtractionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FulltextExtractionError::FileMissing => write!(f, "file not found on disk"),
+            FulltextExtractionError::InvalidFileHeader { expected, detail } => {
+                write!(f, "invalid {expected} header ({detail})")
+            }
+            FulltextExtractionError::NoTextLayer { format } => {
+                write!(f, "{format} has no embedded text layer (image-only scan)")
+            }
+            FulltextExtractionError::ExtractorFailed { tool, detail } => {
+                write!(f, "{tool} failed: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FulltextExtractionError {}
+
+fn diagnose_invalid_header(path: &Path, is_djvu: bool) -> String {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return "empty file".to_string();
+    }
+    if len < 32 {
+        return format!("file too small ({len} bytes)");
+    }
+
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let mut buf = [0u8; 256];
+        if let Ok(n) = std::io::Read::read(&mut file, &mut buf) {
+            let prefix = String::from_utf8_lossy(&buf[..n])
+                .trim_start()
+                .to_lowercase();
+            if prefix.starts_with("<!doctype")
+                || prefix.starts_with("<html")
+                || prefix.starts_with("<!--")
+                || prefix.starts_with("<?xml")
+                || prefix.starts_with("<head")
+                || prefix.starts_with("<script")
+            {
+                return "HTML/XML web page saved with document extension".to_string();
+            }
+        }
+    }
+
+    if is_djvu {
+        "missing AT&TFORM signature".to_string()
+    } else {
+        "missing %PDF- signature".to_string()
+    }
+}
+
+fn validate_document_header(path: &Path) -> Result<(), FulltextExtractionError> {
+    if !path.exists() {
+        return Err(FulltextExtractionError::FileMissing);
+    }
+    if crate::model::check_pdf_file_health(path) == Some(false) {
+        let is_djvu = crate::scanner::is_djvu_path(path);
+        return Err(FulltextExtractionError::InvalidFileHeader {
+            expected: if is_djvu { "DjVu" } else { "PDF" },
+            detail: diagnose_invalid_header(path, is_djvu),
+        });
+    }
+    Ok(())
+}
+
+fn first_error_line(stderr: &[u8], status: std::process::ExitStatus) -> String {
+    let stderr_str = String::from_utf8_lossy(stderr);
+    stderr_str
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("exit status {status}"))
+}
+
+pub(crate) fn apply_local_fulltext_outcome_tags(
+    doc: &mut Document,
+    err: Option<&FulltextExtractionError>,
+) -> bool {
+    let original = doc.tags.clone();
+    match err {
+        None => {
+            doc.tags
+                .retain(|t| t != "file:corrupted" && t != "fulltext:no_text_layer");
+        }
+        Some(FulltextExtractionError::InvalidFileHeader { .. }) => {
+            doc.tags.retain(|t| t != "fulltext:no_text_layer");
+            if !doc.tags.iter().any(|t| t == "file:corrupted") {
+                doc.tags.push("file:corrupted".to_string());
+            }
+        }
+        Some(FulltextExtractionError::NoTextLayer { .. }) => {
+            doc.tags.retain(|t| t != "file:corrupted");
+            if !doc.tags.iter().any(|t| t == "fulltext:no_text_layer") {
+                doc.tags.push("fulltext:no_text_layer".to_string());
+            }
+        }
+        Some(
+            FulltextExtractionError::FileMissing | FulltextExtractionError::ExtractorFailed { .. },
+        ) => {}
+    }
+    doc.tags != original
+}
+
+fn extract_local_fulltext_for_doc(
+    doc: &Document,
+) -> Result<(String, FulltextFormat, bool), FulltextExtractionError> {
+    validate_document_header(&doc.file_path)?;
+    if doc.doc_type() == DocumentType::Book {
+        if let Some(book_ft) = extract_book_toc_and_index(&doc.file_path) {
+            return Ok((book_ft, FulltextFormat::Txt, true));
+        }
+    }
+    extract_fulltext_detailed(&doc.file_path).map(|(text, fmt)| (text, fmt, false))
+}
+
 static DOI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap());
 
@@ -686,25 +821,20 @@ impl MetadataEngine {
         }
 
         // 4. Full text extraction (ToC + Index for books to avoid huge blobs; full body for papers)
-        let (fulltext, fmt, used_toc_index) = if updated.doc_type() == DocumentType::Book {
-            if let Some(book_ft) = extract_book_toc_and_index(path) {
-                (Some(book_ft), FulltextFormat::Txt, true)
-            } else {
-                let (ft, f) = extract_fulltext(path);
-                (ft, f, false)
+        match extract_local_fulltext_for_doc(&updated) {
+            Ok((text, fmt, used_toc_index)) => {
+                updated.pdftotext_content = Some(text.clone());
+                if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
+                    updated.fulltext_content = Some(text);
+                    updated.fulltext_format = fmt;
+                }
+                if used_toc_index && !updated.tags.iter().any(|t| t == "fulltext:toc_index") {
+                    updated.tags.push("fulltext:toc_index".to_string());
+                }
+                apply_local_fulltext_outcome_tags(&mut updated, None);
             }
-        } else {
-            let (ft, f) = extract_fulltext(path);
-            (ft, f, false)
-        };
-        if let Some(text) = fulltext {
-            updated.pdftotext_content = Some(text.clone());
-            if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
-                updated.fulltext_content = Some(text);
-                updated.fulltext_format = fmt;
-            }
-            if used_toc_index && !updated.tags.iter().any(|t| t == "fulltext:toc_index") {
-                updated.tags.push("fulltext:toc_index".to_string());
+            Err(err) => {
+                apply_local_fulltext_outcome_tags(&mut updated, Some(&err));
             }
         }
         if updated.tex_content.is_some() {
@@ -1080,34 +1210,32 @@ impl MetadataEngine {
 
     /// Extracts plain text fulltext using pdftotext/djvutxt (or ToC + Index for Books) and updates database
     pub fn extract_pdftotext_only(&self, doc: &Document) -> Result<Document, EngineError> {
-        let is_book = doc.doc_type() == DocumentType::Book;
-        let (text_opt, fmt, used_toc_index) = if is_book {
-            if let Some(book_ft) = extract_book_toc_and_index(&doc.file_path) {
-                (Some(book_ft), FulltextFormat::Txt, true)
-            } else {
-                let (t, f) = extract_fulltext(&doc.file_path);
-                (t, f, false)
-            }
-        } else {
-            let (t, f) = extract_fulltext(&doc.file_path);
-            (t, f, false)
-        };
-        let text = text_opt.ok_or_else(|| {
-            EngineError::Extractor(format!("Failed to extract text from {}", doc.file_name))
-        })?;
-
         let mut updated = doc.clone();
-        updated.pdftotext_content = Some(text.clone());
-        if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
-            updated.fulltext_content = Some(text);
-            updated.fulltext_format = fmt;
-        }
-        if used_toc_index && !updated.tags.iter().any(|t| t == "fulltext:toc_index") {
-            updated.tags.push("fulltext:toc_index".to_string());
-        }
-        self.db.upsert_document(&updated)?;
+        match extract_local_fulltext_for_doc(doc) {
+            Ok((text, fmt, used_toc_index)) => {
+                updated.pdftotext_content = Some(text.clone());
+                if updated.tex_content.is_none() && updated.decompiled_content.is_none() {
+                    updated.fulltext_content = Some(text);
+                    updated.fulltext_format = fmt;
+                }
+                if used_toc_index && !updated.tags.iter().any(|t| t == "fulltext:toc_index") {
+                    updated.tags.push("fulltext:toc_index".to_string());
+                }
+                apply_local_fulltext_outcome_tags(&mut updated, None);
+                self.db.upsert_document(&updated)?;
 
-        Ok(updated)
+                Ok(updated)
+            }
+            Err(err) => {
+                if apply_local_fulltext_outcome_tags(&mut updated, Some(&err)) {
+                    let _ = self.db.upsert_document(&updated);
+                }
+                Err(EngineError::Extractor(format!(
+                    "{}: {}",
+                    doc.file_name, err
+                )))
+            }
+        }
     }
 
     /// Button 2 Action: Extracts metadata, identifiers (DOI/arXiv), and references from PDF text using Google Gemini LLM.
@@ -1898,18 +2026,32 @@ pub fn render_pdf_pages_to_png(path: &Path, start_page: usize, end_page: usize) 
     images
 }
 
-/// Extract fulltext content: uses `djvutxt` for DjVu files, or pure-Rust `pdf_oxide` with `pdftotext` fallback for PDFs.
-pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
+/// Extract fulltext content with structured error diagnostics.
+/// Uses `djvutxt` for DjVu files, or pure-Rust `pdf_oxide` with `pdftotext` fallback for PDFs.
+pub fn extract_fulltext_detailed(
+    path: &Path,
+) -> Result<(String, FulltextFormat), FulltextExtractionError> {
+    validate_document_header(path)?;
+
     if crate::scanner::is_djvu_path(path) {
-        if let Ok(out) = std::process::Command::new("djvutxt").arg(path).output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).to_string();
-                if !text.trim().is_empty() {
-                    return (Some(text), FulltextFormat::Txt);
-                }
-            }
+        let out = std::process::Command::new("djvutxt")
+            .arg(path)
+            .output()
+            .map_err(|e| FulltextExtractionError::ExtractorFailed {
+                tool: "djvutxt",
+                detail: e.to_string(),
+            })?;
+        if !out.status.success() {
+            return Err(FulltextExtractionError::ExtractorFailed {
+                tool: "djvutxt",
+                detail: first_error_line(&out.stderr, out.status),
+            });
         }
-        return (None, FulltextFormat::None);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if text.trim().is_empty() {
+            return Err(FulltextExtractionError::NoTextLayer { format: "DjVu" });
+        }
+        return Ok((text, FulltextFormat::Txt));
     }
 
     // Pure Rust pdf_oxide attempt
@@ -1923,24 +2065,41 @@ pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
                 }
             }
             if !text.trim().is_empty() {
-                return (Some(text), FulltextFormat::Txt);
+                return Ok((text, FulltextFormat::Txt));
             }
         }
     }
 
     // Fallback to pdftotext CLI
-    let output = std::process::Command::new("pdftotext")
+    let out = std::process::Command::new("pdftotext")
         .arg(path)
         .arg("-")
-        .output();
+        .output()
+        .map_err(|e| FulltextExtractionError::ExtractorFailed {
+            tool: "pdftotext",
+            detail: e.to_string(),
+        })?;
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            return (Some(text), FulltextFormat::Txt);
-        }
+    if !out.status.success() {
+        return Err(FulltextExtractionError::ExtractorFailed {
+            tool: "pdftotext",
+            detail: first_error_line(&out.stderr, out.status),
+        });
     }
-    (None, FulltextFormat::None)
+
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.trim().is_empty() {
+        return Err(FulltextExtractionError::NoTextLayer { format: "PDF" });
+    }
+    Ok((text, FulltextFormat::Txt))
+}
+
+/// Extract fulltext content: uses `djvutxt` for DjVu files, or pure-Rust `pdf_oxide` with `pdftotext` fallback for PDFs.
+pub fn extract_fulltext(path: &Path) -> (Option<String>, FulltextFormat) {
+    match extract_fulltext_detailed(path) {
+        Ok((text, fmt)) => (Some(text), fmt),
+        Err(_) => (None, FulltextFormat::None),
+    }
 }
 
 fn truncate_utf8_chars(s: &str, max_bytes: usize) -> &str {

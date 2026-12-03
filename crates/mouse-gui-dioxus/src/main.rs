@@ -1118,7 +1118,10 @@ fn run_batch_fulltext_action(
     mut status_msg: Signal<String>,
 ) {
     let all = db.get_all_documents().unwrap_or_default();
-    let targets: Vec<Document> = all.into_iter().filter(|d| !d.has_fulltext()).collect();
+    let targets: Vec<Document> = all
+        .into_iter()
+        .filter(|d| !d.has_fulltext() && !d.is_tagged_corrupted() && !d.has_no_local_text_layer())
+        .collect();
     let total = targets.len();
     if total == 0 {
         notification.set(Some(

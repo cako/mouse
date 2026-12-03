@@ -44,7 +44,8 @@ pub use isbn::{
     IsbnError,
 };
 pub use metadata_engine::{
-    compute_path_hash, smart_extract_local, EngineError, EnrichmentReport, MetadataEngine,
+    compute_path_hash, extract_fulltext_detailed, smart_extract_local, EngineError,
+    EnrichmentReport, FulltextExtractionError, MetadataEngine,
 };
 pub use model::{
     check_pdf_file_health, is_better_canonical, is_preprint_doi, is_preprint_path,

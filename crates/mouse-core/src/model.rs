@@ -1157,13 +1157,21 @@ impl Document {
         !has_non_preprint_venue && self.doi.as_deref().is_some_and(is_preprint_doi)
     }
 
-    /// Returns true if the canonical file is missing its PDF header, empty, or tagged as corrupted.
-    pub fn is_corrupted(&self) -> bool {
-        if self
-            .tags
+    /// Returns true if the document is tagged as corrupted (`file:corrupted` or `corrupted`).
+    pub fn is_tagged_corrupted(&self) -> bool {
+        self.tags
             .iter()
             .any(|t| t == "file:corrupted" || t == "corrupted")
-        {
+    }
+
+    /// Returns true if local fulltext extraction previously found no embedded text layer.
+    pub fn has_no_local_text_layer(&self) -> bool {
+        self.tags.iter().any(|t| t == "fulltext:no_text_layer")
+    }
+
+    /// Returns true if the canonical file is missing its PDF header, empty, or tagged as corrupted.
+    pub fn is_corrupted(&self) -> bool {
+        if self.is_tagged_corrupted() {
             return true;
         }
         if check_pdf_file_health(&self.file_path) == Some(false) {

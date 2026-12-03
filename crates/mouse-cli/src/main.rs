@@ -338,6 +338,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Step 3: Ingest new/incomplete documents (Progress Bar 2)
             let mut ingested_count = 0;
+            let mut corrupted_count = 0;
             if !pending_files.is_empty() {
                 let pb = ProgressBar::new(pending_files.len() as u64);
                 pb.set_style(progress_bar_style());
@@ -378,6 +379,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     let parsed = parsed.unwrap_or_else(|| smart_extract_local(&file));
+                    if parsed.is_corrupted() {
+                        corrupted_count += 1;
+                        pb.println(format!(
+                            "  {} Corrupted/non-document file: {}",
+                            "⚠️".yellow(),
+                            file.display()
+                        ));
+                    }
                     match engine.extract_local_info_and_fulltext(&parsed) {
                         Ok(_) => {
                             ingested_count += 1;
@@ -407,6 +416,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "  • Already in DB:   {}",
                 skipped_count.to_string().dimmed()
             );
+            if corrupted_count > 0 {
+                println!(
+                    "  • Corrupted/invalid files: {} (tagged file:corrupted)",
+                    corrupted_count.to_string().yellow()
+                );
+            }
             println!(
                 "  • Total In DB:      {}",
                 database
@@ -1108,10 +1123,23 @@ async fn run_local_fulltext_step(
         "📄".cyan()
     );
     let all = database.get_all_documents().unwrap_or_default();
-    let mut targets: Vec<Document> = all
-        .into_iter()
-        .filter(|d| !d.has_fulltext() || force)
-        .collect();
+    let mut corrupted_skipped = 0usize;
+    let mut no_text_layer_skipped = 0usize;
+    let mut targets: Vec<Document> = Vec::new();
+    for d in all {
+        if !force && d.has_fulltext() {
+            continue;
+        }
+        if !force && d.is_tagged_corrupted() {
+            corrupted_skipped += 1;
+            continue;
+        }
+        if !force && d.has_no_local_text_layer() {
+            no_text_layer_skipped += 1;
+            continue;
+        }
+        targets.push(d);
+    }
 
     if let Some(lim) = limit {
         targets.truncate(lim);
@@ -1119,10 +1147,22 @@ async fn run_local_fulltext_step(
 
     let total = targets.len();
     if total == 0 {
-        println!(
-            "{}",
-            "✓ All documents already have local or LaTeX fulltext extracted.".green()
-        );
+        if corrupted_skipped > 0 || no_text_layer_skipped > 0 {
+            println!(
+                "{}",
+                "✓ No remaining extractable documents pending.".green()
+            );
+            println!(
+                "  • Skipped previously flagged: {} corrupted, {} image-only (use --force to re-check)",
+                corrupted_skipped.to_string().yellow(),
+                no_text_layer_skipped.to_string().yellow()
+            );
+        } else {
+            println!(
+                "{}",
+                "✓ All documents already have local or LaTeX fulltext extracted.".green()
+            );
+        }
         return Ok(());
     }
 
@@ -1146,8 +1186,18 @@ async fn run_local_fulltext_step(
                     txt_count += 1;
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 fail_count += 1;
+                let msg = match &e {
+                    mouse_core::EngineError::Extractor(s) => s.as_str(),
+                    _ => "",
+                };
+                let display_msg = if msg.is_empty() {
+                    e.to_string()
+                } else {
+                    msg.to_string()
+                };
+                pb.println(format!("  {} {}", "⚠️".yellow(), display_msg));
             }
         }
         pb.inc(1);
@@ -1167,6 +1217,13 @@ async fn run_local_fulltext_step(
         println!(
             "  • Extraction failures:   {}",
             fail_count.to_string().yellow()
+        );
+    }
+    if corrupted_skipped > 0 || no_text_layer_skipped > 0 {
+        println!(
+            "  • Skipped previously flagged: {} corrupted, {} image-only (use --force to re-check)",
+            corrupted_skipped.to_string().yellow(),
+            no_text_layer_skipped.to_string().yellow()
         );
     }
 
