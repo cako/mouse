@@ -51,6 +51,7 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    void activate_index(int index, bool ensure_tab_visible);
     void update_divider_visibility();
     void update_pinned_tab_metrics();
 

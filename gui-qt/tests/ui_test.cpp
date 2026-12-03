@@ -746,6 +746,155 @@ void test_workspace_tabs_library_pinned_on_overflow(QApplication& app) {
     MOUSE_CHECK(library_btn->width() >= library_btn->minimumWidth());
 }
 
+void test_workspace_tabs_stationary_close_button(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    const QIcon doc_icon =
+        mouse::icon(mouse::IconId::FileText, mouse::ThemeManager::instance().tokens().text_secondary, 14);
+    auto attach_close_btn = [](mouse::WorkspaceTabWidget& tabs, int idx) -> QToolButton* {
+        auto* btn = new QToolButton(tabs.pdf_tab_bar());
+        btn->setObjectName(QStringLiteral("tabCloseButton"));
+        btn->setFixedSize(20, 20);
+        tabs.setTabButton(idx, QTabBar::RightSide, btn);
+        return btn;
+    };
+
+    // Case A: Mixed short/long titles, non-overflow, active tab closed repeatedly.
+    {
+        mouse::WorkspaceTabWidget tabs;
+        tabs.resize(1100, 400);
+        auto* lib_page = new QWidget(&tabs);
+        tabs.set_library_page(lib_page, QStringLiteral("Library"));
+
+        const QStringList titles{
+            QStringLiteral("Hi"),
+            QStringLiteral("Polynomial Curvelets on Higher-Dimensional Spheres and Adaptive Frames"),
+            QStringLiteral("X"),
+            QStringLiteral("Another Very Long Paper Title About Seismic Imaging"),
+        };
+        std::vector<QToolButton*> close_btns;
+        for (const QString& title : titles) {
+            auto* page = new QWidget(&tabs);
+            const int idx = tabs.add_pdf_tab(page, doc_icon, title);
+            close_btns.push_back(attach_close_btn(tabs, idx));
+        }
+
+        tabs.setCurrentIndex(1);
+        tabs.show();
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+
+        QTabBar* pdf_tab_bar = tabs.pdf_tab_bar();
+        const QSize expected_tab_size = pdf_tab_bar->tabRect(0).size();
+        for (int i = 1; i < pdf_tab_bar->count(); ++i) {
+            MOUSE_CHECK(pdf_tab_bar->tabRect(i).size() == expected_tab_size);
+        }
+
+        const QRect expected_close_geom = close_btns[0]->geometry();
+        const QPoint expected_in_tabs = close_btns[0]->mapTo(&tabs, QPoint(0, 0));
+
+        for (int step = 1; step <= 3; ++step) {
+            QWidget* page = tabs.widget(1);
+            tabs.removeTab(1);
+            delete page;
+            for (int i = 0; i < 4; ++i) {
+                QCoreApplication::processEvents();
+            }
+            MOUSE_CHECK(tabs.currentIndex() == 1);
+            MOUSE_CHECK(close_btns[step]->geometry() == expected_close_geom);
+            MOUSE_CHECK(close_btns[step]->mapTo(&tabs, QPoint(0, 0)) == expected_in_tabs);
+        }
+    }
+
+    // Case B: Closing inactive tabs while Library is active.
+    {
+        mouse::WorkspaceTabWidget tabs;
+        tabs.resize(1100, 400);
+        auto* lib_page = new QWidget(&tabs);
+        tabs.set_library_page(lib_page, QStringLiteral("Library"));
+
+        const QStringList titles{
+            QStringLiteral("Short"),
+            QStringLiteral("Very Long Title Spanning Many Characters In The Tab Strip"),
+            QStringLiteral("Z"),
+        };
+        std::vector<QToolButton*> close_btns;
+        for (const QString& title : titles) {
+            auto* page = new QWidget(&tabs);
+            const int idx = tabs.add_pdf_tab(page, doc_icon, title);
+            close_btns.push_back(attach_close_btn(tabs, idx));
+        }
+
+        tabs.show();
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_CHECK(tabs.currentIndex() == 0);
+
+        const QRect expected_close_geom = close_btns[0]->geometry();
+        QWidget* page = tabs.widget(1);
+        tabs.removeTab(1);
+        delete page;
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_CHECK(tabs.currentIndex() == 0);
+        MOUSE_CHECK(close_btns[1]->geometry() == expected_close_geom);
+    }
+
+    // Case C: Overflowed / scrolled tab bar (left side and rightmost end).
+    {
+        mouse::WorkspaceTabWidget tabs;
+        tabs.resize(520, 400);
+        auto* lib_page = new QWidget(&tabs);
+        tabs.set_library_page(lib_page, QStringLiteral("Library"));
+
+        std::vector<QToolButton*> close_btns;
+        for (int i = 0; i < 12; ++i) {
+            auto* page = new QWidget(&tabs);
+            const QString title = (i % 2 == 0)
+                                      ? QStringLiteral("T%1").arg(i)
+                                      : QStringLiteral("Long Research Paper Title #%1 On Wavelets").arg(i);
+            const int idx = tabs.add_pdf_tab(page, doc_icon, title);
+            close_btns.push_back(attach_close_btn(tabs, idx));
+        }
+
+        tabs.setCurrentIndex(1);
+        tabs.show();
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+
+        const QRect expected_left_geom = close_btns[0]->geometry();
+        QWidget* first_page = tabs.widget(1);
+        tabs.removeTab(1);
+        delete first_page;
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_CHECK(close_btns[1]->geometry() == expected_left_geom);
+
+        // Scroll to the rightmost tab and close it; previous tab should slide into the same spot.
+        const int last_idx = tabs.count() - 1;
+        tabs.setCurrentIndex(last_idx);
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+
+        QToolButton* last_btn = close_btns.back();
+        QToolButton* prev_btn = close_btns[close_btns.size() - 2];
+        const QRect expected_right_geom = last_btn->geometry();
+        QWidget* last_page = tabs.widget(last_idx);
+        tabs.removeTab(last_idx);
+        delete last_page;
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_CHECK(prev_btn->geometry() == expected_right_geom);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -764,6 +913,7 @@ int main(int argc, char* argv[]) {
     test_paper_details_similar_button_label(app);
     test_references_raw_citation_and_details_snippets(app);
     test_workspace_tabs_library_pinned_on_overflow(app);
+    test_workspace_tabs_stationary_close_button(app);
 
     std::cout << "All mouse_qt_ui_tests passed.\n";
     return 0;

@@ -191,13 +191,7 @@ private:
 
 [[nodiscard]] QString format_tab_title(const QString& title) {
     const QString clean = title.simplified();
-    if (clean.isEmpty()) {
-        return QStringLiteral("PDF");
-    }
-    if (clean.size() <= 28) {
-        return clean;
-    }
-    return clean.left(25) + QStringLiteral("...");
+    return clean.isEmpty() ? QStringLiteral("PDF") : clean;
 }
 
 [[nodiscard]] QString citation_format_label(CitationFormat fmt) {

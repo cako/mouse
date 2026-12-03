@@ -26,11 +26,21 @@ public:
         setDrawBase(false);
         setDocumentMode(true);
         setUsesScrollButtons(true);
-        setElideMode(Qt::ElideNone);
+        setElideMode(Qt::ElideRight);
         setTabsClosable(false);
         setMinimumWidth(0);
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
         setProperty("pdfActive", false);
+        update_tab_metrics();
+    }
+
+    void update_tab_metrics() {
+        QFont bold_font = font();
+        bold_font.setWeight(QFont::DemiBold);
+        const QFontMetrics fm(bold_font);
+        fixed_tab_width_ = std::clamp(fm.averageCharWidth() * 22 + 76, 170, 320);
+        fixed_tab_height_ = std::max(34, fm.height() + 16);
+        updateGeometry();
     }
 
     void set_selection_active(bool active) {
@@ -57,6 +67,14 @@ public:
     }
 
 protected:
+    [[nodiscard]] QSize tabSizeHint(int /*index*/) const override {
+        return QSize(fixed_tab_width_, fixed_tab_height_);
+    }
+
+    [[nodiscard]] QSize minimumTabSizeHint(int /*index*/) const override {
+        return QSize(fixed_tab_width_, fixed_tab_height_);
+    }
+
     void initStyleOption(QStyleOptionTab* option, int tab_index) const override {
         QTabBar::initStyleOption(option, tab_index);
         if (option != nullptr && !selection_active_) {
@@ -66,6 +84,8 @@ protected:
     }
 
 private:
+    int fixed_tab_width_ = 208;
+    int fixed_tab_height_ = 34;
     bool selection_active_ = false;
 };
 
@@ -195,7 +215,9 @@ void WorkspaceTabWidget::removeTab(int index) {
         current_index_ = next;
         {
             const QSignalBlocker blocker(pdf_tab_bar_);
-            pdf_tab_bar_->setCurrentIndex(next - 1);
+            if (pdf_tab_bar_->currentIndex() != next - 1) {
+                pdf_tab_bar_->setCurrentIndex(next - 1);
+            }
         }
         pdf_tab_bar_->set_selection_active(true);
         library_btn_->setChecked(false);
@@ -207,7 +229,9 @@ void WorkspaceTabWidget::removeTab(int index) {
     if (index > current_index_) {
         {
             const QSignalBlocker blocker(pdf_tab_bar_);
-            pdf_tab_bar_->setCurrentIndex(current_index_ - 1);
+            if (pdf_tab_bar_->currentIndex() != current_index_ - 1) {
+                pdf_tab_bar_->setCurrentIndex(current_index_ - 1);
+            }
         }
         pdf_tab_bar_->set_selection_active(true);
         library_btn_->setChecked(false);
@@ -217,7 +241,7 @@ void WorkspaceTabWidget::removeTab(int index) {
 
     const int next = (pdf_tab_bar_->count() == 0) ? 0 : std::min(index, stack_->count() - 1);
     current_index_ = -1;
-    setCurrentIndex(next);
+    activate_index(next, false);
 }
 
 int WorkspaceTabWidget::count() const {
@@ -229,6 +253,10 @@ int WorkspaceTabWidget::currentIndex() const {
 }
 
 void WorkspaceTabWidget::setCurrentIndex(int index) {
+    activate_index(index, true);
+}
+
+void WorkspaceTabWidget::activate_index(int index, bool ensure_tab_visible) {
     if (index < 0 || index >= count()) {
         return;
     }
@@ -244,12 +272,15 @@ void WorkspaceTabWidget::setCurrentIndex(int index) {
         const int pdf_idx = index - 1;
         {
             const QSignalBlocker blocker(pdf_tab_bar_);
-            if (pdf_tab_bar_->currentIndex() == pdf_idx && pdf_tab_bar_->count() > 1 &&
+            if (ensure_tab_visible && pdf_tab_bar_->currentIndex() == pdf_idx &&
+                pdf_tab_bar_->count() > 1 &&
                 !pdf_tab_bar_->rect().contains(pdf_tab_bar_->tabRect(pdf_idx))) {
                 const int temp_idx = (pdf_idx == 0) ? 1 : 0;
                 pdf_tab_bar_->setCurrentIndex(temp_idx);
             }
-            pdf_tab_bar_->setCurrentIndex(pdf_idx);
+            if (pdf_tab_bar_->currentIndex() != pdf_idx) {
+                pdf_tab_bar_->setCurrentIndex(pdf_idx);
+            }
         }
         pdf_tab_bar_->set_selection_active(true);
         stack_->setCurrentIndex(index);
@@ -316,6 +347,7 @@ void WorkspaceTabWidget::apply_ui_font(const QFont& font) {
     setFont(font);
     library_btn_->setFont(font);
     pdf_tab_bar_->setFont(font);
+    pdf_tab_bar_->update_tab_metrics();
     update_pinned_tab_metrics();
 }
 
@@ -346,7 +378,7 @@ void WorkspaceTabWidget::update_pinned_tab_metrics() {
     const int text_w = bold_fm.horizontalAdvance(library_btn_->text());
     const int icon_w = library_btn_->iconSize().width();
     library_btn_->setMinimumWidth(text_w + icon_w + 36);
-    library_btn_->setMinimumHeight(std::max(32, bold_fm.height() + 14));
+    library_btn_->setMinimumHeight(std::max(34, bold_fm.height() + 16));
 }
 
 }  // namespace mouse
