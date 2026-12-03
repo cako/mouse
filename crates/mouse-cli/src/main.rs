@@ -3,7 +3,7 @@ use colored::*;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use mouse_core::{
     expand_tilde, is_djvu_path, is_supported_document_path, smart_extract_local, Database,
-    Document, MetadataEngine,
+    Document, FileRole, MetadataEngine,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -365,11 +365,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
 
                     if let Some(mut existing_doc) = existing {
-                        if existing_doc.file_path != file
-                            && !existing_doc.duplicate_paths.iter().any(|p| p == &file)
-                        {
-                            existing_doc.duplicate_paths.push(file.clone());
-                            let _ = database.upsert_document(&existing_doc);
+                        if existing_doc.file_path != file {
+                            if !force
+                                && (existing_doc.files.iter().any(|f| f.path == file)
+                                    || existing_doc.duplicate_paths.iter().any(|p| p == &file))
+                            {
+                                skipped_count += 1;
+                                pb.inc(1);
+                                continue;
+                            }
+
+                            let incoming_bytes = std::fs::read(&file).ok();
+                            let is_byte_dup = incoming_bytes.as_ref().is_some_and(|bytes| {
+                                std::iter::once(&existing_doc.file_path)
+                                    .chain(existing_doc.files.iter().map(|f| &f.path))
+                                    .any(|p| std::fs::read(p).ok().as_ref() == Some(bytes))
+                            });
+
+                            let is_text_dup = if is_byte_dup {
+                                true
+                            } else if let Some(existing_text) = existing_doc
+                                .pdftotext_content
+                                .as_deref()
+                                .or(existing_doc.fulltext_content.as_deref())
+                            {
+                                mouse_core::metadata_engine::extract_fulltext(&file)
+                                    .0
+                                    .as_deref()
+                                    .is_some_and(|t| {
+                                        mouse_core::model::is_near_identical_text(existing_text, t)
+                                    })
+                            } else {
+                                false
+                            };
+
+                            if is_byte_dup || is_text_dup {
+                                if !existing_doc.duplicate_paths.iter().any(|p| p == &file) {
+                                    existing_doc.duplicate_paths.push(file.clone());
+                                    let _ = database.upsert_document(&existing_doc);
+                                }
+                                println!(
+                                    "{} Skipped duplicate copy {} of \"{}\"",
+                                    "≡".dimmed(),
+                                    file.display(),
+                                    existing_doc.title
+                                );
+                                skipped_count += 1;
+                                pb.inc(1);
+                                continue;
+                            }
+
+                            // Genuinely distinct version: determine role and attach visibly.
+                            let (header_text, _) =
+                                mouse_core::metadata_engine::extract_pdf_header_text(&file);
+                            let header_low = header_text.to_lowercase();
+                            let is_supp = header_low.contains("supporting information")
+                                || header_low.contains("supplementary material")
+                                || header_low.contains("supplementary information");
+                            let is_preprint = !is_supp
+                                && (parsed.as_ref().is_some_and(|p| p.is_preprint())
+                                    || mouse_core::model::is_preprint_path(&file)
+                                    || header_low.contains("arxiv:"));
+                            let role = if is_supp {
+                                FileRole::Supplementary
+                            } else if is_preprint {
+                                FileRole::Preprint
+                            } else {
+                                FileRole::Journal
+                            };
+
+                            if existing_doc.attach_file_copy(&file, role) {
+                                let _ = database.upsert_document(&existing_doc);
+                                println!(
+                                    "{} Attached {} ({}) to existing record \"{}\"",
+                                    "↳".blue().bold(),
+                                    file.display(),
+                                    role,
+                                    existing_doc.title
+                                );
+                            }
+                            ingested_count += 1;
+                            pb.inc(1);
+                            continue;
                         }
                         if !force && existing_doc.is_locally_ingested() {
                             skipped_count += 1;

@@ -65,6 +65,8 @@ add_executable(mouse-qt
     src/doi_crossref_dialog.cpp
     src/main_window.hpp
     src/main_window.cpp
+    src/merge_papers_dialog.hpp
+    src/merge_papers_dialog.cpp
     src/mupdf_document.hpp
     src/mupdf_document.cpp
     src/mupdf_pdf_view.hpp
@@ -83,6 +85,8 @@ add_executable(mouse-qt
     src/selectable_pdf_view.cpp
     src/url_opener.hpp
     src/url_opener.cpp
+    src/workspace_tab_widget.hpp
+    src/workspace_tab_widget.cpp
 )
 if(WIN32)
     target_sources(mouse-qt PRIVATE resources/mouse.rc)
@@ -147,6 +151,8 @@ add_executable(mouse_qt_ui_tests
     src/paper_references_widget.cpp
     src/paper_table_model.hpp
     src/paper_table_model.cpp
+    src/workspace_tab_widget.hpp
+    src/workspace_tab_widget.cpp
 )
 target_link_libraries(mouse_qt_ui_tests PRIVATE mouse_qt_style Qt6::Network)
 mouse_configure_warnings(mouse_qt_ui_tests)

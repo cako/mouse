@@ -103,6 +103,7 @@ public:
     struct SchemaCaps {
         bool has_enrichment_cols = false;
         bool has_references_graph = false;
+        bool has_document_chunks = false;
         bool has_document_embeddings = false;
         bool has_document_authors = false;
         bool has_document_keywords = false;
@@ -167,6 +168,9 @@ public:
         int limit = 500) const;
 
     /// Fetches rich metadata for a single document by ID for the Details inspector.
+    /// File copies for `doc_id` from `document_files` (plus main file fallback if missing).
+    [[nodiscard]] std::vector<PaperFile> get_paper_files(std::string_view doc_id) const;
+
     [[nodiscard]] std::expected<std::optional<PaperDetails>, std::string> get_paper_details(
         std::string_view id) const;
 
@@ -237,6 +241,13 @@ public:
         const CrossRefWork& work,
         bool replace_references,
         bool overwrite_abstract);
+
+    /// Atomically merges `secondary_doc_ids` into `primary_doc_id` and sets `document_files` to `final_files`.
+    [[nodiscard]] static std::expected<void, std::string> merge_documents(
+        const std::filesystem::path& db_path,
+        std::string_view primary_doc_id,
+        const std::vector<std::string>& secondary_doc_ids,
+        const std::vector<MergeFileSpec>& final_files);
 
 private:
     explicit Database(

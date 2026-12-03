@@ -17,6 +17,7 @@ pub mod simhash;
 pub mod taxonomy;
 pub mod test_utils;
 pub mod text_utils;
+pub mod thumbnails;
 pub mod vector_search;
 pub mod venue;
 

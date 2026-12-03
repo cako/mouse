@@ -1,7 +1,13 @@
 #include "pdf_thumbnail_widget.hpp"
 #include "theme.hpp"
 
+#include <QCryptographicHash>
 #include <QDir>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QScrollArea>
+#include <QToolButton>
 #include <QFile>
 #include <QFileInfo>
 #include <QPainter>
@@ -47,6 +53,58 @@ namespace {
     return thumbnail_cache_dir() + QLatin1Char('/') + sanitize_doc_id(doc_id) +
            QStringLiteral("_720.png");
 }
+
+[[nodiscard]] QString file_thumb_cache_path(const QString& resolved_path) {
+    const QByteArray h =
+        QCryptographicHash::hash(resolved_path.toUtf8(), QCryptographicHash::Sha1).toHex();
+    return thumbnail_cache_dir() + QStringLiteral("/file_") + QString::fromLatin1(h.left(16)) +
+           QStringLiteral("_260.png");
+}
+
+/// Clickable small page-1 thumbnail of one PDF copy, rendered lazily with pdftoppm.
+class FileThumbButton final : public QToolButton {
+public:
+    FileThumbButton(const PaperFile& file, QWidget* parent) : QToolButton(parent) {
+        const QString resolved = expand_home_path(file.path);
+        setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        setIconSize(QSize(130, 170));
+        setAutoRaise(true);
+        setCursor(Qt::PointingHandCursor);
+        setText(file.role);
+        setToolTip(QStringLiteral("Open ") + resolved);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setMinimumWidth(110);
+
+        const QString cache = file_thumb_cache_path(resolved);
+        QPixmap pm;
+        if (QFileInfo::exists(cache) && pm.load(cache)) {
+            setIcon(QIcon(pm));
+            return;
+        }
+        if (!QFileInfo::exists(resolved) ||
+            !resolved.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
+            return;
+        }
+        auto* proc = new QProcess(this);
+        connect(proc, &QProcess::finished, this, [this, proc, cache](int code, QProcess::ExitStatus st) {
+            const QByteArray png = proc->readAllStandardOutput();
+            QPixmap rendered;
+            if (st == QProcess::NormalExit && code == 0 && rendered.loadFromData(png, "PNG")) {
+                QDir().mkpath(thumbnail_cache_dir());
+                QFile out(cache);
+                if (out.open(QIODevice::WriteOnly)) {
+                    out.write(png);
+                }
+                setIcon(QIcon(rendered));
+            }
+            proc->deleteLater();
+        });
+        proc->start(QStringLiteral("pdftoppm"),
+                    {QStringLiteral("-png"), QStringLiteral("-singlefile"), QStringLiteral("-f"),
+                     QStringLiteral("1"), QStringLiteral("-l"), QStringLiteral("1"),
+                     QStringLiteral("-scale-to"), QStringLiteral("260"), resolved});
+    }
+};
 
 }  // namespace
 
@@ -202,6 +260,19 @@ PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
 
     layout->addWidget(canvas_, 1);
 
+    strip_scroll_ = new QScrollArea(this);
+    strip_scroll_->setObjectName(QStringLiteral("pdfFileStrip"));
+    strip_scroll_->setFrameShape(QFrame::NoFrame);
+    strip_scroll_->setWidgetResizable(true);
+    strip_scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* strip_inner = new QWidget(strip_scroll_);
+    strip_layout_ = new QHBoxLayout(strip_inner);
+    strip_layout_->setContentsMargins(0, 0, 0, 0);
+    strip_layout_->setSpacing(6);
+    strip_scroll_->setWidget(strip_inner);
+    strip_scroll_->hide();
+    layout->addWidget(strip_scroll_);
+
     debounce_timer_ = new QTimer(this);
     debounce_timer_->setSingleShot(true);
     debounce_timer_->setInterval(60);
@@ -227,7 +298,35 @@ void PdfThumbnailWidget::set_paper(const QString& doc_id, const QString& file_pa
     debounce_timer_->start();
 }
 
+void PdfThumbnailWidget::set_files(const QString& doc_id, const std::vector<PaperFile>& files) {
+    while (QLayoutItem* item = strip_layout_->takeAt(0)) {
+        delete item->widget();
+        delete item;
+    }
+    if (files.size() < 2) {
+        strip_scroll_->hide();
+        canvas_->show();
+        return;
+    }
+    // The strip replaces the single large preview, so N versions show exactly N thumbnails.
+    canvas_->hide();
+    strip_scroll_->setMinimumHeight(250);
+    strip_scroll_->setMaximumHeight(QWIDGETSIZE_MAX);
+    for (const PaperFile& f : files) {
+        auto* btn = new FileThumbButton(f, strip_scroll_->widget());
+        const QString path = f.path;
+        const QString role = f.role;
+        connect(btn, &QToolButton::clicked, this,
+                [this, doc_id, path, role] { emit file_activated(doc_id, path, role); });
+        strip_layout_->addWidget(btn);
+    }
+    strip_scroll_->show();
+}
+
 void PdfThumbnailWidget::clear() {
+    if (strip_scroll_ != nullptr) {
+        set_files(QString(), {});
+    }
     debounce_timer_->stop();
     cancel_render(false);
     pending_doc_id_.clear();

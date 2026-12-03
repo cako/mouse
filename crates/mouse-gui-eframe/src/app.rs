@@ -56,6 +56,7 @@ pub struct MouseApp {
 impl MouseApp {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         // Light theme by default
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         crate::theme::configure_fonts(&cc.egui_ctx);
         crate::theme::configure_visuals(&cc.egui_ctx, AppTheme::Light);
 
@@ -1318,6 +1319,7 @@ impl MouseApp {
                 return;
             }
         };
+        let mut open_file_path: Option<std::path::PathBuf> = None;
 
         ScrollArea::vertical()
             .auto_shrink([false; 2])
@@ -1677,6 +1679,7 @@ impl MouseApp {
                                     FileRole::Presentation => "Presentation",
                                     FileRole::DecompiledTex => "LaTeX Source",
                                     FileRole::ExtractedTxt => "Text",
+                                    FileRole::Journal => "Journal",
                                     FileRole::Duplicate => "Duplicate",
                                 };
                                 render_badge(ui, badge_text, colors.badge_arxiv_bg, colors.badge_arxiv_text);
@@ -1684,6 +1687,38 @@ impl MouseApp {
                                 ui.label(RichText::new(name).size(12.0).color(colors.text_primary));
                                 let sz_kb = f.file_size_bytes as f64 / 1024.0;
                                 ui.label(RichText::new(format!("({sz_kb:.0} KB)")).size(11.0).color(colors.text_muted));
+                            });
+                        }
+
+                        // Thumbnails of every PDF copy (journal, arXiv, ...), clickable to open
+                        let pdf_files: Vec<_> = doc
+                            .files
+                            .iter()
+                            .filter(|f| {
+                                f.path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("pdf")) == Some(true)
+                            })
+                            .collect();
+                        if pdf_files.len() > 1 {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for f in pdf_files {
+                                    ui.vertical(|ui| {
+                                        let name = f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                        if let Some(thumb) = mouse_core::thumbnails::ensure_thumbnail(&f.path) {
+                                            let img = egui::Image::new(format!("file://{}", thumb.display()))
+                                                .max_width(150.0)
+                                                .sense(egui::Sense::click());
+                                            let resp = ui.add(img).on_hover_text(format!("Open {name}")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if resp.clicked() {
+                                                open_file_path = Some(f.path.clone());
+                                            }
+                                        } else if ui.button("📄 Open").clicked() {
+                                            open_file_path = Some(f.path.clone());
+                                        }
+                                        ui.label(RichText::new(format!("{}", f.role)).size(11.0).color(colors.text_muted));
+                                        ui.label(RichText::new(name).size(10.5).color(colors.text_muted));
+                                    });
+                                }
                             });
                         }
                     });
@@ -1856,6 +1891,13 @@ impl MouseApp {
                     );
                 });
             });
+
+        if let Some(p) = open_file_path {
+            match opener::open(&p) {
+                Ok(()) => self.set_notification(format!("Opened {}", p.display())),
+                Err(e) => self.set_notification(format!("Failed to open PDF: {e}")),
+            }
+        }
     }
 
     fn render_status_bar(&self, ui: &mut egui::Ui, colors: &ThemeColors) {

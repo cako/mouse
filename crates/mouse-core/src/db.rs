@@ -854,7 +854,7 @@ impl Database {
         }
     }
 
-    /// Lightweight check for `ingest`: returns `Some(true)` if `id` (or `file_path` / `duplicate_paths`)
+    /// Lightweight check for `ingest`: returns `Some(true)` if `id` (or `file_path` / `duplicate_paths` / `document_files`)
     /// already exists in `documents` and has completed Stage 1 local ingestion,
     /// avoiding loading fulltext blobs, keywords, files, and references.
     pub fn has_ingested_metadata_at_path(
@@ -970,10 +970,49 @@ impl Database {
         }
 
         if found_path_match {
-            Ok(Some(false))
-        } else {
-            Ok(None)
+            return Ok(Some(false));
         }
+
+        // Also check document_files for non-main attached versions (e.g. Journal / Preprint / Supplementary)
+        let df_row = conn
+            .query_row(
+                "SELECT d.file_path, d.tags, d.duplicate_paths, d.processing_status,
+                        d.pdftotext_content IS NOT NULL
+                 FROM documents d
+                 JOIN document_files df ON df.document_id = d.id
+                 WHERE df.file_path = ?1
+                 LIMIT 1",
+                params![file_path_str],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3).ok().flatten(),
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((_stored_path, tags_json, _dup_json, proc_status_str, has_pdftotext)) = df_row {
+            let mut doc = Document::default();
+            doc.tags = tags_json
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            doc.processing_status = proc_status_str
+                .as_deref()
+                .map(ProcessingStatus::from)
+                .unwrap_or(ProcessingStatus::Unprocessed);
+            doc.pdftotext_content = if has_pdftotext {
+                Some(String::new())
+            } else {
+                None
+            };
+            return Ok(Some(doc.is_locally_ingested()));
+        }
+
+        Ok(None)
     }
 
     fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sqlite3.h>
 #include <string>
@@ -1254,6 +1255,385 @@ void test_arxiv_id_update_preserves_doi() {
     }
 }
 
+void insert_chunk(sqlite3* db,
+                  const char* doc_id,
+                  int chunk_idx,
+                  const char* model,
+                  std::array<float, 4> vec) {
+    sqlite3_stmt* stmt = nullptr;
+    assert(sqlite3_prepare_v2(
+               db,
+               "INSERT INTO document_chunks (document_id, chunk_idx, chunk_text, embedding, model) "
+               "VALUES (?1, ?2, 'chunk', ?3, ?4)",
+               -1, &stmt, nullptr) == SQLITE_OK);
+    mouse::StmtPtr guard(stmt);
+    assert(sqlite3_bind_text(stmt, 1, doc_id, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_int(stmt, 2, chunk_idx) == SQLITE_OK);
+    assert(sqlite3_bind_blob(stmt, 3, vec.data(), static_cast<int>(vec.size() * sizeof(float)),
+                             SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_text(stmt, 4, model, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+}
+
+void test_document_chunks_embeddings() {
+    TempDir tmp;
+    const auto db_path = tmp.path / "chunks.db";
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            document_type TEXT NOT NULL DEFAULT 'document'
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE TABLE document_chunks (
+            document_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            chunk_text TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            model TEXT NOT NULL,
+            PRIMARY KEY (document_id, chunk_idx)
+        );
+        CREATE TABLE document_embeddings (
+            document_id TEXT PRIMARY KEY,
+            embedding BLOB NOT NULL
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, year, venue) VALUES
+            ('seed1', '/tmp/s1.pdf', 's1.pdf', 'Seed Paper One', 2024, 'Geophysics'),
+            ('seed2', '/tmp/s2.pdf', 's2.pdf', 'Seed Paper Two', 2024, 'Geophysics'),
+            ('match_c1', '/tmp/m1.pdf', 'm1.pdf', 'Second Chunk Matches', 2023, 'GJI'),
+            ('weak', '/tmp/w.pdf', 'w.pdf', 'Weaker Paper', 2022, 'GJI'),
+            ('noemb', '/tmp/n.pdf', 'n.pdf', 'Unembedded Paper', 2021, 'GJI');
+    )sql");
+
+    // MaxSim: seed1 has [1,0,0,0]; match_c1 chunk 0 is orthogonal, chunk 1 is exact match!
+    insert_chunk(db.get(), "seed1", 0, "gemini-embedding-2", {1.0f, 0.0f, 0.0f, 0.0f});
+    insert_chunk(db.get(), "seed2", 0, "gemini-embedding-2", {0.0f, 1.0f, 0.0f, 0.0f});
+    insert_chunk(db.get(), "match_c1", 0, "gemini-embedding-2", {0.0f, 0.0f, 1.0f, 0.0f});
+    insert_chunk(db.get(), "match_c1", 1, "gemini-embedding-2", {1.0f, 0.0f, 0.0f, 0.0f});
+    insert_chunk(db.get(), "weak", 0, "gemini-embedding-2", {0.4f, 0.9f, 0.0f, 0.0f});
+
+    // Deliberately insert stale/opposite legacy document_embeddings to prove document_chunks wins.
+    insert_embedding(db.get(), "seed1", {1.0f, 0.0f, 0.0f, 0.0f});
+    insert_embedding(db.get(), "match_c1", {0.0f, 0.0f, 0.0f, 1.0f});
+    insert_embedding(db.get(), "weak", {0.95f, 0.1f, 0.0f, 0.0f});
+    db.reset();
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    const auto d_seed1 = opened->get_paper_details("seed1");
+    assert(d_seed1.has_value() && d_seed1->has_value());
+    assert((*d_seed1)->has_embedding);
+
+    const auto d_noemb = opened->get_paper_details("noemb");
+    assert(d_noemb.has_value() && d_noemb->has_value());
+    assert(!(*d_noemb)->has_embedding);
+
+    const auto sim1 = opened->find_similar("seed1");
+    assert(sim1.has_value());
+    assert(sim1->used_embeddings);
+    assert(sim1->scored_count == 3);
+    assert(sim1->unembedded_count == 1);
+    assert(!sim1->papers.empty());
+    assert(sim1->papers[0].id == QStringLiteral("match_c1"));
+    assert(sim1->papers[0].similarity.has_value() && *sim1->papers[0].similarity > 0.99);
+
+    const auto sim_multi = opened->find_similar_multi({"seed1", "seed2"});
+    assert(sim_multi.has_value());
+    assert(sim_multi->used_embeddings);
+    assert(sim_multi->used_seed_count == 2);
+    assert(sim_multi->scored_count == 2);
+}
+
+void test_get_paper_files_roles_and_dedupe() {
+    TempDir tmp;
+    const auto db_path = tmp.path / "files.db";
+    const auto preprint_path = tmp.path / "Author - 2024 - Generic Name.pdf";
+    const auto journal_path = tmp.path / "Author - 2024 - Generic Name(2).pdf";
+    const auto dup_path = tmp.path / "Author - 2024 - Copy.pdf";
+    const auto ignored_dup_path = tmp.path / "Author - 2024 - Ignored.pdf";
+
+    {
+        std::ofstream f1(preprint_path, std::ios::binary);
+        f1 << "%PDF-1.4 preprint content";
+        std::ofstream f2(journal_path, std::ios::binary);
+        f2 << "%PDF-1.4 journal published content";
+        std::ofstream f3(dup_path, std::ios::binary);
+        f3 << "%PDF-1.4 preprint content";  // byte-identical to preprint_path
+        std::ofstream f4(ignored_dup_path, std::ios::binary);
+        f4 << "%PDF-1.4 ignored duplicate_paths entry";
+    }
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            duplicate_paths TEXT
+        );
+        CREATE TABLE document_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            role TEXT NOT NULL,
+            file_size_bytes INTEGER NOT NULL
+        );
+    )sql");
+
+    sqlite3_stmt* ins_doc = nullptr;
+    assert(sqlite3_prepare_v2(
+               db.get(),
+               "INSERT INTO documents (id, file_path, file_name, title, duplicate_paths) "
+               "VALUES ('d1', ?1, 'Author - 2024 - Generic Name.pdf', 'Generic Paper', ?2)",
+               -1, &ins_doc, nullptr) == SQLITE_OK);
+    mouse::StmtPtr g1(ins_doc);
+    const std::string pre_str = preprint_path.string();
+    const std::string jrn_str = journal_path.string();
+    const std::string dup_str = dup_path.string();
+    const std::string dup_json = "[\"" + ignored_dup_path.string() + "\"]";
+    assert(sqlite3_bind_text(ins_doc, 1, pre_str.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_text(ins_doc, 2, dup_json.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_step(ins_doc) == SQLITE_DONE);
+
+    auto add_df = [&](const std::string& p, const char* role) {
+        sqlite3_stmt* st = nullptr;
+        assert(sqlite3_prepare_v2(
+                   db.get(),
+                   "INSERT INTO document_files (document_id, file_path, role, file_size_bytes) "
+                   "VALUES ('d1', ?1, ?2, 10)",
+                   -1, &st, nullptr) == SQLITE_OK);
+        mouse::StmtPtr g(st);
+        assert(sqlite3_bind_text(st, 1, p.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(st, 2, role, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_DONE);
+    };
+    // Deliberately put explicit Preprint on main file even though filename has no "arxiv".
+    add_df(pre_str, "Preprint");
+    add_df(jrn_str, "Journal");
+    add_df(dup_str, "Duplicate");
+    db.reset();
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+    const auto files = opened->get_paper_files("d1");
+    assert(files.size() == 2);
+    assert(files[0].path == QString::fromStdString(pre_str));
+    assert(files[0].role == QStringLiteral("Preprint"));
+    assert(files[1].path == QString::fromStdString(jrn_str));
+    assert(files[1].role == QStringLiteral("Journal"));
+}
+
+void test_merge_documents() {
+    TempDir tmp;
+    const auto db_path = tmp.path / "merge.db";
+    const auto jrn_path = tmp.path / "paper_journal.pdf";
+    const auto pre_path = tmp.path / "paper_preprint.pdf";
+    {
+        std::ofstream f1(jrn_path, std::ios::binary);
+        f1 << "%PDF-1.4 journal";
+        std::ofstream f2(pre_path, std::ios::binary);
+        f2 << "%PDF-1.4 preprint";
+    }
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            fulltext_format TEXT NOT NULL DEFAULT 'None',
+            pdftotext_content TEXT,
+            tex_content TEXT,
+            tags TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            duplicate_paths TEXT,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            document_type TEXT NOT NULL DEFAULT 'document',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            role TEXT NOT NULL,
+            file_size_bytes INTEGER NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_chunks (
+            document_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            chunk_text TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            model TEXT NOT NULL,
+            PRIMARY KEY (document_id, chunk_idx),
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id),
+            FOREIGN KEY(source_document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+    )sql");
+
+    const std::string jrn_str = jrn_path.string();
+    const std::string pre_str = pre_path.string();
+    const std::string pre_dup_json = "[\"" + jrn_str + "\", \"/tmp/extra_dup.pdf\"]";
+
+    auto exec_bind2 = [&](const char* sql, const std::string& a, const std::string& b) {
+        sqlite3_stmt* st = nullptr;
+        assert(sqlite3_prepare_v2(db.get(), sql, -1, &st, nullptr) == SQLITE_OK);
+        mouse::StmtPtr g(st);
+        assert(sqlite3_bind_text(st, 1, a.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(st, 2, b.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_DONE);
+    };
+
+    exec_bind2(
+        "INSERT INTO documents (id, file_path, file_name, title, year, venue, doi, document_type, "
+        "duplicate_paths) VALUES ('pub', ?1, 'paper_journal.pdf', 'Wavelets on Sphere', 2006, "
+        "'A&A', '10.1051/123', 'journal_article', ?2)",
+        jrn_str, "[]");
+    exec_bind2(
+        "INSERT INTO documents (id, file_path, file_name, title, year, arxiv_id, abstract_text, "
+        "document_type, duplicate_paths) VALUES ('pre', ?1, 'paper_preprint.pdf', 'Wavelets on Sphere', "
+        "2006, 'astro-ph/0509883v1', 'Preprint abstract', 'preprint', ?2)",
+        pre_str, pre_dup_json);
+    exec_sql(db.get(), R"sql(
+        INSERT INTO documents (id, file_path, file_name, title)
+        VALUES ('citer', '/tmp/citer.pdf', 'citer.pdf', 'Citing Paper');
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('pub', 0, 'J.', 'Starck');
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        VALUES ('pub', 'Wavelets on Sphere', 'J. Starck', '', '', '[]'),
+               ('pre', 'Wavelets on Sphere', '', 'Preprint abstract', '', '[]');
+        INSERT INTO references_graph (id, source_document_id, raw_citation, resolved_document_id)
+        VALUES ('r1', 'citer', 'Starck 2006', 'pre'),
+               ('r2', 'pre', 'Self-like', 'pub');
+    )sql");
+    insert_chunk(db.get(), "pre", 0, "gemini-embedding-2", {1.0f, 0.0f, 0.0f, 0.0f});
+    db.reset();
+
+    const std::vector<mouse::MergeFileSpec> final_files{
+        {QString::fromStdString(jrn_str), QStringLiteral("Journal")},
+        {QString::fromStdString(pre_str), QStringLiteral("Preprint")},
+    };
+    const auto merge_res = mouse::Database::merge_documents(db_path, "pub", {"pre"}, final_files);
+    assert(merge_res.has_value());
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    const auto pub_det = opened->get_paper_details("pub");
+    assert(pub_det.has_value() && pub_det->has_value());
+    assert((*pub_det)->arxiv_id == QStringLiteral("astro-ph/0509883v1"));
+    assert((*pub_det)->abstract_text == QStringLiteral("Preprint abstract"));
+    assert((*pub_det)->has_embedding);
+    assert((*pub_det)->in_library_cited_by_count == 1);
+    assert((*pub_det)->in_library_references_count == 0);  // self-loop cleared!
+
+    const auto pre_det = opened->get_paper_details("pre");
+    assert(pre_det.has_value() && !pre_det->has_value());
+
+    const auto files = opened->get_paper_files("pub");
+    assert(files.size() == 2);
+    assert(files[0].role == QStringLiteral("Journal"));
+    assert(files[1].role == QStringLiteral("Preprint"));
+
+    // Verify secondary removed from FTS and duplicate_paths cleaned of jrn_str
+    sqlite3* ro = nullptr;
+    assert(sqlite3_open_v2(db_path.c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    mouse::SqlitePtr ro_guard(ro);
+    sqlite3_stmt* st = nullptr;
+    assert(sqlite3_prepare_v2(ro, "SELECT COUNT(*) FROM documents_fts WHERE id = 'pre'", -1, &st,
+                              nullptr) == SQLITE_OK);
+    mouse::StmtPtr g_st(st);
+    assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 0);
+
+    sqlite3_stmt* st2 = nullptr;
+    assert(sqlite3_prepare_v2(ro, "SELECT duplicate_paths FROM documents WHERE id = 'pub'", -1,
+                              &st2, nullptr) == SQLITE_OK);
+    mouse::StmtPtr g_st2(st2);
+    assert(sqlite3_step(st2) == SQLITE_ROW);
+    const std::string dups_out(reinterpret_cast<const char*>(sqlite3_column_text(st2, 0)));
+    assert(dups_out == "[\"/tmp/extra_dup.pdf\"]");
+}
+
 }  // namespace
 
 int main() {
@@ -1271,6 +1651,9 @@ int main() {
     test_snippets_phrase_and_close_occurrences();
     test_reference_coalescing_and_batch_doi_update();
     test_arxiv_id_update_preserves_doi();
+    test_document_chunks_embeddings();
+    test_get_paper_files_roles_and_dedupe();
+    test_merge_documents();
     std::cout << "All mouse_qt_tests passed.\n";
     return 0;
 }

@@ -44,6 +44,18 @@ struct Paper {
     EnrichmentStatus enrichment_status = EnrichmentStatus::Enriched;
 };
 
+/// One PDF/file copy attached to a work (journal version, arXiv preprint, ...).
+struct PaperFile {
+    QString path;
+    QString role;
+};
+
+/// File entry specification passed to `Database::merge_documents`.
+struct MergeFileSpec {
+    QString file_path;
+    QString role;
+};
+
 /// Single bibliographic reference cited by a paper.
 struct PaperReference {
     QString id;

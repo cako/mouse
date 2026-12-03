@@ -1,7 +1,9 @@
+#include "icons.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
 #include "paper_table_model.hpp"
 #include "theme.hpp"
+#include "workspace_tab_widget.hpp"
 
 #include <QApplication>
 #include <QComboBox>
@@ -13,6 +15,7 @@
 #include <QPushButton>
 #include <QStyleOptionViewItem>
 #include <QTableView>
+#include <QTabBar>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <cstdlib>
@@ -618,6 +621,131 @@ void test_references_raw_citation_and_details_snippets(QApplication& app) {
     MOUSE_CHECK(details_widget.findChildren<QLabel*>(QStringLiteral("detailsSnippetLabel")).size() == 15);
 }
 
+void test_workspace_tabs_library_pinned_on_overflow(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    mouse::WorkspaceTabWidget tabs;
+    tabs.resize(520, 400);
+
+    auto* lib_page = new QWidget(&tabs);
+    tabs.set_library_page(lib_page, QStringLiteral("Library"));
+    tabs.setTabIcon(0, mouse::icon(mouse::IconId::Library, mouse::ThemeManager::instance().tokens().text_secondary, 14));
+    tabs.show();
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    QToolButton* library_btn = tabs.library_tab_button();
+    QTabBar* pdf_tab_bar = tabs.pdf_tab_bar();
+    auto* divider = tabs.findChild<QFrame*>(QStringLiteral("pinnedTabDivider"));
+    MOUSE_CHECK(library_btn != nullptr);
+    MOUSE_CHECK(pdf_tab_bar != nullptr);
+    MOUSE_CHECK(divider != nullptr);
+    MOUSE_CHECK(!divider->isVisible());
+
+    const QRect initial_lib_geom = library_btn->geometry();
+    MOUSE_CHECK(library_btn->isVisible());
+    MOUSE_CHECK(initial_lib_geom.x() == 0);
+    MOUSE_CHECK(initial_lib_geom.width() > 0);
+    MOUSE_CHECK(library_btn->isChecked());
+    MOUSE_CHECK(tabs.currentIndex() == 0);
+
+    std::vector<QWidget*> pdf_pages;
+    pdf_pages.reserve(16);
+    const QIcon doc_icon =
+        mouse::icon(mouse::IconId::FileText, mouse::ThemeManager::instance().tokens().text_secondary, 14);
+    for (int i = 0; i < 16; ++i) {
+        auto* page = new QWidget(&tabs);
+        pdf_pages.push_back(page);
+        const int idx = tabs.add_pdf_tab(
+            page, doc_icon, QStringLiteral("Long Research Paper Title #%1 On Spherical Harmonics").arg(i));
+        MOUSE_CHECK(idx == i + 1);
+    }
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    MOUSE_CHECK(tabs.count() == 17);
+    MOUSE_CHECK(tabs.currentIndex() == 0);
+    MOUSE_CHECK(divider->isVisible());
+    MOUSE_CHECK(!pdf_tab_bar->property("pdfActive").toBool());
+
+    tabs.setCurrentIndex(16);
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    MOUSE_CHECK(tabs.currentIndex() == 16);
+    MOUSE_CHECK(tabs.currentWidget() == pdf_pages.back());
+    MOUSE_CHECK(!library_btn->isChecked());
+    MOUSE_CHECK(pdf_tab_bar->property("pdfActive").toBool());
+    MOUSE_CHECK(library_btn->isVisible());
+    MOUSE_CHECK(library_btn->geometry().x() == 0);
+    MOUSE_CHECK(library_btn->geometry().width() == initial_lib_geom.width());
+    MOUSE_CHECK(pdf_tab_bar->x() >= library_btn->geometry().right());
+    MOUSE_CHECK(tabs.width() == 520);
+
+    library_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(tabs.currentIndex() == 0);
+    MOUSE_CHECK(tabs.currentWidget() == lib_page);
+    MOUSE_CHECK(library_btn->isChecked());
+    MOUSE_CHECK(!pdf_tab_bar->property("pdfActive").toBool());
+
+    library_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(tabs.currentIndex() == 0);
+    MOUSE_CHECK(library_btn->isChecked());
+
+    emit pdf_tab_bar->tabBarClicked(15);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(tabs.currentIndex() == 16);
+    MOUSE_CHECK(tabs.currentWidget() == pdf_pages.back());
+    MOUSE_CHECK(pdf_tab_bar->property("pdfActive").toBool());
+
+    // Remove tab 1 while on Library -> stay on Library.
+    library_btn->click();
+    QCoreApplication::processEvents();
+    QWidget* removed_page_1 = tabs.widget(1);
+    tabs.removeTab(1);
+    delete removed_page_1;
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(tabs.currentIndex() == 0);
+    MOUSE_CHECK(tabs.count() == 16);
+
+    // Switch to tab 3, remove tab 1 -> active shifts to 2 pointing to the same page.
+    tabs.setCurrentIndex(3);
+    QWidget* tracked_page = tabs.currentWidget();
+    MOUSE_CHECK(tracked_page != nullptr);
+    QWidget* removed_page_2 = tabs.widget(1);
+    tabs.removeTab(1);
+    delete removed_page_2;
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(tabs.currentIndex() == 2);
+    MOUSE_CHECK(tabs.currentWidget() == tracked_page);
+
+    // Remove all remaining PDF tabs -> return to Library and hide divider.
+    while (tabs.count() > 1) {
+        QWidget* page = tabs.widget(tabs.count() - 1);
+        tabs.removeTab(tabs.count() - 1);
+        delete page;
+    }
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(tabs.count() == 1);
+    MOUSE_CHECK(tabs.currentIndex() == 0);
+    MOUSE_CHECK(library_btn->isChecked());
+    MOUSE_CHECK(!divider->isVisible());
+
+    // Zoomed font keeps Library button unclipped and pinned at x == 0.
+    const QFont zoomed = mouse::ThemeManager::instance().ui_font(13.0);
+    tabs.apply_ui_font(zoomed);
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+    MOUSE_CHECK(library_btn->geometry().x() == 0);
+    MOUSE_CHECK(library_btn->width() >= library_btn->minimumWidth());
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -635,6 +763,7 @@ int main(int argc, char* argv[]) {
     test_paper_details_arxiv_fetching_state(app);
     test_paper_details_similar_button_label(app);
     test_references_raw_citation_and_details_snippets(app);
+    test_workspace_tabs_library_pinned_on_overflow(app);
 
     std::cout << "All mouse_qt_ui_tests passed.\n";
     return 0;

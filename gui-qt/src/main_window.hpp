@@ -40,6 +40,7 @@ class PaperReferencesWidget;
 class PaperTableModel;
 class PdfThumbnailWidget;
 class PdfViewerTab;
+class WorkspaceTabWidget;
 
 /// Bare-bones paper search and launcher window backed by SQLite FTS5.
 class MainWindow final : public QMainWindow {
@@ -156,6 +157,8 @@ private:
     void filter_by_title(const QString& title);
     [[nodiscard]] int selected_row() const;
     [[nodiscard]] std::vector<int> selected_rows() const;
+    void update_merge_action_state();
+    void merge_selected_papers();
 
     std::filesystem::path db_path_;
     std::filesystem::path settings_path_;
@@ -171,12 +174,14 @@ private:
     bool restoring_layout_ = true;
     std::shared_ptr<std::atomic<std::uint64_t>> search_gen_;
 
-    QTabWidget* workspace_tabs_ = nullptr;
+    WorkspaceTabWidget* workspace_tabs_ = nullptr;
     QWidget* library_page_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
     QFrame* scope_frame_ = nullptr;
     std::array<ScopeButton, 4> scope_buttons_{};
     QToolButton* unresolved_btn_ = nullptr;
+    QToolButton* merge_btn_ = nullptr;
+    QAction* merge_menu_act_ = nullptr;
     QFrame* relation_banner_ = nullptr;
     QLabel* relation_mode_badge_ = nullptr;
     QLabel* relation_label_ = nullptr;

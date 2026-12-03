@@ -71,16 +71,46 @@ QStatusBar::item {
 }
 
 /* Workspace Tabs */
-QTabWidget#workspaceTabs::pane {
+QWidget#workspaceTabs, QWidget#workspaceTabStrip {
+    background-color: @bg_canvas@;
+}
+QStackedWidget#workspacePane {
     background-color: @bg_canvas@;
     border: none;
     border-top: 1px solid @border_subtle@;
 }
-QTabWidget#workspaceTabs > QTabBar {
+QToolButton#pinnedLibraryTab {
+    background-color: transparent;
+    color: @text_secondary@;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    padding: 5px 12px;
+    margin-right: 2px;
+    border-top-left-radius: @radius_md@px;
+    border-top-right-radius: @radius_md@px;
+}
+QToolButton#pinnedLibraryTab:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+}
+QToolButton#pinnedLibraryTab:checked {
+    background-color: @bg_surface@;
+    color: @text_primary@;
+    border: 1px solid @border_subtle@;
+    border-bottom: 2px solid @accent@;
+    font-weight: 600;
+}
+QFrame#pinnedTabDivider {
+    background-color: @border_subtle@;
+    min-width: 1px;
+    max-width: 1px;
+    margin: 5px 4px 5px 2px;
+}
+QTabBar#workspacePdfTabBar {
     background-color: @bg_canvas@;
     qproperty-drawBase: 0;
 }
-QTabWidget#workspaceTabs > QTabBar::tab {
+QTabBar#workspacePdfTabBar::tab {
     background-color: transparent;
     color: @text_secondary@;
     border: 1px solid transparent;
@@ -90,17 +120,31 @@ QTabWidget#workspaceTabs > QTabBar::tab {
     border-top-left-radius: @radius_md@px;
     border-top-right-radius: @radius_md@px;
 }
-QTabWidget#workspaceTabs > QTabBar::tab:hover {
+QTabBar#workspacePdfTabBar::tab:hover {
     background-color: @bg_hover@;
     color: @text_primary@;
 }
-QTabWidget#workspaceTabs > QTabBar::tab:selected {
+QTabBar#workspacePdfTabBar[pdfActive="true"]::tab:selected {
     background-color: @bg_surface@;
     color: @text_primary@;
     border: 1px solid @border_subtle@;
     border-bottom: 2px solid @accent@;
     font-weight: 600;
 }
+QTabBar#workspacePdfTabBar QToolButton {
+    background-color: @bg_canvas@;
+    color: @text_secondary@;
+    border: 1px solid @border_subtle@;
+    border-radius: @radius_sm@px;
+}
+QTabBar#workspacePdfTabBar QToolButton:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+}
+QTabBar#workspacePdfTabBar QToolButton:pressed {
+    background-color: @bg_active@;
+}
+QTabBar#workspacePdfTabBar QToolButton#tabCloseButton,
 QToolButton#tabCloseButton {
     background-color: transparent;
     border: none;
@@ -108,9 +152,11 @@ QToolButton#tabCloseButton {
     padding: 2px;
     margin: 0px 2px 0px 4px;
 }
+QTabBar#workspacePdfTabBar QToolButton#tabCloseButton:hover,
 QToolButton#tabCloseButton:hover {
     background-color: @bg_hover@;
 }
+QTabBar#workspacePdfTabBar QToolButton#tabCloseButton:pressed,
 QToolButton#tabCloseButton:pressed {
     background-color: @bg_active@;
 }
@@ -257,6 +303,24 @@ QToolButton#unresolvedButton:checked {
     color: @status_warning@;
     border: 1px solid @status_warning_border@;
     font-weight: 600;
+}
+
+QToolButton#mergeButton {
+    background-color: @bg_surface@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+    border-radius: @radius_md@px;
+    padding: 5px 11px;
+}
+QToolButton#mergeButton:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+    border-color: @border_strong@;
+}
+QToolButton#mergeButton:disabled {
+    color: @text_muted@;
+    background-color: @bg_surface@;
+    border-color: @border@;
 }
 
 /* Relation Banner */

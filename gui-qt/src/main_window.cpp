@@ -1,12 +1,14 @@
 #include "main_window.hpp"
 
 #include "icons.hpp"
+#include "merge_papers_dialog.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
 #include "paper_table_model.hpp"
 #include "pdf_thumbnail_widget.hpp"
 #include "pdf_viewer_tab.hpp"
 #include "theme.hpp"
+#include "workspace_tab_widget.hpp"
 
 #include <QActionGroup>
 #include <QApplication>
@@ -25,6 +27,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QMoveEvent>
@@ -51,6 +54,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <unordered_set>
 #include <utility>
 
 namespace mouse {
@@ -260,10 +264,7 @@ void MainWindow::setup_ui() {
     const double app_pt = QApplication::font().pointSizeF();
     base_font_pt_ = (app_pt > 0.0) ? app_pt : 10.0;
 
-    workspace_tabs_ = new QTabWidget(this);
-    workspace_tabs_->setObjectName(QStringLiteral("workspaceTabs"));
-    workspace_tabs_->setTabsClosable(true);
-    workspace_tabs_->setDocumentMode(true);
+    workspace_tabs_ = new WorkspaceTabWidget(this);
     setCentralWidget(workspace_tabs_);
 
     library_page_ = new QWidget(workspace_tabs_);
@@ -347,6 +348,19 @@ void MainWindow::setup_ui() {
     });
     search_row->addWidget(unresolved_btn_);
 
+    merge_btn_ = new QToolButton(library_page_);
+    merge_btn_->setObjectName(QStringLiteral("mergeButton"));
+    merge_btn_->setText(QStringLiteral("Merge"));
+    merge_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    merge_btn_->setIconSize(QSize(14, 14));
+    merge_btn_->setAutoRaise(false);
+    merge_btn_->setFocusPolicy(Qt::NoFocus);
+    merge_btn_->setEnabled(false);
+    merge_btn_->setToolTip(
+        QStringLiteral("Select 2 or more papers (Ctrl+Click) to merge into one work"));
+    connect(merge_btn_, &QToolButton::clicked, this, &MainWindow::merge_selected_papers);
+    search_row->addWidget(merge_btn_);
+
     relation_banner_ = new QFrame(library_page_);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
     auto* banner_layout = new QHBoxLayout(relation_banner_);
@@ -426,6 +440,21 @@ void MainWindow::setup_ui() {
     inspector_tabs_->addTab(references_widget_, QStringLiteral("References"));
 
     thumbnail_widget_ = new PdfThumbnailWidget(right_splitter_);
+    connect(thumbnail_widget_, &PdfThumbnailWidget::file_activated, this,
+            [this](const QString& doc_id, const QString& path, const QString& role) {
+                QString title = doc_id;
+                if (db_) {
+                    auto res = db_->get_paper_details(doc_id.toUtf8().toStdString());
+                    if (res && res->has_value()) {
+                        title = (*res)->title;
+                    }
+                }
+                // Distinct tab id per file so each version opens in its own in-app tab.
+                create_or_focus_pdf_tab(doc_id + QStringLiteral("::") + role + QStringLiteral("::") +
+                                            QFileInfo(path).fileName(),
+                                        title + QStringLiteral(" [") + role + QLatin1Char(']'),
+                                        path, true);
+            });
 
     right_splitter_->addWidget(inspector_tabs_);
     right_splitter_->addWidget(thumbnail_widget_);
@@ -450,11 +479,9 @@ void MainWindow::setup_ui() {
     layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
 
-    workspace_tabs_->addTab(library_page_, QStringLiteral("Library"));
-    workspace_tabs_->tabBar()->setTabButton(0, QTabBar::RightSide, nullptr);
-    workspace_tabs_->tabBar()->setTabButton(0, QTabBar::LeftSide, nullptr);
-    connect(workspace_tabs_, &QTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
-    connect(workspace_tabs_, &QTabWidget::currentChanged, this,
+    workspace_tabs_->set_library_page(library_page_, QStringLiteral("Library"));
+    connect(workspace_tabs_, &WorkspaceTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
+    connect(workspace_tabs_, &WorkspaceTabWidget::currentChanged, this,
             [this](int) { schedule_layout_save(); });
 
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
@@ -535,6 +562,11 @@ void MainWindow::setup_ui() {
     connect(table_view_->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
             [this](const QModelIndex& current, const QModelIndex&) {
                 update_inspector_for_row(current.isValid() ? current.row() : -1);
+                update_merge_action_state();
+            });
+    connect(table_view_->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            [this](const QItemSelection&, const QItemSelection&) {
+                update_merge_action_state();
             });
     connect(details_widget_, &PaperDetailsWidget::find_similar_requested, this,
             [this]() { show_similar_for_row(selected_row()); });
@@ -625,6 +657,10 @@ void MainWindow::setup_menu_bar() {
         file_menu_->addAction(QStringLiteral("Lookup Metadata (DOI / arXiv)..."));
     connect(edit_doi_act, &QAction::triggered, this,
             [this]() { edit_doi_for_row(selected_row()); });
+
+    merge_menu_act_ = file_menu_->addAction(QStringLiteral("Merge Selected Papers..."));
+    merge_menu_act_->setEnabled(false);
+    connect(merge_menu_act_, &QAction::triggered, this, &MainWindow::merge_selected_papers);
 
     QAction* close_tab_act = file_menu_->addAction(QStringLiteral("Close Current Tab"));
     close_tab_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
@@ -947,6 +983,9 @@ void MainWindow::refresh_theme_icons() {
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setIcon(icon(IconId::AlertTriangle, t.status_warning, 14));
     }
+    if (merge_btn_ != nullptr) {
+        merge_btn_->setIcon(icon(IconId::SharedRefs, t.text_secondary, 14));
+    }
     if (relation_clear_btn_ != nullptr) {
         relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
     }
@@ -955,7 +994,7 @@ void MainWindow::refresh_theme_icons() {
         for (int i = 1; i < workspace_tabs_->count(); ++i) {
             workspace_tabs_->setTabIcon(i, icon(IconId::FileText, t.text_secondary, 14));
             if (auto* close_btn = qobject_cast<QToolButton*>(
-                    workspace_tabs_->tabBar()->tabButton(i, QTabBar::RightSide))) {
+                    workspace_tabs_->tabButton(i, QTabBar::RightSide))) {
                 close_btn->setIcon(icon(IconId::Close, t.text_muted, 11));
             }
         }
@@ -1057,8 +1096,7 @@ void MainWindow::apply_zoom(bool show_status) {
         zoom_spin_->setFont(zoomed);
     }
     if (workspace_tabs_ != nullptr) {
-        workspace_tabs_->setFont(zoomed);
-        workspace_tabs_->tabBar()->setFont(zoomed);
+        workspace_tabs_->apply_ui_font(zoomed);
         for (int i = 1; i < workspace_tabs_->count(); ++i) {
             if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
                 pdf_tab->apply_ui_font(zoomed);
@@ -1286,6 +1324,7 @@ void MainWindow::update_inspector_for_row(int row) {
 
     const std::string id_utf8 = paper->id.toUtf8().toStdString();
     thumbnail_widget_->set_paper(paper->id, paper->file_path);
+    thumbnail_widget_->set_files(paper->id, db_->get_paper_files(id_utf8));
 
     auto details_res = db_->get_paper_details(id_utf8);
     if (details_res && details_res->has_value()) {
@@ -1582,6 +1621,7 @@ void MainWindow::apply_relation_results(RelationMode mode,
     } else {
         clear_inspector();
     }
+    update_merge_action_state();
 
     statusBar()->showMessage(status_text);
 }
@@ -1766,6 +1806,7 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     } else {
         clear_inspector();
     }
+    update_merge_action_state();
 
     const std::string query_utf8 = query_text.toUtf8().toStdString();
     const ParsedSearch parsed = Database::parse_search_input(query_utf8, fields);
@@ -1814,6 +1855,101 @@ std::vector<int> MainWindow::selected_rows() const {
         }
     }
     return rows;
+}
+
+void MainWindow::update_merge_action_state() {
+    const std::size_t n = selected_rows().size();
+    const bool enabled = (n >= 2);
+    if (merge_btn_ != nullptr) {
+        merge_btn_->setEnabled(enabled);
+        merge_btn_->setText(enabled ? QStringLiteral("Merge (%1)").arg(n) : QStringLiteral("Merge"));
+        merge_btn_->setToolTip(
+            enabled ? QStringLiteral("Merge selected records into one work with multiple PDF versions")
+                    : QStringLiteral("Select 2 or more papers (Ctrl+Click) to merge into one work"));
+    }
+    if (merge_menu_act_ != nullptr) {
+        merge_menu_act_->setEnabled(enabled);
+    }
+}
+
+void MainWindow::merge_selected_papers() {
+    if (!db_) {
+        return;
+    }
+    const std::vector<int> rows = selected_rows();
+    if (rows.size() < 2) {
+        statusBar()->showMessage(QStringLiteral("Select at least 2 papers to merge."), 3000);
+        return;
+    }
+
+    std::vector<MergePapersDialog::Candidate> candidates;
+    candidates.reserve(rows.size());
+    for (int row : rows) {
+        const Paper* paper = model_->paper_at(row);
+        if (paper == nullptr) {
+            continue;
+        }
+        const std::string id_utf8 = paper->id.toUtf8().toStdString();
+        auto details_res = db_->get_paper_details(id_utf8);
+        if (!details_res || !details_res->has_value()) {
+            continue;
+        }
+        MergePapersDialog::Candidate cand;
+        cand.details = std::move(**details_res);
+        cand.files = db_->get_paper_files(id_utf8);
+        candidates.push_back(std::move(cand));
+    }
+
+    if (candidates.size() < 2) {
+        QMessageBox::warning(this, QStringLiteral("Merge Papers"),
+                             QStringLiteral("Could not load details for at least 2 selected papers."));
+        return;
+    }
+
+    MergePapersDialog dialog(std::move(candidates), this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const QString primary_id = dialog.primary_doc_id();
+    const std::vector<std::string> secondary_ids = dialog.secondary_doc_ids();
+    const std::vector<MergeFileSpec> files = dialog.final_files();
+
+    const auto merge_res = Database::merge_documents(
+        db_path_, primary_id.toUtf8().toStdString(), secondary_ids, files);
+    if (!merge_res) {
+        QMessageBox::warning(this, QStringLiteral("Merge Failed"),
+                             QString::fromStdString(merge_res.error()));
+        return;
+    }
+
+    if (workspace_tabs_ != nullptr) {
+        std::unordered_set<std::string> sec_set(secondary_ids.begin(), secondary_ids.end());
+        for (int i = workspace_tabs_->count() - 1; i >= 1; --i) {
+            if (const auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
+                const std::string base_id =
+                    pdf_tab->doc_id().section(QStringLiteral("::"), 0, 0).toUtf8().toStdString();
+                if (sec_set.contains(base_id)) {
+                    close_tab(i);
+                }
+            }
+        }
+    }
+
+    last_inspected_key_.clear();
+    reload_database();
+    select_paper_by_id(primary_id);
+
+    QString primary_title = primary_id;
+    if (db_) {
+        if (auto det = db_->get_paper_details(primary_id.toUtf8().toStdString());
+            det && det->has_value()) {
+            primary_title = (*det)->title;
+        }
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Merged %1 papers into \"%2\"").arg(secondary_ids.size() + 1).arg(primary_title),
+        5000);
 }
 
 void MainWindow::open_selected_paper() {
@@ -1905,12 +2041,12 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         run_query();
     });
 
-    const int tab_idx = workspace_tabs_->addTab(
+    const int tab_idx = workspace_tabs_->add_pdf_tab(
         tab, icon(IconId::FileText, ThemeManager::instance().tokens().text_secondary, 14),
         format_tab_title(title));
     workspace_tabs_->setTabToolTip(tab_idx, title);
 
-    auto* close_btn = new QToolButton(workspace_tabs_->tabBar());
+    auto* close_btn = new QToolButton(workspace_tabs_->pdf_tab_bar());
     close_btn->setObjectName(QStringLiteral("tabCloseButton"));
     close_btn->setAutoRaise(true);
     close_btn->setFocusPolicy(Qt::NoFocus);
@@ -1928,7 +2064,7 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
             close_tab(idx);
         }
     });
-    workspace_tabs_->tabBar()->setTabButton(tab_idx, QTabBar::RightSide, close_btn);
+    workspace_tabs_->setTabButton(tab_idx, QTabBar::RightSide, close_btn);
 
     if (switch_to_tab) {
         workspace_tabs_->setCurrentIndex(tab_idx);
@@ -2093,7 +2229,7 @@ void MainWindow::copy_citation_for_current(CitationFormat fmt) {
     }
     if (workspace_tabs_ != nullptr && workspace_tabs_->currentIndex() > 0) {
         if (const auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
-            auto details_res = db_->get_paper_details(pdf_tab->doc_id().toUtf8().toStdString());
+            auto details_res = db_->get_paper_details(pdf_tab->doc_id().section(QStringLiteral("::"), 0, 0).toUtf8().toStdString());
             if (details_res && details_res->has_value()) {
                 QApplication::clipboard()->setText(format_citation(**details_res, fmt));
                 statusBar()->showMessage(
@@ -2184,9 +2320,13 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         QMenu multi_menu(this);
         QAction* multi_sim_act = multi_menu.addAction(
             QStringLiteral("Find Similar to Selected (%1 papers)").arg(rows.size()));
+        QAction* multi_merge_act = multi_menu.addAction(
+            QStringLiteral("Merge Selected Papers (%1)...").arg(rows.size()));
         QAction* chosen = multi_menu.exec(table_view_->viewport()->mapToGlobal(pos));
         if (chosen == multi_sim_act) {
             show_similar_for_rows(rows);
+        } else if (chosen == multi_merge_act) {
+            merge_selected_papers();
         }
         return;
     }

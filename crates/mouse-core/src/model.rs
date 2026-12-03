@@ -193,6 +193,8 @@ pub enum FileRole {
     Presentation,
     DecompiledTex,
     ExtractedTxt,
+    /// Published / journal version of the work.
+    Journal,
     Duplicate,
 }
 
@@ -205,6 +207,7 @@ impl FileRole {
             FileRole::Presentation => "Presentation",
             FileRole::DecompiledTex => "DecompiledTex",
             FileRole::ExtractedTxt => "ExtractedTxt",
+            FileRole::Journal => "Journal",
             FileRole::Duplicate => "Duplicate",
         }
     }
@@ -219,6 +222,7 @@ impl From<&str> for FileRole {
             "presentation" => FileRole::Presentation,
             "decompiledtex" | "decompiled_tex" => FileRole::DecompiledTex,
             "extractedtxt" | "extracted_txt" => FileRole::ExtractedTxt,
+            "journal" | "published" => FileRole::Journal,
             _ => FileRole::Duplicate,
         }
     }
@@ -233,6 +237,7 @@ impl std::fmt::Display for FileRole {
             FileRole::Presentation => write!(f, "Presentation"),
             FileRole::DecompiledTex => write!(f, "LaTeX Source"),
             FileRole::ExtractedTxt => write!(f, "Extracted Text"),
+            FileRole::Journal => write!(f, "Journal"),
             FileRole::Duplicate => write!(f, "Duplicate"),
         }
     }
@@ -1400,6 +1405,47 @@ impl Document {
     }
 
     /// Returns canonical file
+    /// Attaches another copy (e.g. journal, preprint, supplementary) of the same work to this
+    /// document. Returns `true` if the file list changed. Also ensures the main file has an entry.
+    pub fn attach_file_copy(&mut self, path: &std::path::Path, role: FileRole) -> bool {
+        let mut changed = false;
+        if !self.files.iter().any(|f| f.path == self.file_path) {
+            let main_role = if self.is_preprint() {
+                FileRole::Preprint
+            } else {
+                FileRole::Journal
+            };
+            self.files.insert(
+                0,
+                DocumentFile {
+                    path: self.file_path.clone(),
+                    role: main_role,
+                    file_size_bytes: self.file_size_bytes,
+                },
+            );
+            changed = true;
+        }
+        if path != self.file_path && !self.files.iter().any(|f| f.path == path) {
+            // Byte-identical copies are not distinct versions: do not attach them.
+            let incoming_bytes = std::fs::read(path).ok();
+            let is_identical_copy = incoming_bytes.as_ref().is_some_and(|bytes| {
+                std::iter::once(&self.file_path)
+                    .chain(self.files.iter().map(|f| &f.path))
+                    .any(|existing| std::fs::read(existing).ok().as_ref() == Some(bytes))
+            });
+            if is_identical_copy {
+                return changed;
+            }
+            self.files.push(DocumentFile {
+                path: path.to_path_buf(),
+                role,
+                file_size_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            });
+            changed = true;
+        }
+        changed
+    }
+
     pub fn canonical_file(&self) -> Option<&DocumentFile> {
         self.files.iter().find(|f| f.role == FileRole::Canonical)
     }
@@ -2554,6 +2600,65 @@ pub struct MetadataHealth {
     pub stage_2: bool,
     pub stage_3: bool,
     pub stage_4: bool,
+}
+
+/// Returns `true` when two extracted document texts are near-identical (e.g. re-downloaded SEG/GJI
+/// PDFs differing only in download watermark lines), using multiset Jaccard similarity >= 0.95.
+pub fn is_near_identical_text(a: &str, b: &str) -> bool {
+    use std::collections::HashMap;
+
+    static WATERMARK_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?mi)^.*Downloaded \d{2}/\d{2}/\d{2}.*$").unwrap());
+
+    fn token_counts(raw: &str) -> (HashMap<String, usize>, usize) {
+        let stripped = WATERMARK_RE.replace_all(raw, " ");
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        let mut cur = String::new();
+        for ch in stripped.chars() {
+            if ch.is_alphanumeric() {
+                for lc in ch.to_lowercase() {
+                    cur.push(lc);
+                }
+            } else if !cur.is_empty() {
+                if cur.chars().count() >= 3 {
+                    *counts.entry(std::mem::take(&mut cur)).or_insert(0) += 1;
+                    total += 1;
+                } else {
+                    cur.clear();
+                }
+            }
+        }
+        if !cur.is_empty() && cur.chars().count() >= 3 {
+            *counts.entry(cur).or_insert(0) += 1;
+            total += 1;
+        }
+        (counts, total)
+    }
+
+    let (ca, ta) = token_counts(a);
+    let (cb, tb) = token_counts(b);
+    if ta < 50 || tb < 50 {
+        return false;
+    }
+
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    for (k, &va) in &ca {
+        if let Some(&vb) = cb.get(k) {
+            inter += va.min(vb);
+            union += va.max(vb);
+        } else {
+            union += va;
+        }
+    }
+    for (k, &vb) in &cb {
+        if !ca.contains_key(k) {
+            union += vb;
+        }
+    }
+
+    union > 0 && (inter as f64 / union as f64) >= 0.95
 }
 
 #[cfg(test)]
