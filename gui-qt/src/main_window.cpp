@@ -989,7 +989,7 @@ void MainWindow::refresh_theme_icons() {
             workspace_tabs_->setTabIcon(i, icon(IconId::FileText, t.text_secondary, 14));
             if (auto* close_btn = qobject_cast<QToolButton*>(
                     workspace_tabs_->tabButton(i, QTabBar::RightSide))) {
-                close_btn->setIcon(icon(IconId::Close, t.text_muted, 11));
+                close_btn->setIcon(icon(IconId::Close, t.text_muted, 13));
             }
         }
     }
@@ -2044,9 +2044,9 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
     close_btn->setObjectName(QStringLiteral("tabCloseButton"));
     close_btn->setAutoRaise(true);
     close_btn->setFocusPolicy(Qt::NoFocus);
-    close_btn->setFixedSize(20, 20);
-    close_btn->setIconSize(QSize(11, 11));
-    close_btn->setIcon(icon(IconId::Close, ThemeManager::instance().tokens().text_muted, 11));
+    close_btn->setFixedSize(24, 24);
+    close_btn->setIconSize(QSize(13, 13));
+    close_btn->setIcon(icon(IconId::Close, ThemeManager::instance().tokens().text_muted, 13));
     close_btn->setToolTip(QStringLiteral("Close tab (Ctrl+W)"));
     QPointer<QWidget> tab_ptr(tab);
     connect(close_btn, &QToolButton::clicked, this, [this, tab_ptr]() {

@@ -754,7 +754,7 @@ void test_workspace_tabs_stationary_close_button(QApplication& app) {
     auto attach_close_btn = [](mouse::WorkspaceTabWidget& tabs, int idx) -> QToolButton* {
         auto* btn = new QToolButton(tabs.pdf_tab_bar());
         btn->setObjectName(QStringLiteral("tabCloseButton"));
-        btn->setFixedSize(20, 20);
+        btn->setFixedSize(24, 24);
         tabs.setTabButton(idx, QTabBar::RightSide, btn);
         return btn;
     };
