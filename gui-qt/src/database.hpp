@@ -2,6 +2,7 @@
 
 #include "crossref.hpp"
 #include "paper.hpp"
+#include "topic_map.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -77,6 +78,44 @@ struct SimilarityResult {
     int unembedded_count = 0;
 };
 
+struct AiChunkMatch {
+    int chunk_idx = 0;
+    double similarity = 0.0;
+    QString chunk_text;
+};
+
+struct AiHybridQuery {
+    std::vector<std::vector<float>> query_embeddings;
+    std::vector<std::string> lexical_terms;
+    std::string explicit_filter_query;
+    std::string inferred_filter_query;
+    bool unresolved_only = false;
+};
+
+struct AiHybridSearchResult {
+    std::vector<Paper> papers;
+    std::unordered_map<std::string, std::vector<AiChunkMatch>> top_chunks;
+    int embedded_doc_count = 0;
+    int lexical_hit_count = 0;
+    bool relaxed_inferred_filters = false;
+};
+
+struct FacetValue {
+    QString value;
+    int count = 0;
+};
+
+struct SearchFacets {
+    std::vector<FacetValue> authors;
+    std::vector<FacetValue> venues;
+    std::vector<FacetValue> keywords;
+    std::vector<FacetValue> tags;
+    std::vector<FacetValue> types;
+    std::vector<FacetValue> publishers;
+    std::optional<int> min_year;
+    std::optional<int> max_year;
+};
+
 struct SqliteCloser {
     void operator()(sqlite3* db) const noexcept {
         if (db != nullptr) {
@@ -105,14 +144,22 @@ public:
         bool has_references_graph = false;
         bool has_document_chunks = false;
         bool has_document_embeddings = false;
+        bool has_document_projections = false;
         bool has_document_authors = false;
         bool has_document_keywords = false;
         bool has_documents_fts = false;
+        bool has_abstract_text_col = false;
         bool has_journal_vol_pages = false;
         bool has_ref_full_cols = false;
         bool has_arxiv_id_col = false;
         bool has_updated_at_col = false;
         bool has_ref_ext_cols = false;
+        bool has_tex_content_col = false;
+        bool has_decompiled_content_col = false;
+        bool has_pdftotext_content_col = false;
+        bool has_document_type_col = false;
+        bool has_publisher_col = false;
+        bool has_doi_col = false;
     };
 
     Database(const Database&) = delete;
@@ -204,12 +251,36 @@ public:
     [[nodiscard]] std::expected<SimilarityResult, std::string> find_similar_multi(
         const std::vector<std::string>& doc_ids) const;
 
+    /// Loads document metadata, keywords, projections, and embeddings for the 2D Topic Map.
+    [[nodiscard]] std::expected<std::vector<TopicMapInputDoc>, std::string>
+    load_topic_map_inputs() const;
+
+    /// Hybrid semantic chunk MaxSim + FTS5 BM25 + RRF search across `document_chunks` & `documents_fts`.
+    [[nodiscard]] std::expected<AiHybridSearchResult, std::string> search_hybrid_ai(
+        const AiHybridQuery& query,
+        int limit = 100) const;
+
+    /// Extracts a focused excerpt around matched technical terms inside a chunk, skipping headers.
+    [[nodiscard]] static QString extract_focused_excerpt(const QString& chunk_text,
+                                                         const std::vector<std::string>& terms,
+                                                         int max_chars,
+                                                         QString* out_anchor_term = nullptr);
+
+    /// Converts top semantic chunks (and optional AI rationale) into clickable inspector snippets.
+    [[nodiscard]] static std::vector<TextSnippet> build_ai_chunk_snippets(
+        const std::vector<AiChunkMatch>& chunks,
+        const std::vector<std::string>& highlight_terms,
+        const QString& ai_reason = {});
+
     /// Extracts highlighted context snippets for `doc_id` across active Text/Abstract scopes.
     [[nodiscard]] std::vector<TextSnippet> get_search_snippets(
         std::string_view doc_id,
         std::string_view raw_query,
         SearchField fields,
         int max_snippets = 50) const;
+
+    /// Queries top facet values (authors, venues, keywords, tags, types, publishers, year bounds).
+    [[nodiscard]] SearchFacets get_search_facets() const;
 
     /// Atomically updates a document's DOI on a short-lived read-write connection.
     [[nodiscard]] static std::expected<void, std::string> update_document_doi(
@@ -249,6 +320,13 @@ public:
         const std::vector<std::string>& secondary_doc_ids,
         const std::vector<MergeFileSpec>& final_files);
 
+    /// Atomically deletes documents by ID from SQLite, FTS5, and auxiliary tables, and clears
+    /// incoming `references_graph.resolved_document_id` links. Never modifies files on disk.
+    /// Returns the number of rows deleted from `documents`.
+    [[nodiscard]] static std::expected<int, std::string> delete_documents(
+        const std::filesystem::path& db_path,
+        const std::vector<std::string>& doc_ids);
+
 private:
     explicit Database(
         SqlitePtr db,
@@ -257,25 +335,6 @@ private:
         : db_(std::move(db)),
           caps_(caps),
           enrichment_status_cache_(std::move(enrichment_cache)) {}
-
-    [[nodiscard]] std::expected<std::vector<Paper>, std::string> search_keywords_only(
-        const std::vector<SearchTerm>& terms,
-        int limit) const;
-
-    [[nodiscard]] std::expected<std::vector<Paper>, std::string> search_fts_only(
-        const std::vector<SearchTerm>& terms,
-        SearchField fields,
-        int limit) const;
-
-    [[nodiscard]] std::expected<std::vector<Paper>, std::string> search_with_author_join(
-        const std::vector<SearchTerm>& terms,
-        SearchField fields,
-        int limit) const;
-
-    [[nodiscard]] std::expected<std::vector<Paper>, std::string> run_like_fallback(
-        const std::vector<SearchTerm>& terms,
-        SearchField fields,
-        int limit) const;
 
     SqlitePtr db_;
     SchemaCaps caps_;

@@ -599,6 +599,67 @@ std::expected<CrossRefWork, QString> parse_datacite_work_json(const QByteArray& 
     return work;
 }
 
+namespace {
+
+std::vector<PaperReference> parse_semanticscholar_reference_list(const QJsonObject& root) {
+    std::vector<PaperReference> refs;
+    const QJsonArray ref_arr = root.value(QStringLiteral("references")).toArray();
+    refs.reserve(static_cast<std::size_t>(ref_arr.size()));
+    for (const QJsonValue& rval : ref_arr) {
+        if (!rval.isObject()) {
+            continue;
+        }
+        const QJsonObject robj = rval.toObject();
+        PaperReference ref;
+        ref.title = robj.value(QStringLiteral("title")).toString().simplified();
+        ref.year = json_int_part(robj.value(QStringLiteral("year")));
+        ref.venue = robj.value(QStringLiteral("venue")).toString().simplified();
+
+        QStringList auth_names;
+        const QJsonArray auth_arr = robj.value(QStringLiteral("authors")).toArray();
+        for (const QJsonValue& aval : auth_arr) {
+            if (!aval.isObject()) {
+                continue;
+            }
+            const QString name = aval.toObject().value(QStringLiteral("name")).toString().simplified();
+            if (!name.isEmpty()) {
+                auth_names.append(name);
+            }
+        }
+        ref.authors_display = auth_names.join(QStringLiteral(", "));
+
+        const QJsonObject ext = robj.value(QStringLiteral("externalIds")).toObject();
+        ref.doi = normalize_doi(ext.value(QStringLiteral("DOI")).toString());
+        const QString raw_arxiv = ext.value(QStringLiteral("ArXiv")).toString();
+        if (!raw_arxiv.isEmpty()) {
+            ref.arxiv_id = normalize_arxiv_id(raw_arxiv);
+        }
+
+        if (ref.title.isEmpty() && ref.doi.isEmpty() && ref.arxiv_id.isEmpty()) {
+            continue;
+        }
+
+        QStringList raw_parts;
+        if (!ref.authors_display.isEmpty()) {
+            raw_parts.append(ref.authors_display);
+        }
+        if (!ref.title.isEmpty()) {
+            raw_parts.append(ref.title);
+        }
+        if (!ref.venue.isEmpty()) {
+            raw_parts.append(ref.venue);
+        }
+        if (ref.year.has_value()) {
+            raw_parts.append(QString::number(*ref.year));
+        }
+        ref.raw_citation = raw_parts.join(QStringLiteral(". "));
+        refs.push_back(std::move(ref));
+    }
+    return refs;
+}
+
+}  // namespace
+
 std::expected<CrossRefWork, QString> parse_semanticscholar_work_json(
     const QByteArray& json_bytes) {
     QJsonParseError err{};
@@ -676,12 +737,36 @@ std::expected<CrossRefWork, QString> parse_semanticscholar_work_json(
         }
     }
 
+    work.references = parse_semanticscholar_reference_list(root);
+
     if (work.title.isEmpty() && work.authors.empty()) {
         return std::unexpected(
             QStringLiteral("Semantic Scholar response is missing title and authors."));
     }
 
     return work;
+}
+
+std::expected<std::vector<PaperReference>, QString> parse_semanticscholar_references_json(
+    const QByteArray& json_bytes) {
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::unexpected(
+            QStringLiteral("Invalid Semantic Scholar JSON: %1").arg(err.errorString()));
+    }
+
+    const QJsonObject root = doc.object();
+    if (root.contains(QStringLiteral("error")) ||
+        (root.contains(QStringLiteral("message")) && !root.contains(QStringLiteral("references")))) {
+        const QString msg = root.value(QStringLiteral("error")).toString().isEmpty()
+                                ? root.value(QStringLiteral("message")).toString().simplified()
+                                : root.value(QStringLiteral("error")).toString().simplified();
+        return std::unexpected(
+            msg.isEmpty() ? QStringLiteral("Semantic Scholar returned an error.") : msg);
+    }
+
+    return parse_semanticscholar_reference_list(root);
 }
 
 std::expected<CrossRefWork, QString> parse_csl_json(const QByteArray& json_bytes) {

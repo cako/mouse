@@ -1,0 +1,1569 @@
+#include "secret_store.hpp"
+
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QStringList>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+#include <QDBusArgument>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusInterface>
+#include <QDBusMessage>
+#include <QDBusMetaType>
+#include <QDBusObjectPath>
+#include <QDBusReply>
+#include <QDBusVariant>
+#include <QList>
+#include <QMap>
+#include <QMetaType>
+#elif defined(Q_OS_MACOS)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#elif defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincred.h>
+#include <string>
+#endif
+
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+namespace mouse {
+
+struct SecretDbusRecord {
+    QDBusObjectPath session;
+    QByteArray parameters;
+    QByteArray value;
+    QString content_type;
+};
+
+QDBusArgument& operator<<(QDBusArgument& arg, const SecretDbusRecord& rec) {
+    arg.beginStructure();
+    arg << rec.session << rec.parameters << rec.value << rec.content_type;
+    arg.endStructure();
+    return arg;
+}
+
+const QDBusArgument& operator>>(const QDBusArgument& arg, SecretDbusRecord& rec) {
+    arg.beginStructure();
+    arg >> rec.session >> rec.parameters >> rec.value >> rec.content_type;
+    arg.endStructure();
+    return arg;
+}
+
+}  // namespace mouse
+
+Q_DECLARE_METATYPE(mouse::SecretDbusRecord)
+#endif
+
+namespace mouse {
+
+namespace {
+
+[[nodiscard]] QString read_env_text(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec)) {
+        return {};
+    }
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        return {};
+    }
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return QString::fromUtf8(ss.str());
+}
+
+[[nodiscard]] bool line_matches_env_key(const QString& raw_line, const QString& key_name) {
+    QString s = raw_line.trimmed();
+    if (s.isEmpty() || s.startsWith(QLatin1Char('#'))) {
+        return false;
+    }
+    if (s.startsWith(QStringLiteral("export "))) {
+        s = s.mid(7).trimmed();
+    }
+    const qsizetype eq = s.indexOf(QLatin1Char('='));
+    if (eq <= 0) {
+        return false;
+    }
+    return s.left(eq).trimmed() == key_name;
+}
+
+[[nodiscard]] QString format_dotenv_assignment(const QString& key_name, const QString& value) {
+    const bool needs_quotes = value.contains(QLatin1Char(' ')) ||
+                              value.contains(QLatin1Char('#')) ||
+                              value.contains(QLatin1Char('\'')) ||
+                              value.contains(QLatin1Char('"'));
+    if (!needs_quotes) {
+        return key_name + QLatin1Char('=') + value;
+    }
+    QString escaped = value;
+    escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    return key_name + QStringLiteral("=\"") + escaped + QLatin1Char('"');
+}
+
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+constexpr const char* kSecretServiceName = "org.freedesktop.secrets";
+constexpr const char* kSecretServicePath = "/org/freedesktop/secrets";
+constexpr const char* kSecretServiceIface = "org.freedesktop.Secret.Service";
+constexpr const char* kSecretCollectionIface = "org.freedesktop.Secret.Collection";
+constexpr const char* kSecretItemIface = "org.freedesktop.Secret.Item";
+constexpr const char* kSecretSessionIface = "org.freedesktop.Secret.Session";
+constexpr const char* kDefaultAliasPath = "/org/freedesktop/secrets/aliases/default";
+
+void ensure_secret_dbus_types_registered() {
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        qDBusRegisterMetaType<SecretDbusRecord>();
+        qDBusRegisterMetaType<QMap<QString, QString>>();
+        qDBusRegisterMetaType<QList<QDBusObjectPath>>();
+        qDBusRegisterMetaType<QMap<QDBusObjectPath, SecretDbusRecord>>();
+    });
+}
+
+class DbusSecretSession {
+public:
+    explicit DbusSecretSession(const QDBusConnection& bus) : bus_(bus) {}
+
+    DbusSecretSession(const DbusSecretSession&) = delete;
+    DbusSecretSession& operator=(const DbusSecretSession&) = delete;
+
+    ~DbusSecretSession() {
+        if (!session_path_.path().isEmpty() && session_path_.path() != QStringLiteral("/")) {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                QString::fromLatin1(kSecretServiceName), session_path_.path(),
+                QString::fromLatin1(kSecretSessionIface), QStringLiteral("Close"));
+            bus_.call(msg, QDBus::NoBlock);
+        }
+    }
+
+    [[nodiscard]] std::expected<QDBusObjectPath, QString> open() {
+        QDBusMessage call_msg = QDBusMessage::createMethodCall(
+            QString::fromLatin1(kSecretServiceName), QString::fromLatin1(kSecretServicePath),
+            QString::fromLatin1(kSecretServiceIface), QStringLiteral("OpenSession"));
+        call_msg << QStringLiteral("plain") << QVariant::fromValue(QDBusVariant(QString()));
+
+        const QDBusMessage reply = bus_.call(call_msg);
+        if (reply.type() == QDBusMessage::ErrorMessage) {
+            return std::unexpected(QStringLiteral("Keyring OpenSession failed: %1")
+                                       .arg(reply.errorMessage()));
+        }
+        if (reply.arguments().size() < 2) {
+            return std::unexpected(
+                QStringLiteral("Keyring OpenSession returned unexpected response"));
+        }
+        session_path_ = reply.arguments().at(1).value<QDBusObjectPath>();
+        if (session_path_.path().isEmpty() || session_path_.path() == QStringLiteral("/")) {
+            return std::unexpected(QStringLiteral("Keyring OpenSession returned empty path"));
+        }
+        return session_path_;
+    }
+
+private:
+    QDBusConnection bus_;
+    QDBusObjectPath session_path_;
+};
+
+[[nodiscard]] QMap<QString, QString> make_item_attributes(const QString& service,
+                                                          const QString& account) {
+    QMap<QString, QString> attrs;
+    attrs.insert(QStringLiteral("application"), QStringLiteral("mouse"));
+    attrs.insert(QStringLiteral("service"), service);
+    attrs.insert(QStringLiteral("username"), account);
+    return attrs;
+}
+
+[[nodiscard]] std::expected<QDBusObjectPath, QString> resolve_default_collection(
+    const QDBusConnection& bus) {
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kSecretServiceName), QString::fromLatin1(kSecretServicePath),
+        QString::fromLatin1(kSecretServiceIface), QStringLiteral("ReadAlias"));
+    msg << QStringLiteral("default");
+    const QDBusMessage reply = bus.call(msg);
+    if (reply.type() != QDBusMessage::ErrorMessage && !reply.arguments().isEmpty()) {
+        const QDBusObjectPath col = reply.arguments().at(0).value<QDBusObjectPath>();
+        if (!col.path().isEmpty() && col.path() != QStringLiteral("/")) {
+            return col;
+        }
+    }
+    return QDBusObjectPath(QString::fromLatin1(kDefaultAliasPath));
+}
+
+[[nodiscard]] std::expected<QList<QDBusObjectPath>, QString> unlock_paths_if_needed(
+    const QDBusConnection& bus,
+    const QList<QDBusObjectPath>& locked) {
+    if (locked.isEmpty()) {
+        return QList<QDBusObjectPath>{};
+    }
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kSecretServiceName), QString::fromLatin1(kSecretServicePath),
+        QString::fromLatin1(kSecretServiceIface), QStringLiteral("Unlock"));
+    msg << QVariant::fromValue(locked);
+    const QDBusMessage reply = bus.call(msg);
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        return std::unexpected(QStringLiteral("Keyring Unlock failed: %1")
+                                   .arg(reply.errorMessage()));
+    }
+    if (reply.arguments().size() < 2) {
+        return std::unexpected(QStringLiteral("Keyring Unlock returned unexpected response"));
+    }
+    const QList<QDBusObjectPath> unlocked =
+        qdbus_cast<QList<QDBusObjectPath>>(reply.arguments().at(0));
+    const QDBusObjectPath prompt = reply.arguments().at(1).value<QDBusObjectPath>();
+    if (unlocked.isEmpty() && !prompt.path().isEmpty() && prompt.path() != QStringLiteral("/")) {
+        return std::unexpected(QStringLiteral("OS keyring is locked"));
+    }
+    return unlocked;
+}
+
+[[nodiscard]] std::expected<std::pair<QList<QDBusObjectPath>, QList<QDBusObjectPath>>, QString>
+search_keyring_items(const QDBusConnection& bus, const QString& service, const QString& account) {
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kSecretServiceName), QString::fromLatin1(kSecretServicePath),
+        QString::fromLatin1(kSecretServiceIface), QStringLiteral("SearchItems"));
+    msg << QVariant::fromValue(make_item_attributes(service, account));
+    const QDBusMessage reply = bus.call(msg);
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        return std::unexpected(
+            QStringLiteral("Keyring SearchItems failed: %1").arg(reply.errorMessage()));
+    }
+    if (reply.arguments().size() < 2) {
+        return std::unexpected(QStringLiteral("Keyring SearchItems returned unexpected response"));
+    }
+    QList<QDBusObjectPath> unlocked =
+        qdbus_cast<QList<QDBusObjectPath>>(reply.arguments().at(0));
+    QList<QDBusObjectPath> locked =
+        qdbus_cast<QList<QDBusObjectPath>>(reply.arguments().at(1));
+    return std::make_pair(std::move(unlocked), std::move(locked));
+}
+#endif
+
+}  // namespace
+
+QString SecretStore::backend_name() {
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+    return is_keyring_available() ? QStringLiteral("OS Keyring (Secret Service)")
+                                  : QStringLiteral("~/.mouse/.env (0600)");
+#elif defined(Q_OS_MACOS)
+    return QStringLiteral("OS Keyring (macOS Keychain)");
+#elif defined(Q_OS_WIN)
+    return QStringLiteral("OS Keyring (Windows Credential Manager)");
+#else
+    return QStringLiteral("~/.mouse/.env (0600)");
+#endif
+}
+
+bool SecretStore::is_keyring_available() {
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+    const QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected() || bus.interface() == nullptr) {
+        return false;
+    }
+    if (bus.interface()->isServiceRegistered(QString::fromLatin1(kSecretServiceName))) {
+        return true;
+    }
+    // Check activatable services so a lazy-activated daemon (e.g. KWallet) is detected.
+    const QDBusReply<QStringList> activatable = bus.interface()->activatableServiceNames();
+    return activatable.isValid() &&
+           activatable.value().contains(QString::fromLatin1(kSecretServiceName));
+#elif defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::expected<std::optional<QString>, QString> SecretStore::get_keyring_secret(
+    const QString& service,
+    const QString& account) {
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+    ensure_secret_dbus_types_registered();
+    const QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        return std::unexpected(QStringLiteral("Session D-Bus is not connected"));
+    }
+    auto search_res = search_keyring_items(bus, service, account);
+    if (!search_res) {
+        return std::unexpected(search_res.error());
+    }
+    QList<QDBusObjectPath> items = search_res->first;
+    if (items.isEmpty() && !search_res->second.isEmpty()) {
+        auto unlocked_res = unlock_paths_if_needed(bus, search_res->second);
+        if (!unlocked_res) {
+            return std::unexpected(unlocked_res.error());
+        }
+        items = *unlocked_res;
+    }
+    if (items.isEmpty()) {
+        return std::optional<QString>{};
+    }
+
+    DbusSecretSession session(bus);
+    auto sess_res = session.open();
+    if (!sess_res) {
+        return std::unexpected(sess_res.error());
+    }
+
+    QDBusMessage get_msg = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kSecretServiceName), QString::fromLatin1(kSecretServicePath),
+        QString::fromLatin1(kSecretServiceIface), QStringLiteral("GetSecrets"));
+    get_msg << QVariant::fromValue(QList<QDBusObjectPath>{items.front()})
+            << QVariant::fromValue(*sess_res);
+    const QDBusMessage reply = bus.call(get_msg);
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        return std::unexpected(
+            QStringLiteral("Keyring GetSecrets failed: %1").arg(reply.errorMessage()));
+    }
+    if (reply.arguments().isEmpty()) {
+        return std::optional<QString>{};
+    }
+    const QMap<QDBusObjectPath, SecretDbusRecord> secrets =
+        qdbus_cast<QMap<QDBusObjectPath, SecretDbusRecord>>(reply.arguments().at(0));
+    const auto it = secrets.constFind(items.front());
+    if (it == secrets.constEnd()) {
+        return std::optional<QString>{};
+    }
+    const QString val = QString::fromUtf8(it.value().value).trimmed();
+    if (val.isEmpty()) {
+        return std::optional<QString>{};
+    }
+    return val;
+#elif defined(Q_OS_MACOS)
+    const QByteArray svc_utf8 = service.toUtf8();
+    const QByteArray acc_utf8 = account.toUtf8();
+    CFStringRef svc_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(svc_utf8.constData()), svc_utf8.size(),
+        kCFStringEncodingUTF8, false);
+    CFStringRef acc_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(acc_utf8.constData()), acc_utf8.size(),
+        kCFStringEncodingUTF8, false);
+
+    CFMutableDictionaryRef query = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(query, kSecAttrService, svc_cf);
+    CFDictionarySetValue(query, kSecAttrAccount, acc_cf);
+    CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
+    CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+
+    CFTypeRef result_ref = nullptr;
+    const OSStatus status = SecItemCopyMatching(query, &result_ref);
+    CFRelease(query);
+    CFRelease(svc_cf);
+    CFRelease(acc_cf);
+
+    if (status == errSecItemNotFound) {
+        return std::optional<QString>{};
+    }
+    if (status != errSecSuccess || result_ref == nullptr) {
+        return std::unexpected(
+            QStringLiteral("macOS Keychain read error: %1").arg(static_cast<int>(status)));
+    }
+    const auto data_ref = static_cast<CFDataRef>(result_ref);
+    const QByteArray bytes(reinterpret_cast<const char*>(CFDataGetBytePtr(data_ref)),
+                           static_cast<qsizetype>(CFDataGetLength(data_ref)));
+    CFRelease(result_ref);
+    const QString out = QString::fromUtf8(bytes).trimmed();
+    return out.isEmpty() ? std::optional<QString>{} : std::optional<QString>{out};
+#elif defined(Q_OS_WIN)
+    const std::wstring target = (service + QLatin1Char('/') + account).toStdWString();
+    PCREDENTIALW cred = nullptr;
+    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_NOT_FOUND) {
+            return std::optional<QString>{};
+        }
+        return std::unexpected(
+            QStringLiteral("Windows Credential Manager read error: %1").arg(err));
+    }
+    QString out;
+    if (cred != nullptr && cred->CredentialBlob != nullptr && cred->CredentialBlobSize > 0) {
+        out = QString::fromUtf8(reinterpret_cast<const char*>(cred->CredentialBlob),
+                                static_cast<qsizetype>(cred->CredentialBlobSize))
+                  .trimmed();
+    }
+    if (cred != nullptr) {
+        CredFree(cred);
+    }
+    return out.isEmpty() ? std::optional<QString>{} : std::optional<QString>{out};
+#else
+    Q_UNUSED(service);
+    Q_UNUSED(account);
+    return std::optional<QString>{};
+#endif
+}
+
+std::expected<void, QString> SecretStore::set_keyring_secret(const QString& service,
+                                                             const QString& account,
+                                                             const QString& label,
+                                                             const QString& secret) {
+    const QString clean = secret.trimmed();
+    if (clean.isEmpty()) {
+        return delete_keyring_secret(service, account);
+    }
+
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+    ensure_secret_dbus_types_registered();
+    const QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        return std::unexpected(QStringLiteral("Session D-Bus is not connected"));
+    }
+
+    DbusSecretSession session(bus);
+    auto sess_res = session.open();
+    if (!sess_res) {
+        return std::unexpected(sess_res.error());
+    }
+
+    auto col_res = resolve_default_collection(bus);
+    if (!col_res) {
+        return std::unexpected(col_res.error());
+    }
+    QDBusObjectPath col_path = *col_res;
+    auto unlocked_col = unlock_paths_if_needed(bus, {col_path});
+    if (!unlocked_col) {
+        return std::unexpected(unlocked_col.error());
+    }
+    if (!unlocked_col->isEmpty()) {
+        col_path = unlocked_col->front();
+    }
+
+    QVariantMap props;
+    props.insert(QStringLiteral("org.freedesktop.Secret.Item.Label"), label);
+    props.insert(QStringLiteral("org.freedesktop.Secret.Item.Attributes"),
+                 QVariant::fromValue(make_item_attributes(service, account)));
+
+    SecretDbusRecord record;
+    record.session = *sess_res;
+    record.parameters = QByteArray{};
+    record.value = clean.toUtf8();
+    record.content_type = QStringLiteral("text/plain; charset=utf8");
+
+    QDBusMessage create_msg = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kSecretServiceName), col_path.path(),
+        QString::fromLatin1(kSecretCollectionIface), QStringLiteral("CreateItem"));
+    create_msg << props << QVariant::fromValue(record) << true;
+    const QDBusMessage reply = bus.call(create_msg);
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        return std::unexpected(
+            QStringLiteral("Keyring CreateItem failed: %1").arg(reply.errorMessage()));
+    }
+    return {};
+#elif defined(Q_OS_MACOS)
+    const QByteArray svc_utf8 = service.toUtf8();
+    const QByteArray acc_utf8 = account.toUtf8();
+    const QByteArray val_utf8 = clean.toUtf8();
+    const QByteArray lbl_utf8 = label.toUtf8();
+    CFStringRef svc_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(svc_utf8.constData()), svc_utf8.size(),
+        kCFStringEncodingUTF8, false);
+    CFStringRef acc_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(acc_utf8.constData()), acc_utf8.size(),
+        kCFStringEncodingUTF8, false);
+    CFStringRef lbl_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(lbl_utf8.constData()), lbl_utf8.size(),
+        kCFStringEncodingUTF8, false);
+    CFDataRef val_cf = CFDataCreate(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(val_utf8.constData()), val_utf8.size());
+
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(attrs, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(attrs, kSecAttrService, svc_cf);
+    CFDictionarySetValue(attrs, kSecAttrAccount, acc_cf);
+    CFDictionarySetValue(attrs, kSecAttrLabel, lbl_cf);
+    CFDictionarySetValue(attrs, kSecValueData, val_cf);
+
+    OSStatus status = SecItemAdd(attrs, nullptr);
+    if (status == errSecDuplicateItem) {
+        CFMutableDictionaryRef query = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+        CFDictionarySetValue(query, kSecAttrService, svc_cf);
+        CFDictionarySetValue(query, kSecAttrAccount, acc_cf);
+
+        CFMutableDictionaryRef update = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(update, kSecValueData, val_cf);
+        CFDictionarySetValue(update, kSecAttrLabel, lbl_cf);
+        status = SecItemUpdate(query, update);
+        CFRelease(query);
+        CFRelease(update);
+    }
+
+    CFRelease(attrs);
+    CFRelease(val_cf);
+    CFRelease(lbl_cf);
+    CFRelease(acc_cf);
+    CFRelease(svc_cf);
+
+    if (status != errSecSuccess) {
+        return std::unexpected(
+            QStringLiteral("macOS Keychain write error: %1").arg(static_cast<int>(status)));
+    }
+    return {};
+#elif defined(Q_OS_WIN)
+    std::wstring target = (service + QLatin1Char('/') + account).toStdWString();
+    std::wstring user = account.toStdWString();
+    std::wstring comment = label.toStdWString();
+    const QByteArray val_utf8 = clean.toUtf8();
+
+    CREDENTIALW cred{};
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = target.data();
+    cred.Comment = comment.data();
+    cred.CredentialBlobSize = static_cast<DWORD>(val_utf8.size());
+    cred.CredentialBlob = reinterpret_cast<LPBYTE>(const_cast<char*>(val_utf8.constData()));
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    cred.UserName = user.data();
+
+    if (!CredWriteW(&cred, 0)) {
+        return std::unexpected(
+            QStringLiteral("Windows Credential Manager write error: %1").arg(GetLastError()));
+    }
+    return {};
+#else
+    Q_UNUSED(label);
+    return std::unexpected(QStringLiteral("Native OS keyring is not available on this platform"));
+#endif
+}
+
+std::expected<void, QString> SecretStore::delete_keyring_secret(const QString& service,
+                                                                const QString& account) {
+#if defined(Q_OS_LINUX) && defined(MOUSE_HAS_QT_DBUS)
+    ensure_secret_dbus_types_registered();
+    const QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) {
+        return {};
+    }
+    auto search_res = search_keyring_items(bus, service, account);
+    if (!search_res) {
+        return std::unexpected(search_res.error());
+    }
+    QList<QDBusObjectPath> to_delete = search_res->first;
+    if (!search_res->second.isEmpty()) {
+        if (auto unlocked = unlock_paths_if_needed(bus, search_res->second)) {
+            to_delete.append(*unlocked);
+        }
+    }
+    for (const QDBusObjectPath& path : to_delete) {
+        QDBusMessage del_msg = QDBusMessage::createMethodCall(
+            QString::fromLatin1(kSecretServiceName), path.path(),
+            QString::fromLatin1(kSecretItemIface), QStringLiteral("Delete"));
+        const QDBusMessage reply = bus.call(del_msg);
+        if (reply.type() == QDBusMessage::ErrorMessage) {
+            return std::unexpected(
+                QStringLiteral("Keyring Delete failed: %1").arg(reply.errorMessage()));
+        }
+    }
+    return {};
+#elif defined(Q_OS_MACOS)
+    const QByteArray svc_utf8 = service.toUtf8();
+    const QByteArray acc_utf8 = account.toUtf8();
+    CFStringRef svc_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(svc_utf8.constData()), svc_utf8.size(),
+        kCFStringEncodingUTF8, false);
+    CFStringRef acc_cf = CFStringCreateWithBytes(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(acc_utf8.constData()), acc_utf8.size(),
+        kCFStringEncodingUTF8, false);
+
+    CFMutableDictionaryRef query = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(query, kSecAttrService, svc_cf);
+    CFDictionarySetValue(query, kSecAttrAccount, acc_cf);
+    const OSStatus status = SecItemDelete(query);
+    CFRelease(query);
+    CFRelease(svc_cf);
+    CFRelease(acc_cf);
+    if (status != errSecSuccess && status != errSecItemNotFound) {
+        return std::unexpected(
+            QStringLiteral("macOS Keychain delete error: %1").arg(static_cast<int>(status)));
+    }
+    return {};
+#elif defined(Q_OS_WIN)
+    const std::wstring target = (service + QLatin1Char('/') + account).toStdWString();
+    if (!CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0)) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_NOT_FOUND) {
+            return std::unexpected(
+                QStringLiteral("Windows Credential Manager delete error: %1").arg(err));
+        }
+    }
+    return {};
+#else
+    Q_UNUSED(service);
+    Q_UNUSED(account);
+    return {};
+#endif
+}
+
+std::filesystem::path SecretStore::default_dotenv_path() {
+    return std::filesystem::path(QDir::homePath().toStdString()) / ".mouse" / ".env";
+}
+
+std::optional<QString> SecretStore::parse_env_file_for_named_key(
+    const QString& content,
+    const QStringList& preferred_names) {
+    if (preferred_names.isEmpty()) {
+        return std::nullopt;
+    }
+    std::vector<std::optional<QString>> matches(static_cast<std::size_t>(preferred_names.size()));
+    const QStringList lines = content.split(QLatin1Char('\n'));
+    for (const QString& raw_line : lines) {
+        QString line = raw_line.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        if (line.startsWith(QStringLiteral("export "))) {
+            line = line.mid(7).trimmed();
+        }
+        const qsizetype eq = line.indexOf(QLatin1Char('='));
+        if (eq <= 0) {
+            continue;
+        }
+        const QString name = line.left(eq).trimmed();
+        QString value = line.mid(eq + 1).trimmed();
+
+        if (value.size() >= 2 &&
+            ((value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"'))) ||
+             (value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\''))))) {
+            value = value.mid(1, value.size() - 2);
+        } else {
+            if (const qsizetype hash_pos = value.indexOf(QStringLiteral(" #")); hash_pos >= 0) {
+                value = value.left(hash_pos).trimmed();
+            }
+        }
+
+        value = value.trimmed();
+        if (value.isEmpty()) {
+            continue;
+        }
+
+        for (qsizetype idx = 0; idx < preferred_names.size(); ++idx) {
+            if (name == preferred_names.at(idx)) {
+                if (idx == 0) {
+                    return value;
+                }
+                auto& slot = matches[static_cast<std::size_t>(idx)];
+                if (!slot.has_value()) {
+                    slot = value;
+                }
+                break;
+            }
+        }
+    }
+    for (const auto& m : matches) {
+        if (m.has_value()) {
+            return m;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<QString> SecretStore::parse_env_file_for_key(const QString& content) {
+    return parse_env_file_for_named_key(
+        content, {QStringLiteral("GEMINI_API_KEY"), QStringLiteral("GOOGLE_API_KEY")});
+}
+
+std::expected<void, QString> SecretStore::upsert_dotenv_key(
+    const std::filesystem::path& env_path,
+    const QString& key_name,
+    const std::optional<QString>& value) {
+    const QString clean_key = key_name.trimmed();
+    if (clean_key.isEmpty()) {
+        return std::unexpected(QStringLiteral("Environment variable key name cannot be empty"));
+    }
+
+    const QString clean_val = value.has_value() ? value->trimmed() : QString{};
+    const bool deleting = clean_val.isEmpty();
+
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(env_path, ec);
+    if (!exists && deleting) {
+        return {};
+    }
+
+    QStringList kept_lines;
+    bool replaced = false;
+    if (exists) {
+        const QString existing = read_env_text(env_path);
+        const QStringList existing_lines = existing.split(QLatin1Char('\n'));
+        for (qsizetype i = 0; i < existing_lines.size(); ++i) {
+            QString line = existing_lines[i];
+            if (line.endsWith(QLatin1Char('\r'))) {
+                line.chop(1);
+            }
+            if (i + 1 == existing_lines.size() && line.isEmpty()) {
+                continue;
+            }
+            if (line_matches_env_key(line, clean_key)) {
+                if (!deleting && !replaced) {
+                    kept_lines.append(format_dotenv_assignment(clean_key, clean_val));
+                    replaced = true;
+                }
+                continue;
+            }
+            kept_lines.append(line);
+        }
+    }
+
+    if (!deleting && !replaced) {
+        kept_lines.append(format_dotenv_assignment(clean_key, clean_val));
+    }
+
+    if (deleting && kept_lines.isEmpty() && exists) {
+        std::filesystem::remove(env_path, ec);
+        if (ec) {
+            return std::unexpected(QStringLiteral("Failed to remove empty .env file: %1")
+                                       .arg(QString::fromStdString(ec.message())));
+        }
+        return {};
+    }
+
+    if (env_path.has_parent_path()) {
+        std::filesystem::create_directories(env_path.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(QStringLiteral("Failed to create directory %1: %2")
+                                       .arg(QString::fromStdString(env_path.parent_path().string()),
+                                            QString::fromStdString(ec.message())));
+        }
+    }
+
+    const QString out_path = QString::fromStdString(env_path.string());
+    QSaveFile file(out_path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return std::unexpected(
+            QStringLiteral("Failed to open %1 for writing: %2").arg(out_path, file.errorString()));
+    }
+    const QByteArray payload = (kept_lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    if (file.write(payload) != payload.size()) {
+        file.cancelWriting();
+        return std::unexpected(QStringLiteral("Failed writing %1").arg(out_path));
+    }
+    if (!file.commit()) {
+        return std::unexpected(
+            QStringLiteral("Failed saving %1: %2").arg(out_path, file.errorString()));
+    }
+
+    QFile::setPermissions(out_path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    return {};
+}
+
+QString SecretStore::mask_secret(const QString& secret) {
+    const QString s = secret.trimmed();
+    if (s.isEmpty()) {
+        return {};
+    }
+    if (s.size() < 10) {
+        return QStringLiteral("••••");
+    }
+    return s.left(4) + QStringLiteral("••••") + s.right(4);
+}
+
+namespace {
+
+struct ServiceSpec {
+    ApiService service;
+    const char* account;
+    const char* keyring_label;
+    const char* display_name;
+    QStringList single_env_names;
+    QStringList list_env_names;
+    QString primary_dotenv_key;
+    QString list_dotenv_key;
+    QStringList cleanup_dotenv_keys;
+};
+
+[[nodiscard]] ServiceSpec service_spec_for(ApiService service) {
+    switch (service) {
+        case ApiService::Gemini:
+            return ServiceSpec{
+                ApiService::Gemini,
+                SecretStore::kGeminiAccount,
+                SecretStore::kGeminiLabel,
+                "Gemini",
+                {QStringLiteral("GEMINI_API_KEY"), QStringLiteral("GOOGLE_API_KEY")},
+                {QStringLiteral("GEMINI_API_KEYS"), QStringLiteral("GOOGLE_API_KEYS")},
+                QStringLiteral("GEMINI_API_KEY"),
+                QStringLiteral("GEMINI_API_KEYS"),
+                {QStringLiteral("GEMINI_API_KEY"), QStringLiteral("GEMINI_API_KEYS")},
+            };
+        case ApiService::OpenAlex:
+            return ServiceSpec{
+                ApiService::OpenAlex,
+                SecretStore::kOpenAlexAccount,
+                SecretStore::kOpenAlexLabel,
+                "OpenAlex",
+                {QStringLiteral("OPENALEX_API_KEY")},
+                {QStringLiteral("OPENALEX_API_KEYS")},
+                QStringLiteral("OPENALEX_API_KEY"),
+                QStringLiteral("OPENALEX_API_KEYS"),
+                {QStringLiteral("OPENALEX_API_KEY"), QStringLiteral("OPENALEX_API_KEYS")},
+            };
+        case ApiService::SemanticScholar:
+            return ServiceSpec{
+                ApiService::SemanticScholar,
+                SecretStore::kSemanticScholarAccount,
+                SecretStore::kSemanticScholarLabel,
+                "Semantic Scholar",
+                {QStringLiteral("SEMANTIC_SCHOLAR_API_KEY"), QStringLiteral("S2_API_KEY")},
+                {QStringLiteral("SEMANTIC_SCHOLAR_API_KEYS"), QStringLiteral("S2_API_KEYS")},
+                QStringLiteral("SEMANTIC_SCHOLAR_API_KEY"),
+                QStringLiteral("SEMANTIC_SCHOLAR_API_KEYS"),
+                {QStringLiteral("SEMANTIC_SCHOLAR_API_KEY"),
+                 QStringLiteral("SEMANTIC_SCHOLAR_API_KEYS"), QStringLiteral("S2_API_KEY"),
+                 QStringLiteral("S2_API_KEYS")},
+            };
+    }
+    return service_spec_for(ApiService::Gemini);
+}
+
+[[nodiscard]] QStringList split_env_list_values(const QString& raw) {
+    QStringList out;
+    QString normalized = raw;
+    normalized.replace(QLatin1Char(';'), QLatin1Char(','));
+    for (const QString& part : normalized.split(QLatin1Char(','))) {
+        const QString clean = part.trimmed();
+        if (!clean.isEmpty()) {
+            out.append(clean);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::pair<QString, QString>> collect_env_var_keys(const ServiceSpec& spec) {
+    std::vector<std::pair<QString, QString>> raw_hits;
+    auto push_single = [&](const QString& var_name) {
+        const QByteArray utf8 = var_name.toUtf8();
+        if (const char* env_val = std::getenv(utf8.constData())) {
+            const QString clean = QString::fromUtf8(env_val).trimmed();
+            if (!clean.isEmpty()) {
+                raw_hits.emplace_back(var_name, clean);
+            }
+        }
+    };
+    auto push_list = [&](const QString& var_name) {
+        const QByteArray utf8 = var_name.toUtf8();
+        if (const char* env_val = std::getenv(utf8.constData())) {
+            for (const QString& item : split_env_list_values(QString::fromUtf8(env_val))) {
+                raw_hits.emplace_back(var_name, item);
+            }
+        }
+    };
+
+    for (const QString& sname : spec.single_env_names) {
+        push_single(sname);
+    }
+    for (const QString& lname : spec.list_env_names) {
+        push_list(lname);
+    }
+    for (const QString& sname : spec.single_env_names) {
+        for (int idx = 1; idx <= 20; ++idx) {
+            push_single(QStringLiteral("%1_%2").arg(sname).arg(idx));
+        }
+    }
+    return raw_hits;
+}
+
+[[nodiscard]] std::vector<std::filesystem::path> build_dotenv_candidates(
+    const std::vector<std::filesystem::path>& extra_env_files) {
+    std::vector<std::filesystem::path> candidates = extra_env_files;
+    candidates.emplace_back(".env");
+    candidates.emplace_back("../.env");
+    candidates.emplace_back("../../.env");
+    if (QCoreApplication::instance() != nullptr) {
+        const std::filesystem::path app_dir(
+            QCoreApplication::applicationDirPath().toStdString());
+        candidates.push_back(app_dir / ".env");
+        candidates.push_back(app_dir.parent_path() / ".env");
+        candidates.push_back(app_dir.parent_path().parent_path() / ".env");
+    }
+    candidates.push_back(SecretStore::default_dotenv_path());
+    return candidates;
+}
+
+struct CooldownKey {
+    int service_int = 0;
+    std::string key_utf8;
+
+    bool operator==(const CooldownKey& o) const noexcept {
+        return service_int == o.service_int && key_utf8 == o.key_utf8;
+    }
+};
+
+struct CooldownHash {
+    std::size_t operator()(const CooldownKey& k) const noexcept {
+        const std::size_t h1 = std::hash<int>{}(k.service_int);
+        const std::size_t h2 = std::hash<std::string>{}(k.key_utf8);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+std::mutex g_cooldown_mutex;
+std::unordered_map<CooldownKey, std::chrono::steady_clock::time_point, CooldownHash> g_cooldowns;
+
+void prune_expired_cooldowns_locked(std::chrono::steady_clock::time_point now) {
+    std::erase_if(g_cooldowns, [now](const auto& kv) { return kv.second <= now; });
+}
+
+}  // namespace
+
+QString SecretStore::service_display_name(ApiService service) {
+    return QString::fromUtf8(service_spec_for(service).display_name);
+}
+
+std::vector<StoredApiKey> SecretStore::parse_keyring_pool(const QString& raw,
+                                                          int* out_active_index) {
+    if (out_active_index != nullptr) {
+        *out_active_index = 0;
+    }
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+
+    if (trimmed.startsWith(QLatin1Char('{'))) {
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(trimmed.toUtf8(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isObject()) {
+            const QJsonObject obj = doc.object();
+            if (obj.value(QStringLiteral("keys")).isArray()) {
+                const QJsonArray arr = obj.value(QStringLiteral("keys")).toArray();
+                const int raw_active = obj.value(QStringLiteral("active")).toInt(0);
+                std::vector<StoredApiKey> out;
+                std::unordered_set<std::string> seen;
+                int resolved_active = 0;
+
+                for (qsizetype i = 0; i < arr.size(); ++i) {
+                    if (!arr.at(i).isObject()) {
+                        continue;
+                    }
+                    const QJsonObject item = arr.at(i).toObject();
+                    const QString val = item.value(QStringLiteral("key")).toString().trimmed();
+                    if (val.isEmpty()) {
+                        continue;
+                    }
+                    const std::string utf8 = val.toUtf8().toStdString();
+                    if (!seen.insert(utf8).second) {
+                        continue;
+                    }
+                    QString lbl = item.value(QStringLiteral("label")).toString().trimmed();
+                    if (lbl.isEmpty()) {
+                        lbl = out.empty() ? QStringLiteral("Default")
+                                          : QStringLiteral("Key %1").arg(out.size() + 1);
+                    }
+                    if (static_cast<int>(i) == raw_active) {
+                        resolved_active = static_cast<int>(out.size());
+                    }
+                    out.push_back(StoredApiKey{lbl, val});
+                }
+
+                if (out_active_index != nullptr) {
+                    *out_active_index = out.empty() ? 0
+                                                    : std::clamp(resolved_active, 0,
+                                                                 static_cast<int>(out.size() - 1));
+                }
+                return out;
+            }
+        }
+    }
+
+    return {StoredApiKey{QStringLiteral("Default"), trimmed}};
+}
+
+QString SecretStore::serialize_keyring_pool(const std::vector<StoredApiKey>& keys,
+                                            int active_index) {
+    std::vector<StoredApiKey> clean;
+    std::unordered_set<std::string> seen;
+    int resolved_active = 0;
+
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const QString val = keys[i].value.trimmed();
+        if (val.isEmpty()) {
+            continue;
+        }
+        const std::string utf8 = val.toUtf8().toStdString();
+        if (!seen.insert(utf8).second) {
+            continue;
+        }
+        QString lbl = keys[i].label.trimmed();
+        if (static_cast<int>(i) == active_index) {
+            resolved_active = static_cast<int>(clean.size());
+        }
+        clean.push_back(StoredApiKey{lbl, val});
+    }
+
+    if (clean.empty()) {
+        return {};
+    }
+
+    if (clean.size() == 1 &&
+        (clean[0].label.isEmpty() ||
+         clean[0].label.compare(QStringLiteral("Default"), Qt::CaseInsensitive) == 0)) {
+        return clean[0].value;
+    }
+
+    QJsonArray arr;
+    for (std::size_t i = 0; i < clean.size(); ++i) {
+        QJsonObject item;
+        const QString lbl = clean[i].label.isEmpty()
+                                ? QStringLiteral("Key %1").arg(i + 1)
+                                : clean[i].label;
+        item.insert(QStringLiteral("label"), lbl);
+        item.insert(QStringLiteral("key"), clean[i].value);
+        arr.append(item);
+    }
+
+    QJsonObject root;
+    root.insert(QStringLiteral("v"), 1);
+    root.insert(QStringLiteral("active"),
+                std::clamp(resolved_active, 0, static_cast<int>(clean.size() - 1)));
+    root.insert(QStringLiteral("keys"), arr);
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+}
+
+std::vector<QString> SecretStore::parse_env_file_for_named_keys(const QString& content,
+                                                                const QStringList& single_names,
+                                                                const QStringList& list_names) {
+    if (single_names.isEmpty() && list_names.isEmpty()) {
+        return {};
+    }
+
+    std::vector<std::optional<QString>> single_hits(static_cast<std::size_t>(single_names.size()));
+    std::vector<QStringList> list_hits(static_cast<std::size_t>(list_names.size()));
+    struct NumberedHit {
+        qsizetype single_idx = 0;
+        int suffix_num = 0;
+        QString value;
+    };
+    std::vector<NumberedHit> numbered_hits;
+
+    const QStringList lines = content.split(QLatin1Char('\n'));
+    for (const QString& raw_line : lines) {
+        QString line = raw_line.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        if (line.startsWith(QStringLiteral("export "))) {
+            line = line.mid(7).trimmed();
+        }
+        const qsizetype eq = line.indexOf(QLatin1Char('='));
+        if (eq <= 0) {
+            continue;
+        }
+        const QString name = line.left(eq).trimmed();
+        QString value = line.mid(eq + 1).trimmed();
+
+        if (value.size() >= 2 &&
+            ((value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"'))) ||
+             (value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\''))))) {
+            value = value.mid(1, value.size() - 2);
+        } else {
+            if (const qsizetype hash_pos = value.indexOf(QStringLiteral(" #")); hash_pos >= 0) {
+                value = value.left(hash_pos).trimmed();
+            }
+        }
+        value = value.trimmed();
+        if (value.isEmpty()) {
+            continue;
+        }
+
+        bool matched = false;
+        for (qsizetype i = 0; i < single_names.size(); ++i) {
+            if (name == single_names.at(i)) {
+                if (!single_hits[static_cast<std::size_t>(i)].has_value()) {
+                    single_hits[static_cast<std::size_t>(i)] = value;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            continue;
+        }
+
+        for (qsizetype i = 0; i < list_names.size(); ++i) {
+            if (name == list_names.at(i)) {
+                list_hits[static_cast<std::size_t>(i)].append(split_env_list_values(value));
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            continue;
+        }
+
+        for (qsizetype i = 0; i < single_names.size(); ++i) {
+            const QString prefix = single_names.at(i) + QLatin1Char('_');
+            if (name.startsWith(prefix)) {
+                bool ok = false;
+                const int num = name.mid(prefix.size()).toInt(&ok);
+                if (ok && num >= 0) {
+                    numbered_hits.push_back(NumberedHit{i, num, value});
+                }
+                break;
+            }
+        }
+    }
+
+    std::sort(numbered_hits.begin(), numbered_hits.end(),
+              [](const NumberedHit& a, const NumberedHit& b) {
+                  if (a.single_idx != b.single_idx) {
+                      return a.single_idx < b.single_idx;
+                  }
+                  return a.suffix_num < b.suffix_num;
+              });
+
+    std::vector<QString> result;
+    std::unordered_set<std::string> seen;
+    auto push_unique = [&](const QString& val) {
+        const QString clean = val.trimmed();
+        if (clean.isEmpty()) {
+            return;
+        }
+        if (seen.insert(clean.toUtf8().toStdString()).second) {
+            result.push_back(clean);
+        }
+    };
+
+    for (const auto& s : single_hits) {
+        if (s.has_value()) {
+            push_unique(*s);
+        }
+    }
+    for (const QStringList& l : list_hits) {
+        for (const QString& v : l) {
+            push_unique(v);
+        }
+    }
+    for (const NumberedHit& n : numbered_hits) {
+        push_unique(n.value);
+    }
+    return result;
+}
+
+std::vector<ResolvedKeyEntry> SecretStore::resolve_api_keys(
+    ApiService service,
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    const ServiceSpec spec = service_spec_for(service);
+    std::vector<ResolvedKeyEntry> out;
+    std::unordered_set<std::string> seen;
+
+    auto append_unique = [&](const QString& lbl,
+                             const QString& val,
+                             SecretSource src,
+                             const QString& detail) {
+        const QString clean = val.trimmed();
+        if (clean.isEmpty()) {
+            return;
+        }
+        if (seen.insert(clean.toUtf8().toStdString()).second) {
+            out.push_back(ResolvedKeyEntry{lbl, clean, src, detail});
+        }
+    };
+
+    for (const auto& [var_name, val] : collect_env_var_keys(spec)) {
+        append_unique(var_name, val, SecretSource::Environment, var_name);
+    }
+
+    if (allow_keyring && is_keyring_available()) {
+        const auto kr_res = get_keyring_secret(
+            QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account));
+        if (kr_res && kr_res->has_value()) {
+            int active_idx = 0;
+            const std::vector<StoredApiKey> pool = parse_keyring_pool(**kr_res, &active_idx);
+            const QString bname = backend_name();
+            if (!pool.empty()) {
+                const int clamped = std::clamp(active_idx, 0, static_cast<int>(pool.size() - 1));
+                append_unique(pool[static_cast<std::size_t>(clamped)].label,
+                              pool[static_cast<std::size_t>(clamped)].value,
+                              SecretSource::OsKeyring, bname);
+                for (std::size_t i = 0; i < pool.size(); ++i) {
+                    if (static_cast<int>(i) != clamped) {
+                        append_unique(pool[i].label, pool[i].value, SecretSource::OsKeyring, bname);
+                    }
+                }
+            }
+        }
+    }
+
+    for (const std::filesystem::path& path : build_dotenv_candidates(extra_env_files)) {
+        const QString text = read_env_text(path);
+        if (text.isEmpty()) {
+            continue;
+        }
+        const QString path_str = QString::fromStdString(path.string());
+        for (const QString& k :
+             parse_env_file_for_named_keys(text, spec.single_env_names, spec.list_env_names)) {
+            append_unique(QStringLiteral(".env"), k, SecretSource::DotEnvFile, path_str);
+        }
+    }
+
+    return out;
+}
+
+ResolvedSecret SecretStore::resolve_api_key(
+    ApiService service,
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    const std::vector<ResolvedKeyEntry> entries =
+        resolve_api_keys(service, extra_env_files, allow_keyring);
+    if (entries.empty()) {
+        return {};
+    }
+    for (const ResolvedKeyEntry& entry : entries) {
+        if (!is_key_rate_limited(service, entry.value)) {
+            return ResolvedSecret{entry.value, entry.source, entry.source_detail};
+        }
+    }
+    // Every configured key is currently in cooldown — return highest priority so caller can try.
+    return ResolvedSecret{entries.front().value, entries.front().source,
+                          entries.front().source_detail};
+}
+
+std::vector<QString> SecretStore::resolve_api_key_values_for_retry(
+    ApiService service,
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    const std::vector<ResolvedKeyEntry> entries =
+        resolve_api_keys(service, extra_env_files, allow_keyring);
+    std::vector<QString> healthy;
+    std::vector<QString> cooled;
+    healthy.reserve(entries.size());
+    for (const ResolvedKeyEntry& entry : entries) {
+        if (is_key_rate_limited(service, entry.value)) {
+            cooled.push_back(entry.value);
+        } else {
+            healthy.push_back(entry.value);
+        }
+    }
+    healthy.insert(healthy.end(), cooled.begin(), cooled.end());
+    return healthy;
+}
+
+void SecretStore::report_key_rate_limited(ApiService service,
+                                          const QString& api_key,
+                                          int cooldown_seconds) {
+    const QString clean = api_key.trimmed();
+    if (clean.isEmpty() || cooldown_seconds <= 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto until = now + std::chrono::seconds(cooldown_seconds);
+    std::lock_guard lock(g_cooldown_mutex);
+    prune_expired_cooldowns_locked(now);
+    g_cooldowns[CooldownKey{static_cast<int>(service), clean.toUtf8().toStdString()}] = until;
+}
+
+bool SecretStore::is_key_rate_limited(ApiService service, const QString& api_key) {
+    const QString clean = api_key.trimmed();
+    if (clean.isEmpty()) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(g_cooldown_mutex);
+    prune_expired_cooldowns_locked(now);
+    const auto it =
+        g_cooldowns.find(CooldownKey{static_cast<int>(service), clean.toUtf8().toStdString()});
+    return it != g_cooldowns.end() && it->second > now;
+}
+
+void SecretStore::clear_rate_limits(ApiService service) {
+    const int target = static_cast<int>(service);
+    std::lock_guard lock(g_cooldown_mutex);
+    std::erase_if(g_cooldowns, [target](const auto& kv) { return kv.first.service_int == target; });
+}
+
+std::vector<StoredApiKey> SecretStore::list_stored_keys(ApiService service,
+                                                        int* out_active_index,
+                                                        bool allow_keyring) {
+    if (out_active_index != nullptr) {
+        *out_active_index = 0;
+    }
+    const ServiceSpec spec = service_spec_for(service);
+
+    if (allow_keyring && is_keyring_available()) {
+        const auto kr_res = get_keyring_secret(
+            QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account));
+        if (kr_res && kr_res->has_value() && !(*kr_res)->isEmpty()) {
+            return parse_keyring_pool(**kr_res, out_active_index);
+        }
+    }
+
+    const QString env_text = read_env_text(default_dotenv_path());
+    if (env_text.isEmpty()) {
+        return {};
+    }
+    const std::vector<QString> vals =
+        parse_env_file_for_named_keys(env_text, spec.single_env_names, spec.list_env_names);
+    std::vector<StoredApiKey> out;
+    out.reserve(vals.size());
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+        out.push_back(StoredApiKey{
+            i == 0 ? QStringLiteral("Default") : QStringLiteral("Key %1").arg(i + 1),
+            vals[i],
+        });
+    }
+    return out;
+}
+
+std::expected<SecretSource, QString> SecretStore::save_api_key_pool(
+    ApiService service,
+    const std::vector<StoredApiKey>& keys,
+    int active_index,
+    bool allow_keyring) {
+    std::vector<StoredApiKey> clean;
+    std::unordered_set<std::string> seen;
+    int resolved_active = 0;
+
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const QString val = keys[i].value.trimmed();
+        if (val.isEmpty()) {
+            continue;
+        }
+        const std::string utf8 = val.toUtf8().toStdString();
+        if (!seen.insert(utf8).second) {
+            continue;
+        }
+        if (static_cast<int>(i) == active_index) {
+            resolved_active = static_cast<int>(clean.size());
+        }
+        QString lbl = keys[i].label.trimmed();
+        if (lbl.isEmpty()) {
+            lbl = clean.empty() ? QStringLiteral("Default")
+                                : QStringLiteral("Key %1").arg(clean.size() + 1);
+        }
+        clean.push_back(StoredApiKey{lbl, val});
+    }
+
+    if (clean.empty()) {
+        auto clr = clear_api_keys(service, allow_keyring);
+        if (!clr) {
+            return std::unexpected(clr.error());
+        }
+        return SecretSource::None;
+    }
+
+    const ServiceSpec spec = service_spec_for(service);
+    const int clamped_active = std::clamp(resolved_active, 0, static_cast<int>(clean.size() - 1));
+
+    if (allow_keyring && is_keyring_available()) {
+        const QString payload = serialize_keyring_pool(clean, clamped_active);
+        const auto kr_res = set_keyring_secret(
+            QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account),
+            QString::fromLatin1(spec.keyring_label), payload);
+        if (kr_res) {
+            for (const QString& kname : spec.cleanup_dotenv_keys) {
+                (void)upsert_dotenv_key(default_dotenv_path(), kname, std::nullopt);
+            }
+            return SecretSource::OsKeyring;
+        }
+    }
+
+    const std::filesystem::path env_path = default_dotenv_path();
+    const QString active_val = clean[static_cast<std::size_t>(clamped_active)].value;
+    auto primary_res = upsert_dotenv_key(env_path, spec.primary_dotenv_key, active_val);
+    if (!primary_res) {
+        return std::unexpected(primary_res.error());
+    }
+
+    if (clean.size() > 1) {
+        QStringList all_vals;
+        all_vals.append(active_val);
+        for (std::size_t i = 0; i < clean.size(); ++i) {
+            if (static_cast<int>(i) != clamped_active) {
+                all_vals.append(clean[i].value);
+            }
+        }
+        auto list_res = upsert_dotenv_key(
+            env_path, spec.list_dotenv_key, all_vals.join(QLatin1Char(',')));
+        if (!list_res) {
+            return std::unexpected(list_res.error());
+        }
+    } else {
+        (void)upsert_dotenv_key(env_path, spec.list_dotenv_key, std::nullopt);
+    }
+
+    return SecretSource::DotEnvFile;
+}
+
+std::expected<SecretSource, QString> SecretStore::add_api_key(ApiService service,
+                                                              const QString& api_key,
+                                                              const QString& label,
+                                                              bool make_active,
+                                                              bool allow_keyring) {
+    const QString clean_val = api_key.trimmed();
+    if (clean_val.isEmpty()) {
+        return std::unexpected(QStringLiteral("API key cannot be empty"));
+    }
+
+    int active_idx = 0;
+    std::vector<StoredApiKey> pool = list_stored_keys(service, &active_idx, allow_keyring);
+
+    const QString clean_label = label.trimmed();
+    std::optional<std::size_t> existing_idx;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        if (pool[i].value == clean_val) {
+            existing_idx = i;
+            break;
+        }
+    }
+
+    if (existing_idx.has_value()) {
+        if (!clean_label.isEmpty()) {
+            pool[*existing_idx].label = clean_label;
+        }
+        if (make_active) {
+            active_idx = static_cast<int>(*existing_idx);
+        }
+    } else {
+        const QString assigned_label =
+            !clean_label.isEmpty()
+                ? clean_label
+                : (pool.empty() ? QStringLiteral("Default")
+                                : QStringLiteral("Key %1").arg(pool.size() + 1));
+        pool.push_back(StoredApiKey{assigned_label, clean_val});
+        if (make_active || pool.size() == 1) {
+            active_idx = static_cast<int>(pool.size() - 1);
+        }
+    }
+
+    clear_rate_limits(service);
+    return save_api_key_pool(service, pool, active_idx, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::remove_api_key_at(ApiService service,
+                                                            std::size_t index,
+                                                            bool allow_keyring) {
+    int active_idx = 0;
+    std::vector<StoredApiKey> pool = list_stored_keys(service, &active_idx, allow_keyring);
+    if (index >= pool.size()) {
+        return std::unexpected(QStringLiteral("Key index out of range"));
+    }
+
+    pool.erase(pool.begin() + static_cast<std::ptrdiff_t>(index));
+    if (pool.empty()) {
+        return clear_api_keys(service, allow_keyring);
+    }
+    if (static_cast<int>(index) == active_idx) {
+        active_idx = 0;
+    } else if (static_cast<int>(index) < active_idx) {
+        --active_idx;
+    }
+
+    auto res = save_api_key_pool(service, pool, active_idx, allow_keyring);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
+}
+
+std::expected<void, QString> SecretStore::set_active_api_key(ApiService service,
+                                                             std::size_t index,
+                                                             bool allow_keyring) {
+    int active_idx = 0;
+    std::vector<StoredApiKey> pool = list_stored_keys(service, &active_idx, allow_keyring);
+    if (index >= pool.size()) {
+        return std::unexpected(QStringLiteral("Key index out of range"));
+    }
+    clear_rate_limits(service);
+    auto res = save_api_key_pool(service, pool, static_cast<int>(index), allow_keyring);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
+}
+
+std::expected<void, QString> SecretStore::clear_api_keys(ApiService service, bool allow_keyring) {
+    const ServiceSpec spec = service_spec_for(service);
+    QString first_err;
+    if (allow_keyring && is_keyring_available()) {
+        if (auto kr_res = delete_keyring_secret(
+                QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account));
+            !kr_res) {
+            first_err = kr_res.error();
+        }
+    }
+    for (const QString& kname : spec.cleanup_dotenv_keys) {
+        if (auto env_res = upsert_dotenv_key(default_dotenv_path(), kname, std::nullopt);
+            !env_res && first_err.isEmpty()) {
+            first_err = env_res.error();
+        }
+    }
+    clear_rate_limits(service);
+    if (!first_err.isEmpty()) {
+        return std::unexpected(first_err);
+    }
+    return {};
+}
+
+ResolvedSecret SecretStore::resolve_gemini_api_key(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    return resolve_api_key(ApiService::Gemini, extra_env_files, allow_keyring);
+}
+
+std::expected<SecretSource, QString> SecretStore::save_gemini_api_key(const QString& api_key,
+                                                                      bool allow_keyring) {
+    return add_api_key(ApiService::Gemini, api_key, {}, true, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::clear_gemini_api_key(bool allow_keyring) {
+    return clear_api_keys(ApiService::Gemini, allow_keyring);
+}
+
+ResolvedSecret SecretStore::resolve_openalex_api_key(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    return resolve_api_key(ApiService::OpenAlex, extra_env_files, allow_keyring);
+}
+
+std::expected<SecretSource, QString> SecretStore::save_openalex_api_key(const QString& api_key,
+                                                                        bool allow_keyring) {
+    return add_api_key(ApiService::OpenAlex, api_key, {}, true, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::clear_openalex_api_key(bool allow_keyring) {
+    return clear_api_keys(ApiService::OpenAlex, allow_keyring);
+}
+
+ResolvedSecret SecretStore::resolve_semantic_scholar_api_key(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    return resolve_api_key(ApiService::SemanticScholar, extra_env_files, allow_keyring);
+}
+
+std::expected<SecretSource, QString> SecretStore::save_semantic_scholar_api_key(
+    const QString& api_key,
+    bool allow_keyring) {
+    return add_api_key(ApiService::SemanticScholar, api_key, {}, true, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::clear_semantic_scholar_api_key(bool allow_keyring) {
+    return clear_api_keys(ApiService::SemanticScholar, allow_keyring);
+}
+
+}  // namespace mouse

@@ -67,6 +67,10 @@ struct ResolvedRefMetadata {
 [[nodiscard]] std::expected<CrossRefWork, QString> parse_semanticscholar_work_json(
     const QByteArray& json_bytes);
 
+/// Parses a Semantic Scholar Graph API JSON response's `references` array.
+[[nodiscard]] std::expected<std::vector<PaperReference>, QString>
+parse_semanticscholar_references_json(const QByteArray& json_bytes);
+
 /// Parses a `doi.org` CSL-JSON response into `CrossRefWork`.
 [[nodiscard]] std::expected<CrossRefWork, QString> parse_csl_json(
     const QByteArray& json_bytes);

@@ -3,6 +3,7 @@
 #endif
 
 #include "database.hpp"
+#include "search_query.hpp"
 
 #include <array>
 #include <cassert>
@@ -1634,6 +1635,825 @@ void test_merge_documents() {
     assert(dups_out == "[\"/tmp/extra_dup.pdf\"]");
 }
 
+void test_delete_documents() {
+    TempDir tmp;
+    const auto db_path = tmp.path / "delete.db";
+    const auto pdf_d1 = tmp.path / "d1.pdf";
+    const auto pdf_d2 = tmp.path / "d2.pdf";
+    const auto pdf_keep = tmp.path / "keeper.pdf";
+    for (const auto& p : {pdf_d1, pdf_d2, pdf_keep}) {
+        std::ofstream f(p, std::ios::binary);
+        f << "%PDF-1.4 test";
+    }
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            fulltext_format TEXT NOT NULL DEFAULT 'None',
+            pdftotext_content TEXT,
+            tex_content TEXT,
+            tags TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            duplicate_paths TEXT,
+            processing_status TEXT NOT NULL DEFAULT 'Parsed',
+            document_type TEXT NOT NULL DEFAULT 'document',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            role TEXT NOT NULL,
+            file_size_bytes INTEGER NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_projections (
+            document_id TEXT PRIMARY KEY,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_projections_bhtsne (
+            document_id TEXT PRIMARY KEY,
+            x REAL NOT NULL,
+            y REAL NOT NULL
+        );
+        CREATE TABLE document_embeddings (
+            document_id TEXT PRIMARY KEY,
+            embedding BLOB NOT NULL,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_chunks (
+            document_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            chunk_text TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            model TEXT NOT NULL,
+            PRIMARY KEY (document_id, chunk_idx),
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE document_chunk_projections (
+            document_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            x REAL NOT NULL,
+            y REAL NOT NULL,
+            PRIMARY KEY (document_id, chunk_idx),
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE duplicate_candidates (
+            doc_id_a TEXT NOT NULL,
+            doc_id_b TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            confidence REAL NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Pending',
+            PRIMARY KEY (doc_id_a, doc_id_b),
+            FOREIGN KEY(doc_id_a) REFERENCES documents(id) ON DELETE CASCADE,
+            FOREIGN KEY(doc_id_b) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id),
+            FOREIGN KEY(source_document_id) REFERENCES documents(id) ON DELETE CASCADE
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+    )sql");
+
+    auto insert_doc = [&](const char* id, const std::filesystem::path& p, const char* fname,
+                          const char* title) {
+        sqlite3_stmt* st = nullptr;
+        assert(sqlite3_prepare_v2(
+                   db.get(),
+                   "INSERT INTO documents (id, file_path, file_name, title, year) "
+                   "VALUES (?1, ?2, ?3, ?4, 2024)",
+                   -1, &st, nullptr) == SQLITE_OK);
+        mouse::StmtPtr g(st);
+        const std::string p_str = p.string();
+        assert(sqlite3_bind_text(st, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(st, 2, p_str.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(st, 3, fname, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_bind_text(st, 4, title, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+        assert(sqlite3_step(st) == SQLITE_DONE);
+    };
+    insert_doc("d1", pdf_d1, "d1.pdf", "Delete Me One");
+    insert_doc("d2", pdf_d2, "d2.pdf", "Delete Me Two");
+    insert_doc("keeper", pdf_keep, "keeper.pdf", "Keep Me");
+
+    exec_sql(db.get(), R"sql(
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('d1', 0, 'Ada', 'Lovelace'),
+               ('d2', 0, 'Grace', 'Hopper'),
+               ('keeper', 0, 'Alan', 'Turing');
+        INSERT INTO document_keywords (document_id, keyword)
+        VALUES ('d1', 'wavelets'), ('d2', 'frames'), ('keeper', 'logic');
+        INSERT INTO document_files (document_id, file_path, role, file_size_bytes)
+        VALUES ('d1', '/tmp/d1.pdf', 'Journal', 100),
+               ('keeper', '/tmp/keeper.pdf', 'Journal', 100);
+        INSERT INTO document_projections (document_id, x, y)
+        VALUES ('d1', 0.1, 0.2), ('keeper', 0.5, 0.6);
+        INSERT INTO document_projections_bhtsne (document_id, x, y)
+        VALUES ('d1', 1.1, 1.2), ('d2', 2.1, 2.2), ('keeper', 3.1, 3.2);
+        INSERT INTO document_chunk_projections (document_id, chunk_idx, x, y)
+        VALUES ('d1', 0, 0.2, 0.3), ('keeper', 0, 0.7, 0.8);
+        INSERT INTO duplicate_candidates (doc_id_a, doc_id_b, kind, confidence, reason)
+        VALUES ('d1', 'keeper', 'TitleMatch', 0.9, 'test'),
+               ('d2', 'd1', 'TitleMatch', 0.8, 'test');
+        INSERT INTO references_graph (id, source_document_id, raw_citation, resolved_document_id)
+        VALUES ('r_keep_to_d1', 'keeper', 'Lovelace 2024', 'd1'),
+               ('r_d1_to_keep', 'd1', 'Turing 2024', 'keeper');
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        VALUES ('d1', 'Delete Me One', 'Ada Lovelace', '', '', '[]'),
+               ('d2', 'Delete Me Two', 'Grace Hopper', '', '', '[]'),
+               ('keeper', 'Keep Me', 'Alan Turing', '', '', '[]');
+    )sql");
+    insert_embedding(db.get(), "d1", {1.0f, 0.0f, 0.0f, 0.0f});
+    insert_embedding(db.get(), "keeper", {0.0f, 1.0f, 0.0f, 0.0f});
+    insert_chunk(db.get(), "d1", 0, "gemini-embedding-2", {1.0f, 0.0f, 0.0f, 0.0f});
+    insert_chunk(db.get(), "keeper", 0, "gemini-embedding-2", {0.0f, 1.0f, 0.0f, 0.0f});
+    db.reset();
+
+    const auto del_res =
+        mouse::Database::delete_documents(db_path, {"d1", "d2", "d1", "nonexistent"});
+    assert(del_res.has_value());
+    assert(*del_res == 2);
+
+    {
+        auto opened = mouse::Database::open_readonly(db_path);
+        assert(opened.has_value());
+        const auto d1_det = opened->get_paper_details("d1");
+        assert(d1_det.has_value() && !d1_det->has_value());
+        const auto d2_det = opened->get_paper_details("d2");
+        assert(d2_det.has_value() && !d2_det->has_value());
+        const auto keep_det = opened->get_paper_details("keeper");
+        assert(keep_det.has_value() && keep_det->has_value());
+        assert((*keep_det)->in_library_references_count == 0);
+        assert((*keep_det)->in_library_cited_by_count == 0);
+    }
+
+    // Verify all auxiliary tables and FTS are clean for d1/d2 and intact for keeper
+    sqlite3* ro = nullptr;
+    assert(sqlite3_open_v2(db_path.c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    mouse::SqlitePtr ro_guard(ro);
+    auto count_sql = [&](const char* sql) -> int {
+        sqlite3_stmt* st = nullptr;
+        assert(sqlite3_prepare_v2(ro, sql, -1, &st, nullptr) == SQLITE_OK);
+        mouse::StmtPtr g(st);
+        assert(sqlite3_step(st) == SQLITE_ROW);
+        return sqlite3_column_int(st, 0);
+    };
+    assert(count_sql("SELECT COUNT(*) FROM documents") == 1);
+    assert(count_sql("SELECT COUNT(*) FROM documents_fts WHERE id IN ('d1','d2')") == 0);
+    assert(count_sql("SELECT COUNT(*) FROM documents_fts WHERE id = 'keeper'") == 1);
+    assert(count_sql("SELECT COUNT(*) FROM document_authors WHERE document_id IN ('d1','d2')") == 0);
+    assert(count_sql("SELECT COUNT(*) FROM document_authors WHERE document_id = 'keeper'") == 1);
+    assert(count_sql("SELECT COUNT(*) FROM document_keywords WHERE document_id IN ('d1','d2')") ==
+           0);
+    assert(count_sql("SELECT COUNT(*) FROM document_files WHERE document_id IN ('d1','d2')") == 0);
+    assert(count_sql("SELECT COUNT(*) FROM document_projections WHERE document_id IN ('d1','d2')") ==
+           0);
+    assert(
+        count_sql(
+            "SELECT COUNT(*) FROM document_projections_bhtsne WHERE document_id IN ('d1','d2')") ==
+        0);
+    assert(count_sql("SELECT COUNT(*) FROM document_embeddings WHERE document_id IN ('d1','d2')") ==
+           0);
+    assert(count_sql("SELECT COUNT(*) FROM document_chunks WHERE document_id IN ('d1','d2')") == 0);
+    assert(count_sql(
+               "SELECT COUNT(*) FROM document_chunk_projections WHERE document_id IN ('d1','d2')") ==
+           0);
+    assert(count_sql("SELECT COUNT(*) FROM duplicate_candidates") == 0);
+    assert(count_sql("SELECT COUNT(*) FROM references_graph WHERE source_document_id = 'd1'") == 0);
+    assert(count_sql("SELECT COUNT(*) FROM references_graph WHERE source_document_id = 'keeper' "
+                     "AND resolved_document_id IS NULL") == 1);
+    ro_guard.reset();
+
+    // Verify PDF files on disk were NOT deleted
+    assert(std::filesystem::exists(pdf_d1));
+    assert(std::filesystem::exists(pdf_d2));
+    assert(std::filesystem::exists(pdf_keep));
+
+    // Also verify minimal schema without ON DELETE CASCADE or optional tables
+    const auto min_db_path = tmp.path / "minimal_delete.db";
+    sqlite3* min_raw = nullptr;
+    assert(sqlite3_open(min_db_path.c_str(), &min_raw) == SQLITE_OK);
+    mouse::SqlitePtr min_db(min_raw);
+    exec_sql(min_db.get(), R"sql(
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id)
+        );
+        INSERT INTO documents (id, file_path, file_name, title)
+        VALUES ('m1', '/tmp/m1.pdf', 'm1.pdf', 'Minimal One'),
+               ('m2', '/tmp/m2.pdf', 'm2.pdf', 'Minimal Two');
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('m1', 0, 'A', 'B'), ('m2', 0, 'C', 'D');
+        INSERT INTO references_graph (id, source_document_id, resolved_document_id)
+        VALUES ('r1', 'm2', 'm1'), ('r2', 'm1', 'm2');
+    )sql");
+    min_db.reset();
+
+    const auto min_res = mouse::Database::delete_documents(min_db_path, {"m1"});
+    assert(min_res.has_value() && *min_res == 1);
+
+    sqlite3* min_ro = nullptr;
+    assert(sqlite3_open_v2(min_db_path.c_str(), &min_ro, SQLITE_OPEN_READONLY, nullptr) ==
+           SQLITE_OK);
+    mouse::SqlitePtr min_ro_guard(min_ro);
+    auto min_count = [&](const char* sql) -> int {
+        sqlite3_stmt* st = nullptr;
+        assert(sqlite3_prepare_v2(min_ro, sql, -1, &st, nullptr) == SQLITE_OK);
+        mouse::StmtPtr g(st);
+        assert(sqlite3_step(st) == SQLITE_ROW);
+        return sqlite3_column_int(st, 0);
+    };
+    assert(min_count("SELECT COUNT(*) FROM documents") == 1);
+    assert(min_count("SELECT COUNT(*) FROM document_authors WHERE document_id = 'm1'") == 0);
+    assert(min_count("SELECT COUNT(*) FROM document_authors WHERE document_id = 'm2'") == 1);
+    assert(min_count("SELECT COUNT(*) FROM references_graph WHERE source_document_id = 'm1'") == 0);
+    assert(min_count("SELECT COUNT(*) FROM references_graph WHERE source_document_id = 'm2' AND "
+                     "resolved_document_id IS NULL") == 1);
+}
+
+void test_complex_query_parser() {
+    {
+        const auto q = mouse::parse_search_query(
+            "author:wapenaar venue:geophysics year:2015..2024 tag:fwi");
+        assert(q.root.has_value());
+        assert(q.has_structured_filters);
+        assert(!q.has_boolean_ops);
+        assert(q.warnings.empty());
+        assert(q.chips.size() == 4);
+        assert(q.chips[0].key_label == "author" && q.chips[0].value_label == "wapenaar" &&
+               !q.chips[0].negated);
+        assert(q.chips[1].key_label == "venue" && q.chips[1].value_label == "geophysics");
+        assert(q.chips[2].key_label == "year" && q.chips[2].value_label == "2015..2024");
+        assert(q.chips[3].key_label == "tag" && q.chips[3].value_label == "fwi");
+    }
+
+    assert(mouse::format_filter_token("author", "Kees Wapenaar") == "author:\"Kees Wapenaar\"");
+    assert(mouse::format_filter_token("venue", "SEG", true) == "-venue:SEG");
+
+    {
+        const auto y1 = mouse::parse_year_range("2024");
+        assert(y1.valid && y1.min_year == 2024 && y1.max_year == 2024);
+        const auto y2 = mouse::parse_year_range("2015..2024");
+        assert(y2.valid && y2.min_year == 2015 && y2.max_year == 2024);
+        const auto y3 = mouse::parse_year_range("2015-2024");
+        assert(y3.valid && y3.min_year == 2015 && y3.max_year == 2024);
+        const auto y4 = mouse::parse_year_range("2024..2015");
+        assert(y4.valid && y4.min_year == 2015 && y4.max_year == 2024);
+        const auto y5 = mouse::parse_year_range("2018..");
+        assert(y5.valid && y5.min_year == 2018 && !y5.max_year.has_value());
+        const auto y6 = mouse::parse_year_range("..2015");
+        assert(y6.valid && !y6.min_year.has_value() && y6.max_year == 2015);
+        const auto y7 = mouse::parse_year_range(">=2020");
+        assert(y7.valid && y7.min_year == 2020 && !y7.max_year.has_value());
+        const auto y8 = mouse::parse_year_range(">2020");
+        assert(y8.valid && y8.min_year == 2021 && !y8.max_year.has_value());
+        const auto y9 = mouse::parse_year_range("<=2010");
+        assert(y9.valid && !y9.min_year.has_value() && y9.max_year == 2010);
+        const auto y10 = mouse::parse_year_range("<2010");
+        assert(y10.valid && !y10.min_year.has_value() && y10.max_year == 2009);
+        const auto y_bad = mouse::parse_year_range("abc");
+        assert(!y_bad.valid);
+    }
+
+    {
+        const auto q = mouse::parse_search_query("a OR b c");
+        assert(q.root.has_value() && q.has_boolean_ops);
+        assert(q.root->kind == mouse::QueryNode::Kind::Or);
+        assert(q.root->children.size() == 2);
+        assert(q.root->children[0].kind == mouse::QueryNode::Kind::Predicate);
+        assert(q.root->children[1].kind == mouse::QueryNode::Kind::And);
+    }
+
+    {
+        const auto q = mouse::parse_search_query(
+            "(seismic OR acoustic) -elastic -venue:seg 3-D cited-by:ravasi is:needs-review");
+        assert(q.root.has_value() && q.has_boolean_ops);
+        assert(q.warnings.empty());
+        assert(q.chips.size() == 3);
+        assert(q.chips[0].key_label == "venue" && q.chips[0].negated);
+        assert(q.chips[1].key_label == "cited-by" && !q.chips[1].negated);
+        assert(q.chips[2].key_label == "is" && q.chips[2].value_label == "needs-review");
+    }
+
+    {
+        // Lowercase boolean words and unknown colons remain FreeText
+        const auto q = mouse::parse_search_query("time and space or foo:bar");
+        assert(q.root.has_value() && !q.has_boolean_ops && !q.has_structured_filters);
+        assert(q.root->kind == mouse::QueryNode::Kind::And);
+        assert(q.root->children.size() == 5);
+    }
+
+    {
+        // Malformed / mid-typing queries never crash
+        for (const char* bad : {"", "   ", "(", ")", "AND OR", "author:", "-", "year:abc has:xyz"}) {
+            const auto q = mouse::parse_search_query(bad);
+            (void)q;
+        }
+        const auto w = mouse::parse_search_query("year:abc has:xyz is:bad");
+        assert(w.warnings.size() == 3);
+        const auto unclosed = mouse::parse_search_query("\"full wave");
+        assert(unclosed.root.has_value());
+        assert(unclosed.root->predicate.exact && unclosed.root->predicate.value == "full wave");
+    }
+
+    {
+        const std::string raw = "author:chan year:2024 seismic";
+        const auto q = mouse::parse_search_query(raw);
+        assert(q.chips.size() == 2);
+        assert(mouse::remove_query_span(raw, q.chips[1].span_start, q.chips[1].span_end) ==
+               "author:chan seismic");
+
+        const std::string with_and = "author:chan AND year:2024";
+        const auto q2 = mouse::parse_search_query(with_and);
+        assert(q2.chips.size() == 2);
+        assert(mouse::remove_query_span(with_and, q2.chips[0].span_start, q2.chips[0].span_end) ==
+               "year:2024");
+    }
+
+    {
+        const auto c1 = mouse::analyze_completion_context("venue:geo", 9, false);
+        assert(c1.mode == mouse::CompletionContext::Mode::QualifierValue);
+        assert(c1.qualifier == mouse::QualifierKind::Venue);
+        assert(c1.prefix == "geo");
+        assert(c1.replace_start == 6 && c1.replace_end == 9);
+
+        const auto c2 = mouse::analyze_completion_context("author:\"Kees", 12, false);
+        assert(c2.mode == mouse::CompletionContext::Mode::QualifierValue);
+        assert(c2.qualifier == mouse::QualifierKind::Author);
+        assert(c2.prefix == "Kees");
+
+        const auto c3 = mouse::analyze_completion_context("seismic", 7, false);
+        assert(c3.mode == mouse::CompletionContext::Mode::None);
+
+        const auto c4 = mouse::analyze_completion_context("au", 2, true);
+        assert(c4.mode == mouse::CompletionContext::Mode::QualifierKey);
+        assert(c4.prefix == "au");
+        assert(c4.replace_start == 0 && c4.replace_end == 2);
+        assert(!c4.passive);
+
+        const auto c5 = mouse::analyze_completion_context("author: wap", 11, false);
+        assert(c5.mode == mouse::CompletionContext::Mode::QualifierValue);
+        assert(c5.qualifier == mouse::QualifierKind::Author);
+        assert(c5.prefix == "wap");
+        assert(c5.replace_start == 7 && c5.replace_end == 11);
+        assert(!c5.passive);
+
+        const auto c6 = mouse::analyze_completion_context("au", 2, false);
+        assert(c6.mode == mouse::CompletionContext::Mode::QualifierKey);
+        assert(c6.prefix == "au");
+        assert(c6.passive);
+
+        const auto c7 = mouse::analyze_completion_context("seismic", 7, false);
+        assert(c7.mode == mouse::CompletionContext::Mode::None);
+    }
+}
+
+void test_complex_sql_search_and_facets() {
+    TempDir dir;
+    const auto db_path = dir.path / "complex_search.db";
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            publication_date TEXT,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            journal TEXT,
+            volume TEXT,
+            pages TEXT,
+            publisher TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            pdftotext_content TEXT,
+            tex_content TEXT,
+            decompiled_content TEXT,
+            file_size_bytes INTEGER NOT NULL DEFAULT 0,
+            processing_status TEXT NOT NULL DEFAULT 'Enriched',
+            tags TEXT,
+            document_type TEXT NOT NULL DEFAULT 'article'
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE TABLE document_chunks (
+            document_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            chunk_text TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            model TEXT NOT NULL,
+            PRIMARY KEY (document_id, chunk_idx)
+        );
+        CREATE TABLE references_graph (
+            id TEXT NOT NULL,
+            source_document_id TEXT NOT NULL,
+            raw_citation TEXT,
+            title TEXT,
+            authors_json TEXT,
+            year INTEGER,
+            venue TEXT,
+            doi TEXT,
+            arxiv_id TEXT,
+            resolved_document_id TEXT,
+            PRIMARY KEY (source_document_id, id)
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, year, venue, venue_short,
+                               publisher, doi, arxiv_id, abstract_text, fulltext_content,
+                               tex_content, processing_status, tags, document_type)
+        VALUES
+            ('p1', '/tmp/p1.pdf', 'p1.pdf', 'Nonlinear Seismic Inversion', 1986,
+             'Geophysics', 'Geophysics', 'SEG', '10.1190/tarantola86', NULL,
+             'Classic nonlinear inversion theory.', 'Full text derivation here.',
+             NULL, 'Enriched', '["fwi","landmark"]', 'article'),
+            ('p2', '/tmp/p2.pdf', 'p2.pdf', 'Acoustic Full Waveform Inversion with Optimal Transport', 2021,
+             'Geophysics', 'Geophysics', 'SEG', '10.1190/chan21', '2101.00001',
+             'Optimal transport mitigates cycle skipping.', 'Appendix proves convexity.',
+             '\\section{Intro} TeX source', 'Parsed', '["fwi","enriched_by:api","ot"]', 'article'),
+            ('p3', '/tmp/p3.pdf', 'p3.pdf', 'Elastic Marchenko Redatuming', 2023,
+             'Geophysical Journal International', 'GJI', 'OUP', NULL, '2305.01234',
+             'Elastic wavefield retrieval.', 'Marchenko focusing functions.',
+             NULL, 'Parsed', '["marchenko","enrich:api_attempted"]', 'preprint'),
+            ('p4', '', 'p4.pdf', 'Unresolved Draft Notes', 2018,
+             'Workshop Proceedings', '', 'IEEE', NULL, NULL,
+             '', '', NULL, 'Parsed', '["extracted:local"]', 'inproceedings');
+
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('p1', 0, 'Albert', 'Tarantola'),
+               ('p2', 0, 'Wei', 'Chan'),
+               ('p3', 0, 'Kees', 'Wapenaar'),
+               ('p4', 0, 'Alice', 'Smith');
+
+        INSERT INTO document_keywords (document_id, keyword)
+        VALUES ('p1', 'inverse theory'), ('p2', 'optimal transport'), ('p3', 'marchenko');
+
+        INSERT INTO document_chunks (document_id, chunk_idx, chunk_text, embedding, model)
+        VALUES ('p2', 0, 'chunk', X'0000803F', 'gemini-embedding-2');
+
+        INSERT INTO references_graph (id, source_document_id, raw_citation, title, year, doi, resolved_document_id)
+        VALUES ('r1', 'p2', 'Tarantola 1986', 'Nonlinear Seismic Inversion', 1986, '10.1190/tarantola86', 'p1'),
+               ('r2', 'p3', 'Chan 2021', 'Acoustic Full Waveform Inversion with Optimal Transport', 2021, '10.1190/chan21', 'p2');
+
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        SELECT id, title, '', COALESCE(abstract_text, ''), COALESCE(fulltext_content, ''), COALESCE(tags, '')
+        FROM documents;
+    )sql");
+    db.reset();
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    // Combined filters
+    {
+        auto r = opened->search("author:chan year:2020..2024 venue:geophysics");
+        assert(r.has_value() && r->size() == 1 && (*r)[0].id == "p2");
+    }
+
+    // Boolean + negation
+    {
+        auto r = opened->search("(seismic OR acoustic OR marchenko) -elastic");
+        assert(r.has_value() && r->size() == 2);
+    }
+    {
+        auto r = opened->search("-author:chan year:>=2020");
+        assert(r.has_value() && r->size() == 1 && (*r)[0].id == "p3");
+    }
+    {
+        auto r = opened->search("NOT (year:<2020)");
+        assert(r.has_value() && r->size() == 2);
+    }
+
+    // has: predicates
+    assert(opened->search("has:pdf")->size() == 3);
+    assert(opened->search("has:abstract")->size() == 3);
+    assert(opened->search("has:text")->size() == 3);
+    assert(opened->search("has:tex")->size() == 1);
+    assert(opened->search("has:doi")->size() == 2);
+    assert(opened->search("has:arxiv")->size() == 2);
+    assert(opened->search("has:embeddings")->size() == 1);
+    assert(opened->search("has:refs")->size() == 2);
+    assert(opened->search("has:citations")->size() == 2);
+
+    // is: predicates
+    assert(opened->search("is:enriched")->size() == 2);
+    assert(opened->search("is:unresolved")->size() == 1);
+    assert(opened->search("is:pending")->size() == 1);
+    assert(opened->search("is:needs-review")->size() == 2);
+    assert(opened->search("-is:enriched")->size() == 2);
+
+    // tag, type, publisher, doi, arxiv, keyword
+    assert(opened->search("tag:fwi")->size() == 2);
+    assert(opened->search("type:preprint")->size() == 1);
+    assert(opened->search("publisher:seg")->size() == 2);
+    assert(opened->search("doi:10.1190/chan21")->size() == 1);
+    assert(opened->search("arxiv:2305.01234")->size() == 1);
+    assert(opened->search("keyword:\"optimal transport\"")->size() == 1);
+
+    // Citation graph predicates
+    {
+        auto r = opened->search("cites:tarantola");
+        assert(r.has_value() && r->size() == 1 && (*r)[0].id == "p2");
+    }
+    {
+        auto r = opened->search("cites:\"Nonlinear Seismic Inversion\"");
+        assert(r.has_value() && r->size() == 1 && (*r)[0].id == "p2");
+    }
+    {
+        auto r = opened->search("cited-by:chan");
+        assert(r.has_value() && r->size() == 1 && (*r)[0].id == "p1");
+    }
+
+    // Snippets with complex query ignore metadata filters and match text:
+    {
+        const auto snips =
+            opened->get_search_snippets("p2", "author:chan year:2021 text:appendix", mouse::SearchField::DefaultFields);
+        assert(!snips.empty());
+        assert(snips[0].field == QStringLiteral("Text"));
+        assert(snips[0].search_term.compare(QStringLiteral("Appendix"), Qt::CaseInsensitive) == 0);
+    }
+
+    // Facets
+    {
+        const auto facets = opened->get_search_facets();
+        assert(facets.authors.size() == 4);
+        assert(facets.venues.size() == 3);
+        assert(facets.keywords.size() == 3);
+        assert(!facets.tags.empty());
+        assert(!facets.types.empty());
+        assert(facets.publishers.size() == 3);
+        assert(facets.min_year == 1986);
+        assert(facets.max_year == 2023);
+    }
+}
+
+void insert_chunk_with_text(sqlite3* db,
+                            const char* doc_id,
+                            int chunk_idx,
+                            const char* chunk_text,
+                            const char* model,
+                            std::array<float, 4> vec) {
+    sqlite3_stmt* stmt = nullptr;
+    assert(sqlite3_prepare_v2(
+               db,
+               "INSERT INTO document_chunks (document_id, chunk_idx, chunk_text, embedding, model) "
+               "VALUES (?1, ?2, ?3, ?4, ?5)",
+               -1, &stmt, nullptr) == SQLITE_OK);
+    mouse::StmtPtr guard(stmt);
+    assert(sqlite3_bind_text(stmt, 1, doc_id, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_int(stmt, 2, chunk_idx) == SQLITE_OK);
+    assert(sqlite3_bind_text(stmt, 3, chunk_text, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_blob(stmt, 4, vec.data(), static_cast<int>(vec.size() * sizeof(float)),
+                             SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_bind_text(stmt, 5, model, -1, SQLITE_TRANSIENT) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+}
+
+void test_ai_hybrid_search_and_snippets() {
+    TempDir tmp;
+    const auto db_path = tmp.path / "ai_hybrid.db";
+
+    sqlite3* raw = nullptr;
+    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    mouse::SqlitePtr db(raw);
+
+    exec_sql(db.get(), R"sql(
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            file_path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            has_et_al INTEGER NOT NULL DEFAULT 0,
+            year INTEGER,
+            venue TEXT,
+            venue_short TEXT,
+            abstract_text TEXT,
+            fulltext_content TEXT,
+            processing_status TEXT,
+            tags TEXT
+        );
+        CREATE TABLE document_authors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            first_name TEXT NOT NULL,
+            last_name TEXT NOT NULL
+        );
+        CREATE TABLE document_keywords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id TEXT NOT NULL,
+            keyword TEXT NOT NULL
+        );
+        CREATE TABLE document_chunks (
+            document_id TEXT NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            chunk_text TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            model TEXT NOT NULL,
+            PRIMARY KEY (document_id, chunk_idx)
+        );
+        CREATE VIRTUAL TABLE documents_fts USING fts5(
+            id UNINDEXED,
+            title,
+            authors,
+            abstract_text,
+            fulltext_content,
+            tags,
+            tokenize = 'porter unicode61'
+        );
+
+        INSERT INTO documents (id, file_path, file_name, title, year, venue, abstract_text, fulltext_content, processing_status, tags)
+        VALUES
+            ('waz_paper', '/tmp/waz.pdf', 'waz.pdf',
+             'Amplitude-preserving 3D reverse time migration', 2007, 'Geophysics',
+             'We review 3D reverse time migration for wide-azimuth marine acquisition.',
+             'Long introduction followed by derivation of true amplitude diffraction-stack weights for 3D WAZ RTM imaging.',
+             'Enriched', '["enriched_by:api"]'),
+            ('acoustic_paper', '/tmp/ac.pdf', 'ac.pdf',
+             'Acoustic Marchenko imaging', 2019, 'Geophysics',
+             'Marchenko focusing functions for internal multiples.',
+             'Standard acoustic Marchenko imaging without wide-azimuth diffraction weights.',
+             'Enriched', '["enriched_by:api"]'),
+            ('old_rtm', '/tmp/old.pdf', 'old.pdf',
+             'Kirchhoff migration weights in 2D', 1998, 'Geophysics',
+             'Classical 2D diffraction-stack migration weights.',
+             '2D asymptotic diffraction-stack theory.',
+             'Pending', '[]');
+
+        INSERT INTO document_authors (document_id, position, first_name, last_name)
+        VALUES ('waz_paper', 0, 'Yu', 'Zhang'),
+               ('acoustic_paper', 0, 'Kees', 'Wapenaar'),
+               ('old_rtm', 0, 'N.', 'Bleistein');
+
+        INSERT INTO documents_fts (id, title, authors, abstract_text, fulltext_content, tags)
+        SELECT id, title, '', COALESCE(abstract_text, ''), COALESCE(fulltext_content, ''), COALESCE(tags, '')
+        FROM documents;
+    )sql");
+
+    const std::string long_pad(500, ' ');
+    const std::string chunk0_text =
+        "Title: Amplitude-preserving 3D reverse time migration\n"
+        "Authors: Yu Zhang\n"
+        "Year: 2007\n"
+        "Venue: Geophysics\n\n"
+        "Abstract: Introduction to seismic depth imaging." +
+        long_pad +
+        "Section 3 derives true amplitude diffraction-stack weights for 3D WAZ RTM in heterogeneous media.";
+    insert_chunk_with_text(db.get(), "waz_paper", 0, chunk0_text.c_str(), "gemini-embedding-2",
+                           {0.96f, 0.28f, 0.0f, 0.0f});
+    insert_chunk_with_text(db.get(), "waz_paper", 1,
+                           "Numerical tests confirm balanced WAZ illumination angles.",
+                           "gemini-embedding-2", {0.80f, 0.60f, 0.0f, 0.0f});
+    insert_chunk_with_text(db.get(), "acoustic_paper", 0,
+                           "Acoustic Marchenko Green function retrieval.",
+                           "gemini-embedding-2", {0.20f, 0.98f, 0.0f, 0.0f});
+    insert_chunk_with_text(db.get(), "old_rtm", 0,
+                           "Classical 2D diffraction-stack imaging.",
+                           "gemini-embedding-2", {0.95f, 0.31f, 0.0f, 0.0f});
+    db.reset();
+
+    auto opened = mouse::Database::open_readonly(db_path);
+    assert(opened.has_value());
+
+    // Hybrid query favors waz_paper via chunk cosine + multi-term FTS ("diffraction-stack", "WAZ", "RTM").
+    mouse::AiHybridQuery hq;
+    hq.query_embeddings = {{1.0f, 0.0f, 0.0f, 0.0f}};
+    hq.lexical_terms = {"diffraction-stack", "true amplitude", "WAZ", "RTM"};
+
+    const auto res = opened->search_hybrid_ai(hq, 50);
+    assert(res.has_value());
+    assert(!res->papers.empty());
+    assert(res->papers[0].id == QStringLiteral("waz_paper"));
+    assert(res->papers[0].similarity.has_value() && *res->papers[0].similarity > 0.7);
+    assert(res->papers[0].raw_similarity.has_value() && *res->papers[0].raw_similarity > 0.9);
+    assert(res->embedded_doc_count == 3);
+    assert(res->lexical_hit_count >= 2);
+    assert(!res->relaxed_inferred_filters);
+
+    // Top chunks hydrated in Pass 2 contain the full chunk text and build focused AI snippets.
+    const auto it = res->top_chunks.find("waz_paper");
+    assert(it != res->top_chunks.end() && !it->second.empty());
+
+    QString anchor;
+    const QString excerpt = mouse::Database::extract_focused_excerpt(
+        it->second[0].chunk_text, hq.lexical_terms, 220, &anchor);
+    assert(excerpt.contains(QStringLiteral("diffraction-stack weights")));
+    assert(excerpt.contains(QStringLiteral("WAZ RTM")));
+    assert(!excerpt.startsWith(QStringLiteral("Title:")));
+    assert(!anchor.isEmpty());
+
+    const auto snips = mouse::Database::build_ai_chunk_snippets(
+        it->second, hq.lexical_terms,
+        QStringLiteral("Derives diffraction-stack weights for 3D WAZ RTM."));
+    assert(snips.size() >= 2);
+    assert(snips[0].field == QStringLiteral("AI Summary"));
+    assert(snips[1].field.startsWith(QStringLiteral("AI Passage")));
+    assert(snips[1].html.contains(QStringLiteral("<b>")));
+    assert(!snips[1].search_term.isEmpty());
+    assert(!snips[1].context_plain.isEmpty());
+
+    // Overly narrow LLM-inferred filter automatically relaxes while respecting explicit filters.
+    mouse::AiHybridQuery relaxed_q = hq;
+    relaxed_q.explicit_filter_query = "year:>=2000";
+    relaxed_q.inferred_filter_query = "author:NobodySuchAuthor";
+    const auto relaxed_res = opened->search_hybrid_ai(relaxed_q, 50);
+    assert(relaxed_res.has_value());
+    assert(relaxed_res->relaxed_inferred_filters);
+    // old_rtm (1998) excluded by explicit year:>=2000 filter even after relaxation.
+    for (const mouse::Paper& p : relaxed_res->papers) {
+        assert(p.id != QStringLiteral("old_rtm"));
+    }
+    assert(!relaxed_res->papers.empty() && relaxed_res->papers[0].id == QStringLiteral("waz_paper"));
+}
+
 }  // namespace
 
 int main() {
@@ -1654,6 +2474,10 @@ int main() {
     test_document_chunks_embeddings();
     test_get_paper_files_roles_and_dedupe();
     test_merge_documents();
+    test_delete_documents();
+    test_complex_query_parser();
+    test_complex_sql_search_and_facets();
+    test_ai_hybrid_search_and_snippets();
     std::cout << "All mouse_qt_tests passed.\n";
     return 0;
 }

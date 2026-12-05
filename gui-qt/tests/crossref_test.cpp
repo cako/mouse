@@ -237,7 +237,23 @@ void test_parse_semanticscholar_work_json() {
             "ArXiv": "1512.03385"
         },
         "abstract": "Deeper neural networks are more difficult to train.",
-        "publicationTypes": ["Review", "Conference"]
+        "publicationTypes": ["Review", "Conference"],
+        "references": [
+            {
+                "title": "ImageNet Classification with Deep Convolutional Neural Networks",
+                "authors": [{"name": "Alex Krizhevsky"}, {"name": "Ilya Sutskever"}],
+                "year": 2012,
+                "venue": "NeurIPS",
+                "externalIds": {"DOI": "10.1145/3065386"}
+            },
+            {
+                "title": "Neural Tangents: Fast and Easy Infinite Neural Networks in Python",
+                "authors": [{"name": "Roman Novak"}],
+                "year": 2020,
+                "venue": "ICLR",
+                "externalIds": {"ArXiv": "arXiv:1912.02803"}
+            }
+        ]
     })json";
 
     const auto parsed = mouse::parse_semanticscholar_work_json(payload);
@@ -256,6 +272,33 @@ void test_parse_semanticscholar_work_json() {
     assert(parsed->abstract_text ==
            QStringLiteral("Deeper neural networks are more difficult to train."));
     assert(parsed->document_type == QStringLiteral("conference_proceedings"));
+    assert(parsed->references.size() == 2);
+    assert(parsed->references[0].title ==
+           QStringLiteral("ImageNet Classification with Deep Convolutional Neural Networks"));
+    assert(parsed->references[0].authors_display ==
+           QStringLiteral("Alex Krizhevsky, Ilya Sutskever"));
+    assert(parsed->references[0].doi == QStringLiteral("10.1145/3065386"));
+    assert(parsed->references[1].arxiv_id == QStringLiteral("1912.02803"));
+
+    const QByteArray refs_only_payload = R"json({
+        "paperId": "abc123",
+        "references": [
+            {
+                "title": "Neural Tangent Kernel",
+                "authors": [{"name": "Arthur Jacot"}],
+                "year": 2018,
+                "venue": "NeurIPS",
+                "externalIds": {"ArXiv": "1806.07572"}
+            }
+        ]
+    })json";
+    const auto refs_only = mouse::parse_semanticscholar_references_json(refs_only_payload);
+    assert(refs_only.has_value());
+    assert(refs_only->size() == 1);
+    assert((*refs_only)[0].title == QStringLiteral("Neural Tangent Kernel"));
+    assert((*refs_only)[0].arxiv_id == QStringLiteral("1806.07572"));
+    assert(!mouse::parse_semanticscholar_references_json(R"({"error": "Paper not found"})")
+                .has_value());
 
     assert(!mouse::parse_semanticscholar_work_json(R"({"error": "Paper not found"})").has_value());
 }
