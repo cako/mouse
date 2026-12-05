@@ -34,6 +34,8 @@ enum class IconId {
     Close,
     Palette,
     Hourglass,
+    Trash,
+    Map,
 };
 
 /// Renders and caches crisp 2x HiDPI geometric stroke icons.

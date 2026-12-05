@@ -316,6 +316,42 @@ void draw_icon_paths(QPainter& p, IconId id, const QColor& color) {
             p.drawPath(bottom_bulb);
             break;
         }
+        case IconId::Trash: {
+            p.drawLine(QPointF(2.8, 4.4), QPointF(13.2, 4.4));
+            QPainterPath handle;
+            handle.moveTo(6.0, 4.4);
+            handle.lineTo(6.4, 2.5);
+            handle.lineTo(9.6, 2.5);
+            handle.lineTo(10.0, 4.4);
+            p.drawPath(handle);
+
+            QPainterPath body;
+            body.moveTo(4.0, 4.4);
+            body.lineTo(4.8, 13.4);
+            body.lineTo(11.2, 13.4);
+            body.lineTo(12.0, 4.4);
+            p.drawPath(body);
+
+            p.drawLine(QPointF(6.8, 6.8), QPointF(6.8, 11.2));
+            p.drawLine(QPointF(9.2, 6.8), QPointF(9.2, 11.2));
+            break;
+        }
+        case IconId::Map: {
+            QPainterPath map_fold;
+            map_fold.moveTo(2.2, 3.8);
+            map_fold.lineTo(6.0, 2.4);
+            map_fold.lineTo(10.0, 4.0);
+            map_fold.lineTo(13.8, 2.6);
+            map_fold.lineTo(13.8, 12.2);
+            map_fold.lineTo(10.0, 13.6);
+            map_fold.lineTo(6.0, 12.0);
+            map_fold.lineTo(2.2, 13.4);
+            map_fold.closeSubpath();
+            p.drawPath(map_fold);
+            p.drawLine(QPointF(6.0, 2.6), QPointF(6.0, 11.8));
+            p.drawLine(QPointF(10.0, 4.2), QPointF(10.0, 13.4));
+            break;
+        }
     }
 }
 

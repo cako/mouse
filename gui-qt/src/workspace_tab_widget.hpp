@@ -22,9 +22,12 @@ public:
     explicit WorkspaceTabWidget(QWidget* parent = nullptr);
 
     void set_library_page(QWidget* page, const QString& label);
+    void set_map_page(QWidget* page, const QString& label);
     int add_pdf_tab(QWidget* page, const QIcon& icon, const QString& label);
     void removeTab(int index);
 
+    [[nodiscard]] int pdf_tab_offset() const;
+    [[nodiscard]] bool is_pinned_index(int index) const;
     [[nodiscard]] int count() const;
     [[nodiscard]] int currentIndex() const;
     void setCurrentIndex(int index);
@@ -40,6 +43,7 @@ public:
 
     [[nodiscard]] QTabBar* pdf_tab_bar() const;
     [[nodiscard]] QToolButton* library_tab_button() const;
+    [[nodiscard]] QToolButton* map_tab_button() const;
 
     void apply_ui_font(const QFont& font);
 
@@ -57,6 +61,7 @@ private:
 
     QWidget* tab_strip_ = nullptr;
     QToolButton* library_btn_ = nullptr;
+    QToolButton* map_btn_ = nullptr;
     QFrame* divider_ = nullptr;
     PdfTabBar* pdf_tab_bar_ = nullptr;
     QStackedWidget* stack_ = nullptr;

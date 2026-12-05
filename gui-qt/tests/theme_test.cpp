@@ -155,11 +155,14 @@ void test_auto_native_and_icons(QApplication& app) {
     const QIcon ic1 = mouse::icon(mouse::IconId::Search, mgr.tokens().accent, 16);
     const QIcon ic2 = mouse::icon(mouse::IconId::BookOpen, mgr.tokens().text_on_accent, 14);
     const QIcon ic3 = mouse::icon(mouse::IconId::Hourglass, mgr.tokens().text_secondary, 14);
+    const QIcon ic4 = mouse::icon(mouse::IconId::Trash, mgr.tokens().status_danger, 14);
     MOUSE_CHECK(!ic1.isNull());
     MOUSE_CHECK(!ic2.isNull());
     MOUSE_CHECK(!ic3.isNull());
+    MOUSE_CHECK(!ic4.isNull());
     MOUSE_CHECK(!ic1.pixmap(16, 16).isNull());
     MOUSE_CHECK(!ic3.pixmap(14, 14).isNull());
+    MOUSE_CHECK(!ic4.pixmap(14, 14).isNull());
     mouse::clear_icon_cache();
 
     for (bool dark : {true, false}) {

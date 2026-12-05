@@ -79,7 +79,8 @@ QStackedWidget#workspacePane {
     border: none;
     border-top: 1px solid @border_subtle@;
 }
-QToolButton#pinnedLibraryTab {
+QToolButton#pinnedLibraryTab,
+QToolButton#pinnedMapTab {
     background-color: transparent;
     color: @text_secondary@;
     border: 1px solid transparent;
@@ -89,11 +90,13 @@ QToolButton#pinnedLibraryTab {
     border-top-left-radius: @radius_md@px;
     border-top-right-radius: @radius_md@px;
 }
-QToolButton#pinnedLibraryTab:hover {
+QToolButton#pinnedLibraryTab:hover,
+QToolButton#pinnedMapTab:hover {
     background-color: @bg_hover@;
     color: @text_primary@;
 }
-QToolButton#pinnedLibraryTab:checked {
+QToolButton#pinnedLibraryTab:checked,
+QToolButton#pinnedMapTab:checked {
     background-color: @bg_surface@;
     color: @text_primary@;
     border: 1px solid @border_subtle@;
@@ -237,6 +240,12 @@ QLineEdit#searchInput:hover {
 QLineEdit#searchInput:focus {
     border-color: @accent@;
 }
+QLineEdit#searchInput[aiMode="true"] {
+    border-color: @accent_border@;
+}
+QLineEdit#searchInput[aiMode="true"]:focus {
+    border-color: @accent@;
+}
 
 /* Segmented Scope Control */
 QFrame#segmentedControl {
@@ -305,6 +314,206 @@ QToolButton#unresolvedButton:checked {
     font-weight: 600;
 }
 
+QToolButton#addFilterButton {
+    background-color: @bg_surface@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+    border-radius: @radius_md@px;
+    padding: 5px 10px;
+}
+QToolButton#addFilterButton:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+    border-color: @border_strong@;
+}
+QToolButton#addFilterButton:pressed {
+    background-color: @bg_active@;
+}
+QToolButton#addFilterButton:checked {
+    background-color: @accent_subtle@;
+    color: @text_selected@;
+    border: 1px solid @accent_border@;
+    font-weight: 600;
+}
+
+QToolButton#aiSearchButton {
+    background-color: @bg_surface@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+    border-radius: @radius_md@px;
+    padding: 5px 10px;
+}
+QToolButton#aiSearchButton:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+    border-color: @border_strong@;
+}
+QToolButton#aiSearchButton:pressed {
+    background-color: @bg_active@;
+}
+QToolButton#aiSearchButton:checked {
+    background-color: @accent_subtle@;
+    color: @text_selected@;
+    border: 1px solid @accent_border@;
+    font-weight: 600;
+}
+
+/* Search Filter Chips & Autocomplete Popup */
+QWidget#searchChipBar {
+    background-color: transparent;
+}
+QFrame#filterChip {
+    background-color: @accent_subtle@;
+    border: 1px solid @accent_border@;
+    border-radius: @radius_sm@px;
+}
+QFrame#filterChip[negated="true"] {
+    background-color: @status_danger_bg@;
+    border: 1px solid @status_danger_border@;
+}
+QToolButton#filterChipLabel {
+    background-color: transparent;
+    color: @text_selected@;
+    border: none;
+    padding: 0px 2px;
+    font-weight: 500;
+}
+QFrame#filterChip[negated="true"] QToolButton#filterChipLabel {
+    color: @status_danger@;
+}
+QToolButton#filterChipLabel:hover {
+    text-decoration: underline;
+}
+QToolButton#filterChipClose {
+    background-color: transparent;
+    border: none;
+    border-radius: @radius_sm@px;
+    padding: 1px;
+}
+QToolButton#filterChipClose:hover {
+    background-color: @bg_hover@;
+}
+QToolButton#clearChipsButton {
+    background-color: transparent;
+    color: @text_muted@;
+    border: 1px solid transparent;
+    border-radius: @radius_sm@px;
+    padding: 1px 6px;
+}
+QToolButton#clearChipsButton:hover {
+    color: @text_primary@;
+    background-color: @bg_hover@;
+    border-color: @border_subtle@;
+}
+QLabel#filterWarningChip {
+    background-color: @status_warning_bg@;
+    color: @status_warning@;
+    border: 1px solid @status_warning_border@;
+    border-radius: @radius_sm@px;
+    padding: 2px 8px;
+    font-weight: 500;
+}
+QFrame#searchCompleterPopup {
+    background-color: @bg_elevated@;
+    border: 1px solid @border_strong@;
+    border-radius: @radius_md@px;
+}
+QListWidget#searchCompleterList {
+    background-color: transparent;
+    color: @text_primary@;
+    border: none;
+    outline: none;
+}
+QListWidget#searchCompleterList::item {
+    padding: 5px 8px;
+    border-radius: @radius_sm@px;
+}
+QListWidget#searchCompleterList::item:selected {
+    background-color: @bg_selected@;
+    color: @text_selected@;
+}
+QListWidget#searchCompleterList::item:hover {
+    background-color: @bg_hover@;
+}
+
+/* Advanced Filter Popover */
+QFrame#filterPopover {
+    background-color: @bg_elevated@;
+    border: 1px solid @border_strong@;
+    border-radius: @radius_lg@px;
+}
+QWidget#filterPopoverBody {
+    background-color: transparent;
+}
+QLabel#filterPopoverTitle {
+    color: @text_primary@;
+    font-weight: 700;
+}
+QLabel#filterSectionLabel {
+    color: @text_secondary@;
+    font-weight: 600;
+    margin-top: 2px;
+}
+QLabel#filterFieldLabel {
+    color: @text_muted@;
+    font-weight: 500;
+}
+QComboBox#filterCombo {
+    background-color: @bg_well@;
+    color: @text_primary@;
+    border: 1px solid @border@;
+    border-radius: @radius_md@px;
+    padding: 4px 8px;
+}
+QComboBox#filterCombo:hover {
+    border-color: @border_strong@;
+}
+QComboBox#filterCombo:focus, QComboBox#filterCombo:on {
+    background-color: @bg_surface@;
+    border-color: @accent@;
+}
+QComboBox#filterCombo::drop-down {
+    border: none;
+    width: 18px;
+}
+QComboBox#filterCombo QAbstractItemView {
+    background-color: @bg_elevated@;
+    color: @text_primary@;
+    border: 1px solid @border@;
+    selection-background-color: @bg_selected@;
+    selection-color: @text_selected@;
+}
+QToolButton#filterTogglePill {
+    background-color: @bg_surface@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+    border-radius: @radius_sm@px;
+    padding: 3px 9px;
+}
+QToolButton#filterTogglePill:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+    border-color: @border_strong@;
+}
+QToolButton#filterTogglePill:checked {
+    background-color: @accent_subtle@;
+    color: @text_selected@;
+    border: 1px solid @accent_border@;
+    font-weight: 600;
+}
+QToolButton#filterPresetBtn {
+    background-color: @bg_surface_alt@;
+    color: @text_muted@;
+    border: 1px solid @border_subtle@;
+    border-radius: @radius_sm@px;
+    padding: 2px 6px;
+}
+QToolButton#filterPresetBtn:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+    border-color: @border@;
+}
+
 QToolButton#mergeButton {
     background-color: @bg_surface@;
     color: @text_secondary@;
@@ -318,6 +527,29 @@ QToolButton#mergeButton:hover {
     border-color: @border_strong@;
 }
 QToolButton#mergeButton:disabled {
+    color: @text_muted@;
+    background-color: @bg_surface@;
+    border-color: @border@;
+}
+
+QToolButton#deleteButton {
+    background-color: @bg_surface@;
+    color: @text_secondary@;
+    border: 1px solid @border@;
+    border-radius: @radius_md@px;
+    padding: 5px 11px;
+}
+QToolButton#deleteButton:hover {
+    background-color: @status_danger_bg@;
+    color: @status_danger@;
+    border-color: @status_danger_border@;
+}
+QToolButton#deleteButton:pressed {
+    background-color: @status_danger_bg@;
+    color: @status_danger@;
+    border-color: @status_danger@;
+}
+QToolButton#deleteButton:disabled {
     color: @text_muted@;
     background-color: @bg_surface@;
     border-color: @border@;
@@ -377,6 +609,11 @@ QLabel#relationBannerLabel {
 QFrame#relationBanner[mode="lexical"] QLabel#relationBannerLabel,
 QFrame#relationBanner[mode="citation"] QLabel#relationBannerLabel {
     color: @text_primary@;
+}
+QLabel#aiAnswerLabel {
+    background-color: transparent;
+    color: @text_primary@;
+    padding-top: 2px;
 }
 
 /* Tables & Trees */
