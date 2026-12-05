@@ -1,0 +1,513 @@
+#include "api_keys_dialog.hpp"
+
+#include "gemini_client.hpp"
+
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
+#include <QTabWidget>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <algorithm>
+#include <filesystem>
+
+namespace mouse {
+
+namespace {
+
+[[nodiscard]] QString source_badge_text(SecretSource src, const QString& detail) {
+    switch (src) {
+        case SecretSource::Environment:
+            return detail.isEmpty() ? QStringLiteral("Env")
+                                    : QStringLiteral("Env: %1").arg(detail);
+        case SecretSource::DotEnvFile:
+            return QStringLiteral(".env file");
+        case SecretSource::OsKeyring:
+            return QStringLiteral("Keyring");
+        case SecretSource::None:
+            return {};
+    }
+    return {};
+}
+
+}  // namespace
+
+ApiKeysDialog::ApiKeysDialog(QWidget* parent, bool allow_keyring)
+    : QDialog(parent), allow_keyring_(allow_keyring), client_(new GeminiClient(this)) {
+    setWindowTitle(QStringLiteral("API Keys"));
+    setModal(true);
+    setup_ui();
+    refresh_all_tabs();
+}
+
+ApiKeysDialog::~ApiKeysDialog() {
+    if (client_ != nullptr) {
+        client_->cancel_all();
+    }
+}
+
+void ApiKeysDialog::setup_ui() {
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(16, 16, 16, 16);
+    root->setSpacing(10);
+
+    auto* intro = new QLabel(
+        QStringLiteral("Configure one or more API keys per service. If a key hits an HTTP 429 "
+                       "rate limit or quota limit, Mouse automatically rotates to the next key."),
+        this);
+    intro->setWordWrap(true);
+    root->addWidget(intro);
+
+    auto* storage_row = new QHBoxLayout();
+    storage_row->setSpacing(8);
+    auto* storage_title = new QLabel(QStringLiteral("Storage Vault:"), this);
+    storage_title->setObjectName(QStringLiteral("sectionHeading"));
+    backend_label_ = new QLabel(this);
+    backend_label_->setWordWrap(true);
+    storage_row->addWidget(storage_title);
+    storage_row->addWidget(backend_label_, 1);
+    root->addLayout(storage_row);
+
+    tabs_ = new QTabWidget(this);
+    tabs_->setObjectName(QStringLiteral("apiKeysTabs"));
+
+    service_tabs_[0].service = ApiService::Gemini;
+    tabs_->addTab(
+        create_service_tab(
+            service_tabs_[0], QStringLiteral("geminiStatusLabel"), QStringLiteral("geminiKeysList"),
+            QStringLiteral("geminiKeyLabelInput"), QStringLiteral("apiKeyInput"),
+            QStringLiteral("apiKeyVisibilityBtn"), QStringLiteral("geminiAddKeyBtn"),
+            QStringLiteral("geminiSetActiveBtn"), QStringLiteral("geminiRemoveKeyBtn"),
+            QStringLiteral("Paste GEMINI_API_KEY (AIza...)"),
+            QStringLiteral("Used for AI Free-Text Search & Google Search DOI fallback.")),
+        QStringLiteral("Gemini"));
+
+    service_tabs_[1].service = ApiService::OpenAlex;
+    tabs_->addTab(
+        create_service_tab(
+            service_tabs_[1], QStringLiteral("openalexStatusLabel"),
+            QStringLiteral("openalexKeysList"), QStringLiteral("openalexKeyLabelInput"),
+            QStringLiteral("openalexKeyInput"), QStringLiteral("openalexKeyVisibilityBtn"),
+            QStringLiteral("openalexAddKeyBtn"), QStringLiteral("openalexSetActiveBtn"),
+            QStringLiteral("openalexRemoveKeyBtn"),
+            QStringLiteral("Optional OPENALEX_API_KEY (higher daily quota)"),
+            QStringLiteral("Used for DOI metadata & batch reference resolution.")),
+        QStringLiteral("OpenAlex"));
+
+    service_tabs_[2].service = ApiService::SemanticScholar;
+    tabs_->addTab(
+        create_service_tab(
+            service_tabs_[2], QStringLiteral("s2StatusLabel"), QStringLiteral("s2KeysList"),
+            QStringLiteral("s2KeyLabelInput"), QStringLiteral("s2KeyInput"),
+            QStringLiteral("s2KeyVisibilityBtn"), QStringLiteral("s2AddKeyBtn"),
+            QStringLiteral("s2SetActiveBtn"), QStringLiteral("s2RemoveKeyBtn"),
+            QStringLiteral("Optional SEMANTIC_SCHOLAR_API_KEY (avoids shared 429s)"),
+            QStringLiteral("Used for DOI/arXiv metadata & supplemental reference lookup.")),
+        QStringLiteral("Semantic Scholar"));
+
+    root->addWidget(tabs_, 1);
+
+    feedback_label_ = new QLabel(this);
+    feedback_label_->setObjectName(QStringLiteral("apiKeyStatusLabel"));
+    feedback_label_->setWordWrap(true);
+    feedback_label_->hide();
+    root->addWidget(feedback_label_);
+
+    auto* btn_row = new QHBoxLayout();
+    btn_row->setSpacing(8);
+
+    test_btn_ = new QPushButton(QStringLiteral("Test Gemini Key"), this);
+    test_btn_->setObjectName(QStringLiteral("testKeyButton"));
+    connect(test_btn_, &QPushButton::clicked, this, &ApiKeysDialog::on_test_clicked);
+
+    clear_btn_ = new QPushButton(QStringLiteral("Remove All Stored"), this);
+    clear_btn_->setObjectName(QStringLiteral("clearKeyButton"));
+    connect(clear_btn_, &QPushButton::clicked, this, &ApiKeysDialog::on_clear_all_clicked);
+
+    cancel_btn_ = new QPushButton(QStringLiteral("Cancel"), this);
+    cancel_btn_->setObjectName(QStringLiteral("ghostButton"));
+    connect(cancel_btn_, &QPushButton::clicked, this, &QDialog::reject);
+
+    save_btn_ = new QPushButton(QStringLiteral("Save"), this);
+    save_btn_->setObjectName(QStringLiteral("primaryButton"));
+    save_btn_->setDefault(true);
+    connect(save_btn_, &QPushButton::clicked, this, &ApiKeysDialog::on_save_clicked);
+
+    btn_row->addWidget(test_btn_);
+    btn_row->addWidget(clear_btn_);
+    btn_row->addStretch(1);
+    btn_row->addWidget(cancel_btn_);
+    btn_row->addWidget(save_btn_);
+    root->addLayout(btn_row);
+
+    resize(660, 480);
+    setMinimumWidth(520);
+}
+
+QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
+                                           const QString& status_obj_name,
+                                           const QString& list_obj_name,
+                                           const QString& label_obj_name,
+                                           const QString& key_obj_name,
+                                           const QString& vis_obj_name,
+                                           const QString& add_obj_name,
+                                           const QString& active_obj_name,
+                                           const QString& remove_obj_name,
+                                           const QString& key_placeholder,
+                                           const QString& helper_note) {
+    auto* page = new QWidget(tabs_);
+    auto* lay = new QVBoxLayout(page);
+    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setSpacing(8);
+
+    auto* note_lbl = new QLabel(helper_note, page);
+    note_lbl->setWordWrap(true);
+    lay->addWidget(note_lbl);
+
+    tab.status_label = new QLabel(page);
+    tab.status_label->setObjectName(status_obj_name);
+    tab.status_label->setWordWrap(true);
+    lay->addWidget(tab.status_label);
+
+    tab.list_widget = new QListWidget(page);
+    tab.list_widget->setObjectName(list_obj_name);
+    tab.list_widget->setSelectionMode(QAbstractItemView::SingleSelection);
+    tab.list_widget->setMinimumHeight(110);
+    connect(tab.list_widget, &QListWidget::currentRowChanged, page,
+            [this, &tab](int) { update_tab_selection_buttons(tab); });
+    lay->addWidget(tab.list_widget, 1);
+
+    auto* list_actions = new QHBoxLayout();
+    list_actions->setSpacing(8);
+    tab.set_active_btn = new QPushButton(QStringLiteral("Set Active"), page);
+    tab.set_active_btn->setObjectName(active_obj_name);
+    tab.set_active_btn->setFocusPolicy(Qt::NoFocus);
+    connect(tab.set_active_btn, &QPushButton::clicked, page,
+            [this, &tab]() { on_set_active_clicked(tab); });
+
+    tab.remove_btn = new QPushButton(QStringLiteral("Remove Selected"), page);
+    tab.remove_btn->setObjectName(remove_obj_name);
+    tab.remove_btn->setFocusPolicy(Qt::NoFocus);
+    connect(tab.remove_btn, &QPushButton::clicked, page,
+            [this, &tab]() { on_remove_selected_clicked(tab); });
+
+    list_actions->addWidget(tab.set_active_btn);
+    list_actions->addWidget(tab.remove_btn);
+    list_actions->addStretch(1);
+    lay->addLayout(list_actions);
+
+    auto* add_frame = new QFrame(page);
+    add_frame->setObjectName(QStringLiteral("inspectorCard"));
+    auto* add_lay = new QHBoxLayout(add_frame);
+    add_lay->setContentsMargins(8, 8, 8, 8);
+    add_lay->setSpacing(6);
+
+    tab.label_edit = new QLineEdit(add_frame);
+    tab.label_edit->setObjectName(label_obj_name);
+    tab.label_edit->setPlaceholderText(QStringLiteral("Label (e.g. Personal, Lab)"));
+    tab.label_edit->setMaximumWidth(170);
+
+    tab.key_edit = new QLineEdit(add_frame);
+    tab.key_edit->setObjectName(key_obj_name);
+    tab.key_edit->setEchoMode(QLineEdit::Password);
+    tab.key_edit->setClearButtonEnabled(true);
+    tab.key_edit->setPlaceholderText(key_placeholder);
+
+    tab.visibility_btn = new QToolButton(add_frame);
+    tab.visibility_btn->setObjectName(vis_obj_name);
+    tab.visibility_btn->setCheckable(true);
+    tab.visibility_btn->setText(QStringLiteral("Show"));
+    tab.visibility_btn->setFocusPolicy(Qt::NoFocus);
+    QLineEdit* edit_ptr = tab.key_edit;
+    QToolButton* vis_ptr = tab.visibility_btn;
+    connect(vis_ptr, &QToolButton::toggled, add_frame, [edit_ptr, vis_ptr](bool visible) {
+        edit_ptr->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
+        vis_ptr->setText(visible ? QStringLiteral("Hide") : QStringLiteral("Show"));
+    });
+
+    tab.add_btn = new QPushButton(QStringLiteral("Add Key"), add_frame);
+    tab.add_btn->setObjectName(add_obj_name);
+    tab.add_btn->setFocusPolicy(Qt::NoFocus);
+    connect(tab.add_btn, &QPushButton::clicked, page,
+            [this, &tab]() { on_add_key_clicked(tab); });
+
+    add_lay->addWidget(tab.label_edit);
+    add_lay->addWidget(tab.key_edit, 1);
+    add_lay->addWidget(tab.visibility_btn);
+    add_lay->addWidget(tab.add_btn);
+    lay->addWidget(add_frame);
+
+    return page;
+}
+
+void ApiKeysDialog::refresh_all_tabs() {
+    backend_label_->setText(allow_keyring_ ? SecretStore::backend_name()
+                                           : QStringLiteral("~/.mouse/.env (0600 fallback)"));
+
+    bool any_stored = false;
+    for (ServiceTabUi& tab : service_tabs_) {
+        refresh_tab(tab);
+        if (!SecretStore::list_stored_keys(tab.service, nullptr, allow_keyring_).empty()) {
+            any_stored = true;
+        }
+    }
+    if (!any_stored && std::filesystem::exists(SecretStore::default_dotenv_path())) {
+        any_stored = true;
+    }
+    clear_btn_->setEnabled(any_stored);
+}
+
+void ApiKeysDialog::refresh_tab(ServiceTabUi& tab) {
+    tab.list_widget->clear();
+    tab.row_values.clear();
+    tab.row_stored_indices.clear();
+
+    int active_stored_idx = 0;
+    const std::vector<StoredApiKey> stored =
+        SecretStore::list_stored_keys(tab.service, &active_stored_idx, allow_keyring_);
+    const std::vector<ResolvedKeyEntry> all_entries =
+        SecretStore::resolve_api_keys(tab.service, {}, allow_keyring_);
+
+    const ResolvedSecret active_secret =
+        SecretStore::resolve_api_key(tab.service, {}, allow_keyring_);
+
+    if (active_secret.source == SecretSource::None) {
+        tab.status_label->setText(
+            tab.service == ApiService::Gemini
+                ? QStringLiteral("Status: Not configured")
+                : QStringLiteral("Status: Not configured (using free tier)"));
+    } else {
+        const QString masked = SecretStore::mask_secret(active_secret.value);
+        const QString failover_note =
+            (all_entries.size() > 1)
+                ? QStringLiteral(" • %1 keys configured (auto-failover enabled)")
+                      .arg(all_entries.size())
+                : QString{};
+        tab.status_label->setText(QStringLiteral("Active: %1 (%2)%3")
+                                      .arg(active_secret.source_detail, masked, failover_note));
+    }
+
+    // Stored keys first (preserving stored index for Set Active / Remove).
+    for (std::size_t i = 0; i < stored.size(); ++i) {
+        const StoredApiKey& sk = stored[i];
+        const bool is_active = (static_cast<int>(i) == active_stored_idx);
+        const bool limited = SecretStore::is_key_rate_limited(tab.service, sk.value);
+        QString text = is_active ? QStringLiteral("★ ") : QStringLiteral("   ");
+        text.append(sk.label);
+        text.append(QStringLiteral("   (") + SecretStore::mask_secret(sk.value) + QLatin1Char(')'));
+        if (is_active) {
+            text.append(QStringLiteral("  [Active]"));
+        }
+        if (limited) {
+            text.append(QStringLiteral("  [Cooldown]"));
+        }
+        tab.list_widget->addItem(text);
+        tab.row_values.push_back(sk.value);
+        tab.row_stored_indices.push_back(static_cast<int>(i));
+    }
+
+    // Ambient keys from env / .env that are not duplicated in the stored list.
+    for (const ResolvedKeyEntry& entry : all_entries) {
+        if (std::find(tab.row_values.begin(), tab.row_values.end(), entry.value) !=
+            tab.row_values.end()) {
+            continue;
+        }
+        QString text = QStringLiteral("   %1   (%2)  [%3]")
+                           .arg(entry.label, SecretStore::mask_secret(entry.value),
+                                source_badge_text(entry.source, entry.source_detail));
+        if (SecretStore::is_key_rate_limited(tab.service, entry.value)) {
+            text.append(QStringLiteral("  [Cooldown]"));
+        }
+        tab.list_widget->addItem(text);
+        tab.row_values.push_back(entry.value);
+        tab.row_stored_indices.push_back(-1);
+    }
+
+    if (tab.list_widget->count() > 0) {
+        const int select_row =
+            (!stored.empty() && active_stored_idx >= 0 &&
+             active_stored_idx < static_cast<int>(stored.size()))
+                ? active_stored_idx
+                : 0;
+        tab.list_widget->setCurrentRow(select_row);
+    }
+    update_tab_selection_buttons(tab);
+}
+
+void ApiKeysDialog::update_tab_selection_buttons(ServiceTabUi& tab) {
+    const int row = tab.list_widget->currentRow();
+    const bool valid_stored =
+        (row >= 0 && static_cast<std::size_t>(row) < tab.row_stored_indices.size() &&
+         tab.row_stored_indices[static_cast<std::size_t>(row)] >= 0);
+    tab.set_active_btn->setEnabled(valid_stored);
+    tab.remove_btn->setEnabled(valid_stored);
+}
+
+void ApiKeysDialog::on_add_key_clicked(ServiceTabUi& tab) {
+    const QString key_val = tab.key_edit->text().trimmed();
+    if (key_val.isEmpty()) {
+        feedback_label_->setText(
+            QStringLiteral("Paste a %1 API key before clicking Add.")
+                .arg(SecretStore::service_display_name(tab.service)));
+        feedback_label_->show();
+        tab.key_edit->setFocus();
+        return;
+    }
+
+    const QString label_val = tab.label_edit->text().trimmed();
+    const bool first_key =
+        SecretStore::list_stored_keys(tab.service, nullptr, allow_keyring_).empty();
+    const auto res = SecretStore::add_api_key(
+        tab.service, key_val, label_val, first_key, allow_keyring_);
+    if (!res) {
+        feedback_label_->setText(QStringLiteral("Failed to save key: %1").arg(res.error()));
+        feedback_label_->show();
+        return;
+    }
+
+    tab.key_edit->clear();
+    tab.label_edit->clear();
+    feedback_label_->setText(
+        QStringLiteral("Added %1 key (%2) to %3.")
+            .arg(SecretStore::service_display_name(tab.service),
+                 SecretStore::mask_secret(key_val),
+                 *res == SecretSource::OsKeyring ? QStringLiteral("OS keyring")
+                                                 : QStringLiteral("~/.mouse/.env")));
+    feedback_label_->show();
+    refresh_all_tabs();
+}
+
+void ApiKeysDialog::on_set_active_clicked(ServiceTabUi& tab) {
+    const int row = tab.list_widget->currentRow();
+    if (row < 0 || static_cast<std::size_t>(row) >= tab.row_stored_indices.size()) {
+        return;
+    }
+    const int stored_idx = tab.row_stored_indices[static_cast<std::size_t>(row)];
+    if (stored_idx < 0) {
+        return;
+    }
+    const auto res = SecretStore::set_active_api_key(
+        tab.service, static_cast<std::size_t>(stored_idx), allow_keyring_);
+    if (!res) {
+        feedback_label_->setText(QStringLiteral("Failed to update active key: %1").arg(res.error()));
+        feedback_label_->show();
+        return;
+    }
+    feedback_label_->setText(
+        QStringLiteral("Updated primary active %1 key.")
+            .arg(SecretStore::service_display_name(tab.service)));
+    feedback_label_->show();
+    refresh_all_tabs();
+}
+
+void ApiKeysDialog::on_remove_selected_clicked(ServiceTabUi& tab) {
+    const int row = tab.list_widget->currentRow();
+    if (row < 0 || static_cast<std::size_t>(row) >= tab.row_stored_indices.size()) {
+        return;
+    }
+    const int stored_idx = tab.row_stored_indices[static_cast<std::size_t>(row)];
+    if (stored_idx < 0) {
+        return;
+    }
+    const auto res = SecretStore::remove_api_key_at(
+        tab.service, static_cast<std::size_t>(stored_idx), allow_keyring_);
+    if (!res) {
+        feedback_label_->setText(QStringLiteral("Failed to remove key: %1").arg(res.error()));
+        feedback_label_->show();
+        return;
+    }
+    feedback_label_->setText(
+        QStringLiteral("Removed selected %1 key.")
+            .arg(SecretStore::service_display_name(tab.service)));
+    feedback_label_->show();
+    refresh_all_tabs();
+}
+
+void ApiKeysDialog::set_testing(bool active) {
+    test_btn_->setEnabled(!active);
+    save_btn_->setEnabled(!active);
+    test_btn_->setText(active ? QStringLiteral("Testing...") : QStringLiteral("Test Gemini Key"));
+}
+
+void ApiKeysDialog::on_test_clicked() {
+    ServiceTabUi& gem_tab = service_tabs_[0];
+    QString candidate = gem_tab.key_edit->text().trimmed();
+    if (candidate.isEmpty()) {
+        const int row = gem_tab.list_widget->currentRow();
+        if (row >= 0 && static_cast<std::size_t>(row) < gem_tab.row_values.size()) {
+            candidate = gem_tab.row_values[static_cast<std::size_t>(row)];
+        }
+    }
+    if (candidate.isEmpty()) {
+        candidate = SecretStore::resolve_api_key(ApiService::Gemini, {}, allow_keyring_).value;
+    }
+    if (candidate.isEmpty()) {
+        feedback_label_->setText(
+            QStringLiteral("Enter a Gemini API key first or store one before testing."));
+        feedback_label_->show();
+        return;
+    }
+
+    set_testing(true);
+    feedback_label_->setText(
+        QStringLiteral("Contacting Gemini API with %1...")
+            .arg(SecretStore::mask_secret(candidate)));
+    feedback_label_->show();
+
+    client_->test_api_key(candidate, [this](std::expected<QString, QString> res) {
+        set_testing(false);
+        if (res) {
+            feedback_label_->setText(*res);
+        } else {
+            feedback_label_->setText(res.error());
+        }
+        feedback_label_->show();
+    });
+}
+
+void ApiKeysDialog::on_clear_all_clicked() {
+    QStringList errs;
+    for (ServiceTabUi& tab : service_tabs_) {
+        if (auto res = SecretStore::clear_api_keys(tab.service, allow_keyring_); !res) {
+            errs.append(res.error());
+        }
+        tab.key_edit->clear();
+        tab.label_edit->clear();
+    }
+    if (!errs.isEmpty()) {
+        feedback_label_->setText(
+            QStringLiteral("Failed to remove stored keys: %1").arg(errs.join(QStringLiteral("; "))));
+    } else {
+        feedback_label_->setText(
+            QStringLiteral("Removed stored Gemini, OpenAlex, and Semantic Scholar API keys."));
+    }
+    feedback_label_->show();
+    refresh_all_tabs();
+}
+
+void ApiKeysDialog::on_save_clicked() {
+    for (ServiceTabUi& tab : service_tabs_) {
+        const QString val = tab.key_edit->text().trimmed();
+        if (val.isEmpty()) {
+            continue;
+        }
+        const QString lbl = tab.label_edit->text().trimmed();
+        const bool make_active =
+            SecretStore::list_stored_keys(tab.service, nullptr, allow_keyring_).empty();
+        const auto res = SecretStore::add_api_key(
+            tab.service, val, lbl, make_active, allow_keyring_);
+        if (!res) {
+            feedback_label_->setText(
+                QStringLiteral("Failed to save %1 key: %2")
+                    .arg(SecretStore::service_display_name(tab.service), res.error()));
+            feedback_label_->show();
+            return;
+        }
+    }
+    accept();
+}
+
+}  // namespace mouse

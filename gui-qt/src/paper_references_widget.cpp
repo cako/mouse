@@ -1,6 +1,7 @@
 #include "paper_references_widget.hpp"
 #include "database.hpp"
 #include "icons.hpp"
+#include "secret_store.hpp"
 #include "theme.hpp"
 
 #include <QAbstractItemView>
@@ -28,6 +29,7 @@
 #include <QStyledItemDelegate>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrlQuery>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QUrl>
@@ -750,15 +752,24 @@ void PaperReferencesWidget::start_doi_resolution(bool manual_trigger) {
         QStringLiteral("https://api.openalex.org/works?filter=doi:%1&per-page=50"
                        "&select=doi,title,publication_year,authorships,primary_location")
             .arg(oa_filters.join(QLatin1Char('|')));
-    QNetworkRequest req{QUrl(url_str)};
+    QUrl oa_url(url_str);
+    const ResolvedSecret oa_secret = SecretStore::resolve_openalex_api_key();
+    if (!oa_secret.value.isEmpty()) {
+        QUrlQuery q(oa_url);
+        q.addQueryItem(QStringLiteral("api_key"), oa_secret.value);
+        oa_url.setQuery(q);
+    }
+    QNetworkRequest req{oa_url};
     req.setRawHeader(
         "User-Agent",
         "Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)");
     req.setTransferTimeout(15000);
 
+    const QString oa_key = oa_secret.value;
     QNetworkReply* reply = nam_->get(req);
     active_reply_ = reply;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, batch_dois]() {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, generation, batch_dois, oa_key]() {
         if (generation != resolve_generation_) {
             reply->deleteLater();
             return;
@@ -766,9 +777,15 @@ void PaperReferencesWidget::start_doi_resolution(bool manual_trigger) {
         if (active_reply_ == reply) {
             active_reply_ = nullptr;
         }
+        const int http_status =
+            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const bool ok = (reply->error() == QNetworkReply::NoError);
         const QByteArray payload = ok ? reply->readAll() : QByteArray{};
         reply->deleteLater();
+
+        if (!ok && http_status == 429 && !oa_key.isEmpty()) {
+            SecretStore::report_key_rate_limited(ApiService::OpenAlex, oa_key, 65);
+        }
 
         if (ok) {
             const std::vector<ResolvedRefMetadata> resolved =

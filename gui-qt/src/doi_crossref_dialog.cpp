@@ -1,7 +1,9 @@
 #include "doi_crossref_dialog.hpp"
 
 #include "database.hpp"
+#include "gemini_client.hpp"
 #include "icons.hpp"
+#include "secret_store.hpp"
 #include "theme.hpp"
 
 #include <QAbstractItemView>
@@ -26,6 +28,7 @@
 #include <QTableWidgetItem>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <chrono>
@@ -115,6 +118,7 @@ DoiCrossRefDialog::DoiCrossRefDialog(std::filesystem::path db_path,
     }
 
     nam_ = new QNetworkAccessManager(this);
+    gemini_client_ = new GeminiClient(this);
     setup_ui();
     apply_mode_ui();
     populate_preview_table(nullptr);
@@ -590,6 +594,9 @@ void DoiCrossRefDialog::abort_active_fetch() {
         active_reply_->deleteLater();
         active_reply_ = nullptr;
     }
+    if (gemini_client_ != nullptr) {
+        gemini_client_->cancel_all();
+    }
     if (is_fetching_) {
         is_fetching_ = false;
         emit fetching_changed(false);
@@ -615,17 +622,34 @@ void DoiCrossRefDialog::fetch_metadata() {
         active_reply_->deleteLater();
         active_reply_ = nullptr;
     }
+    if (gemini_client_ != nullptr) {
+        gemini_client_->cancel_all();
+    }
 
     pending_steps_.clear();
     step_index_ = 0;
     attempt_errors_.clear();
     last_error_short_.clear();
     all_404_ = true;
+    tried_gemini_search_ = false;
     active_fetch_id_ = norm;
+
+    const ResolvedSecret oa_secret = SecretStore::resolve_openalex_api_key();
+    const ResolvedSecret s2_secret = SecretStore::resolve_semantic_scholar_api_key();
+    const QByteArray s2_header_name =
+        s2_secret.value.isEmpty() ? QByteArray{} : QByteArray("x-api-key");
+    const QByteArray s2_header_val = s2_secret.value.toUtf8();
 
     if (mode_ == LookupMode::Doi) {
         const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(norm, "/"));
         const QString ua = QString::fromLatin1(kDefaultUserAgent);
+
+        QUrl oa_url(QStringLiteral("https://api.openalex.org/works/https://doi.org/") + encoded);
+        if (!oa_secret.value.isEmpty()) {
+            QUrlQuery q(oa_url);
+            q.addQueryItem(QStringLiteral("api_key"), oa_secret.value);
+            oa_url.setQuery(q);
+        }
 
         pending_steps_.push_back(FetchStep{
             .source_name = QStringLiteral("CrossRef"),
@@ -634,15 +658,26 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = ua,
             .parser = &parse_crossref_work_json,
             .is_arxiv = false,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
         });
         pending_steps_.push_back(FetchStep{
             .source_name = QStringLiteral("OpenAlex"),
-            .url = QUrl(QStringLiteral("https://api.openalex.org/works/https://doi.org/") +
-                        encoded),
+            .url = oa_url,
             .accept_header = QByteArray("application/json"),
             .user_agent = ua,
             .parser = &parse_openalex_work_json,
             .is_arxiv = false,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = oa_secret.value.isEmpty() ? std::optional<ApiService>{}
+                                                     : std::optional<ApiService>{ApiService::OpenAlex},
+            .api_key = oa_secret.value,
+            .tried_keys = oa_secret.value.isEmpty() ? std::vector<QString>{}
+                                                    : std::vector<QString>{oa_secret.value},
         });
         pending_steps_.push_back(FetchStep{
             .source_name = QStringLiteral("DataCite"),
@@ -651,17 +686,32 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = ua,
             .parser = &parse_datacite_work_json,
             .is_arxiv = false,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
         });
         pending_steps_.push_back(FetchStep{
             .source_name = QStringLiteral("Semantic Scholar"),
             .url = QUrl(
                 QStringLiteral("https://api.semanticscholar.org/graph/v1/paper/DOI:") + encoded +
                 QStringLiteral("?fields=title,authors,year,venue,publicationVenue,externalIds,"
-                               "abstract,publicationTypes,journal")),
+                               "abstract,publicationTypes,journal,"
+                               "references.title,references.authors,references.year,"
+                               "references.venue,references.externalIds")),
             .accept_header = QByteArray("application/json"),
             .user_agent = ua,
             .parser = &parse_semanticscholar_work_json,
             .is_arxiv = false,
+            .extra_header_name = s2_header_name,
+            .extra_header_value = s2_header_val,
+            .api_service =
+                s2_secret.value.isEmpty() ? std::optional<ApiService>{}
+                                          : std::optional<ApiService>{ApiService::SemanticScholar},
+            .api_key = s2_secret.value,
+            .tried_keys = s2_secret.value.isEmpty() ? std::vector<QString>{}
+                                                    : std::vector<QString>{s2_secret.value},
         });
         pending_steps_.push_back(FetchStep{
             .source_name = QStringLiteral("doi.org (CSL-JSON)"),
@@ -670,6 +720,11 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = ua,
             .parser = &parse_csl_json,
             .is_arxiv = false,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
         });
     } else {
         const QString base_id = strip_arxiv_version(norm);
@@ -684,6 +739,11 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = QString::fromLatin1(kArxivUserAgent),
             .parser = &parse_arxiv_atom_xml,
             .is_arxiv = true,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
         });
         pending_steps_.push_back(FetchStep{
             .source_name = QStringLiteral("Semantic Scholar"),
@@ -691,11 +751,21 @@ void DoiCrossRefDialog::fetch_metadata() {
                 QStringLiteral("https://api.semanticscholar.org/graph/v1/paper/ARXIV:") +
                 encoded_base +
                 QStringLiteral("?fields=title,authors,year,venue,publicationVenue,externalIds,"
-                               "abstract,publicationTypes,journal")),
+                               "abstract,publicationTypes,journal,"
+                               "references.title,references.authors,references.year,"
+                               "references.venue,references.externalIds")),
             .accept_header = QByteArray("application/json"),
             .user_agent = QString::fromLatin1(kDefaultUserAgent),
             .parser = &parse_semanticscholar_work_json,
             .is_arxiv = false,
+            .extra_header_name = s2_header_name,
+            .extra_header_value = s2_header_val,
+            .api_service =
+                s2_secret.value.isEmpty() ? std::optional<ApiService>{}
+                                          : std::optional<ApiService>{ApiService::SemanticScholar},
+            .api_key = s2_secret.value,
+            .tried_keys = s2_secret.value.isEmpty() ? std::vector<QString>{}
+                                                    : std::vector<QString>{s2_secret.value},
         });
     }
 
@@ -715,6 +785,10 @@ void DoiCrossRefDialog::start_next_step(std::uint64_t generation) {
         return;
     }
     if (step_index_ >= pending_steps_.size()) {
+        if (mode_ == LookupMode::Doi && !tried_gemini_search_) {
+            start_gemini_search_fallback(generation);
+            return;
+        }
         finish_fetch_failure();
         return;
     }
@@ -767,6 +841,9 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
     QNetworkRequest req(step.url);
     req.setHeader(QNetworkRequest::UserAgentHeader, step.user_agent);
     req.setRawHeader("Accept", step.accept_header);
+    if (!step.extra_header_name.isEmpty() && !step.extra_header_value.isEmpty()) {
+        req.setRawHeader(step.extra_header_name, step.extra_header_value);
+    }
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(15000);
@@ -791,6 +868,35 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
 
         const FetchStep& cur_step = pending_steps_[step_index_];
         if (net_err != QNetworkReply::NoError || http_status < 200 || http_status >= 300) {
+            if (http_status == 429 && cur_step.api_service.has_value() &&
+                !cur_step.api_key.isEmpty()) {
+                SecretStore::report_key_rate_limited(*cur_step.api_service, cur_step.api_key, 65);
+                if (cur_step.tried_keys.size() < 6) {
+                    const std::vector<QString> candidates =
+                        SecretStore::resolve_api_key_values_for_retry(*cur_step.api_service);
+                    for (const QString& cand : candidates) {
+                        if (std::find(cur_step.tried_keys.begin(), cur_step.tried_keys.end(),
+                                      cand) == cur_step.tried_keys.end()) {
+                            FetchStep& mut_step = pending_steps_[step_index_];
+                            mut_step.api_key = cand;
+                            mut_step.tried_keys.push_back(cand);
+                            if (*mut_step.api_service == ApiService::OpenAlex) {
+                                QUrlQuery q(mut_step.url);
+                                q.removeAllQueryItems(QStringLiteral("api_key"));
+                                q.addQueryItem(QStringLiteral("api_key"), cand);
+                                mut_step.url.setQuery(q);
+                            } else if (*mut_step.api_service == ApiService::SemanticScholar) {
+                                mut_step.extra_header_name = QByteArray("x-api-key");
+                                mut_step.extra_header_value = cand.toUtf8();
+                            }
+                            set_status(QStringLiteral("Rate limited on %1, retrying with backup key...")
+                                           .arg(mut_step.source_name));
+                            dispatch_current_step(generation);
+                            return;
+                        }
+                    }
+                }
+            }
             if (http_status != 404) {
                 all_404_ = false;
             }
@@ -824,27 +930,196 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
             fetched_work_->source_name = cur_step.source_name;
         }
 
-        is_fetching_ = false;
-        emit fetching_changed(false);
-
-        populate_preview_table(&*fetched_work_);
-        if (!fetched_work_->abstract_text.isEmpty() &&
-            details_.abstract_text.trimmed().isEmpty()) {
-            overwrite_abs_cb_->setChecked(true);
-        }
-        if (!fetched_work_->references.empty()) {
-            replace_refs_cb_->setChecked(true);
+        if (fetched_work_->references.empty() &&
+            cur_step.source_name != QStringLiteral("Semantic Scholar") &&
+            (!fetched_work_->arxiv_id.isEmpty() || !fetched_work_->doi.isEmpty())) {
+            start_supplemental_references_fetch(generation);
+            return;
         }
 
-        const QString disp_id =
-            (mode_ == LookupMode::Doi) ? fetched_work_->doi : fetched_work_->arxiv_id;
-        set_status(QStringLiteral("Preview loaded from %1 for %2 (%3 authors, %4 references). "
-                                  "Review above and click \"Apply Metadata Update\" to save.")
-                       .arg(fetched_work_->source_name, disp_id)
-                       .arg(fetched_work_->authors.size())
-                       .arg(fetched_work_->references.size()));
-        update_action_states();
+        finalize_fetch_success();
     });
+}
+
+void DoiCrossRefDialog::start_gemini_search_fallback(std::uint64_t generation) {
+    if (generation != fetch_generation_ || gemini_client_ == nullptr) {
+        finish_fetch_failure();
+        return;
+    }
+
+    const ResolvedSecret gemini_secret = SecretStore::resolve_gemini_api_key();
+    if (gemini_secret.value.isEmpty()) {
+        finish_fetch_failure();
+        return;
+    }
+
+    tried_gemini_search_ = true;
+    set_status(QStringLiteral(
+        "All 5 scholarly sources failed. Trying Gemini (Google Search Grounding)..."));
+
+    QString title_hint = details_.title.trimmed();
+    if (title_hint.compare(QStringLiteral("Untitled"), Qt::CaseInsensitive) == 0) {
+        title_hint.clear();
+    }
+    QString author_hint;
+    if (!details_.authors.empty()) {
+        author_hint = details_.authors.front().last_name.trimmed();
+    }
+
+    gemini_client_->lookup_doi_with_search(
+        gemini_secret.value, active_fetch_id_, title_hint, author_hint,
+        [this, generation](std::expected<std::optional<CrossRefWork>, QString> res) {
+            if (generation != fetch_generation_) {
+                return;
+            }
+            if (res && res->has_value()) {
+                fetched_work_ = std::move(**res);
+                if (fetched_work_->doi.isEmpty()) {
+                    fetched_work_->doi = active_fetch_id_;
+                }
+                if (fetched_work_->source_name.isEmpty()) {
+                    fetched_work_->source_name = QStringLiteral("Gemini (Google Search)");
+                }
+                finalize_fetch_success();
+                return;
+            }
+            if (res && !res->has_value()) {
+                attempt_errors_.append(QStringLiteral("Gemini (Google Search): not found"));
+            } else if (!res) {
+                all_404_ = false;
+                attempt_errors_.append(
+                    QStringLiteral("Gemini (Google Search): %1").arg(res.error()));
+            }
+            finish_fetch_failure();
+        });
+}
+
+void DoiCrossRefDialog::start_supplemental_references_fetch(
+    std::uint64_t generation,
+    std::vector<QString> tried_s2_keys,
+    const QString& override_s2_key) {
+    if (generation != fetch_generation_ || !fetched_work_.has_value()) {
+        return;
+    }
+
+    QString paper_id;
+    if (mode_ == LookupMode::Arxiv || !fetched_work_->arxiv_id.isEmpty()) {
+        const QString aid =
+            fetched_work_->arxiv_id.isEmpty() ? active_fetch_id_ : fetched_work_->arxiv_id;
+        paper_id = QStringLiteral("ARXIV:") +
+                   QString::fromLatin1(QUrl::toPercentEncoding(strip_arxiv_version(aid), "/"));
+    } else if (!fetched_work_->doi.isEmpty()) {
+        paper_id = QStringLiteral("DOI:") +
+                   QString::fromLatin1(QUrl::toPercentEncoding(fetched_work_->doi, "/"));
+    }
+
+    if (paper_id.isEmpty()) {
+        finalize_fetch_success();
+        return;
+    }
+
+    set_status(QStringLiteral("Loaded %1 metadata; fetching cited references from Semantic Scholar...")
+                   .arg(fetched_work_->source_name));
+
+    const QUrl url(
+        QStringLiteral("https://api.semanticscholar.org/graph/v1/paper/") + paper_id +
+        QStringLiteral("?fields=references.title,references.authors,references.year,"
+                       "references.venue,references.externalIds"));
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(kDefaultUserAgent));
+    req.setRawHeader("Accept", "application/json");
+    const QString active_s2_key =
+        override_s2_key.isEmpty() ? SecretStore::resolve_semantic_scholar_api_key().value
+                                  : override_s2_key;
+    if (!active_s2_key.isEmpty()) {
+        req.setRawHeader("x-api-key", active_s2_key.toUtf8());
+        if (std::find(tried_s2_keys.begin(), tried_s2_keys.end(), active_s2_key) ==
+            tried_s2_keys.end()) {
+            tried_s2_keys.push_back(active_s2_key);
+        }
+    }
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(12000);
+
+    active_reply_ = nam_->get(req);
+    connect(active_reply_, &QNetworkReply::finished, this,
+            [this, generation, active_s2_key, tried_keys = std::move(tried_s2_keys)]() {
+                if (generation != fetch_generation_) {
+                    return;
+                }
+                QNetworkReply* reply = active_reply_;
+                active_reply_ = nullptr;
+                if (reply == nullptr) {
+                    return;
+                }
+
+                const int http_status =
+                    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const QByteArray payload = reply->readAll();
+                const QNetworkReply::NetworkError net_err = reply->error();
+                reply->deleteLater();
+
+                if (!fetched_work_.has_value()) {
+                    return;
+                }
+
+                if (http_status == 429 && !active_s2_key.isEmpty()) {
+                    SecretStore::report_key_rate_limited(
+                        ApiService::SemanticScholar, active_s2_key, 65);
+                    if (tried_keys.size() < 6) {
+                        const std::vector<QString> candidates =
+                            SecretStore::resolve_api_key_values_for_retry(
+                                ApiService::SemanticScholar);
+                        for (const QString& cand : candidates) {
+                            if (std::find(tried_keys.begin(), tried_keys.end(), cand) ==
+                                tried_keys.end()) {
+                                start_supplemental_references_fetch(generation, tried_keys, cand);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if (net_err == QNetworkReply::NoError && http_status >= 200 && http_status < 300) {
+                    auto refs_res = parse_semanticscholar_references_json(payload);
+                    if (refs_res && !refs_res->empty()) {
+                        fetched_work_->references = std::move(*refs_res);
+                        finalize_fetch_success(QStringLiteral(" + Semantic Scholar refs"));
+                        return;
+                    }
+                }
+
+                finalize_fetch_success(
+                    QStringLiteral(" (supplemental reference lookup unavailable)"));
+            });
+}
+
+void DoiCrossRefDialog::finalize_fetch_success(const QString& extra_note) {
+    if (!fetched_work_.has_value()) {
+        return;
+    }
+
+    is_fetching_ = false;
+    emit fetching_changed(false);
+
+    populate_preview_table(&*fetched_work_);
+    if (!fetched_work_->abstract_text.isEmpty() &&
+        details_.abstract_text.trimmed().isEmpty()) {
+        overwrite_abs_cb_->setChecked(true);
+    }
+    if (!fetched_work_->references.empty()) {
+        replace_refs_cb_->setChecked(true);
+    }
+
+    const QString disp_id =
+        (mode_ == LookupMode::Doi) ? fetched_work_->doi : fetched_work_->arxiv_id;
+    set_status(QStringLiteral("Preview loaded from %1%2 for %3 (%4 authors, %5 references). "
+                              "Review above and click \"Apply Metadata Update\" to save.")
+                   .arg(fetched_work_->source_name, extra_note, disp_id)
+                   .arg(fetched_work_->authors.size())
+                   .arg(fetched_work_->references.size()));
+    update_action_states();
 }
 
 void DoiCrossRefDialog::finish_fetch_failure() {
@@ -852,12 +1127,20 @@ void DoiCrossRefDialog::finish_fetch_failure() {
     emit fetching_changed(false);
 
     if (mode_ == LookupMode::Doi) {
-        QString msg = QStringLiteral("Lookup failed across all 5 sources (%1).")
+        const std::size_t source_count =
+            pending_steps_.size() + (tried_gemini_search_ ? 1U : 0U);
+        QString msg = QStringLiteral("Lookup failed across all %1 sources (%2).")
+                          .arg(source_count)
                           .arg(attempt_errors_.join(QStringLiteral("; ")));
         if (all_404_) {
             msg.append(QStringLiteral(
-                " All 5 sources returned 404 Not Found — this DOI may not be registered "
+                " Scholarly APIs returned 404 Not Found — this DOI may not be registered "
                 "in the global DOI Handle System."));
+            if (!tried_gemini_search_) {
+                msg.append(QStringLiteral(
+                    " Tip: Configure a Gemini API key in Settings -> API Keys to enable "
+                    "Google Search fallback for unregistered DOIs."));
+            }
         }
         set_status(msg, true);
     } else {

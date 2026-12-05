@@ -1,0 +1,80 @@
+#pragma once
+
+#include "secret_store.hpp"
+
+#include <QDialog>
+#include <QString>
+#include <array>
+#include <vector>
+
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QPushButton;
+class QTabWidget;
+class QToolButton;
+
+namespace mouse {
+
+class GeminiClient;
+
+/// Modal dialog for configuring, testing, and rotating multiple API keys per service
+/// (Gemini, OpenAlex, Semantic Scholar) stored in the OS keyring or `~/.mouse/.env`.
+class ApiKeysDialog final : public QDialog {
+    Q_OBJECT
+
+public:
+    explicit ApiKeysDialog(QWidget* parent = nullptr, bool allow_keyring = true);
+    ~ApiKeysDialog() override;
+
+private:
+    struct ServiceTabUi {
+        ApiService service = ApiService::Gemini;
+        QLabel* status_label = nullptr;
+        QListWidget* list_widget = nullptr;
+        QPushButton* set_active_btn = nullptr;
+        QPushButton* remove_btn = nullptr;
+        QLineEdit* label_edit = nullptr;
+        QLineEdit* key_edit = nullptr;
+        QToolButton* visibility_btn = nullptr;
+        QPushButton* add_btn = nullptr;
+        std::vector<QString> row_values;
+        std::vector<int> row_stored_indices;
+    };
+
+    void setup_ui();
+    QWidget* create_service_tab(ServiceTabUi& tab,
+                                const QString& status_obj_name,
+                                const QString& list_obj_name,
+                                const QString& label_obj_name,
+                                const QString& key_obj_name,
+                                const QString& vis_obj_name,
+                                const QString& add_obj_name,
+                                const QString& active_obj_name,
+                                const QString& remove_obj_name,
+                                const QString& key_placeholder,
+                                const QString& helper_note);
+    void refresh_all_tabs();
+    void refresh_tab(ServiceTabUi& tab);
+    void update_tab_selection_buttons(ServiceTabUi& tab);
+    void on_add_key_clicked(ServiceTabUi& tab);
+    void on_set_active_clicked(ServiceTabUi& tab);
+    void on_remove_selected_clicked(ServiceTabUi& tab);
+    void set_testing(bool active);
+    void on_test_clicked();
+    void on_clear_all_clicked();
+    void on_save_clicked();
+
+    bool allow_keyring_ = true;
+    GeminiClient* client_ = nullptr;
+    QLabel* backend_label_ = nullptr;
+    QTabWidget* tabs_ = nullptr;
+    std::array<ServiceTabUi, 3> service_tabs_{};
+    QLabel* feedback_label_ = nullptr;
+    QPushButton* test_btn_ = nullptr;
+    QPushButton* clear_btn_ = nullptr;
+    QPushButton* cancel_btn_ = nullptr;
+    QPushButton* save_btn_ = nullptr;
+};
+
+}  // namespace mouse

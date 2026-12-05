@@ -2,6 +2,7 @@
 
 #include "crossref.hpp"
 #include "paper.hpp"
+#include "secret_store.hpp"
 
 #include <QByteArray>
 #include <QDialog>
@@ -26,6 +27,8 @@ class QTableWidget;
 class QToolButton;
 
 namespace mouse {
+
+class GeminiClient;
 
 /// Modal dialog for inspecting/unlocking a paper's DOI or arXiv ID, querying metadata
 /// sources with fallback, reviewing a side-by-side diff preview, and applying updates atomically.
@@ -76,6 +79,11 @@ private:
         QString user_agent;
         std::expected<CrossRefWork, QString> (*parser)(const QByteArray&) = nullptr;
         bool is_arxiv = false;
+        QByteArray extra_header_name;
+        QByteArray extra_header_value;
+        std::optional<ApiService> api_service;
+        QString api_key;
+        std::vector<QString> tried_keys;
     };
 
     void setup_ui();
@@ -87,6 +95,11 @@ private:
     void abort_active_fetch();
     void start_next_step(std::uint64_t generation);
     void dispatch_current_step(std::uint64_t generation);
+    void start_gemini_search_fallback(std::uint64_t generation);
+    void start_supplemental_references_fetch(std::uint64_t generation,
+                                             std::vector<QString> tried_s2_keys = {},
+                                             const QString& override_s2_key = {});
+    void finalize_fetch_success(const QString& extra_note = {});
     void finish_fetch_failure();
 
     [[nodiscard]] QString current_original_id() const;
@@ -134,7 +147,9 @@ private:
 
     QNetworkAccessManager* nam_ = nullptr;
     QNetworkReply* active_reply_ = nullptr;
+    GeminiClient* gemini_client_ = nullptr;
     bool is_fetching_ = false;
+    bool tried_gemini_search_ = false;
     std::uint64_t fetch_generation_ = 0;
     std::vector<FetchStep> pending_steps_;
     std::size_t step_index_ = 0;
