@@ -25,8 +25,12 @@ static YEAR_PAREN_RE: LazyLock<Regex> =
 static YEAR_STANDALONE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
 
-static LATEX_ACCENT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\\(?:['`^"~=.]|v|u|c|H|r|k)\s*\{?([a-zA-Z])\}?"#).unwrap());
+static LATEX_SYMBOL_ACCENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\\['`^"~=.]\s*\{?([a-zA-Z])\}?"#).unwrap());
+
+static LATEX_LETTER_ACCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\(?:v|u|c|H|r|k)(?:\s+\{?([a-zA-Z])\}?|\{([a-zA-Z])\})").unwrap()
+});
 
 static LATEX_MACRO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\[a-zA-Z]+(?:\*|\b)").unwrap());
@@ -35,8 +39,16 @@ static LATEX_MACRO_RE: LazyLock<Regex> =
 pub fn clean_latex_citation_text(raw: &str) -> String {
     let unescaped = crate::text_utils::unescape_html(raw);
 
-    // Replace LaTeX accents: e.g. \'e -> e, \"a -> a, etc.
-    let accents_cleaned = LATEX_ACCENT_RE.replace_all(&unescaped, "$1");
+    // Replace LaTeX accents: e.g. \'e -> e, \"a -> a, \v{s} -> s, \u a -> a
+    let sym_cleaned = LATEX_SYMBOL_ACCENT_RE.replace_all(&unescaped, "$1");
+    let accents_cleaned =
+        LATEX_LETTER_ACCENT_RE.replace_all(&sym_cleaned, |caps: &regex::Captures| {
+            caps.get(1)
+                .or_else(|| caps.get(2))
+                .map(|m| m.as_str())
+                .unwrap_or("")
+                .to_string()
+        });
 
     // Replace common LaTeX characters & commands
     let s = accents_cleaned
@@ -220,9 +232,7 @@ pub fn parse_citation_string(raw: &str) -> ParsedCitation {
     }
 
     // Fallback: year extraction and raw text as title
-    let year = YEAR_STANDALONE_RE
-        .captures(&clean)
-        .and_then(|c| c[1].parse::<i32>().ok());
+    let year = extract_standalone_year(&clean);
 
     ParsedCitation {
         title: Some(clean),
@@ -270,10 +280,8 @@ fn parse_newblock_citation(
         String::new()
     };
 
-    let year = YEAR_STANDALONE_RE
-        .captures(&venue_and_year_raw)
-        .or_else(|| YEAR_STANDALONE_RE.captures(raw))
-        .and_then(|c| c[1].parse::<i32>().ok());
+    let year =
+        extract_standalone_year(&venue_and_year_raw).or_else(|| extract_standalone_year(raw));
 
     let venue = clean_venue_string(&venue_and_year_raw);
 
@@ -354,9 +362,7 @@ fn try_parse_colon_citation(
     let after_colon = clean[colon_pos + 2..].trim();
     let (title, venue) = split_title_and_venue(after_colon);
 
-    let year = YEAR_STANDALONE_RE
-        .captures(clean)
-        .and_then(|c| c[1].parse::<i32>().ok());
+    let year = extract_standalone_year(clean);
 
     Some(ParsedCitation {
         title: Some(title),
@@ -418,9 +424,7 @@ fn try_parse_period_citation(
         ""
     };
 
-    let year = YEAR_STANDALONE_RE
-        .captures(clean)
-        .and_then(|c| c[1].parse::<i32>().ok());
+    let year = extract_standalone_year(clean);
 
     let venue = clean_venue_string(venue_part);
 
@@ -432,6 +436,14 @@ fn try_parse_period_citation(
         doi,
         arxiv_id,
     })
+}
+
+/// Extracts a 4-digit publication year while ignoring arXiv IDs like `arXiv:1906.00771`.
+fn extract_standalone_year(text: &str) -> Option<i32> {
+    let without_arxiv = ARXIV_RE.replace_all(text, " ");
+    YEAR_STANDALONE_RE
+        .captures(&without_arxiv)
+        .and_then(|c| c[1].parse::<i32>().ok())
 }
 
 /// Finds sentence-ending periods that are not initials or abbreviations.
@@ -623,5 +635,37 @@ Nicolas Carion, Francisco Massa, Gabriel Synnaeve, Nicolas Usunier, Alexander
             "Expected Asia Conference, got {:?}",
             parsed.venue
         );
+    }
+
+    #[test]
+    fn test_clean_latex_preserves_url_and_cleans_accents() {
+        let raw = r"A modular library. \url{https://github.com/facebookresearch/xformers}, 2022.";
+        assert_eq!(
+            clean_latex_citation_text(raw),
+            "A modular library. https://github.com/facebookresearch/xformers, 2022."
+        );
+
+        let cite_raw = r"See \cite{vaswani2017} for details.";
+        assert_eq!(
+            clean_latex_citation_text(cite_raw),
+            "See vaswani2017 for details."
+        );
+
+        let accents = r#"Jos\'e, M\"uller, \v{s}kola, \c{c}a, \u a, \H{o}"#;
+        assert_eq!(
+            clean_latex_citation_text(accents),
+            "Jose, Muller, skola, ca, a, o"
+        );
+    }
+
+    #[test]
+    fn test_extract_year_ignores_arxiv_id_prefix() {
+        let raw = r"\bibitem[Blumenfeld et~al.(2019)]{blumenfeld2019mean}
+Yaniv Blumenfeld, Dar Gilboa, and Daniel Soudry.
+\newblock A mean field theory of quantized deep networks: The quantization-depth trade-off.
+\newblock {\em arXiv preprint arXiv:1906.00771}, 2019.";
+        let parsed = parse_citation_string(raw);
+        assert_eq!(parsed.arxiv_id.as_deref(), Some("1906.00771"));
+        assert_eq!(parsed.year, Some(2019));
     }
 }

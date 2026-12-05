@@ -87,7 +87,7 @@ fn wait_for_arxiv_rate_limit() {
 impl ArxivClient {
     pub fn new() -> Self {
         let client = crate::create_blocking_http_client(
-            15,
+            60,
             Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
         Self { client }
@@ -261,23 +261,31 @@ impl ArxivClient {
         let mut archive = Archive::new(gz);
 
         let mut tex_files: Vec<(String, String)> = Vec::new();
-        let mut bbl_content: Option<String> = None;
+        let mut bbl_files: Vec<String> = Vec::new();
+        let mut bib_files: Vec<String> = Vec::new();
 
         if let Ok(entries) = archive.entries() {
             for entry in entries.flatten() {
                 if let Ok(path) = entry.path() {
                     let path_str = path.to_string_lossy().to_string();
-                    if path_str.ends_with(".tex") {
-                        let mut content = String::new();
+                    let lower = path_str.to_lowercase();
+                    if lower.ends_with(".tex") {
+                        let mut buf = Vec::new();
                         let mut reader = entry;
-                        if reader.read_to_string(&mut content).is_ok() {
-                            tex_files.push((path_str, content));
+                        if reader.read_to_end(&mut buf).is_ok() {
+                            tex_files.push((path_str, decode_tex_bytes(&buf)));
                         }
-                    } else if path_str.ends_with(".bbl") {
-                        let mut content = String::new();
+                    } else if lower.ends_with(".bbl") {
+                        let mut buf = Vec::new();
                         let mut reader = entry;
-                        if reader.read_to_string(&mut content).is_ok() {
-                            bbl_content = Some(content);
+                        if reader.read_to_end(&mut buf).is_ok() {
+                            bbl_files.push(decode_tex_bytes(&buf));
+                        }
+                    } else if lower.ends_with(".bib") {
+                        let mut buf = Vec::new();
+                        let mut reader = entry;
+                        if reader.read_to_end(&mut buf).is_ok() {
+                            bib_files.push(decode_tex_bytes(&buf));
                         }
                     }
                 }
@@ -286,13 +294,14 @@ impl ArxivClient {
 
         // If no files were unarchived as tar (sometimes arXiv returns a raw gzipped .tex file instead of tar)
         if tex_files.is_empty() {
-            let mut decompressed = String::new();
+            let mut buf = Vec::new();
             let mut single_gz = GzDecoder::new(&bytes[..]);
-            if single_gz.read_to_string(&mut decompressed).is_ok()
-                && decompressed.contains("\\documentclass")
-            {
-                let refs = parse_tex_bibitem_references(&decompressed);
-                return (Some(decompressed), refs);
+            if single_gz.read_to_end(&mut buf).is_ok() {
+                let decompressed = decode_tex_bytes(&buf);
+                if decompressed.contains("\\documentclass") {
+                    let refs = parse_tex_bibitem_references(&decompressed);
+                    return (Some(decompressed), refs);
+                }
             }
         }
 
@@ -307,15 +316,58 @@ impl ArxivClient {
             .or_else(|| tex_files.iter().max_by_key(|(_, content)| content.len()))
             .map(|(_, content)| content.clone());
 
-        let references = if let Some(bbl) = bbl_content {
-            parse_tex_bibitem_references(&bbl)
-        } else if let Some(ref tex) = main_tex {
-            parse_tex_bibitem_references(tex)
+        let mut references: Vec<ReferenceNode> = if !bbl_files.is_empty() {
+            bbl_files
+                .iter()
+                .flat_map(|b| parse_tex_bibitem_references(b))
+                .collect()
         } else {
             Vec::new()
         };
 
+        if references.is_empty() {
+            if let Some(ref tex) = main_tex {
+                references = parse_tex_bibitem_references(tex);
+            }
+            if references.is_empty() {
+                references = tex_files
+                    .iter()
+                    .flat_map(|(_, tex)| parse_tex_bibitem_references(tex))
+                    .collect();
+            }
+        }
+
+        if references.is_empty() && !bib_files.is_empty() {
+            references = bib_files
+                .iter()
+                .flat_map(|b| parse_bibtex_references(b))
+                .collect();
+        }
+
+        let references = dedup_reference_nodes(references);
         (main_tex, references)
+    }
+}
+
+/// Deduplicates extracted `ReferenceNode` entries in-place while preserving order,
+/// using lowercase `id` (e.g. `bibitem:key` or `bibtex:key`) so nested archive copies
+/// like `arxiv.bbl` and `subdir/arxiv.bbl` do not produce duplicate edges.
+fn dedup_reference_nodes(refs: Vec<ReferenceNode>) -> Vec<ReferenceNode> {
+    let mut seen = std::collections::HashSet::with_capacity(refs.len());
+    let mut out = Vec::with_capacity(refs.len());
+    for r in refs {
+        if seen.insert(r.id.to_ascii_lowercase()) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Decodes raw TeX/BBL/BibTeX bytes, preferring UTF-8 and falling back to ISO-8859-1.
+fn decode_tex_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
     }
 }
 
@@ -331,17 +383,39 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
         };
 
         let mut key = "ref";
-        let mut rest = clean_part;
+        let mut rest = clean_part.trim_start();
 
-        // Skip optional [label]
-        if let Some((_, after_bracket)) = rest.split_once(']') {
-            rest = after_bracket;
+        // Skip optional [label] only when present right after \bibitem (respecting nested braces)
+        if rest.starts_with('[') {
+            let mut brace_depth = 0usize;
+            let mut end_idx = None;
+            for (idx, ch) in rest.char_indices().skip(1) {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth = brace_depth.saturating_sub(1),
+                    ']' if brace_depth == 0 => {
+                        end_idx = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(idx) = end_idx {
+                rest = rest[idx + 1..].trim_start();
+            }
         }
 
-        if let Some(open) = rest.find('{') {
-            if let Some(close) = rest[open..].find('}') {
-                key = &rest[open + 1..open + close];
-                rest = &rest[open + close + 1..];
+        if rest.starts_with('{') {
+            if let Some(close) = rest.find('}') {
+                key = &rest[1..close];
+                rest = &rest[close + 1..];
+            }
+        } else if let Some(open) = rest.find('{') {
+            if open < 32 {
+                if let Some(close) = rest[open..].find('}') {
+                    key = &rest[open + 1..open + close];
+                    rest = &rest[open + close + 1..];
+                }
             }
         }
 
@@ -382,4 +456,406 @@ fn parse_tex_bibitem_references(tex: &str) -> Vec<ReferenceNode> {
         });
     }
     refs
+}
+
+static BIB_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+static BIB_AND_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+and\s+").unwrap());
+
+/// Parses BibTeX (`.bib`) entries into `ReferenceNode` structs.
+pub fn parse_bibtex_references(bib: &str) -> Vec<ReferenceNode> {
+    let mut refs = Vec::new();
+    let mut pos = 0usize;
+    let len = bib.len();
+
+    while pos < len {
+        let Some(at_rel) = bib[pos..].find('@') else {
+            break;
+        };
+        let at_idx = pos + at_rel;
+        let after_at = &bib[at_idx + 1..];
+
+        // Read entry type (e.g. article, inproceedings, misc)
+        let type_end_rel = after_at
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .unwrap_or(after_at.len());
+        let entry_type = after_at[..type_end_rel].to_ascii_lowercase();
+        let after_type = &after_at[type_end_rel..];
+        let trimmed_after_type = after_type.trim_start();
+        let ws_len = after_type.len() - trimmed_after_type.len();
+        let open_idx = at_idx + 1 + type_end_rel + ws_len;
+
+        let Some(open_ch) = bib[open_idx..].chars().next() else {
+            break;
+        };
+        if open_ch != '{' && open_ch != '(' {
+            pos = at_idx + 1;
+            continue;
+        }
+        let close_ch = if open_ch == '{' { '}' } else { ')' };
+
+        // Find matching closing delimiter tracking balanced braces and quotes
+        let body_start = open_idx + open_ch.len_utf8();
+        let mut depth = 1usize;
+        let mut in_quotes = false;
+        let mut prev_backslash = false;
+        let mut body_end = None;
+
+        for (rel, ch) in bib[body_start..].char_indices() {
+            if prev_backslash {
+                prev_backslash = false;
+                continue;
+            }
+            if ch == '\\' {
+                prev_backslash = true;
+                continue;
+            }
+            if ch == '"' && depth == 1 {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if !in_quotes {
+                if ch == open_ch {
+                    depth += 1;
+                } else if ch == close_ch {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(body_start + rel);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(end_idx) = body_end else {
+            break;
+        };
+        let entry_body = &bib[body_start..end_idx];
+        pos = end_idx + close_ch.len_utf8();
+
+        if matches!(entry_type.as_str(), "string" | "preamble" | "comment" | "") {
+            continue;
+        }
+
+        let Some((raw_key, fields_str)) = entry_body.split_once(',') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+
+        let fields = parse_bibtex_fields(fields_str);
+        let title = fields
+            .get("title")
+            .map(|t| crate::citation_parser::clean_latex_citation_text(t))
+            .filter(|t| !t.is_empty());
+
+        let authors: Vec<Author> = fields
+            .get("author")
+            .or_else(|| fields.get("editor"))
+            .map(|raw_auth| {
+                let normalized = raw_auth.replace('\n', " ");
+                BIB_AND_SPLIT_RE
+                    .split(&normalized)
+                    .map(|chunk| crate::citation_parser::clean_latex_citation_text(chunk.trim()))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Author::parse(&s))
+                    .filter(|a| !a.last_name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if title.is_none() && authors.is_empty() {
+            continue;
+        }
+
+        let year = fields
+            .get("year")
+            .and_then(|y| BIB_YEAR_RE.captures(y))
+            .and_then(|c| c[1].parse::<i32>().ok());
+
+        let venue = ["journal", "booktitle", "publisher", "school", "institution"]
+            .iter()
+            .find_map(|k| fields.get(*k))
+            .map(|v| crate::citation_parser::clean_latex_citation_text(v))
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("na"));
+
+        let doi = fields.get("doi").and_then(|d| {
+            crate::citation_parser::extract_doi(d).or_else(|| {
+                let t = d.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            })
+        });
+
+        let arxiv_id = fields
+            .get("eprint")
+            .map(|e| e.trim().trim_start_matches("arXiv:").to_string())
+            .filter(|e| !e.is_empty())
+            .or_else(|| {
+                ["url", "journal", "note", "howpublished"]
+                    .iter()
+                    .find_map(|k| {
+                        fields
+                            .get(*k)
+                            .and_then(|v| crate::citation_parser::extract_arxiv_id(v))
+                    })
+            });
+
+        let mut raw_parts = Vec::new();
+        if !authors.is_empty() {
+            let auth_str = authors
+                .iter()
+                .map(|a| a.full_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            raw_parts.push(auth_str);
+        }
+        if let Some(ref t) = title {
+            raw_parts.push(t.clone());
+        }
+        if let Some(ref v) = venue {
+            raw_parts.push(v.clone());
+        }
+        if let Some(y) = year {
+            raw_parts.push(y.to_string());
+        }
+        let raw_citation = raw_parts.join(". ");
+
+        let final_title = title.clone().unwrap_or_else(|| raw_citation.clone());
+        let simhash = crate::simhash::compute_paper_simhash(
+            &final_title,
+            authors.first().map(|a| a.last_name.as_str()),
+            year,
+        );
+
+        refs.push(ReferenceNode {
+            id: format!("bibtex:{key}"),
+            raw_citation: Some(raw_citation),
+            title: Some(final_title),
+            authors,
+            year,
+            venue,
+            venue_short: None,
+            doi,
+            arxiv_id,
+            resolved_document_id: None,
+            simhash: Some(simhash),
+            abstract_text: None,
+            global_citations: None,
+        });
+    }
+
+    refs
+}
+
+fn parse_bibtex_fields(fields_str: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut pos = 0usize;
+    let len = fields_str.len();
+
+    while pos < len {
+        // Skip whitespace and commas
+        let rest = &fields_str[pos..];
+        let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        pos += rest.len() - trimmed.len();
+        if pos >= len {
+            break;
+        }
+
+        // Read field name up to '='
+        let Some(eq_rel) = fields_str[pos..].find('=') else {
+            break;
+        };
+        let field_name = fields_str[pos..pos + eq_rel].trim().to_ascii_lowercase();
+        pos += eq_rel + 1;
+
+        let mut val_parts = Vec::new();
+        loop {
+            let after_ws = fields_str[pos..].trim_start();
+            pos += fields_str[pos..].len() - after_ws.len();
+            if pos >= len {
+                break;
+            }
+
+            let Some(first_ch) = fields_str[pos..].chars().next() else {
+                break;
+            };
+            if first_ch == '{' {
+                let start = pos + 1;
+                let mut depth = 1usize;
+                let mut end_rel = fields_str[start..].len();
+                let mut prev_bs = false;
+                for (r, ch) in fields_str[start..].char_indices() {
+                    if prev_bs {
+                        prev_bs = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        prev_bs = true;
+                        continue;
+                    }
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_rel = r;
+                            break;
+                        }
+                    }
+                }
+                val_parts.push(fields_str[start..start + end_rel].trim().to_string());
+                pos = (start + end_rel + 1).min(len);
+            } else if first_ch == '"' {
+                let start = pos + 1;
+                let mut depth = 0usize;
+                let mut end_rel = fields_str[start..].len();
+                let mut prev_bs = false;
+                for (r, ch) in fields_str[start..].char_indices() {
+                    if prev_bs {
+                        prev_bs = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        prev_bs = true;
+                        continue;
+                    }
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth = depth.saturating_sub(1);
+                    } else if ch == '"' && depth == 0 {
+                        end_rel = r;
+                        break;
+                    }
+                }
+                val_parts.push(fields_str[start..start + end_rel].trim().to_string());
+                pos = (start + end_rel + 1).min(len);
+            } else {
+                let end_rel = fields_str[pos..]
+                    .find(|c: char| c == ',' || c == '#' || c.is_whitespace())
+                    .unwrap_or(fields_str[pos..].len());
+                let token = fields_str[pos..pos + end_rel].trim();
+                if !token.is_empty() {
+                    val_parts.push(token.to_string());
+                }
+                pos += end_rel;
+            }
+
+            let next_ws = fields_str[pos..].trim_start();
+            pos += fields_str[pos..].len() - next_ws.len();
+            if fields_str[pos..].starts_with('#') {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+
+        if !field_name.is_empty() && !val_parts.is_empty() {
+            map.insert(field_name, val_parts.join(" "));
+        }
+    }
+
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_tex_bytes_utf8_and_latin1() {
+        let utf8 = "José Mallat".as_bytes();
+        assert_eq!(decode_tex_bytes(utf8), "José Mallat");
+
+        // ISO-8859-1 byte 0xf3 ('ó') invalid in UTF-8
+        let latin1 = b"Calder\\'{o}n and M\xf3nica";
+        assert_eq!(decode_tex_bytes(latin1), "Calder\\'{o}n and Mónica");
+    }
+
+    #[test]
+    fn test_parse_tex_bibitem_without_label_and_with_brackets_in_body() {
+        let tex = r#"
+\begin{thebibliography}{10}
+\bibitem{mallat2012}
+S.~Mallat.
+\newblock Group invariant scattering.
+\newblock {\em Comm. Pure Appl. Math.}, 2012. [Online]. Available: https://arxiv.org/abs/1101.2286
+
+\bibitem[{\natexlab{a}}]{novak2020}
+Roman Novak, Lechao Xiao.
+\newblock Neural Tangents: Fast and Easy Infinite Neural Networks in Python.
+\newblock In {\em ICLR}, 2020.
+\end{thebibliography}
+"#;
+        let refs = parse_tex_bibitem_references(tex);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].id, "bibitem:mallat2012");
+        assert_eq!(refs[0].title.as_deref(), Some("Group invariant scattering"));
+        assert_eq!(refs[0].arxiv_id.as_deref(), Some("1101.2286"));
+        assert_eq!(refs[1].id, "bibitem:novak2020");
+        assert_eq!(
+            refs[1].title.as_deref(),
+            Some("Neural Tangents: Fast and Easy Infinite Neural Networks in Python")
+        );
+    }
+
+    #[test]
+    fn test_parse_bibtex_references_nested_braces_and_fields() {
+        let bib = r#"
+@string{iclr = "ICLR"}
+@article{shapiro1965analysis,
+  title={An {A}nalysis of {V}ariance Test for {N}ormality (Complete Samples)},
+  author={Shapiro, Samuel Sanford and Wilk, Martin B},
+  journal={Biometrika},
+  volume={52},
+  year={1965},
+  doi={10.1093/biomet/52.3-4.591}
+}
+@inproceedings{novak2020neural,
+  title = "Neural Tangents: Fast and Easy Infinite Neural Networks in Python",
+  author = "Roman Novak and Lechao Xiao",
+  booktitle = {International Conference on Learning Representations},
+  year = 2020,
+  eprint = {1912.02803}
+}
+"#;
+        let refs = parse_bibtex_references(bib);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].id, "bibtex:shapiro1965analysis");
+        assert_eq!(
+            refs[0].title.as_deref(),
+            Some("An Analysis of Variance Test for Normality (Complete Samples)")
+        );
+        assert_eq!(refs[0].authors.len(), 2);
+        assert_eq!(refs[0].authors[0].last_name, "Shapiro");
+        assert_eq!(refs[0].venue.as_deref(), Some("Biometrika"));
+        assert_eq!(refs[0].year, Some(1965));
+        assert_eq!(refs[0].doi.as_deref(), Some("10.1093/biomet/52.3-4.591"));
+
+        assert_eq!(refs[1].id, "bibtex:novak2020neural");
+        assert_eq!(refs[1].arxiv_id.as_deref(), Some("1912.02803"));
+        assert_eq!(refs[1].year, Some(2020));
+    }
+
+    #[test]
+    fn test_dedup_reference_nodes_preserves_order_and_removes_duplicates() {
+        let bbl = r#"
+\bibitem{alpha2020} A. Author. Alpha paper. 2020.
+\bibitem{beta2021} B. Author. Beta paper. 2021.
+"#;
+        let mut combined = parse_tex_bibitem_references(bbl);
+        combined.extend(parse_tex_bibitem_references(bbl));
+        assert_eq!(combined.len(), 4);
+
+        let deduped = dedup_reference_nodes(combined);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].id, "bibitem:alpha2020");
+        assert_eq!(deduped[1].id, "bibitem:beta2021");
+    }
 }
