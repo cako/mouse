@@ -14,6 +14,8 @@ pub struct LlmExtractedMetadata {
     pub publisher: Option<String>,
     pub doi: Option<String>,
     pub arxiv_id: Option<String>,
+    #[serde(default)]
+    pub abstract_text: Option<String>,
     pub references: Vec<ReferenceNode>,
 }
 
@@ -146,6 +148,8 @@ PAPER TEXT:\n\
     }
 
     /// Dedicated extraction of academic references from isolated bibliography text.
+    /// Splits large bibliographies into ~8k-char chunks on paragraph/line boundaries so
+    /// Gemini's output token limit never truncates long reference lists.
     pub fn extract_references_from_text(
         &self,
         references_text: &str,
@@ -154,7 +158,62 @@ PAPER TEXT:\n\
             return Ok(Vec::new());
         }
 
-        let clean = crate::text_utils::safe_truncate_str(references_text, 100_000);
+        let clean = crate::text_utils::safe_truncate_str(references_text, 120_000);
+        let chunks = chunk_bibliography_text(clean, 8_000);
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut last_err: Option<LlmError> = None;
+        let mut any_ok = false;
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            match self.extract_references_chunk(chunk) {
+                Ok(refs) => {
+                    any_ok = true;
+                    for r in refs {
+                        let key = if let Some(ref d) = r.doi {
+                            format!("doi:{}", crate::model::normalize_doi(d))
+                        } else if let Some(ref a) = r.arxiv_id {
+                            format!("arxiv:{}", crate::model::normalize_arxiv_id(a))
+                        } else if let Some(ref t) = r.title {
+                            let norm_t: String = t
+                                .to_lowercase()
+                                .chars()
+                                .filter(|c| c.is_alphanumeric())
+                                .collect();
+                            format!("t:{}:{}", r.year.unwrap_or(0), norm_t)
+                        } else {
+                            format!("id:{}", r.id)
+                        };
+                        if seen.insert(key) {
+                            merged.push(r);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Bibliography chunk {}/{} extraction failed: {e}",
+                        idx + 1,
+                        chunks.len()
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if any_ok {
+            Ok(merged)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn extract_references_chunk(&self, clean: &str) -> Result<Vec<ReferenceNode>, LlmError> {
         let prompt = format!(
             "You are an expert academic reference and citation extractor. Analyze the following bibliography / references section from a research paper or thesis.\n\
 Extract EVERY cited reference into a clean JSON array.\n\
@@ -166,6 +225,7 @@ Strictly return ONLY a valid JSON array matching this schema:\n\
     \"year\": 2015,\n\
     \"venue\": \"Cited journal or conference name\",\n\
     \"doi\": \"10.xxxx/... or null\",\n\
+    \"arxiv_id\": \"YYMM.NNNNN or null\",\n\
     \"raw_citation\": \"Unstructured citation text\"\n\
   }}\n\
 ]\n\n\
@@ -446,6 +506,306 @@ PAPERS BATCH:\n\
 
         Ok(results)
     }
+
+    /// Looks up bibliographic metadata via Gemini using the official Google Search Grounding tool.
+    /// Useful for unregistered/orphan DOIs (e.g., publisher e-book chapters missing from CrossRef/OpenAlex).
+    pub fn lookup_doi_with_search(
+        &self,
+        doi: &str,
+    ) -> Result<Option<LlmExtractedMetadata>, LlmError> {
+        self.lookup_metadata_with_search(Some(doi), None, None, None)
+    }
+
+    /// Looks up bibliographic metadata via Gemini using the official Google Search Grounding tool.
+    pub fn lookup_metadata_with_search(
+        &self,
+        doi: Option<&str>,
+        title: Option<&str>,
+        author: Option<&str>,
+        isbn: Option<&str>,
+    ) -> Result<Option<LlmExtractedMetadata>, LlmError> {
+        let mut hints = Vec::new();
+        if let Some(d) = doi
+            .map(crate::model::normalize_doi)
+            .filter(|s| !s.is_empty())
+        {
+            hints.push(format!("- DOI: {d}"));
+        }
+        if let Some(i) = isbn.map(str::trim).filter(|s| !s.is_empty()) {
+            hints.push(format!("- ISBN: {i}"));
+        }
+        if let Some(t) = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "Untitled")
+        {
+            hints.push(format!("- Title: {t}"));
+        }
+        if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+            hints.push(format!("- Author: {a}"));
+        }
+        if hints.is_empty() {
+            return Ok(None);
+        }
+
+        let hint_block = hints.join("\n");
+        let expected_doi = doi
+            .map(crate::model::normalize_doi)
+            .filter(|s| !s.is_empty());
+
+        let prompt = format!(
+            "Use Google Search to find the authoritative publisher or academic catalog page for this publication:\n\
+{hint_block}\n\n\
+Rules:\n\
+1. Only report facts directly supported by search results. Never fabricate or guess authors, titles, venues, or years.\n\
+2. If you cannot verify the exact publication from search results, return {{\"found\": false}}.\n\
+3. Return ONLY a single raw JSON object (no markdown fences or commentary) matching this schema:\n\
+{{\n\
+  \"found\": true,\n\
+  \"title\": \"Exact paper or chapter title\",\n\
+  \"authors\": [{{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}}],\n\
+  \"publication_date\": \"YYYY-MM-DD or YYYY-MM or YYYY or null\",\n\
+  \"year\": 1983,\n\
+  \"venue\": \"Journal, conference, or book/proceedings title or null\",\n\
+  \"publisher\": \"Publisher organization or null\",\n\
+  \"doi\": \"10.xxxx/... or null\",\n\
+  \"arxiv_id\": \"arXiv ID or null\",\n\
+  \"author_keywords\": [\"keyword1\"],\n\
+  \"abstract_text\": \"Abstract text if found, else null\"\n\
+}}"
+        );
+
+        // Gemini rejects combining `tools: [{ "google_search": {} }]` with `responseMimeType: "application/json"`.
+        let body = json!({
+            "contents": [
+                {
+                    "parts": [
+                        { "text": prompt }
+                    ]
+                }
+            ],
+            "tools": [
+                { "google_search": {} }
+            ]
+        });
+
+        let mut models = vec!["gemini-flash-latest".to_string()];
+        if self.model != "gemini-flash-latest" {
+            models.push(self.model.clone());
+        }
+
+        let mut last_err: Option<LlmError> = None;
+        for model in models {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+                model, self.api_key
+            );
+            let client = self.client.clone();
+            let req_body = body.clone();
+            let (status_code, text_res) = crate::run_blocking_safe(move || {
+                let resp = match client.post(&url).json(&req_body).send() {
+                    Ok(r) => r,
+                    Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+                };
+                let code = resp.status().as_u16();
+                let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+                (code, txt)
+            });
+
+            let text = match text_res {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            if status_code == 404 {
+                last_err = Some(LlmError::Status(status_code, text));
+                continue;
+            }
+            if !(200..300).contains(&status_code) {
+                return Err(LlmError::Status(status_code, text));
+            }
+
+            let resp_json: Value =
+                serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+
+            match parse_grounded_search_response(&resp_json, expected_doi.as_deref()) {
+                Ok(res) => return Ok(res),
+                Err(LlmError::Json(msg)) if msg.contains("Missing candidate parts") => {
+                    tracing::warn!(
+                        "Gemini search grounding via {model} returned no candidate parts: {msg}"
+                    );
+                    last_err = Some(LlmError::Json(msg));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            LlmError::Json("Gemini search grounding failed for all candidate models".to_string())
+        }))
+    }
+}
+
+/// Extracts the outermost balanced `{ ... }` JSON object from raw LLM output,
+/// stripping optional markdown code fences and ignoring braces inside JSON strings.
+pub fn extract_json_object(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let stripped = if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+
+    let start = stripped.find('{')?;
+    let bytes = stripped.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (rel_idx, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&stripped[start..=start + rel_idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Parses a Gemini `generateContent` response with Google Search grounding into `Option<LlmExtractedMetadata>`.
+pub fn parse_grounded_search_response(
+    resp_json: &Value,
+    expected_doi: Option<&str>,
+) -> Result<Option<LlmExtractedMetadata>, LlmError> {
+    if let Some(gm) = resp_json.pointer("/candidates/0/groundingMetadata") {
+        let chunk_count = gm
+            .get("groundingChunks")
+            .and_then(|c| c.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let queries: Vec<&str> = gm
+            .get("webSearchQueries")
+            .and_then(|q| q.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        tracing::debug!(
+            "Gemini Search Grounding returned {} chunks for queries {:?}",
+            chunk_count,
+            queries
+        );
+    }
+
+    let parts = resp_json
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .ok_or_else(|| {
+            let finish = resp_json
+                .pointer("/candidates/0/finishReason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let raw_json = resp_json.to_string();
+            let raw = crate::text_utils::safe_truncate_str(&raw_json, 300);
+            LlmError::Json(format!(
+                "Missing candidate parts in Gemini response (finishReason={finish}): {raw}"
+            ))
+        })?;
+
+    let mut combined = String::new();
+    for part in parts {
+        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(t);
+        }
+    }
+
+    if combined.trim().is_empty() {
+        return Err(LlmError::Json(
+            "Missing candidate text in Gemini response".to_string(),
+        ));
+    }
+
+    let json_slice = extract_json_object(&combined).ok_or_else(|| {
+        LlmError::Json(format!(
+            "Failed to locate JSON object in grounded Gemini response: {combined}"
+        ))
+    })?;
+
+    let parsed: Value = serde_json::from_str(json_slice).map_err(|e| {
+        LlmError::Json(format!(
+            "Failed to parse grounded Gemini JSON: {e} - Raw: {json_slice}"
+        ))
+    })?;
+
+    if parsed.get("found").and_then(|v| v.as_bool()) == Some(false) {
+        return Ok(None);
+    }
+
+    let mut meta = parse_llm_json(&parsed)?;
+    if meta.title.is_empty()
+        || meta.title == "Untitled"
+        || !crate::text_utils::is_plausible_title(&meta.title)
+    {
+        return Ok(None);
+    }
+
+    meta.doi = meta
+        .doi
+        .as_deref()
+        .map(crate::model::normalize_doi)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+
+    if let Some(exp) = expected_doi {
+        let exp_norm = crate::model::normalize_doi(exp);
+        if !exp_norm.is_empty() {
+            match meta.doi.as_deref() {
+                None => {
+                    meta.doi = Some(exp_norm);
+                }
+                Some(found) => {
+                    let found_l = found.to_lowercase();
+                    let exp_l = exp_norm.to_lowercase();
+                    let compatible = found.eq_ignore_ascii_case(&exp_norm)
+                        || exp_l.starts_with(&found_l)
+                        || found_l.starts_with(&exp_l);
+                    if !compatible {
+                        return Ok(None);
+                    }
+                    // If search returned the parent book DOI for a chapter DOI, keep the chapter DOI.
+                    if exp_l.starts_with(&found_l) && exp_norm.len() > found.len() {
+                        meta.doi = Some(exp_norm);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(meta))
 }
 
 fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
@@ -522,6 +882,13 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
         .get("arxiv_id")
         .and_then(|a| a.as_str())
         .map(|s| s.trim().to_string());
+    let abstract_text = parsed
+        .get("abstract_text")
+        .or_else(|| parsed.get("abstract"))
+        .and_then(|a| a.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+        .map(str::to_string);
 
     let references = parsed
         .get("references")
@@ -539,6 +906,7 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
         publisher,
         doi,
         arxiv_id,
+        abstract_text,
         references,
     })
 }
@@ -556,14 +924,35 @@ pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
             .get("venue")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string());
-        let ref_doi = r_val
-            .get("doi")
-            .and_then(|d| d.as_str())
-            .map(|s| s.trim().to_string());
         let raw_citation = r_val
             .get("raw_citation")
             .and_then(|c| c.as_str())
-            .map(|s| s.trim().to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let ref_doi = r_val
+            .get("doi")
+            .and_then(|d| d.as_str())
+            .map(crate::model::normalize_doi)
+            .filter(|s| !s.is_empty() && s != "null")
+            .or_else(|| {
+                raw_citation
+                    .as_deref()
+                    .and_then(crate::citation_parser::extract_doi)
+                    .map(|d| crate::model::normalize_doi(&d))
+            });
+
+        let ref_arxiv = r_val
+            .get("arxiv_id")
+            .and_then(|a| a.as_str())
+            .map(crate::model::normalize_arxiv_id)
+            .filter(|s| !s.is_empty() && s != "null")
+            .or_else(|| {
+                raw_citation
+                    .as_deref()
+                    .and_then(crate::citation_parser::extract_arxiv_id)
+                    .map(|a| crate::model::normalize_arxiv_id(&a))
+            });
 
         let mut ref_authors = Vec::new();
         if let Some(a_arr) = r_val.get("authors").and_then(|a| a.as_array()) {
@@ -612,7 +1001,7 @@ pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
             venue: ref_venue,
             venue_short: None,
             doi: ref_doi,
-            arxiv_id: None,
+            arxiv_id: ref_arxiv,
             resolved_document_id: None,
             simhash: None,
             abstract_text: None,
@@ -653,45 +1042,103 @@ pub fn base64_encode(data: &[u8]) -> String {
 
 /// Searches for `GEMINI_API_KEY` or `GOOGLE_API_KEY` from environment, `.env` files, or `~/.mouse/.env`.
 pub fn find_gemini_api_key() -> Option<String> {
-    for var_name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
-        if let Ok(key) = std::env::var(var_name) {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+    crate::http_client::find_env_var(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+}
+
+/// Splits a bibliography text into chunks of at most `max_chars` without breaking mid-line.
+pub fn chunk_bibliography_text(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chars.max(500);
+    if trimmed.len() <= limit {
+        return vec![trimmed.to_string()];
+    }
+
+    // Group lines into paragraphs separated by blank lines
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_para: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        if line.trim().is_empty() {
+            if !current_para.is_empty() {
+                paragraphs.push(current_para.join("\n"));
+                current_para.clear();
             }
+        } else {
+            current_para.push(line);
         }
     }
-
-    let mut candidates = vec![
-        std::path::PathBuf::from(".env"),
-        std::path::PathBuf::from("../.env"),
-        std::path::PathBuf::from("../../.env"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(std::path::PathBuf::from(home).join(".mouse").join(".env"));
+    if !current_para.is_empty() {
+        paragraphs.push(current_para.join("\n"));
     }
 
-    for path in candidates {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for raw_line in content.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
+    let mut chunks = Vec::new();
+    let mut buf = String::new();
+
+    for para in paragraphs {
+        if para.len() <= limit {
+            let needed = if buf.is_empty() {
+                para.len()
+            } else {
+                buf.len() + 2 + para.len()
+            };
+            if needed <= limit {
+                if !buf.is_empty() {
+                    buf.push_str("\n\n");
+                }
+                buf.push_str(&para);
+            } else {
+                chunks.push(std::mem::take(&mut buf));
+                buf.push_str(&para);
+            }
+        } else {
+            if !buf.is_empty() {
+                chunks.push(std::mem::take(&mut buf));
+            }
+            // Paragraph exceeds `limit`: split on single lines
+            for line in para.lines() {
+                if line.len() > limit {
+                    if !buf.is_empty() {
+                        chunks.push(std::mem::take(&mut buf));
+                    }
+                    let mut rest = line;
+                    while rest.len() > limit {
+                        let piece = crate::text_utils::safe_truncate_str(rest, limit);
+                        if piece.is_empty() {
+                            break;
+                        }
+                        chunks.push(piece.to_string());
+                        rest = &rest[piece.len()..];
+                    }
+                    if !rest.is_empty() {
+                        buf.push_str(rest);
+                    }
                     continue;
                 }
-                let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-                for var_name in ["GEMINI_API_KEY=", "GOOGLE_API_KEY="] {
-                    if let Some(val) = line.strip_prefix(var_name) {
-                        let key = val.trim().trim_matches('"').trim_matches('\'').trim();
-                        if !key.is_empty() {
-                            return Some(key.to_string());
-                        }
+                let needed = if buf.is_empty() {
+                    line.len()
+                } else {
+                    buf.len() + 1 + line.len()
+                };
+                if needed <= limit {
+                    if !buf.is_empty() {
+                        buf.push('\n');
                     }
+                    buf.push_str(line);
+                } else {
+                    chunks.push(std::mem::take(&mut buf));
+                    buf.push_str(line);
                 }
             }
         }
     }
 
-    None
+    if !buf.is_empty() {
+        chunks.push(buf);
+    }
+
+    chunks
 }
 
 /// Attempts to repair a truncated JSON array by finding the last complete object and closing the array.
@@ -718,5 +1165,118 @@ mod tests {
         let repaired = try_repair_json_array(truncated).expect("should repair");
         let parsed: serde_json::Value = serde_json::from_str(&repaired).expect("valid json");
         assert_eq!(parsed.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_chunk_bibliography_text_respects_paragraphs_and_lines() {
+        let p1 = "Author A (2020). First paper title that is reasonably long.".repeat(6);
+        let p2 = "Author B (2021). Second paper title that is reasonably long.".repeat(6);
+        let p3 = "Author C (2022). Third paper title that is reasonably long.".repeat(6);
+        let text = format!("{p1}\n\n{p2}\n\n{p3}");
+        let chunks = chunk_bibliography_text(&text, 500);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(c.len() <= 500, "chunk len {} exceeded 500", c.len());
+        }
+        let rejoined = chunks.join("\n\n");
+        assert!(rejoined.contains("Author A"));
+        assert!(rejoined.contains("Author B"));
+        assert!(rejoined.contains("Author C"));
+    }
+
+    #[test]
+    fn test_parse_reference_array_extracts_arxiv_and_doi_from_raw() {
+        let arr = serde_json::json!([
+            {
+                "title": "Group Invariant Scattering",
+                "authors": [{"first_name": "Stephane", "last_name": "Mallat"}],
+                "year": 2012,
+                "venue": "CPAM",
+                "doi": null,
+                "raw_citation": "S. Mallat. Group invariant scattering. arXiv preprint arXiv:1101.2286v3, 2012. doi:10.1002/cpa.21413"
+            },
+            {
+                "title": "Neural Tangents",
+                "authors": [],
+                "year": 2020,
+                "arxiv_id": "arXiv:1912.02803v1",
+                "doi": "https://doi.org/10.5555/test"
+            }
+        ]);
+        let refs = parse_reference_array(arr.as_array().unwrap());
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].arxiv_id.as_deref(), Some("1101.2286"));
+        assert_eq!(refs[0].doi.as_deref(), Some("10.1002/cpa.21413"));
+        assert_eq!(refs[1].arxiv_id.as_deref(), Some("1912.02803"));
+        assert_eq!(refs[1].doi.as_deref(), Some("10.5555/test"));
+    }
+
+    #[test]
+    fn test_extract_json_object_handles_fences_prose_and_string_braces() {
+        let fenced = "Here is what I found:\n```json\n{\"found\": true, \"title\": \"Brace {test} paper\"}\n```\nDone.";
+        let extracted = extract_json_object(fenced).expect("extract fenced json");
+        assert_eq!(
+            extracted,
+            "{\"found\": true, \"title\": \"Brace {test} paper\"}"
+        );
+    }
+
+    #[test]
+    fn test_parse_grounded_search_response_siam_chapter() {
+        let resp = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": "```json\n{\n  \"found\": true,\n  \"title\": \"The Seismic Inverse Problem as a Sequence of Before Stack Migrations\",\n  \"authors\": [{\"first_name\": \"Patrick\", \"last_name\": \"Lailly\"}],\n  \"publication_date\": \"1983\",\n  \"year\": 1983,\n  \"venue\": \"Conference on Inverse Scattering: Theory and Application\",\n  \"publisher\": \"SIAM\",\n  \"doi\": \"10.1137/1.9781611979312\",\n  \"arxiv_id\": null,\n  \"author_keywords\": [],\n  \"abstract_text\": null\n}\n```"
+                    }]
+                },
+                "groundingMetadata": {
+                    "webSearchQueries": ["10.1137/1.9781611979312.11"],
+                    "groundingChunks": [{"web": {"uri": "https://epubs.siam.org/doi/abs/10.1137/1.9781611979312.11"}}]
+                }
+            }]
+        });
+
+        let meta = parse_grounded_search_response(&resp, Some("10.1137/1.9781611979312.11"))
+            .expect("valid parse")
+            .expect("should find metadata");
+        assert_eq!(
+            meta.title,
+            "The Seismic Inverse Problem as a Sequence of Before Stack Migrations"
+        );
+        assert_eq!(meta.authors.len(), 1);
+        assert_eq!(meta.authors[0].last_name, "Lailly");
+        assert_eq!(meta.year, Some(1983));
+        assert_eq!(meta.doi.as_deref(), Some("10.1137/1.9781611979312.11"));
+        assert_eq!(meta.publisher.as_deref(), Some("SIAM"));
+    }
+
+    #[test]
+    fn test_parse_grounded_search_response_not_found_and_doi_mismatch() {
+        let not_found = serde_json::json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "{\"found\": false}" }] }
+            }]
+        });
+        assert!(
+            parse_grounded_search_response(&not_found, Some("10.1137/1.9781611979312.11"))
+                .unwrap()
+                .is_none()
+        );
+
+        let wrong_doi = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": "{\"found\": true, \"title\": \"Some Other Paper\", \"doi\": \"10.1000/unrelated\"}"
+                    }]
+                }
+            }]
+        });
+        assert!(
+            parse_grounded_search_response(&wrong_doi, Some("10.1137/1.9781611979312.11"))
+                .unwrap()
+                .is_none()
+        );
     }
 }

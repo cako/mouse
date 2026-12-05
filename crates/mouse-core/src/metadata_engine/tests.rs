@@ -614,6 +614,75 @@ fn test_apply_arxiv_tex_fulltext_replaces_local_pdftotext() {
 }
 
 #[test]
+fn test_apply_arxiv_tex_fulltext_upgrades_sparse_refs_without_regression() {
+    let mut doc = crate::test_utils::mock_document("ax_refs_upgrade", "Neural Tangents");
+    doc.references = vec![
+        crate::test_utils::mock_reference("llm_ref:1", "Sparse 1"),
+        crate::test_utils::mock_reference("llm_ref:2", "Sparse 2"),
+    ];
+
+    let more_refs: Vec<ReferenceNode> = (0..5)
+        .map(|i| crate::test_utils::mock_reference(&format!("bibitem:{i}"), &format!("Ref {i}")))
+        .collect();
+    apply_arxiv_tex_fulltext(&mut doc, "\\section{Intro} v1".to_string(), more_refs);
+    assert_eq!(doc.references.len(), 5);
+    assert_eq!(doc.references[0].id, "bibitem:0");
+
+    let fewer_refs = vec![crate::test_utils::mock_reference(
+        "bibitem:only_one",
+        "Only One",
+    )];
+    apply_arxiv_tex_fulltext(&mut doc, "\\section{Intro} v2".to_string(), fewer_refs);
+    assert_eq!(
+        doc.references.len(),
+        5,
+        "should not regress larger reference list"
+    );
+}
+
+#[test]
+fn test_estimate_reference_count_brackets_and_paragraphs() {
+    let bracketed = "\
+References
+[1] A. Author. First paper. 2015.
+[2] B. Author. Second paper. 2016.
+[3] C. Author. Third paper. 2017.
+[4] D. Author. Fourth paper. 2018.
+[5] E. Author. Fifth paper. 2019.
+";
+    assert_eq!(estimate_reference_count(bracketed), 5);
+
+    let author_year = "\
+REFERENCES
+
+Martin Abadi et al. TensorFlow: Large-scale machine learning on heterogeneous systems, 2015.
+
+Francois Chollet et al. Keras. https://keras.io, 2015.
+
+Arthur Jacot et al. Neural tangent kernel: Convergence and generalization in neural networks. In NeurIPS, 2018.
+
+Jaehoon Lee et al. Deep neural networks as gaussian processes. In ICLR, 2018.
+
+Roman Novak et al. Bayesian deep convolutional networks with many channels are gaussian processes. In ICLR, 2019.
+
+Non-citation blurb 1.
+
+Non-citation blurb 2.
+
+Non-citation blurb 3.
+
+Non-citation blurb 4.
+
+Non-citation blurb 5.
+
+Non-citation blurb 6.
+
+Extra trailing line from 2020 that should stop after 6 non-citation paragraphs.
+";
+    assert_eq!(estimate_reference_count(author_year), 5);
+}
+
+#[test]
 fn test_extract_references_snippet_multibyte_utf8_at_byte_100() {
     let body_prefix =
         "Introduction body text repeated so references appear after the 25 percent threshold.\n"
@@ -819,4 +888,92 @@ fn test_extract_pdftotext_only_tags_corrupted_and_clears_on_recovery() {
     assert!(apply_local_fulltext_outcome_tags(&mut tagged, None));
     assert!(!tagged.is_tagged_corrupted());
     assert!(!tagged.has_no_local_text_layer());
+}
+
+#[test]
+fn test_apply_openalex_s2_and_grounded_helpers() {
+    use crate::llm_extractor::LlmExtractedMetadata;
+    use crate::openalex::OpenAlexMetadata;
+    use crate::semantic_scholar::SemanticScholarMetadata;
+    use crate::test_utils::mock_reference;
+
+    let mut doc = mock_document("doc_oa", "Untitled");
+    doc.authors = vec![mock_author("", "Unknown")];
+    doc.year = None;
+    doc.venue = None;
+
+    apply_openalex_metadata_to_doc(
+        &mut doc,
+        OpenAlexMetadata {
+            title: "Linearized inversion".to_string(),
+            authors: vec![mock_author("Patrick", "Lailly")],
+            publication_date: Some("1989-11-01".to_string()),
+            year: Some(1989),
+            venue: Some("Geophysical Journal International".to_string()),
+            publisher: Some("Oxford University Press (OUP)".to_string()),
+            doi: Some("10.1111/j.1365-246x.1989.tb01700.x".to_string()),
+            arxiv_id: None,
+            author_keywords: vec!["Inversion".to_string()],
+            abstract_text: Some("Abstract from OpenAlex.".to_string()),
+            global_citations: Some(33),
+            openalex_id: Some("https://openalex.org/W2118597633".to_string()),
+            work_type: Some("article".to_string()),
+        },
+        false,
+    );
+    assert_eq!(doc.title, "Linearized inversion");
+    assert_eq!(doc.authors[0].last_name, "Lailly");
+    assert_eq!(doc.year, Some(1989));
+    assert_eq!(
+        doc.abstract_text.as_deref(),
+        Some("Abstract from OpenAlex.")
+    );
+
+    let mut doc_s2 = mock_document("doc_s2", "Untitled");
+    doc_s2.authors = vec![];
+    apply_s2_metadata_to_doc(
+        &mut doc_s2,
+        SemanticScholarMetadata {
+            title: "Attention Is All You Need".to_string(),
+            authors: vec![mock_author("Ashish", "Vaswani")],
+            publication_date: Some("2017-06-12".to_string()),
+            year: Some(2017),
+            venue: Some("NeurIPS".to_string()),
+            publisher: None,
+            doi: None,
+            arxiv_id: Some("1706.03762".to_string()),
+            abstract_text: Some("Transformers.".to_string()),
+            global_citations: Some(100000),
+            references: vec![mock_reference("r1", "Sequence to Sequence")],
+            paper_id: Some("s2_id".to_string()),
+        },
+        false,
+    );
+    assert_eq!(doc_s2.arxiv_id.as_deref(), Some("1706.03762"));
+    assert_eq!(doc_s2.references.len(), 1);
+
+    let mut doc_grounded = mock_document("doc_siam", "Untitled");
+    doc_grounded.doi = Some("10.1137/1.9781611979312.11".to_string());
+    apply_grounded_llm_metadata_to_doc(
+        &mut doc_grounded,
+        LlmExtractedMetadata {
+            title: "The Seismic Inverse Problem as a Sequence of Before Stack Migrations"
+                .to_string(),
+            authors: vec![mock_author("Patrick", "Lailly")],
+            publication_date: Some("1983".to_string()),
+            year: Some(1983),
+            venue: Some("Conference on Inverse Scattering: Theory and Application".to_string()),
+            author_keywords: vec![],
+            publisher: Some("Society for Industrial and Applied Mathematics (SIAM)".to_string()),
+            doi: Some("10.1137/1.9781611979312.11".to_string()),
+            arxiv_id: None,
+            abstract_text: None,
+            references: vec![],
+        },
+    );
+    assert_eq!(
+        doc_grounded.title,
+        "The Seismic Inverse Problem as a Sequence of Before Stack Migrations"
+    );
+    assert_eq!(doc_grounded.year, Some(1983));
 }

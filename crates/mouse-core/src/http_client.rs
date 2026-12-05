@@ -36,6 +36,51 @@ pub fn create_blocking_http_client(
     }
 }
 
+/// Searches for the first non-empty value among `var_names` in process environment,
+/// `.env`, `../.env`, `../../.env`, and `~/.mouse/.env`.
+pub fn find_env_var(var_names: &[&str]) -> Option<String> {
+    for &var_name in var_names {
+        if let Ok(val) = std::env::var(var_name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut candidates = vec![
+        std::path::PathBuf::from(".env"),
+        std::path::PathBuf::from("../.env"),
+        std::path::PathBuf::from("../../.env"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(std::path::PathBuf::from(home).join(".mouse").join(".env"));
+    }
+
+    for path in candidates {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+                for &var_name in var_names {
+                    let prefix = format!("{var_name}=");
+                    if let Some(val) = line.strip_prefix(&prefix) {
+                        let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !cleaned.is_empty() {
+                            return Some(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Safely execute a blocking closure that may use `reqwest::blocking`.
 ///
 /// If the current thread is currently executing inside a Tokio runtime context,

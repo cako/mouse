@@ -2,13 +2,16 @@ use crate::arxiv::ArxivClient;
 use crate::crossref::CrossRefClient;
 use crate::db::Database;
 use crate::isbn::IsbnClient;
-use crate::llm_extractor::GeminiExtractor;
+use crate::llm_extractor::{GeminiExtractor, LlmExtractedMetadata};
 use crate::model::{
     Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
     ReferenceNode,
 };
+use crate::openalex::{OpenAlexClient, OpenAlexMetadata};
 use crate::publisher::normalize_publisher;
+use crate::semantic_scholar::{SemanticScholarClient, SemanticScholarMetadata};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -193,11 +196,19 @@ static REF_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static APP_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:A\s*P\s*P\s*E\s*N\s*D\s*I\s*X|A\s*P\s*Ê\s*N\s*D\s*I\s*C\s*E|ABOUT\s+THE\s+AUTHOR|BIOGRAPHY|AUTHOR\s+BIOGRAPHY)\b").unwrap()
+    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:A\s*P\s*P\s*E\s*N\s*D\s*I\s*X|A\s*P\s*Ê\s*N\s*D\s*I\s*C\s*E|ABOUT\s+THE\s+AUTHOR|BIOGRAPHY|AUTHOR\s+BIOGRAPHY|SUPPLEMENTARY\s+MATERIAL|SUPPORTING\s+INFORMATION)\b").unwrap()
 });
+
+static REF_BRACKET_ITEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*\[(\d{1,3})\]\s+\S").unwrap());
+
+static REF_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(19\d{2}|20[0-2]\d)\b").unwrap());
 
 pub struct MetadataEngine {
     crossref: CrossRefClient,
+    openalex: OpenAlexClient,
+    semantic_scholar: SemanticScholarClient,
     arxiv: ArxivClient,
     isbn_client: IsbnClient,
     llm: Option<GeminiExtractor>,
@@ -212,19 +223,189 @@ pub struct EnrichmentReport {
     pub sources: Vec<String>,
 }
 
+/// Result of resolving a single DOI across CrossRef, OpenAlex, Semantic Scholar,
+/// and optionally Gemini with Google Search Grounding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedDoiMetadata {
+    pub title: String,
+    pub authors: Vec<Author>,
+    pub publication_date: Option<String>,
+    pub year: Option<i32>,
+    pub venue: Option<String>,
+    pub publisher: Option<String>,
+    pub doi: String,
+    pub arxiv_id: Option<String>,
+    pub abstract_text: Option<String>,
+    pub author_keywords: Vec<String>,
+    pub references: Vec<ReferenceNode>,
+    pub global_citations: Option<i64>,
+    pub source: String,
+}
+
+/// Normalizes venues and computes missing simhashes for a slice of references.
+pub(crate) fn normalize_reference_nodes(refs: &mut [ReferenceNode]) {
+    for r in refs {
+        if let Some(ref v) = r.venue {
+            let norm_v = crate::venue::normalize_venue_with_year(v, r.year);
+            r.venue = Some(norm_v.name);
+            r.venue_short = norm_v.short_name;
+        }
+        if r.simhash.is_none() {
+            r.simhash = Some(r.calculate_simhash());
+        }
+    }
+}
+
+pub(crate) fn titles_compatible(local_t: &str, remote_t: &str) -> bool {
+    let norm_local: String = local_t
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let norm_remote: String = remote_t
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    norm_local == norm_remote
+        || norm_local.contains(&norm_remote)
+        || norm_remote.contains(&norm_local)
+}
+
+pub(crate) fn apply_openalex_metadata_to_doc(
+    doc: &mut Document,
+    oa: OpenAlexMetadata,
+    already_resolved: bool,
+) {
+    if (!already_resolved || doc.title.is_empty() || doc.title == "Untitled")
+        && !oa.title.is_empty()
+    {
+        doc.title = clean_title(&oa.title);
+    }
+    if !oa.authors.is_empty()
+        && (!already_resolved || doc.authors.is_empty() || doc.authors[0].last_name == "Unknown")
+    {
+        doc.authors = oa.authors;
+    }
+    if oa.publication_date.is_some() {
+        doc.publication_date = oa.publication_date;
+    }
+    if oa.year.is_some() {
+        doc.year = oa.year;
+    }
+    if oa.venue.is_some() {
+        doc.venue = oa.venue;
+    }
+    if oa.publisher.is_some() {
+        doc.publisher = oa.publisher;
+    }
+    if doc.doi.is_none() && oa.doi.is_some() {
+        doc.doi = oa.doi;
+    }
+    if doc.arxiv_id.is_none() && oa.arxiv_id.is_some() {
+        doc.arxiv_id = oa.arxiv_id;
+    }
+    if !oa.author_keywords.is_empty() {
+        doc.author_keywords.extend(oa.author_keywords);
+        doc.author_keywords.dedup();
+    }
+    if doc.abstract_text.is_none() && oa.abstract_text.is_some() {
+        doc.abstract_text = oa.abstract_text;
+    }
+}
+
+pub(crate) fn apply_s2_metadata_to_doc(
+    doc: &mut Document,
+    s2: SemanticScholarMetadata,
+    already_resolved: bool,
+) {
+    if (!already_resolved || doc.title.is_empty() || doc.title == "Untitled")
+        && !s2.title.is_empty()
+    {
+        doc.title = clean_title(&s2.title);
+    }
+    if !s2.authors.is_empty()
+        && (!already_resolved || doc.authors.is_empty() || doc.authors[0].last_name == "Unknown")
+    {
+        doc.authors = s2.authors;
+    }
+    if s2.publication_date.is_some() {
+        doc.publication_date = s2.publication_date;
+    }
+    if s2.year.is_some() {
+        doc.year = s2.year;
+    }
+    if s2.venue.is_some() {
+        doc.venue = s2.venue;
+    }
+    if s2.publisher.is_some() {
+        doc.publisher = s2.publisher;
+    }
+    if doc.doi.is_none() && s2.doi.is_some() {
+        doc.doi = s2.doi;
+    }
+    if doc.arxiv_id.is_none() && s2.arxiv_id.is_some() {
+        doc.arxiv_id = s2.arxiv_id;
+    }
+    if doc.abstract_text.is_none() && s2.abstract_text.is_some() {
+        doc.abstract_text = s2.abstract_text;
+    }
+    if (doc.references.is_empty() || s2.references.len() > doc.references.len())
+        && !s2.references.is_empty()
+    {
+        doc.references = s2.references;
+    }
+}
+
+pub(crate) fn apply_grounded_llm_metadata_to_doc(doc: &mut Document, meta: LlmExtractedMetadata) {
+    if !meta.title.is_empty() && meta.title != "Untitled" {
+        doc.title = clean_title(&meta.title);
+    }
+    if !meta.authors.is_empty() {
+        doc.authors = meta.authors;
+    }
+    if meta.publication_date.is_some() {
+        doc.publication_date = meta.publication_date;
+    }
+    if meta.year.is_some() {
+        doc.year = meta.year;
+    }
+    if meta.venue.is_some() {
+        doc.venue = meta.venue;
+    }
+    if meta.publisher.is_some() {
+        doc.publisher = meta.publisher;
+    }
+    if doc.doi.is_none() && meta.doi.is_some() {
+        doc.doi = meta.doi;
+    }
+    if doc.arxiv_id.is_none() && meta.arxiv_id.is_some() {
+        doc.arxiv_id = meta.arxiv_id;
+    }
+    if !meta.author_keywords.is_empty() {
+        doc.author_keywords.extend(meta.author_keywords);
+        doc.author_keywords.dedup();
+    }
+    if doc.abstract_text.is_none() && meta.abstract_text.is_some() {
+        doc.abstract_text = meta.abstract_text;
+    }
+}
+
 /// Applies fetched arXiv LaTeX source (`.tex`) onto `doc`, replacing any local
 /// `pdftotext_content` and setting `fulltext_format` to `FulltextFormat::Tex`.
 pub(crate) fn apply_arxiv_tex_fulltext(
     doc: &mut Document,
     tex: String,
-    bbl_refs: Vec<ReferenceNode>,
+    mut bbl_refs: Vec<ReferenceNode>,
 ) {
     doc.tex_content = Some(tex.clone());
     doc.fulltext_content = Some(tex);
     doc.fulltext_format = FulltextFormat::Tex;
     doc.pdftotext_content = None;
     doc.tags.retain(|t| t != "arxiv:no_tex");
-    if doc.references.is_empty() && !bbl_refs.is_empty() {
+    if !bbl_refs.is_empty() && (doc.references.is_empty() || bbl_refs.len() > doc.references.len())
+    {
+        normalize_reference_nodes(&mut bbl_refs);
         doc.references = bbl_refs;
     }
 }
@@ -235,6 +416,8 @@ impl MetadataEngine {
         let embedder = crate::embeddings::GeminiEmbeddingClient::new().ok();
         Self {
             crossref: CrossRefClient::new(),
+            openalex: OpenAlexClient::new(),
+            semantic_scholar: SemanticScholarClient::new(),
             arxiv: ArxivClient::new(),
             isbn_client: IsbnClient::new(),
             llm,
@@ -364,30 +547,15 @@ impl MetadataEngine {
             }
         }
 
-        // Branch B: CrossRef DOI resolution (or DOI discovered from arXiv)
-        if let Some(ref d) = enriched_doi {
+        // Branch B: DOI resolution across CrossRef -> OpenAlex -> Semantic Scholar
+        if let Some(ref d) = enriched_doi.clone() {
             tracing::info!("Resolving via CrossRef DOI: {}", d);
             if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
-                let title_compatible = if let Some(ref local_t) = enriched_title {
-                    let norm_local: String = local_t
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(|c| c.to_lowercase())
-                        .collect();
-                    let norm_cr: String = cr_meta
-                        .title
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(|c| c.to_lowercase())
-                        .collect();
-                    norm_local == norm_cr
-                        || norm_local.contains(&norm_cr)
-                        || norm_cr.contains(&norm_local)
-                } else {
-                    true
-                };
-
-                if title_compatible {
+                if enriched_title
+                    .as_deref()
+                    .map(|local_t| titles_compatible(local_t, &cr_meta.title))
+                    .unwrap_or(true)
+                {
                     if enriched_title.is_none() || !resolved_via_api {
                         enriched_title = Some(clean_title(&cr_meta.title));
                     }
@@ -424,11 +592,92 @@ impl MetadataEngine {
                     resolved_via_api = true;
                 }
             }
+
+            if !resolved_via_api {
+                tracing::info!("CrossRef DOI unresolved; trying OpenAlex DOI: {}", d);
+                if let Ok(oa_meta) = self.openalex.fetch_by_doi(d) {
+                    if enriched_title
+                        .as_deref()
+                        .map(|local_t| titles_compatible(local_t, &oa_meta.title))
+                        .unwrap_or(true)
+                    {
+                        if enriched_title.is_none() || !resolved_via_api {
+                            enriched_title = Some(clean_title(&oa_meta.title));
+                        }
+                        if !oa_meta.authors.is_empty() {
+                            enriched_authors = oa_meta.authors;
+                        }
+                        if oa_meta.publication_date.is_some() {
+                            enriched_pub_date = oa_meta.publication_date;
+                        }
+                        if oa_meta.year.is_some() {
+                            enriched_year = oa_meta.year;
+                        }
+                        if oa_meta.venue.is_some() {
+                            enriched_venue = oa_meta.venue;
+                        }
+                        if oa_meta.publisher.is_some() {
+                            enriched_publisher = oa_meta.publisher;
+                        }
+                        if !oa_meta.author_keywords.is_empty() {
+                            enriched_keywords.extend(oa_meta.author_keywords);
+                            enriched_keywords.dedup();
+                        }
+                        if abstract_text.is_none() && oa_meta.abstract_text.is_some() {
+                            abstract_text = oa_meta.abstract_text;
+                        }
+                        if enriched_arxiv.is_none() && oa_meta.arxiv_id.is_some() {
+                            enriched_arxiv = oa_meta.arxiv_id;
+                        }
+                        resolved_via_api = true;
+                    }
+                }
+            }
+
+            if !resolved_via_api {
+                tracing::info!(
+                    "OpenAlex DOI unresolved; trying Semantic Scholar DOI: {}",
+                    d
+                );
+                if let Ok(s2_meta) = self.semantic_scholar.fetch_by_doi(d) {
+                    if enriched_title
+                        .as_deref()
+                        .map(|local_t| titles_compatible(local_t, &s2_meta.title))
+                        .unwrap_or(true)
+                    {
+                        if enriched_title.is_none() || !resolved_via_api {
+                            enriched_title = Some(clean_title(&s2_meta.title));
+                        }
+                        if !s2_meta.authors.is_empty() {
+                            enriched_authors = s2_meta.authors;
+                        }
+                        if s2_meta.publication_date.is_some() {
+                            enriched_pub_date = s2_meta.publication_date;
+                        }
+                        if s2_meta.year.is_some() {
+                            enriched_year = s2_meta.year;
+                        }
+                        if s2_meta.venue.is_some() {
+                            enriched_venue = s2_meta.venue;
+                        }
+                        if references.is_empty() && !s2_meta.references.is_empty() {
+                            references = s2_meta.references;
+                        }
+                        if abstract_text.is_none() && s2_meta.abstract_text.is_some() {
+                            abstract_text = s2_meta.abstract_text;
+                        }
+                        if enriched_arxiv.is_none() && s2_meta.arxiv_id.is_some() {
+                            enriched_arxiv = s2_meta.arxiv_id;
+                        }
+                        resolved_via_api = true;
+                    }
+                }
+            }
         }
 
-        // Branch C: Bibliographic search on CrossRef using content title and authors
+        // Branch C: Bibliographic search across CrossRef -> OpenAlex -> Semantic Scholar
         if !resolved_via_api {
-            if let Some(ref t) = enriched_title {
+            if let Some(ref t) = enriched_title.clone() {
                 if crate::text_utils::is_plausible_title(t) {
                     let author_last = enriched_authors
                         .first()
@@ -456,6 +705,53 @@ impl MetadataEngine {
                         }
                         if abstract_text.is_none() && cr_meta.abstract_text.is_some() {
                             abstract_text = cr_meta.abstract_text;
+                        }
+                        resolved_via_api = true;
+                    } else if let Ok(Some(oa_meta)) =
+                        self.openalex.search_bibliographic(t, &author_last)
+                    {
+                        enriched_title = Some(clean_title(&oa_meta.title));
+                        if !oa_meta.authors.is_empty() {
+                            enriched_authors = oa_meta.authors;
+                        }
+                        enriched_pub_date = oa_meta.publication_date.or(enriched_pub_date);
+                        enriched_year = oa_meta.year.or(enriched_year);
+                        enriched_venue = oa_meta.venue.or(enriched_venue);
+                        enriched_publisher = oa_meta.publisher.or(enriched_publisher);
+                        if oa_meta.doi.is_some() {
+                            enriched_doi = oa_meta.doi;
+                        }
+                        if enriched_arxiv.is_none() {
+                            enriched_arxiv = oa_meta.arxiv_id;
+                        }
+                        if !oa_meta.author_keywords.is_empty() {
+                            enriched_keywords = oa_meta.author_keywords;
+                        }
+                        if abstract_text.is_none() {
+                            abstract_text = oa_meta.abstract_text;
+                        }
+                        resolved_via_api = true;
+                    } else if let Ok(Some(s2_meta)) =
+                        self.semantic_scholar.search_bibliographic(t, &author_last)
+                    {
+                        enriched_title = Some(clean_title(&s2_meta.title));
+                        if !s2_meta.authors.is_empty() {
+                            enriched_authors = s2_meta.authors;
+                        }
+                        enriched_pub_date = s2_meta.publication_date.or(enriched_pub_date);
+                        enriched_year = s2_meta.year.or(enriched_year);
+                        enriched_venue = s2_meta.venue.or(enriched_venue);
+                        if s2_meta.doi.is_some() {
+                            enriched_doi = s2_meta.doi;
+                        }
+                        if enriched_arxiv.is_none() {
+                            enriched_arxiv = s2_meta.arxiv_id;
+                        }
+                        if !s2_meta.references.is_empty() && references.is_empty() {
+                            references = s2_meta.references;
+                        }
+                        if abstract_text.is_none() {
+                            abstract_text = s2_meta.abstract_text;
                         }
                         resolved_via_api = true;
                     }
@@ -513,9 +809,9 @@ impl MetadataEngine {
                         references = llm_meta.references;
                     }
 
-                    // If Gemini discovered a DOI, attempt CrossRef verification
+                    // If Gemini discovered a DOI, attempt CrossRef / OpenAlex / Semantic Scholar / Search Grounding verification
                     if !resolved_via_api {
-                        if let Some(ref d) = enriched_doi {
+                        if let Some(ref d) = enriched_doi.clone() {
                             if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
                                 if !cr_meta.title.is_empty() {
                                     enriched_title = Some(clean_title(&cr_meta.title));
@@ -539,6 +835,76 @@ impl MetadataEngine {
                                     references = cr_meta.references;
                                 }
                                 resolved_via_api = true;
+                            } else if let Ok(oa_meta) = self.openalex.fetch_by_doi(d) {
+                                if !oa_meta.title.is_empty() {
+                                    enriched_title = Some(clean_title(&oa_meta.title));
+                                }
+                                if !oa_meta.authors.is_empty() {
+                                    enriched_authors = oa_meta.authors;
+                                }
+                                if oa_meta.publication_date.is_some() {
+                                    enriched_pub_date = oa_meta.publication_date;
+                                }
+                                if oa_meta.year.is_some() {
+                                    enriched_year = oa_meta.year;
+                                }
+                                if oa_meta.venue.is_some() {
+                                    enriched_venue = oa_meta.venue;
+                                }
+                                if oa_meta.publisher.is_some() {
+                                    enriched_publisher = oa_meta.publisher;
+                                }
+                                if abstract_text.is_none() {
+                                    abstract_text = oa_meta.abstract_text;
+                                }
+                                resolved_via_api = true;
+                            } else if let Ok(s2_meta) = self.semantic_scholar.fetch_by_doi(d) {
+                                if !s2_meta.title.is_empty() {
+                                    enriched_title = Some(clean_title(&s2_meta.title));
+                                }
+                                if !s2_meta.authors.is_empty() {
+                                    enriched_authors = s2_meta.authors;
+                                }
+                                if s2_meta.publication_date.is_some() {
+                                    enriched_pub_date = s2_meta.publication_date;
+                                }
+                                if s2_meta.year.is_some() {
+                                    enriched_year = s2_meta.year;
+                                }
+                                if s2_meta.venue.is_some() {
+                                    enriched_venue = s2_meta.venue;
+                                }
+                                if references.is_empty() && !s2_meta.references.is_empty() {
+                                    references = s2_meta.references;
+                                }
+                                if abstract_text.is_none() {
+                                    abstract_text = s2_meta.abstract_text;
+                                }
+                                resolved_via_api = true;
+                            } else if let Ok(Some(grounded)) = llm.lookup_doi_with_search(d) {
+                                if enriched_title.is_none()
+                                    || enriched_title.as_deref() == Some("Untitled")
+                                {
+                                    enriched_title = Some(clean_title(&grounded.title));
+                                }
+                                if !grounded.authors.is_empty() && enriched_authors.is_empty() {
+                                    enriched_authors = grounded.authors;
+                                }
+                                if enriched_pub_date.is_none() {
+                                    enriched_pub_date = grounded.publication_date;
+                                }
+                                if enriched_year.is_none() {
+                                    enriched_year = grounded.year;
+                                }
+                                if enriched_venue.is_none() {
+                                    enriched_venue = grounded.venue;
+                                }
+                                if enriched_publisher.is_none() {
+                                    enriched_publisher = grounded.publisher;
+                                }
+                                if abstract_text.is_none() {
+                                    abstract_text = grounded.abstract_text;
+                                }
                             }
                         }
                     }
@@ -918,7 +1284,10 @@ impl MetadataEngine {
                 if arxiv_meta.abstract_text.is_some() {
                     updated.abstract_text = arxiv_meta.abstract_text;
                 }
-                if !arxiv_meta.references.is_empty() {
+                if !arxiv_meta.references.is_empty()
+                    && (updated.references.is_empty()
+                        || arxiv_meta.references.len() > updated.references.len())
+                {
                     updated.references = arxiv_meta.references;
                 }
                 if let Some(tex) = arxiv_meta.tex_source {
@@ -933,7 +1302,7 @@ impl MetadataEngine {
             }
         }
 
-        // 2. Try CrossRef if doi is present (or found from arXiv)
+        // 2. Try CrossRef, then OpenAlex, then Semantic Scholar if DOI is present (or found from arXiv)
         if let Some(ref d) = updated.doi.clone() {
             tracing::info!("Populating from CrossRef DOI: {}", d);
             if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
@@ -966,11 +1335,28 @@ impl MetadataEngine {
                 if updated.abstract_text.is_none() && cr_meta.abstract_text.is_some() {
                     updated.abstract_text = cr_meta.abstract_text;
                 }
-                if updated.references.is_empty() && !cr_meta.references.is_empty() {
+                if (updated.references.is_empty()
+                    || cr_meta.references.len() > updated.references.len())
+                    && !cr_meta.references.is_empty()
+                {
                     updated.references = cr_meta.references;
                 }
                 sources.push("CrossRef (DOI)".to_string());
                 resolved = true;
+            } else {
+                tracing::info!("CrossRef DOI {} unresolved; trying OpenAlex...", d);
+                if let Ok(oa_meta) = self.openalex.fetch_by_doi(d) {
+                    apply_openalex_metadata_to_doc(&mut updated, oa_meta, resolved);
+                    sources.push("OpenAlex (DOI)".to_string());
+                    resolved = true;
+                } else {
+                    tracing::info!("OpenAlex DOI {} unresolved; trying Semantic Scholar...", d);
+                    if let Ok(s2_meta) = self.semantic_scholar.fetch_by_doi(d) {
+                        apply_s2_metadata_to_doc(&mut updated, s2_meta, resolved);
+                        sources.push("Semantic Scholar (DOI)".to_string());
+                        resolved = true;
+                    }
+                }
             }
         }
 
@@ -1013,7 +1399,7 @@ impl MetadataEngine {
             }
         }
 
-        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef bibliographic search using content title and authors
+        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef -> OpenAlex -> Semantic Scholar search
         if !resolved {
             let author_last = updated
                 .authors
@@ -1060,46 +1446,127 @@ impl MetadataEngine {
                     if !cr_meta.author_keywords.is_empty() {
                         updated.author_keywords = cr_meta.author_keywords;
                     }
-                    if updated.references.is_empty() && !cr_meta.references.is_empty() {
+                    if (updated.references.is_empty()
+                        || cr_meta.references.len() > updated.references.len())
+                        && !cr_meta.references.is_empty()
+                    {
                         updated.references = cr_meta.references;
                     }
                     sources.push("CrossRef (search)".to_string());
                     resolved = true;
+                } else if updated.document_type != DocumentType::Book {
+                    if let Ok(Some(oa_meta)) = self
+                        .openalex
+                        .search_bibliographic(&updated.title, &author_last)
+                    {
+                        apply_openalex_metadata_to_doc(&mut updated, oa_meta, false);
+                        sources.push("OpenAlex (search)".to_string());
+                        resolved = true;
+                    } else if let Ok(Some(s2_meta)) = self
+                        .semantic_scholar
+                        .search_bibliographic(&updated.title, &author_last)
+                    {
+                        apply_s2_metadata_to_doc(&mut updated, s2_meta, false);
+                        sources.push("Semantic Scholar (search)".to_string());
+                        resolved = true;
+                    }
                 }
             }
         }
 
-        // 4. Fallback to Gemini Flash LLM if allowed and still unresolved
+        // 4. Fallback to Gemini (Google Search Grounding for orphan DOIs, then PDF text LLM extraction)
         let is_transient_err = |err: &EngineError| {
             let s = err.to_string();
-            s.contains("429")
+            s.contains("402")
+                || s.contains("429")
                 || s.contains("ResourceExhausted")
+                || s.contains("RESOURCE_EXHAUSTED")
                 || s.contains("503")
                 || s.contains("timeout")
                 || s.contains("timed out")
                 || s.contains("Network")
         };
 
-        if !resolved && allow_llm && self.llm.is_some() {
-            tracing::info!("Identifiers unresolved; routing document to Gemini Flash...");
-            match self.extract_with_llm(&updated) {
-                Ok(gemini_doc) => {
-                    return Ok(EnrichmentReport {
-                        document: gemini_doc,
-                        sources: vec!["Gemini LLM".to_string()],
-                    });
-                }
-                Err(e) => {
-                    if persist_failure && !is_transient_err(&e) {
-                        if !updated.tags.iter().any(|t| t == "enrich:api_attempted") {
-                            updated.tags.push("enrich:api_attempted".to_string());
+        let mut resolved_via_gemini_search = false;
+        if !resolved && allow_llm {
+            if let Some(ref llm) = self.llm {
+                // 4a. Orphan/unregistered DOI: try Gemini with Google Search Grounding first
+                if updated.doi.is_some() {
+                    let title_hint = (!updated.title.is_empty()
+                        && updated.title != "Untitled"
+                        && crate::text_utils::is_plausible_title(&updated.title))
+                    .then_some(updated.title.as_str());
+                    let author_hint = updated
+                        .authors
+                        .first()
+                        .filter(|a| a.is_plausible())
+                        .map(|a| a.last_name.as_str());
+
+                    tracing::info!(
+                        "DOI {:?} unresolved by CrossRef/OpenAlex/S2; trying Gemini Google Search Grounding...",
+                        updated.doi
+                    );
+                    match llm.lookup_metadata_with_search(
+                        updated.doi.as_deref(),
+                        title_hint,
+                        author_hint,
+                        updated.isbn.as_deref(),
+                    ) {
+                        Ok(Some(grounded)) => {
+                            apply_grounded_llm_metadata_to_doc(&mut updated, grounded);
+                            sources.push("Gemini (Google Search)".to_string());
+                            resolved = true;
+                            resolved_via_gemini_search = true;
                         }
-                        if !updated.tags.iter().any(|t| t == "enrich:gemini_attempted") {
-                            updated.tags.push("enrich:gemini_attempted".to_string());
+                        Ok(None) => {}
+                        Err(e) => {
+                            let err = EngineError::Extractor(format!(
+                                "Gemini search grounding failed: {e}"
+                            ));
+                            if is_transient_err(&err) || !updated.file_path.exists() {
+                                if persist_failure && !is_transient_err(&err) {
+                                    if !updated.tags.iter().any(|t| t == "enrich:api_attempted") {
+                                        updated.tags.push("enrich:api_attempted".to_string());
+                                    }
+                                    if !updated.tags.iter().any(|t| t == "enrich:gemini_attempted")
+                                    {
+                                        updated.tags.push("enrich:gemini_attempted".to_string());
+                                    }
+                                    let _ = self.db.upsert_document(&updated);
+                                }
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                "Gemini search grounding failed for {:?}, falling back to PDF extraction: {e}",
+                                updated.doi
+                            );
                         }
-                        let _ = self.db.upsert_document(&updated);
                     }
-                    return Err(e);
+                }
+
+                // 4b. PDF text LLM extraction fallback
+                if !resolved && updated.file_path.exists() {
+                    tracing::info!("Identifiers unresolved; routing document to Gemini Flash...");
+                    match self.extract_with_llm(&updated) {
+                        Ok(gemini_doc) => {
+                            return Ok(EnrichmentReport {
+                                document: gemini_doc,
+                                sources: vec!["Gemini LLM".to_string()],
+                            });
+                        }
+                        Err(e) => {
+                            if persist_failure && !is_transient_err(&e) {
+                                if !updated.tags.iter().any(|t| t == "enrich:api_attempted") {
+                                    updated.tags.push("enrich:api_attempted".to_string());
+                                }
+                                if !updated.tags.iter().any(|t| t == "enrich:gemini_attempted") {
+                                    updated.tags.push("enrich:gemini_attempted".to_string());
+                                }
+                                let _ = self.db.upsert_document(&updated);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
@@ -1118,7 +1585,7 @@ impl MetadataEngine {
                 let _ = self.db.upsert_document(&updated);
             }
             return Err(EngineError::Extractor(
-                "Could not resolve metadata via DOI, arXiv, CrossRef search, or Gemini LLM."
+                "Could not resolve metadata via DOI, arXiv, CrossRef, OpenAlex, Semantic Scholar, or Gemini."
                     .to_string(),
             ));
         }
@@ -1143,16 +1610,7 @@ impl MetadataEngine {
         }
 
         // Normalize references simhashes
-        for r in &mut updated.references {
-            if let Some(ref v) = r.venue {
-                let norm_v = crate::venue::normalize_venue(v);
-                r.venue = Some(norm_v.name);
-                r.venue_short = norm_v.short_name;
-            }
-            if r.simhash.is_none() {
-                r.simhash = Some(r.calculate_simhash());
-            }
-        }
+        normalize_reference_nodes(&mut updated.references);
 
         let first_author = updated.authors.first().map(|a| a.last_name.as_str());
         updated.simhash = Some(crate::simhash::compute_paper_simhash(
@@ -1165,11 +1623,20 @@ impl MetadataEngine {
             .tags
             .retain(|t| t != "enrich:api_attempted" && t != "enrich:gemini_attempted");
 
-        if !updated.tags.iter().any(|t| t == "enriched_by:api") {
-            updated.tags.push("enriched_by:api".to_string());
-        }
-        if !updated.tags.iter().any(|t| t == "stage2:api") {
-            updated.tags.push("stage2:api".to_string());
+        if resolved_via_gemini_search {
+            if !updated.tags.iter().any(|t| t == "enriched_by:gemini") {
+                updated.tags.push("enriched_by:gemini".to_string());
+            }
+            if !updated.tags.iter().any(|t| t == "stage2:gemini") {
+                updated.tags.push("stage2:gemini".to_string());
+            }
+        } else {
+            if !updated.tags.iter().any(|t| t == "enriched_by:api") {
+                updated.tags.push("enriched_by:api".to_string());
+            }
+            if !updated.tags.iter().any(|t| t == "stage2:api") {
+                updated.tags.push("stage2:api".to_string());
+            }
         }
 
         self.db.upsert_document(&updated)?;
@@ -1179,6 +1646,157 @@ impl MetadataEngine {
             document: updated,
             sources,
         })
+    }
+
+    /// Resolves metadata for a single DOI across CrossRef, OpenAlex, Semantic Scholar,
+    /// and optionally Gemini with Google Search Grounding (for unregistered/orphan DOIs).
+    pub fn resolve_doi(
+        &self,
+        doi: &str,
+        allow_search_grounding: bool,
+    ) -> Result<ResolvedDoiMetadata, EngineError> {
+        let clean_doi = crate::model::normalize_doi(doi);
+        if clean_doi.is_empty() {
+            return Err(EngineError::Extractor("Empty or invalid DOI".to_string()));
+        }
+
+        let finalize = |title: String,
+                        authors: Vec<Author>,
+                        publication_date: Option<String>,
+                        year: Option<i32>,
+                        raw_venue: Option<String>,
+                        raw_publisher: Option<String>,
+                        resolved_doi: Option<String>,
+                        arxiv_id: Option<String>,
+                        abstract_text: Option<String>,
+                        author_keywords: Vec<String>,
+                        mut references: Vec<ReferenceNode>,
+                        global_citations: Option<i64>,
+                        source: &str| {
+            let mut venue = raw_venue;
+            let mut publisher = raw_publisher;
+            if let Some(ref v) = venue {
+                let norm_v = crate::venue::normalize_venue(v);
+                venue = Some(norm_v.name);
+                if publisher.is_none() {
+                    publisher = norm_v.publisher;
+                }
+            }
+            publisher = publisher.map(|p| normalize_publisher(&p));
+            normalize_reference_nodes(&mut references);
+
+            ResolvedDoiMetadata {
+                title: clean_title(&title),
+                authors,
+                publication_date,
+                year,
+                venue,
+                publisher,
+                doi: resolved_doi.unwrap_or_else(|| clean_doi.clone()),
+                arxiv_id,
+                abstract_text,
+                author_keywords,
+                references,
+                global_citations,
+                source: source.to_string(),
+            }
+        };
+
+        if let Ok(cr) = self.crossref.fetch_by_doi(&clean_doi) {
+            return Ok(finalize(
+                cr.title,
+                cr.authors,
+                cr.publication_date,
+                cr.year,
+                cr.venue,
+                cr.publisher,
+                cr.doi,
+                None,
+                cr.abstract_text,
+                cr.author_keywords,
+                cr.references,
+                cr.global_citations,
+                "CrossRef (DOI)",
+            ));
+        }
+
+        if let Ok(oa) = self.openalex.fetch_by_doi(&clean_doi) {
+            return Ok(finalize(
+                oa.title,
+                oa.authors,
+                oa.publication_date,
+                oa.year,
+                oa.venue,
+                oa.publisher,
+                oa.doi,
+                oa.arxiv_id,
+                oa.abstract_text,
+                oa.author_keywords,
+                Vec::new(),
+                oa.global_citations,
+                "OpenAlex (DOI)",
+            ));
+        }
+
+        if let Ok(s2) = self.semantic_scholar.fetch_by_doi(&clean_doi) {
+            return Ok(finalize(
+                s2.title,
+                s2.authors,
+                s2.publication_date,
+                s2.year,
+                s2.venue,
+                s2.publisher,
+                s2.doi,
+                s2.arxiv_id,
+                s2.abstract_text,
+                Vec::new(),
+                s2.references,
+                s2.global_citations,
+                "Semantic Scholar (DOI)",
+            ));
+        }
+
+        if allow_search_grounding {
+            let llm = self.llm.as_ref().ok_or_else(|| {
+                EngineError::Extractor(
+                    "CrossRef, OpenAlex, and Semantic Scholar did not find this DOI, and no GEMINI_API_KEY was found for Google Search Grounding."
+                        .to_string(),
+                )
+            })?;
+            match llm.lookup_doi_with_search(&clean_doi) {
+                Ok(Some(grounded)) => {
+                    return Ok(finalize(
+                        grounded.title,
+                        grounded.authors,
+                        grounded.publication_date,
+                        grounded.year,
+                        grounded.venue,
+                        grounded.publisher,
+                        grounded.doi,
+                        grounded.arxiv_id,
+                        grounded.abstract_text,
+                        grounded.author_keywords,
+                        grounded.references,
+                        None,
+                        "Gemini (Google Search)",
+                    ));
+                }
+                Ok(None) => {
+                    return Err(EngineError::Extractor(format!(
+                        "DOI {clean_doi} was not found via CrossRef, OpenAlex, Semantic Scholar, or Gemini Google Search Grounding."
+                    )));
+                }
+                Err(e) => {
+                    return Err(EngineError::Extractor(format!(
+                        "CrossRef/OpenAlex/Semantic Scholar returned not found for {clean_doi}, and Gemini Google Search Grounding failed: {e}"
+                    )));
+                }
+            }
+        }
+
+        Err(EngineError::Extractor(format!(
+            "DOI {clean_doi} not found in CrossRef, OpenAlex, or Semantic Scholar (re-run with Gemini search grounding to check web results)."
+        )))
     }
 
     /// Fetches the original LaTeX source (.tex) directly from arXiv (using local cache),
@@ -1196,6 +1814,7 @@ impl MetadataEngine {
         if let Some(tex) = tex_opt {
             apply_arxiv_tex_fulltext(&mut updated, tex, bbl_refs);
             self.db.upsert_document(&updated)?;
+            let _ = self.db.resolve_reference_edges_for_doc(&updated.id);
             Ok(updated)
         } else {
             if !updated.tags.iter().any(|t| t == "arxiv:no_tex") {
@@ -1430,64 +2049,136 @@ impl MetadataEngine {
         Ok(updated)
     }
 
-    /// Enriches a document's references using the smart reference locator and Gemini LLM/Vision.
+    /// Enriches a document's references using arXiv `.bbl`/`.bib` first, then the smart reference locator and Gemini LLM/Vision.
     pub fn enrich_document_references(&self, doc: &Document) -> Result<Document, EngineError> {
-        let llm = self.llm.as_ref().ok_or_else(|| {
-            EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
-        })?;
+        self.enrich_document_references_with_options(doc, false, false)
+            .map(|(d, _)| d)
+    }
 
+    /// Enriches a document's references with explicit mode controls:
+    /// - `arxiv_only`: only try free arXiv `.bbl`/`.bib`/`.tex` extraction (skip Gemini LLM/Vision)
+    /// - `force_replace`: replace existing references even if the new count is not strictly larger
+    ///
+    /// Returns `(updated_document, source_label)`.
+    pub fn enrich_document_references_with_options(
+        &self,
+        doc: &Document,
+        arxiv_only: bool,
+        force_replace: bool,
+    ) -> Result<(Document, String), EngineError> {
         let mut updated = doc.clone();
-
-        // 1. Locate reference section text
-        let fulltext_ref = updated
-            .fulltext_content
-            .as_deref()
-            .or(updated.pdftotext_content.as_deref());
-        let ref_text_opt = locate_and_extract_references_text(&updated.file_path, fulltext_ref);
-
         let mut extracted_refs = Vec::new();
+        let mut source_label = String::new();
 
-        if let Some(ref_text) = ref_text_opt.filter(|t| is_usable_extracted_text(t) && t.len() > 80)
-        {
-            tracing::info!(
-                "Extracting references from text (len={}) for \"{}\"",
-                ref_text.len(),
-                updated.title
-            );
-            match llm.extract_references_from_text(&ref_text) {
-                Ok(refs) => extracted_refs = refs,
-                Err(e) => {
-                    tracing::warn!(
-                        "Gemini text reference extraction failed for \"{}\": {e}",
-                        updated.title
-                    );
+        // 1. Free arXiv source (.bbl / \bibitem / .bib) first when arxiv_id is present
+        if let Some(ref aid) = updated.arxiv_id.clone() {
+            let (tex_opt, bbl_refs) = self.arxiv.download_latex_source(aid);
+            if updated.tex_content.is_none() {
+                if let Some(tex) = tex_opt {
+                    updated.tex_content = Some(tex.clone());
+                    if updated.fulltext_content.is_none() {
+                        updated.fulltext_content = Some(tex);
+                        updated.fulltext_format = FulltextFormat::Tex;
+                    }
+                    updated.tags.retain(|t| t != "arxiv:no_tex");
                 }
+            }
+            if !bbl_refs.is_empty() {
+                extracted_refs = bbl_refs;
+                source_label = "arXiv .bbl/.bib".to_string();
             }
         }
 
-        // 2. If text extraction produced no references or text was unusable, fallback to visual OCR on tail pages
-        if extracted_refs.is_empty() && updated.file_path.exists() {
-            tracing::info!(
-                "Falling back to Gemini Vision OCR for references on \"{}\"",
+        if extracted_refs.is_empty() && arxiv_only {
+            return Err(EngineError::Extractor(format!(
+                "No arXiv .bbl/.bib references found for \"{}\"",
                 updated.title
-            );
-            let total_pages = get_pdf_page_count(&updated.file_path).unwrap_or(1);
-            let start_page = if total_pages > 3 { total_pages - 2 } else { 1 };
-            let images = render_pdf_pages_to_png(&updated.file_path, start_page, total_pages);
-            if !images.is_empty() {
-                match llm.extract_references_from_images(&images) {
-                    Ok(refs) => extracted_refs = refs,
+            )));
+        }
+
+        // 2. Smart bibliography locator + chunked Gemini text extraction
+        let mut last_llm_err: Option<String> = None;
+        let is_rate_limit_msg = |msg: &str| {
+            let low = msg.to_lowercase();
+            msg.contains("429")
+                || low.contains("resourceexhausted")
+                || low.contains("resource_exhausted")
+                || low.contains("quota")
+        };
+
+        if extracted_refs.is_empty() {
+            let llm = self.llm.as_ref().ok_or_else(|| {
+                EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+            })?;
+
+            let ref_text_opt = locate_bibliography_for_doc(&updated);
+
+            if let Some(ref_text) =
+                ref_text_opt.filter(|t| is_usable_extracted_text(t) && t.len() > 80)
+            {
+                tracing::info!(
+                    "Extracting references from text (len={}) for \"{}\"",
+                    ref_text.len(),
+                    updated.title
+                );
+                match llm.extract_references_from_text(&ref_text) {
+                    Ok(refs) if !refs.is_empty() => {
+                        extracted_refs = refs;
+                        source_label = "Gemini text".to_string();
+                    }
+                    Ok(_) => {}
                     Err(e) => {
+                        let es = e.to_string();
                         tracing::warn!(
-                            "Gemini vision reference extraction failed for \"{}\": {e}",
+                            "Gemini text reference extraction failed for \"{}\": {es}",
                             updated.title
                         );
+                        last_llm_err = Some(es);
+                    }
+                }
+            }
+
+            // 3. Fallback to visual OCR on tail pages if text extraction yielded nothing
+            //    (skip if text extraction already hit a rate limit / quota error)
+            let hit_rate_limit = last_llm_err
+                .as_deref()
+                .map(is_rate_limit_msg)
+                .unwrap_or(false);
+            if extracted_refs.is_empty() && !hit_rate_limit && updated.file_path.exists() {
+                tracing::info!(
+                    "Falling back to Gemini Vision OCR for references on \"{}\"",
+                    updated.title
+                );
+                let total_pages = get_pdf_page_count(&updated.file_path).unwrap_or(1);
+                let start_page = if total_pages > 3 { total_pages - 2 } else { 1 };
+                let images = render_pdf_pages_to_png(&updated.file_path, start_page, total_pages);
+                if !images.is_empty() {
+                    match llm.extract_references_from_images(&images) {
+                        Ok(refs) if !refs.is_empty() => {
+                            extracted_refs = refs;
+                            source_label = "Gemini vision".to_string();
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let es = e.to_string();
+                            tracing::warn!(
+                                "Gemini vision reference extraction failed for \"{}\": {es}",
+                                updated.title
+                            );
+                            last_llm_err = Some(es);
+                        }
                     }
                 }
             }
         }
 
         if extracted_refs.is_empty() {
+            if let Some(err) = last_llm_err {
+                return Err(EngineError::Extractor(format!(
+                    "LLM reference extraction failed for \"{}\": {err}",
+                    updated.title
+                )));
+            }
             if !updated.tags.iter().any(|t| t == "no_references_found") {
                 updated.tags.push("no_references_found".to_string());
                 let _ = self.db.upsert_document(&updated);
@@ -1498,28 +2189,38 @@ impl MetadataEngine {
             )));
         }
 
-        // Normalize venues and simhashes on references
-        for r in &mut extracted_refs {
-            if let Some(ref v) = r.venue {
-                let norm_v = crate::venue::normalize_venue_with_year(v, r.year);
-                r.venue = Some(norm_v.name);
-                r.venue_short = norm_v.short_name;
-            }
-            if r.simhash.is_none() {
-                r.simhash = Some(r.calculate_simhash());
-            }
+        // Non-regressing guard: don't replace an existing larger reference list unless forced
+        if !force_replace
+            && !doc.references.is_empty()
+            && extracted_refs.len() <= doc.references.len()
+        {
+            return Ok((
+                doc.clone(),
+                format!(
+                    "kept existing ({} >= {})",
+                    doc.references.len(),
+                    extracted_refs.len()
+                ),
+            ));
         }
+
+        normalize_reference_nodes(&mut extracted_refs);
 
         updated.references = extracted_refs;
         updated.tags.retain(|t| t != "no_references_found");
-        if !updated.tags.iter().any(|t| t == "enriched_refs:gemini") {
-            updated.tags.push("enriched_refs:gemini".to_string());
+        let ref_tag = if source_label.starts_with("arXiv") {
+            "enriched_refs:arxiv"
+        } else {
+            "enriched_refs:gemini"
+        };
+        if !updated.tags.iter().any(|t| t == ref_tag) {
+            updated.tags.push(ref_tag.to_string());
         }
 
         self.db.upsert_document(&updated)?;
         let _ = self.db.resolve_reference_edges_for_doc(&updated.id);
 
-        Ok(updated)
+        Ok((updated, source_label))
     }
 }
 
@@ -1826,6 +2527,83 @@ pub fn extract_pdf_tail_text(path: &Path, total_pages: usize) -> String {
     let end_page = total_pages.max(1);
     let start_page = if end_page > 4 { end_page - 3 } else { 1 };
     extract_pages_text(path, start_page, end_page).unwrap_or_default()
+}
+
+/// Estimates the number of cited references contained in an isolated bibliography snippet.
+pub fn estimate_reference_count(bibliography_snippet: &str) -> usize {
+    let trimmed = bibliography_snippet.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+
+    let mut bracket_nums = std::collections::HashSet::new();
+    for cap in REF_BRACKET_ITEM_RE.captures_iter(trimmed) {
+        if let Some(m) = cap.get(1) {
+            if let Ok(n) = m.as_str().parse::<usize>() {
+                bracket_nums.insert(n);
+            }
+        }
+    }
+    if bracket_nums.len() >= 4 {
+        return bracket_nums.len();
+    }
+
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        if line.trim().is_empty() {
+            if !cur.is_empty() {
+                paragraphs.push(cur.join("\n"));
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        paragraphs.push(cur.join("\n"));
+    }
+
+    let start_idx = if paragraphs.first().map(|p| p.len() < 40).unwrap_or(false) {
+        1
+    } else {
+        0
+    };
+
+    let mut count = 0usize;
+    let mut non_cit_streak = 0usize;
+    for para in paragraphs.iter().skip(start_idx) {
+        let plen = para.len();
+        if (30..=1500).contains(&plen) && REF_YEAR_RE.is_match(para) {
+            if plen > 400 {
+                let yrs = REF_YEAR_RE.find_iter(para).count();
+                count += yrs.min(plen / 80 + 1).max(1);
+            } else {
+                count += 1;
+            }
+            non_cit_streak = 0;
+        } else {
+            non_cit_streak += 1;
+            if count >= 4 && non_cit_streak >= 6 {
+                break;
+            }
+        }
+    }
+
+    count
+}
+
+/// Locates the bibliography section for `doc`, preferring `pdftotext_content` or non-TeX
+/// `fulltext_content` so short multi-file LaTeX stubs never hide the PDF's bibliography.
+pub fn locate_bibliography_for_doc(doc: &Document) -> Option<String> {
+    let text_candidate = doc.pdftotext_content.as_deref().or_else(|| {
+        if doc.fulltext_format != FulltextFormat::Tex {
+            doc.fulltext_content.as_deref()
+        } else {
+            None
+        }
+    });
+    locate_and_extract_references_text(&doc.file_path, text_candidate)
 }
 
 /// Smart reference locator that finds and isolates the bibliography/references section from a PDF.

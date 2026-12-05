@@ -10,9 +10,11 @@ pub mod isbn;
 pub mod llm_extractor;
 pub mod metadata_engine;
 pub mod model;
+pub mod openalex;
 pub mod projection;
 pub mod publisher;
 pub mod scanner;
+pub mod semantic_scholar;
 pub mod simhash;
 pub mod taxonomy;
 pub mod test_utils;
@@ -45,8 +47,9 @@ pub use isbn::{
     IsbnError,
 };
 pub use metadata_engine::{
-    compute_path_hash, extract_fulltext_detailed, smart_extract_local, EngineError,
-    EnrichmentReport, FulltextExtractionError, MetadataEngine,
+    compute_path_hash, estimate_reference_count, extract_fulltext_detailed,
+    extract_references_snippet_from_text, locate_bibliography_for_doc, smart_extract_local,
+    EngineError, EnrichmentReport, FulltextExtractionError, MetadataEngine, ResolvedDoiMetadata,
 };
 pub use model::{
     check_pdf_file_health, is_better_canonical, is_preprint_doi, is_preprint_path,
@@ -56,6 +59,7 @@ pub use model::{
     FileRole, FulltextFormat, MetadataHealth, ProcessingStatus, ReferenceNode, ReferenceProjection,
     Venue,
 };
+pub use openalex::{OpenAlexClient, OpenAlexError, OpenAlexMetadata};
 pub use projection::{
     fit_sne_2d, kmeans_2d, project_multichunk_centroids, CentroidProjectionResult,
     DocumentChunkEmbedding, ProjectionError, ProjectionOptions,
@@ -66,6 +70,7 @@ pub use scanner::{
     parse_article_from_pdf_path, parse_document_from_pdf_path, strip_document_extension,
     LibraryScanner,
 };
+pub use semantic_scholar::{SemanticScholarClient, SemanticScholarError, SemanticScholarMetadata};
 pub use simhash::{compute_paper_simhash, hamming_distance, is_simhash_match};
 pub use vector_search::{
     compute_pseudo_embedding, cosine_similarity, decode_f32_le, encode_f32_le, l2_normalize,
