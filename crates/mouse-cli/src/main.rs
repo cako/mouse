@@ -2,8 +2,9 @@ use clap::{Parser, Subcommand};
 use colored::*;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use mouse_core::{
-    expand_tilde, is_djvu_path, is_supported_document_path, smart_extract_local, Database,
-    Document, FileRole, MetadataEngine,
+    estimate_reference_count, expand_tilde, extract_references_snippet_from_text, is_djvu_path,
+    is_supported_document_path, locate_bibliography_for_doc, smart_extract_local, Database,
+    Document, DocumentType, FileRole, FulltextFormat, MetadataEngine,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,7 +48,7 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Query CrossRef and arXiv APIs for authoritative metadata, venues, and references
+    /// Query CrossRef, OpenAlex, Semantic Scholar, and arXiv APIs for authoritative metadata, venues, and references
     Enrich {
         /// Also run Gemini LLM extraction on documents without resolved identifiers
         #[arg(long)]
@@ -74,15 +75,43 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Extract and resolve missing references using the Smart Reference Locator and Gemini LLM/Vision OCR
+    /// Extract, audit, and repair references using arXiv .bbl/.bib, Smart Reference Locator, and Gemini LLM/Vision OCR
     References {
-        /// Force re-extracting references even if document already has references
+        /// Force replacing existing references even if new extraction has fewer items
         #[arg(short, long)]
         force: bool,
 
         /// Reparse existing unstructured citations to recover missing structured titles, authors, and resolve edges
         #[arg(long)]
         reparse: bool,
+
+        /// Target a specific document by exact ID or case-insensitive title/filename/DOI/arXiv substring
+        #[arg(short, long)]
+        id: Option<String>,
+
+        /// Target publications whose current reference count is <= N
+        #[arg(long)]
+        max_refs: Option<usize>,
+
+        /// Audit and target publications likely missing references (0 refs with bibliography, <50% of estimated refs, or unparsed arXiv source)
+        #[arg(long)]
+        under_extracted: bool,
+
+        /// Only use free arXiv .bbl/.bib/.tex extraction (no Gemini API calls)
+        #[arg(long)]
+        arxiv_only: bool,
+
+        /// Include books and presentations in batch sweeps (skipped by default)
+        #[arg(long)]
+        include_books: bool,
+
+        /// Retry publications currently tagged `no_references_found`
+        #[arg(long)]
+        retry_no_refs: bool,
+
+        /// Preview matching publications without modifying the database or making API calls
+        #[arg(long)]
+        dry_run: bool,
 
         /// Maximum number of documents to process
         #[arg(short, long)]
@@ -181,6 +210,20 @@ enum Commands {
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+
+    /// Look up metadata for a single DOI via CrossRef, OpenAlex, Semantic Scholar, and optional Gemini Search Grounding
+    Lookup {
+        /// DOI or https://doi.org/... URL to look up
+        doi: String,
+
+        /// Fall back to Gemini with Google Search Grounding when scholarly APIs return 404
+        #[arg(long)]
+        gemini: bool,
+
+        /// Output resolved metadata as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -517,7 +560,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_local_fulltext_step(&database, &engine, force, limit).await?;
                 run_arxiv_fulltext_step(&database, &engine, force, limit).await?;
                 run_enrich_step(&database, &engine, false, force, limit, None).await?;
-                run_references_step(&database, &engine, force, limit, true).await?;
+                run_references_step(
+                    &database,
+                    &engine,
+                    ReferencesOptions {
+                        force,
+                        reparse: true,
+                        limit,
+                        ..Default::default()
+                    },
+                )
+                .await?;
                 run_embed_step(&database, &engine, 4, None, force, limit).await?;
             }
         }
@@ -534,19 +587,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let engine = Arc::new(MetadataEngine::new(database.clone()));
             run_enrich_step(&database, &engine, gemini, force, limit, id.as_deref()).await?;
             if references {
-                run_references_step(&database, &engine, force, limit, false).await?;
+                run_references_step(
+                    &database,
+                    &engine,
+                    ReferencesOptions {
+                        force,
+                        limit,
+                        id,
+                        ..Default::default()
+                    },
+                )
+                .await?;
             }
         }
 
         Commands::References {
             force,
             reparse,
+            id,
+            max_refs,
+            under_extracted,
+            arxiv_only,
+            include_books,
+            retry_no_refs,
+            dry_run,
             limit,
             db,
         } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_references_step(&database, &engine, force, limit, reparse).await?;
+            run_references_step(
+                &database,
+                &engine,
+                ReferencesOptions {
+                    force,
+                    reparse,
+                    limit,
+                    id,
+                    max_refs,
+                    under_extracted,
+                    arxiv_only,
+                    include_books,
+                    retry_no_refs,
+                    dry_run,
+                },
+            )
+            .await?;
         }
 
         Commands::Gemini {
@@ -626,6 +712,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mouse_mcp::init_stderr_tracing();
             let expanded = db.as_deref().map(expand_tilde);
             mouse_mcp::serve_stdio(expanded.as_deref()).await?;
+        }
+
+        Commands::Lookup { doi, gemini, json } => {
+            let db = Database::open_in_memory()?;
+            let engine = MetadataEngine::new(db);
+            let doi_query = doi.clone();
+            let res = tokio::task::spawn_blocking(move || engine.resolve_doi(&doi_query, gemini))
+                .await
+                .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
+            match res {
+                Ok(meta) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&meta)?);
+                    } else {
+                        println!(
+                            "{} Resolved DOI {} via {}",
+                            "✓".green().bold(),
+                            meta.doi.cyan().bold(),
+                            meta.source.green()
+                        );
+                        println!("  Title:     {}", meta.title.bold());
+                        if !meta.authors.is_empty() {
+                            let authors_str = meta
+                                .authors
+                                .iter()
+                                .map(|a| a.display_name())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            println!("  Authors:   {authors_str}");
+                        }
+                        if let Some(ref date) = meta.publication_date {
+                            println!("  Date:      {date}");
+                        } else if let Some(y) = meta.year {
+                            println!("  Year:      {y}");
+                        }
+                        if let Some(ref venue) = meta.venue {
+                            println!("  Venue:     {venue}");
+                        }
+                        if let Some(ref publisher) = meta.publisher {
+                            println!("  Publisher: {publisher}");
+                        }
+                        if let Some(ref aid) = meta.arxiv_id {
+                            println!("  arXiv:     {aid}");
+                        }
+                        if let Some(cites) = meta.global_citations {
+                            println!("  Citations: {cites}");
+                        }
+                        if !meta.references.is_empty() {
+                            println!("  Refs:      {}", meta.references.len());
+                        }
+                        if let Some(ref abs) = meta.abstract_text {
+                            println!("  Abstract:  {}", truncate_msg(abs, 280));
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{} {e}", "Error:".red().bold());
+                    std::process::exit(1);
+                }
+            }
         }
     }
 
@@ -1048,14 +1195,42 @@ async fn run_gemini_step(
     Ok(())
 }
 
+#[derive(Default)]
+struct ReferencesOptions {
+    force: bool,
+    reparse: bool,
+    limit: Option<usize>,
+    id: Option<String>,
+    max_refs: Option<usize>,
+    under_extracted: bool,
+    arxiv_only: bool,
+    include_books: bool,
+    retry_no_refs: bool,
+    dry_run: bool,
+}
+
+fn estimate_doc_refs_for_audit(doc: &Document) -> usize {
+    let snippet = if let Some(ref pdft) = doc.pdftotext_content {
+        extract_references_snippet_from_text(pdft)
+    } else if doc.fulltext_format != FulltextFormat::Tex {
+        doc.fulltext_content
+            .as_deref()
+            .and_then(extract_references_snippet_from_text)
+    } else {
+        locate_bibliography_for_doc(doc)
+    };
+    snippet
+        .as_deref()
+        .map(estimate_reference_count)
+        .unwrap_or(0)
+}
+
 async fn run_references_step(
     database: &Database,
     engine: &Arc<MetadataEngine>,
-    force: bool,
-    limit: Option<usize>,
-    reparse: bool,
+    opts: ReferencesOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if reparse {
+    if opts.reparse && !opts.dry_run {
         println!(
             "\n{} Step: Reparsing Unstructured Citations & Re-resolving Graph",
             "🔄".cyan()
@@ -1069,32 +1244,166 @@ async fn run_references_step(
     }
 
     println!(
-        "\n{} Step: Smart Reference Extraction (Text Locator & Gemini OCR)",
+        "\n{} Step: Smart Reference Extraction (arXiv .bbl/.bib, Text Locator & Gemini OCR)",
         "📚".cyan()
     );
     let all = database.get_all_documents().unwrap_or_default();
-    let mut targets: Vec<Document> = all
-        .into_iter()
-        .filter(|d| {
-            force || (d.references.is_empty() && !d.tags.iter().any(|t| t == "no_references_found"))
-        })
-        .collect();
+    let need_estimate = opts.under_extracted || opts.dry_run;
+    let query_low = opts.id.as_deref().map(|s| s.to_lowercase());
 
-    if let Some(lim) = limit {
-        targets.truncate(lim);
+    let mut targets_with_est: Vec<(Document, usize)> = Vec::new();
+    for doc in all {
+        if let Some(ref q) = query_low {
+            let matched = doc.id == *q
+                || doc.title.to_lowercase().contains(q)
+                || doc.file_name.to_lowercase().contains(q)
+                || doc
+                    .arxiv_id
+                    .as_deref()
+                    .map(|a| a.to_lowercase().contains(q))
+                    .unwrap_or(false)
+                || doc
+                    .doi
+                    .as_deref()
+                    .map(|d| d.to_lowercase().contains(q))
+                    .unwrap_or(false);
+            if !matched {
+                continue;
+            }
+            if opts.arxiv_only
+                && !doc
+                    .arxiv_id
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let est = if need_estimate {
+                estimate_doc_refs_for_audit(&doc)
+            } else {
+                0
+            };
+            targets_with_est.push((doc, est));
+            continue;
+        }
+
+        if !opts.include_books
+            && matches!(
+                doc.document_type,
+                DocumentType::Book | DocumentType::Presentation
+            )
+        {
+            continue;
+        }
+
+        let has_arxiv = doc
+            .arxiv_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if opts.arxiv_only && !has_arxiv {
+            continue;
+        }
+
+        if let Some(max_r) = opts.max_refs {
+            if doc.references.len() > max_r {
+                continue;
+            }
+        }
+
+        let est = if need_estimate {
+            estimate_doc_refs_for_audit(&doc)
+        } else {
+            0
+        };
+
+        let no_refs_tagged = doc.tags.iter().any(|t| t == "no_references_found");
+        let include = if opts.retry_no_refs {
+            no_refs_tagged
+        } else if opts.under_extracted {
+            let unparsed_arxiv = has_arxiv
+                && !doc.tags.iter().any(|t| t == "arxiv:no_tex")
+                && (doc.tex_content.is_none() || doc.references.len() <= 5);
+            let zero_with_bib =
+                doc.references.is_empty() && !no_refs_tagged && (est >= 2 || has_arxiv);
+            let sparse_vs_est = est >= 6 && doc.references.len() * 2 < est;
+            zero_with_bib || sparse_vs_est || unparsed_arxiv
+        } else if opts.max_refs.is_some() {
+            opts.force || !no_refs_tagged
+        } else if opts.force {
+            true
+        } else {
+            doc.references.is_empty() && !no_refs_tagged
+        };
+
+        if include {
+            targets_with_est.push((doc, est));
+        }
     }
 
-    let total = targets.len();
+    if opts.under_extracted {
+        targets_with_est.sort_by(|(da, ea), (db, eb)| {
+            let ga = ea.saturating_sub(da.references.len());
+            let gb = eb.saturating_sub(db.references.len());
+            gb.cmp(&ga)
+        });
+    }
+
+    if let Some(lim) = opts.limit {
+        targets_with_est.truncate(lim);
+    }
+
+    let total = targets_with_est.len();
     if total == 0 {
         println!(
             "{}",
-            "✓ All eligible documents already have references in the citation graph.".green()
+            "✓ No matching publications require reference extraction.".green()
         );
         return Ok(());
     }
 
+    if opts.dry_run {
+        println!(
+            "Dry run: {} matching publications (no DB or API changes):",
+            total.to_string().cyan().bold()
+        );
+        println!(
+            "  {:<16} {:>4} {:>5}  {:<22} {}",
+            "ID", "Cur", "Est", "arXiv / DOI", "Title"
+        );
+        println!("  {}", "-".repeat(90));
+        for (doc, est) in &targets_with_est {
+            let ident = doc
+                .arxiv_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|a| format!("arXiv:{a}"))
+                .or_else(|| {
+                    doc.doi
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "  {:<16} {:>4} {:>5}  {:<22} {}",
+                doc.id,
+                doc.references.len(),
+                if *est > 0 {
+                    format!("~{est}")
+                } else {
+                    "-".to_string()
+                },
+                truncate_msg(&ident, 22),
+                truncate_msg(&doc.title, 48)
+            );
+        }
+        return Ok(());
+    }
+
     println!(
-        "Extracting references for {} documents missing citations...",
+        "Extracting references for {} publications...",
         total.to_string().cyan().bold()
     );
     let start = Instant::now();
@@ -1104,59 +1413,99 @@ async fn run_references_step(
     let mut success_count = 0;
     let mut fail_count = 0;
     let mut total_refs_extracted = 0;
+    let mut consecutive_rate_limits = 0usize;
 
-    for doc in targets {
+    let is_rate_limit = |s: &str| {
+        let low = s.to_lowercase();
+        s.contains("429")
+            || low.contains("resourceexhausted")
+            || low.contains("resource_exhausted")
+            || low.contains("quota")
+    };
+
+    for (doc, _) in targets_with_est {
         pb.set_message(doc.title.clone());
-
-        // Sleep 1.0 second between LLM requests to politely respect Gemini API limits
-        tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+        let before_refs = doc.references.len();
 
         let engine_clone = engine.clone();
         let doc_clone = doc.clone();
+        let arxiv_only = opts.arxiv_only;
+        let force_replace = opts.force;
         let res = tokio::task::spawn_blocking(move || {
-            engine_clone.enrich_document_references(&doc_clone)
+            engine_clone.enrich_document_references_with_options(
+                &doc_clone,
+                arxiv_only,
+                force_replace,
+            )
         })
         .await
         .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
 
-        match res {
-            Ok(enriched) => {
-                success_count += 1;
-                total_refs_extracted += enriched.references.len();
-            }
+        let final_res = match res {
+            Ok(ok) => Ok(ok),
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("429") || err_str.contains("ResourceExhausted") {
-                    // Backoff on rate limit
+                if is_rate_limit(&err_str) {
                     tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
                     let engine_retry = engine.clone();
                     let doc_retry = doc.clone();
-                    let retry_res = tokio::task::spawn_blocking(move || {
-                        engine_retry.enrich_document_references(&doc_retry)
+                    tokio::task::spawn_blocking(move || {
+                        engine_retry.enrich_document_references_with_options(
+                            &doc_retry,
+                            arxiv_only,
+                            force_replace,
+                        )
                     })
                     .await
-                    .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+                    .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())))
+                } else {
+                    Err(e)
+                }
+            }
+        };
 
-                    if let Ok(enriched) = retry_res {
-                        success_count += 1;
-                        total_refs_extracted += enriched.references.len();
-                    } else {
-                        fail_count += 1;
+        match final_res {
+            Ok((enriched, source_label)) => {
+                consecutive_rate_limits = 0;
+                success_count += 1;
+                let after_refs = enriched.references.len();
+                total_refs_extracted += after_refs;
+                pb.println(format!(
+                    "  {} [{}] {} ({} -> {} refs)",
+                    "✓".green(),
+                    source_label.cyan(),
+                    truncate_msg(&enriched.title, 48),
+                    before_refs,
+                    after_refs
+                ));
+                if source_label.starts_with("Gemini") {
+                    // Respect Gemini API rate limits
+                    tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
+                }
+            }
+            Err(e) => {
+                fail_count += 1;
+                let err_str = e.to_string();
+                pb.println(format!(
+                    "  {} {}: {}",
+                    "⚠️".yellow(),
+                    truncate_msg(&doc.title, 35),
+                    err_str
+                ));
+                if is_rate_limit(&err_str) {
+                    consecutive_rate_limits += 1;
+                    if consecutive_rate_limits >= 5 {
                         pb.println(format!(
-                            "  {} {}: {}",
-                            "⚠️".yellow(),
-                            truncate_msg(&doc.title, 35),
-                            err_str
+                            "  {} {}",
+                            "🛑".red(),
+                            "Stopping early after 5 consecutive Gemini rate-limit/quota errors; re-run later to resume."
+                                .red()
+                                .bold()
                         ));
+                        break;
                     }
                 } else {
-                    fail_count += 1;
-                    pb.println(format!(
-                        "  {} {}: {}",
-                        "⚠️".yellow(),
-                        truncate_msg(&doc.title, 35),
-                        err_str
-                    ));
+                    consecutive_rate_limits = 0;
                 }
             }
         }
@@ -1164,7 +1513,6 @@ async fn run_references_step(
     }
 
     pb.finish_with_message("Reference extraction completed");
-    let _ = database.reparse_unstructured_references();
 
     println!(
         "{} Smart Reference Extraction Finished in {:.2}s:",
@@ -1172,16 +1520,16 @@ async fn run_references_step(
         start.elapsed().as_secs_f64()
     );
     println!(
-        "  • Successfully extracted references for: {}",
+        "  • Processed publications:   {}",
         success_count.to_string().green().bold()
     );
     println!(
-        "  • Total citations parsed: {}",
+        "  • Total citations in graph: {}",
         total_refs_extracted.to_string().cyan().bold()
     );
     if fail_count > 0 {
         println!(
-            "  • Unresolved or no references section:   {}",
+            "  • Unresolved or skipped:    {}",
             fail_count.to_string().yellow()
         );
     }
