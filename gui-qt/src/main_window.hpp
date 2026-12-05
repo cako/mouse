@@ -3,8 +3,12 @@
 #include "citation.hpp"
 #include "database.hpp"
 #include "doi_crossref_dialog.hpp"
+#include "gemini_client.hpp"
+#include "search_completer_popup.hpp"
+#include "search_query.hpp"
 #include "settings.hpp"
 
+#include <QHash>
 #include <QMainWindow>
 #include <array>
 #include <atomic>
@@ -40,6 +44,9 @@ class PaperReferencesWidget;
 class PaperTableModel;
 class PdfThumbnailWidget;
 class PdfViewerTab;
+class SearchChipBar;
+class SearchFilterPopover;
+class TopicMapTab;
 class WorkspaceTabWidget;
 
 /// Bare-bones paper search and launcher window backed by SQLite FTS5.
@@ -75,19 +82,12 @@ private:
         CitedBy,
         BibliographicCoupling,
         CoCited,
-    };
-
-    struct ScopeButton {
-        SearchField field = SearchField::None;
-        QToolButton* button = nullptr;
+        AiSearch,
     };
 
     void setup_ui();
     void setup_menu_bar();
     void setup_shortcuts();
-    void on_scope_button_clicked(SearchField clicked_field);
-    void set_search_fields(SearchField fields);
-    void sync_scope_buttons();
     void refresh_unresolved_badge_count();
     void set_theme_id(const QString& theme_id);
     void sync_theme_menu_checks();
@@ -107,7 +107,6 @@ private:
     void update_inspector_for_row(int row);
     void on_search_finished(std::uint64_t gen,
                             const QString& query_text,
-                            SearchField fields,
                             double elapsed_ms,
                             std::expected<std::vector<Paper>, std::string> res);
     void show_similar_for_row(int row);
@@ -155,16 +154,52 @@ private:
     void filter_by_author(const QString& author_name);
     void filter_by_keyword(const QString& keyword);
     void filter_by_title(const QString& title);
+    void open_api_keys_dialog();
+    void update_chip_bar();
+    void trigger_autocomplete(bool manual_trigger);
+    void toggle_filter_popover();
+    void set_ai_search_mode(bool enabled, bool run_if_non_empty);
+    void refresh_active_search();
+    void run_ai_search();
+    void start_ai_embedding_stage(std::uint64_t gen,
+                                  const QString& api_key,
+                                  const QString& clean_question,
+                                  const std::string& explicit_filter_query,
+                                  const AiQueryUnderstanding& understanding);
+    void start_ai_hybrid_retrieval(std::uint64_t gen,
+                                   const QString& api_key,
+                                   const QString& clean_question,
+                                   const std::string& explicit_filter_query,
+                                   const AiQueryUnderstanding& understanding,
+                                   std::vector<std::vector<float>> query_embeddings);
+    void on_ai_hybrid_search_finished(std::uint64_t gen,
+                                      const QString& api_key,
+                                      const QString& clean_question,
+                                      const AiQueryUnderstanding& understanding,
+                                      double elapsed_ms,
+                                      std::expected<AiHybridSearchResult, std::string> res);
+    void start_ai_synthesis_stage(std::uint64_t gen,
+                                  const QString& api_key,
+                                  const QString& clean_question);
+    void show_ai_banner_message(const QString& mode_prop,
+                                const QString& badge_text,
+                                const QString& message,
+                                const QString& answer_html = {});
+    void apply_completion_suggestion(const SearchCompleterPopup::Suggestion& item);
+    void on_remove_chip_requested(std::size_t span_start, std::size_t span_end);
+    void on_edit_chip_requested(std::size_t span_start, std::size_t span_end);
+    void on_clear_all_chips_requested();
     [[nodiscard]] int selected_row() const;
     [[nodiscard]] std::vector<int> selected_rows() const;
     void update_merge_action_state();
     void merge_selected_papers();
+    void delete_selected_papers();
 
     std::filesystem::path db_path_;
     std::filesystem::path settings_path_;
     AppSettings settings_;
     std::optional<Database> db_;
-    SearchField current_fields_ = SearchField::DefaultFields;
+    SearchFacets search_facets_;
     RelationMode relation_mode_ = RelationMode::None;
     QString relation_anchor_id_;
     QString relation_anchor_title_;
@@ -173,18 +208,34 @@ private:
     double base_font_pt_ = 10.0;
     bool restoring_layout_ = true;
     std::shared_ptr<std::atomic<std::uint64_t>> search_gen_;
+    std::shared_ptr<std::atomic<std::uint64_t>> ai_search_gen_;
+    std::uint64_t ai_synthesis_rev_ = 0;
+    bool ai_search_mode_ = false;
+    GeminiClient* gemini_client_ = nullptr;
+    QHash<QString, std::vector<float>> ai_embedding_cache_;
+    std::unordered_map<std::string, std::vector<AiChunkMatch>> ai_chunk_matches_;
+    std::unordered_map<std::string, QString> ai_paper_reasons_;
+    std::vector<std::string> ai_lexical_terms_;
 
     WorkspaceTabWidget* workspace_tabs_ = nullptr;
     QWidget* library_page_ = nullptr;
+    TopicMapTab* map_tab_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
-    QFrame* scope_frame_ = nullptr;
-    std::array<ScopeButton, 4> scope_buttons_{};
+    QToolButton* ai_search_btn_ = nullptr;
+    QToolButton* add_filter_btn_ = nullptr;
+    SearchChipBar* chip_bar_ = nullptr;
+    SearchCompleterPopup* completer_popup_ = nullptr;
+    SearchFilterPopover* filter_popover_ = nullptr;
+    CompletionContext active_completion_ctx_;
     QToolButton* unresolved_btn_ = nullptr;
     QToolButton* merge_btn_ = nullptr;
     QAction* merge_menu_act_ = nullptr;
+    QToolButton* delete_btn_ = nullptr;
+    QAction* delete_menu_act_ = nullptr;
     QFrame* relation_banner_ = nullptr;
     QLabel* relation_mode_badge_ = nullptr;
     QLabel* relation_label_ = nullptr;
+    QLabel* ai_answer_label_ = nullptr;
     QPushButton* relation_clear_btn_ = nullptr;
     QMenu* file_menu_ = nullptr;
     QMenu* settings_menu_ = nullptr;

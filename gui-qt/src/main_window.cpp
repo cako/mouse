@@ -1,5 +1,6 @@
 #include "main_window.hpp"
 
+#include "api_keys_dialog.hpp"
 #include "icons.hpp"
 #include "merge_papers_dialog.hpp"
 #include "paper_details_widget.hpp"
@@ -7,7 +8,10 @@
 #include "paper_table_model.hpp"
 #include "pdf_thumbnail_widget.hpp"
 #include "pdf_viewer_tab.hpp"
+#include "search_chip_bar.hpp"
+#include "search_filter_popover.hpp"
 #include "theme.hpp"
+#include "topic_map_widget.hpp"
 #include "workspace_tab_widget.hpp"
 
 #include <QActionGroup>
@@ -33,6 +37,7 @@
 #include <QMoveEvent>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QRunnable>
 #include <QShortcut>
@@ -68,17 +73,14 @@ constexpr std::array<int, 4> kPersistentColumns{{
     PaperTableModel::ColVenue,
 }};
 
+constexpr SearchField kDefaultLibrarySearchFields =
+    SearchField::Author | SearchField::Title | SearchField::Abstract | SearchField::Keyword;
+
 [[nodiscard]] QString expand_home_path(const QString& raw_path) {
     if (raw_path.startsWith(QStringLiteral("~/"))) {
         return QDir::homePath() + raw_path.mid(1);
     }
     return raw_path;
-}
-
-[[nodiscard]] QString placeholder_for_fields(SearchField fields) {
-    const std::string label = search_fields_label(fields);
-    return QStringLiteral("Lexical search in %1...  (Ctrl+F)")
-        .arg(QString::fromUtf8(label.data(), static_cast<int>(label.size())));
 }
 
 void repolish_widget(QWidget* widget) {
@@ -93,7 +95,6 @@ class AsyncLibrarySearchTask final : public QRunnable {
 public:
     using Callback = std::function<void(std::uint64_t,
                                         QString,
-                                        SearchField,
                                         double,
                                         std::expected<std::vector<Paper>, std::string>)>;
 
@@ -103,7 +104,6 @@ public:
                            std::shared_ptr<std::atomic<std::uint64_t>> gen_counter,
                            std::uint64_t gen,
                            std::string query_utf8,
-                           SearchField fields,
                            Callback on_done)
         : owner_(std::move(owner)),
           db_path_(std::move(db_path)),
@@ -111,7 +111,6 @@ public:
           gen_counter_(std::move(gen_counter)),
           gen_(gen),
           query_utf8_(std::move(query_utf8)),
-          fields_(fields),
           on_done_(std::move(on_done)) {
         setAutoDelete(true);
     }
@@ -130,7 +129,7 @@ public:
         } else if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
             return;
         } else {
-            res = search_db->search(query_utf8_, fields_);
+            res = search_db->search(query_utf8_, kDefaultLibrarySearchFields);
         }
         const auto t1 = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -142,7 +141,6 @@ public:
         QPointer<MainWindow> target = owner_;
         Callback cb = std::move(on_done_);
         const std::uint64_t done_gen = gen_;
-        const SearchField done_fields = fields_;
         QString query_qstr =
             QString::fromUtf8(query_utf8_.data(), static_cast<int>(query_utf8_.size()));
         QMetaObject::invokeMethod(
@@ -150,12 +148,11 @@ public:
             [target,
              done_gen,
              q = std::move(query_qstr),
-             done_fields,
              elapsed_ms,
              out_res = std::move(res),
              done_cb = std::move(cb)]() mutable {
                 if (!target.isNull() && done_cb) {
-                    done_cb(done_gen, q, done_fields, elapsed_ms, std::move(out_res));
+                    done_cb(done_gen, q, elapsed_ms, std::move(out_res));
                 }
             },
             Qt::QueuedConnection);
@@ -168,9 +165,256 @@ private:
     std::shared_ptr<std::atomic<std::uint64_t>> gen_counter_;
     std::uint64_t gen_ = 0;
     std::string query_utf8_;
-    SearchField fields_ = SearchField::DefaultFields;
     Callback on_done_;
 };
+
+class AsyncAiHybridSearchTask final : public QRunnable {
+public:
+    using Callback = std::function<void(std::uint64_t,
+                                        double,
+                                        std::expected<AiHybridSearchResult, std::string>)>;
+
+    AsyncAiHybridSearchTask(QPointer<MainWindow> owner,
+                            std::filesystem::path db_path,
+                            Database::SchemaCaps caps,
+                            std::shared_ptr<std::atomic<std::uint64_t>> gen_counter,
+                            std::uint64_t gen,
+                            AiHybridQuery query,
+                            Callback on_done)
+        : owner_(std::move(owner)),
+          db_path_(std::move(db_path)),
+          caps_(caps),
+          gen_counter_(std::move(gen_counter)),
+          gen_(gen),
+          query_(std::move(query)),
+          on_done_(std::move(on_done)) {
+        setAutoDelete(true);
+    }
+
+    void run() override {
+        if (!gen_counter_ || gen_counter_->load(std::memory_order_relaxed) != gen_ ||
+            owner_.isNull()) {
+            return;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto search_db = Database::open_readonly_lightweight(db_path_, caps_);
+        std::expected<AiHybridSearchResult, std::string> res;
+        if (!search_db) {
+            res = std::unexpected(search_db.error());
+        } else if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        } else {
+            res = search_db->search_hybrid_ai(query_, 100);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        if (gen_counter_->load(std::memory_order_relaxed) != gen_ || owner_.isNull()) {
+            return;
+        }
+
+        QPointer<MainWindow> target = owner_;
+        Callback cb = std::move(on_done_);
+        const std::uint64_t done_gen = gen_;
+        QMetaObject::invokeMethod(
+            target,
+            [target,
+             done_gen,
+             elapsed_ms,
+             out_res = std::move(res),
+             done_cb = std::move(cb)]() mutable {
+                if (!target.isNull() && done_cb) {
+                    done_cb(done_gen, elapsed_ms, std::move(out_res));
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+private:
+    QPointer<MainWindow> owner_;
+    std::filesystem::path db_path_;
+    Database::SchemaCaps caps_;
+    std::shared_ptr<std::atomic<std::uint64_t>> gen_counter_;
+    std::uint64_t gen_ = 0;
+    AiHybridQuery query_;
+    Callback on_done_;
+};
+
+struct SplitAiInput {
+    std::string explicit_filter_query;
+    QString clean_question;
+};
+
+[[nodiscard]] SplitAiInput split_explicit_filters_and_question(const QString& raw_input) {
+    const std::string utf8 = raw_input.toUtf8().toStdString();
+    const ParsedQuery parsed = parse_search_query(utf8);
+
+    std::vector<FilterChip> chips = parsed.chips;
+    std::sort(chips.begin(), chips.end(), [](const FilterChip& a, const FilterChip& b) {
+        return a.span_start < b.span_start;
+    });
+
+    std::string filters;
+    for (const FilterChip& chip : chips) {
+        if (chip.span_end <= utf8.size() && chip.span_start < chip.span_end) {
+            if (!filters.empty()) {
+                filters.push_back(' ');
+            }
+            filters.append(utf8.substr(chip.span_start, chip.span_end - chip.span_start));
+        }
+    }
+
+    std::string stripped = utf8;
+    std::sort(chips.begin(), chips.end(), [](const FilterChip& a, const FilterChip& b) {
+        return a.span_start > b.span_start;
+    });
+    for (const FilterChip& chip : chips) {
+        stripped = remove_query_span(stripped, chip.span_start, chip.span_end);
+    }
+
+    return SplitAiInput{
+        std::move(filters),
+        QString::fromUtf8(stripped.data(), static_cast<int>(stripped.size())).simplified(),
+    };
+}
+
+[[nodiscard]] std::string build_inferred_filter_query(const AiQueryFilter& filters) {
+    std::vector<std::string> parts;
+    if (filters.author.has_value() && !filters.author->trimmed().isEmpty()) {
+        parts.push_back(
+            format_filter_token("author", filters.author->trimmed().toUtf8().toStdString()));
+    }
+    if (filters.venue.has_value() && !filters.venue->trimmed().isEmpty()) {
+        parts.push_back(
+            format_filter_token("venue", filters.venue->trimmed().toUtf8().toStdString()));
+    }
+    if (filters.year_min.has_value() || filters.year_max.has_value()) {
+        if (filters.year_min.has_value() && filters.year_max.has_value()) {
+            if (*filters.year_min == *filters.year_max) {
+                parts.push_back("year:" + std::to_string(*filters.year_min));
+            } else {
+                parts.push_back("year:" + std::to_string(*filters.year_min) + ".." +
+                                std::to_string(*filters.year_max));
+            }
+        } else if (filters.year_min.has_value()) {
+            parts.push_back("year:>=" + std::to_string(*filters.year_min));
+        } else {
+            parts.push_back("year:<=" + std::to_string(*filters.year_max));
+        }
+    }
+
+    std::string out;
+    for (const std::string& part : parts) {
+        if (!out.empty()) {
+            out.push_back(' ');
+        }
+        out.append(part);
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::string> extract_fallback_lexical_terms(const QString& question) {
+    static const std::unordered_set<std::string> kStopWords{
+        "hey",  "hi",    "hello", "where", "was",   "were",  "that", "this",  "those",
+        "the",  "paper", "papers","which", "they",  "them",  "show", "showed","shows",
+        "did",  "does",  "about", "with",  "from",  "for",   "into", "using", "what",
+        "when", "how",   "who",   "find",  "look",  "there", "their","have",  "has",
+        "and",  "or",    "in",    "on",    "of",    "to",    "by",   "is",    "are",
+    };
+
+    static const QRegularExpression tok_re(QStringLiteral("[A-Za-z0-9][A-Za-z0-9\\-]{1,}"));
+    QRegularExpressionMatchIterator it = tok_re.globalMatch(question);
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> terms;
+    while (it.hasNext()) {
+        const QString tok = it.next().captured(0);
+        const std::string lower = tok.toLower().toUtf8().toStdString();
+        if (lower.size() < 2 || kStopWords.contains(lower)) {
+            continue;
+        }
+        if (seen.insert(lower).second) {
+            terms.push_back(tok.toUtf8().toStdString());
+            if (terms.size() >= 6) {
+                break;
+            }
+        }
+    }
+    return terms;
+}
+
+struct SynthCandidateRef {
+    QString doc_id;
+    QString short_label;
+};
+
+[[nodiscard]] QString make_short_candidate_label(const Paper& p) {
+    QString surname;
+    if (!p.authors.isEmpty()) {
+        const QString first_author = p.authors.section(QLatin1Char(','), 0, 0).trimmed();
+        const qsizetype sp = first_author.lastIndexOf(QLatin1Char(' '));
+        surname = (sp >= 0) ? first_author.mid(sp + 1) : first_author;
+        if (surname.size() > 18) {
+            surname = surname.left(18);
+        }
+    }
+    if (!surname.isEmpty() && p.year.has_value()) {
+        return QStringLiteral("%1, %2").arg(surname).arg(*p.year);
+    }
+    if (!surname.isEmpty()) {
+        return surname;
+    }
+    if (p.year.has_value()) {
+        return QString::number(*p.year);
+    }
+    return (p.title.size() > 28) ? (p.title.left(25) + QStringLiteral("...")) : p.title;
+}
+
+[[nodiscard]] QString format_synthesized_answer_html(
+    const QString& answer_text,
+    const std::vector<SynthCandidateRef>& refs,
+    const QColor& link_color) {
+    static const QRegularExpression bracket_re(QStringLiteral("\\[(\\d+)\\]"));
+    QRegularExpressionMatchIterator it = bracket_re.globalMatch(answer_text);
+    const QString color_css = link_color.isValid() ? link_color.name() : QStringLiteral("#4a8fd9");
+
+    QString html;
+    qsizetype cursor = 0;
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        if (m.capturedStart(0) > cursor) {
+            html.append(answer_text.mid(cursor, m.capturedStart(0) - cursor).toHtmlEscaped());
+        }
+        bool ok = false;
+        const int idx = m.captured(1).toInt(&ok);
+        if (ok && idx >= 1 && static_cast<std::size_t>(idx) <= refs.size()) {
+            const SynthCandidateRef& ref = refs[static_cast<std::size_t>(idx - 1)];
+            html.append(QStringLiteral("<a href=\"mouse-doc:%1\" style=\"color:%2; "
+                                       "font-weight:600; text-decoration:underline;\">[%3] "
+                                       "%4</a>")
+                            .arg(ref.doc_id.toHtmlEscaped(), color_css)
+                            .arg(idx)
+                            .arg(ref.short_label.toHtmlEscaped()));
+        } else {
+            html.append(m.captured(0).toHtmlEscaped());
+        }
+        cursor = m.capturedEnd(0);
+    }
+    if (cursor < answer_text.size()) {
+        html.append(answer_text.mid(cursor).toHtmlEscaped());
+    }
+    return html;
+}
+
+[[nodiscard]] QString standard_search_placeholder() {
+    return QStringLiteral(
+        "Search papers (e.g. wapenaar, venue:geophysics, year:2020..2025, text:marchenko)  (Ctrl+F)");
+}
+
+[[nodiscard]] QString ai_search_placeholder() {
+    return QStringLiteral(
+        "Ask in plain English (e.g. true amplitude diffraction-stack weights for 3D waz rtm?)  — press Enter");
+}
 
 [[nodiscard]] QString format_zoom_badge(int zoom_level) {
     if (zoom_level == 0) {
@@ -216,7 +460,8 @@ MainWindow::MainWindow(std::filesystem::path db_path,
       db_path_(std::move(db_path)),
       settings_path_(std::move(settings_path)),
       settings_(std::move(settings)),
-      search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)) {
+      search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)),
+      ai_search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)) {
     setup_ui();
     setup_menu_bar();
     setup_shortcuts();
@@ -235,6 +480,12 @@ MainWindow::~MainWindow() {
     if (search_gen_) {
         search_gen_->fetch_add(1, std::memory_order_relaxed);
     }
+    if (ai_search_gen_) {
+        ai_search_gen_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (gemini_client_ != nullptr) {
+        gemini_client_->cancel_all();
+    }
     if (search_pool_ != nullptr) {
         search_pool_->clear();
         search_pool_->waitForDone();
@@ -244,7 +495,7 @@ MainWindow::~MainWindow() {
     }
     if (workspace_tabs_ != nullptr) {
         disconnect(workspace_tabs_, nullptr, this, nullptr);
-        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+        for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
             if (QWidget* w = workspace_tabs_->widget(i)) {
                 disconnect(w, nullptr, this, nullptr);
             }
@@ -273,54 +524,78 @@ void MainWindow::setup_ui() {
     search_edit_ = new QLineEdit(library_page_);
     search_edit_->setObjectName(QStringLiteral("searchInput"));
     search_edit_->setClearButtonEnabled(true);
-    search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
+    search_edit_->setPlaceholderText(standard_search_placeholder());
     search_edit_->setToolTip(QStringLiteral(
-        "Syntax: \"exact phrase\" | keyword:term | Click scope: solo, Ctrl+Click: multi-select"));
+        "Combine filters freely: author:wapenaar year:2015..2024 venue:geophysics -elastic\n"
+        "Boolean & graph: (\"optimal transport\" OR wasserstein) has:tex is:unresolved cites:tarantola\n"
+        "AI Search: toggle AI Search (Ctrl+Shift+F), press Shift+Enter, or prefix ? to ask in plain English"));
     search_icon_action_ = search_edit_->addAction(QIcon(), QLineEdit::LeadingPosition);
     search_edit_->installEventFilter(this);
     search_row->addWidget(search_edit_, 1);
 
-    scope_frame_ = new QFrame(library_page_);
-    scope_frame_->setObjectName(QStringLiteral("segmentedControl"));
-    auto* scope_layout = new QHBoxLayout(scope_frame_);
-    scope_layout->setContentsMargins(2, 2, 2, 2);
-    scope_layout->setSpacing(2);
+    gemini_client_ = new GeminiClient(this);
 
-    struct ScopeDef {
-        SearchField field;
-        const char* label;
-        const char* shortcut_hint;
-        const char* position;
-    };
-    constexpr std::array<ScopeDef, 4> kScopes{{
-        {SearchField::Author, "Author", "Alt+1", "first"},
-        {SearchField::Title, "Title", "Alt+2", "middle"},
-        {SearchField::Abstract, "Abstract", "Alt+3", "middle"},
-        {SearchField::Text, "Text", "Alt+4", "last"},
-    }};
+    ai_search_btn_ = new QToolButton(library_page_);
+    ai_search_btn_->setObjectName(QStringLiteral("aiSearchButton"));
+    ai_search_btn_->setText(QStringLiteral("AI Search"));
+    ai_search_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    ai_search_btn_->setIconSize(QSize(13, 13));
+    ai_search_btn_->setCheckable(true);
+    ai_search_btn_->setAutoRaise(false);
+    ai_search_btn_->setFocusPolicy(Qt::NoFocus);
+    ai_search_btn_->setToolTip(QStringLiteral(
+        "Search with natural language & AI embeddings (Ctrl+Shift+F) — or press Shift+Enter"));
+    connect(ai_search_btn_, &QToolButton::clicked, this,
+            [this](bool checked) { set_ai_search_mode(checked, true); });
+    search_row->addWidget(ai_search_btn_);
 
-    for (std::size_t i = 0; i < kScopes.size(); ++i) {
-        const auto& scope = kScopes[i];
-        auto* btn = new QToolButton(scope_frame_);
-        btn->setText(QString::fromLatin1(scope.label));
-        btn->setToolTip(QStringLiteral("Search %1 (Click: solo, Ctrl+Click: toggle, %2)")
-                            .arg(scope.label, scope.shortcut_hint));
-        btn->setCheckable(true);
-        btn->setAutoRaise(false);
-        btn->setFocusPolicy(Qt::NoFocus);
-        btn->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
-        btn->setObjectName(QStringLiteral("scopeButton"));
-        btn->setProperty("position", QString::fromLatin1(scope.position));
+    add_filter_btn_ = new QToolButton(library_page_);
+    add_filter_btn_->setObjectName(QStringLiteral("addFilterButton"));
+    add_filter_btn_->setText(QStringLiteral("Filter"));
+    add_filter_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    add_filter_btn_->setIconSize(QSize(13, 13));
+    add_filter_btn_->setCheckable(true);
+    add_filter_btn_->setAutoRaise(false);
+    add_filter_btn_->setFocusPolicy(Qt::NoFocus);
+    add_filter_btn_->setToolTip(QStringLiteral("Open advanced filters panel"));
+    connect(add_filter_btn_, &QToolButton::clicked, this, &MainWindow::toggle_filter_popover);
+    search_row->addWidget(add_filter_btn_);
 
-        const SearchField field = scope.field;
-        connect(btn, &QToolButton::clicked, this,
-                [this, field]() { on_scope_button_clicked(field); });
+    chip_bar_ = new SearchChipBar(library_page_);
+    connect(chip_bar_, &SearchChipBar::remove_chip_requested, this,
+            &MainWindow::on_remove_chip_requested);
+    connect(chip_bar_, &SearchChipBar::edit_chip_requested, this,
+            &MainWindow::on_edit_chip_requested);
+    connect(chip_bar_, &SearchChipBar::clear_all_chips_requested, this,
+            &MainWindow::on_clear_all_chips_requested);
 
-        scope_buttons_[i] = ScopeButton{field, btn};
-        scope_layout->addWidget(btn);
+    completer_popup_ = new SearchCompleterPopup(library_page_);
+    connect(completer_popup_, &SearchCompleterPopup::suggestion_chosen, this,
+            &MainWindow::apply_completion_suggestion);
+
+    filter_popover_ = new SearchFilterPopover(library_page_);
+    connect(filter_popover_, &SearchFilterPopover::apply_requested, this,
+            [this](const QString& new_query) {
+                if (completer_popup_ != nullptr) {
+                    completer_popup_->hide_popup();
+                }
+                {
+                    const QSignalBlocker blocker(search_edit_);
+                    search_edit_->setText(new_query);
+                    search_edit_->setCursorPosition(new_query.size());
+                }
+                update_chip_bar();
+                search_timer_->stop();
+                refresh_active_search();
+            });
+    connect(filter_popover_, &SearchFilterPopover::closed, this, [this]() {
+        if (add_filter_btn_ != nullptr) {
+            add_filter_btn_->setChecked(false);
+        }
+    });
+    if (qApp != nullptr) {
+        qApp->installEventFilter(this);
     }
-    sync_scope_buttons();
-    search_row->addWidget(scope_frame_);
 
     unresolved_btn_ = new QToolButton(library_page_);
     unresolved_btn_->setText(QStringLiteral("Unresolved"));
@@ -334,11 +609,8 @@ void MainWindow::setup_ui() {
     unresolved_btn_->setObjectName(QStringLiteral("unresolvedButton"));
     connect(unresolved_btn_, &QToolButton::toggled, this, [this](bool) {
         focus_table_on_search_done_ = false;
-        if (relation_mode_ != RelationMode::None) {
-            reset_relation_banner();
-        }
         search_timer_->stop();
-        run_query();
+        refresh_active_search();
     });
     search_row->addWidget(unresolved_btn_);
 
@@ -355,10 +627,26 @@ void MainWindow::setup_ui() {
     connect(merge_btn_, &QToolButton::clicked, this, &MainWindow::merge_selected_papers);
     search_row->addWidget(merge_btn_);
 
+    delete_btn_ = new QToolButton(library_page_);
+    delete_btn_->setObjectName(QStringLiteral("deleteButton"));
+    delete_btn_->setText(QStringLiteral("Delete"));
+    delete_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    delete_btn_->setIconSize(QSize(14, 14));
+    delete_btn_->setAutoRaise(false);
+    delete_btn_->setFocusPolicy(Qt::NoFocus);
+    delete_btn_->setEnabled(false);
+    delete_btn_->setToolTip(
+        QStringLiteral("Select one or more papers to remove from the database"));
+    connect(delete_btn_, &QToolButton::clicked, this, &MainWindow::delete_selected_papers);
+    search_row->addWidget(delete_btn_);
+
     relation_banner_ = new QFrame(library_page_);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
-    auto* banner_layout = new QHBoxLayout(relation_banner_);
-    banner_layout->setContentsMargins(12, 6, 8, 6);
+    auto* banner_vbox = new QVBoxLayout(relation_banner_);
+    banner_vbox->setContentsMargins(12, 6, 8, 6);
+    banner_vbox->setSpacing(4);
+    auto* banner_layout = new QHBoxLayout();
+    banner_layout->setContentsMargins(0, 0, 0, 0);
     banner_layout->setSpacing(8);
 
     relation_mode_badge_ = new QLabel(relation_banner_);
@@ -378,6 +666,30 @@ void MainWindow::setup_ui() {
     banner_layout->addWidget(relation_mode_badge_);
     banner_layout->addWidget(relation_label_, 1);
     banner_layout->addWidget(relation_clear_btn_);
+
+    ai_answer_label_ = new QLabel(relation_banner_);
+    ai_answer_label_->setObjectName(QStringLiteral("aiAnswerLabel"));
+    ai_answer_label_->setWordWrap(true);
+    ai_answer_label_->setTextFormat(Qt::RichText);
+    ai_answer_label_->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    ai_answer_label_->setOpenExternalLinks(false);
+    connect(ai_answer_label_, &QLabel::linkActivated, this, [this](const QString& link) {
+        static constexpr QStringView kDocPrefix = u"mouse-doc:";
+        if (link == QStringLiteral("mouse-action:api-keys")) {
+            open_api_keys_dialog();
+            return;
+        }
+        if (link.startsWith(kDocPrefix)) {
+            select_paper_by_id(link.mid(kDocPrefix.size()));
+            if (table_view_ != nullptr) {
+                table_view_->setFocus();
+            }
+        }
+    });
+    ai_answer_label_->hide();
+
+    banner_vbox->addLayout(banner_layout);
+    banner_vbox->addWidget(ai_answer_label_);
     relation_banner_->hide();
 
     main_splitter_ = new QSplitter(Qt::Horizontal, library_page_);
@@ -470,13 +782,25 @@ void MainWindow::setup_ui() {
     }
 
     layout->addLayout(search_row);
+    layout->addWidget(chip_bar_);
     layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
 
     workspace_tabs_->set_library_page(library_page_, QStringLiteral("Library"));
+    map_tab_ = new TopicMapTab(db_path_, workspace_tabs_);
+    workspace_tabs_->set_map_page(map_tab_, QStringLiteral("Map"));
+    connect(map_tab_, &TopicMapTab::paper_open_requested, this,
+            [this](const QString& doc_id) { open_paper_by_id_in_tab(doc_id); });
+    connect(map_tab_, &TopicMapTab::paper_reveal_in_library_requested, this,
+            &MainWindow::select_paper_by_id);
+
     connect(workspace_tabs_, &WorkspaceTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
-    connect(workspace_tabs_, &WorkspaceTabWidget::currentChanged, this,
-            [this](int) { schedule_layout_save(); });
+    connect(workspace_tabs_, &WorkspaceTabWidget::currentChanged, this, [this](int idx) {
+        if (map_tab_ != nullptr && workspace_tabs_->widget(idx) == map_tab_) {
+            map_tab_->ensure_loaded();
+        }
+        schedule_layout_save();
+    });
 
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
         refresh_theme_icons();
@@ -515,36 +839,63 @@ void MainWindow::setup_ui() {
 
     connect(search_edit_, &QLineEdit::textEdited, this, [this](const QString& text) {
         focus_table_on_search_done_ = false;
-        if (relation_mode_ != RelationMode::None) {
-            reset_relation_banner();
-        }
         const QString trimmed = text.trimmed();
         const std::string query_utf8 = trimmed.toUtf8().toStdString();
-        const ParsedSearch parsed = Database::parse_search_input(query_utf8, current_fields_);
+        const ParsedQuery parsed = parse_search_query(query_utf8);
+        if (chip_bar_ != nullptr) {
+            chip_bar_->set_state(parsed.chips, parsed.warnings);
+        }
 
-        if (has_field(current_fields_, SearchField::Text) &&
-            !trimmed.isEmpty() && trimmed.size() < 3 &&
-            !trimmed.startsWith(QLatin1Char('"')) &&
-            !trimmed.contains(QLatin1Char(':'))) {
+        if (ai_search_mode_) {
             search_timer_->stop();
-            if (search_gen_) {
-                search_gen_->fetch_add(1, std::memory_order_relaxed);
+            const std::size_t cursor_bytes = static_cast<std::size_t>(
+                text.left(search_edit_->cursorPosition()).toUtf8().size());
+            const CompletionContext ctx =
+                analyze_completion_context(text.toUtf8().toStdString(), cursor_bytes, false);
+            if (ctx.mode == CompletionContext::Mode::QualifierValue) {
+                trigger_autocomplete(false);
+            } else if (completer_popup_ != nullptr) {
+                completer_popup_->hide_popup();
             }
-            statusBar()->showMessage(
-                QStringLiteral("Type at least 3 characters (or press Enter) to search full text"),
-                3000);
+            if (trimmed.isEmpty() && relation_mode_ == RelationMode::AiSearch) {
+                clear_relation_mode();
+            }
             return;
         }
 
-        const bool slow_scope =
-            has_field(parsed.fields, SearchField::Text) ||
-            has_field(parsed.fields, SearchField::Abstract);
-        search_timer_->setInterval(slow_scope ? 350 : 180);
+        if (relation_mode_ != RelationMode::None) {
+            reset_relation_banner();
+        }
+        trigger_autocomplete(false);
+
+        search_timer_->setInterval(parsed.uses_text_or_abstract ? 350 : 180);
         search_timer_->start();
+    });
+    connect(search_edit_, &QLineEdit::cursorPositionChanged, this, [this](int, int) {
+        if (completer_popup_ != nullptr && completer_popup_->isVisible()) {
+            trigger_autocomplete(false);
+        }
     });
     connect(search_timer_, &QTimer::timeout, this, [this]() { run_query(false); });
     connect(search_edit_, &QLineEdit::returnPressed, this, [this]() {
         search_timer_->stop();
+        const QString trimmed = search_edit_->text().trimmed();
+        if (ai_search_mode_) {
+            run_ai_search();
+            return;
+        }
+        if (trimmed.startsWith(QLatin1Char('?')) && trimmed.mid(1).trimmed().size() > 0) {
+            const QString stripped = trimmed.mid(1).trimmed();
+            {
+                const QSignalBlocker blocker(search_edit_);
+                search_edit_->setText(stripped);
+                search_edit_->setCursorPosition(stripped.size());
+            }
+            update_chip_bar();
+            set_ai_search_mode(true, false);
+            run_ai_search();
+            return;
+        }
         if (relation_mode_ != RelationMode::None) {
             reset_relation_banner();
         }
@@ -656,6 +1007,10 @@ void MainWindow::setup_menu_bar() {
     merge_menu_act_->setEnabled(false);
     connect(merge_menu_act_, &QAction::triggered, this, &MainWindow::merge_selected_papers);
 
+    delete_menu_act_ = file_menu_->addAction(QStringLiteral("Remove Selected from Database..."));
+    delete_menu_act_->setEnabled(false);
+    connect(delete_menu_act_, &QAction::triggered, this, &MainWindow::delete_selected_papers);
+
     QAction* close_tab_act = file_menu_->addAction(QStringLiteral("Close Current Tab"));
     close_tab_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
     connect(close_tab_act, &QAction::triggered, this, &MainWindow::close_current_tab);
@@ -717,6 +1072,11 @@ void MainWindow::setup_menu_bar() {
                 2000);
         }
     });
+
+    settings_menu_->addSeparator();
+
+    QAction* api_keys_act = settings_menu_->addAction(QStringLiteral("API Keys..."));
+    connect(api_keys_act, &QAction::triggered, this, &MainWindow::open_api_keys_dialog);
 
     settings_menu_->addSeparator();
 
@@ -828,6 +1188,21 @@ void MainWindow::setup_shortcuts() {
         search_edit_->selectAll();
     });
 
+    auto* toggle_ai_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+F")), this);
+    connect(toggle_ai_shortcut, &QShortcut::activated, this, [this]() {
+        workspace_tabs_->setCurrentIndex(0);
+        if (!ai_search_mode_) {
+            set_ai_search_mode(true, false);
+            search_edit_->setFocus();
+            search_edit_->selectAll();
+        } else if (search_edit_->hasFocus()) {
+            set_ai_search_mode(false, false);
+        } else {
+            search_edit_->setFocus();
+            search_edit_->selectAll();
+        }
+    });
+
     auto* outline_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+B")), this);
     connect(outline_shortcut, &QShortcut::activated, this, [this]() {
         if (workspace_tabs_->currentIndex() > 0) {
@@ -849,6 +1224,14 @@ void MainWindow::setup_shortcuts() {
             }
             return;
         }
+        if (completer_popup_ != nullptr && completer_popup_->isVisible()) {
+            completer_popup_->hide_popup();
+            return;
+        }
+        if (filter_popover_ != nullptr && filter_popover_->isVisible()) {
+            filter_popover_->close_popover();
+            return;
+        }
         if (relation_mode_ != RelationMode::None) {
             clear_relation_mode();
         }
@@ -861,68 +1244,6 @@ void MainWindow::setup_shortcuts() {
             settings_menu_->popup(menuBar()->mapToGlobal(rect.bottomLeft()));
         }
     });
-
-    struct ScopeShortcut {
-        const char* seq;
-        SearchField fields;
-    };
-    constexpr std::array<ScopeShortcut, 6> kScopeShortcuts{{
-        {"Alt+1", SearchField::Author},
-        {"Alt+2", SearchField::Title},
-        {"Alt+3", SearchField::Abstract},
-        {"Alt+4", SearchField::Text},
-        {"Alt+5", SearchField::All},
-        {"Alt+0", SearchField::DefaultFields},
-    }};
-    for (const auto& sc : kScopeShortcuts) {
-        auto* shortcut = new QShortcut(QKeySequence(QString::fromLatin1(sc.seq)), this);
-        const SearchField target = sc.fields;
-        connect(shortcut, &QShortcut::activated, this, [this, target]() {
-            workspace_tabs_->setCurrentIndex(0);
-            set_search_fields(target);
-            search_edit_->setFocus();
-        });
-    }
-}
-
-void MainWindow::on_scope_button_clicked(SearchField clicked_field) {
-    const bool ctrl_held = (QApplication::keyboardModifiers() & Qt::ControlModifier) != 0;
-    if (ctrl_held) {
-        const SearchField next = current_fields_ ^ clicked_field;
-        if (any(next)) {
-            set_search_fields(next);
-        } else {
-            sync_scope_buttons();
-        }
-        return;
-    }
-
-    set_search_fields(clicked_field);
-}
-
-void MainWindow::set_search_fields(SearchField fields) {
-    current_fields_ = any(fields) ? fields : SearchField::DefaultFields;
-    sync_scope_buttons();
-    search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
-    if (search_timer_ != nullptr) {
-        const bool slow_scope =
-            has_field(current_fields_, SearchField::Text) ||
-            has_field(current_fields_, SearchField::Abstract);
-        search_timer_->setInterval(slow_scope ? 350 : 180);
-    }
-    if (relation_mode_ == RelationMode::None && !search_edit_->text().trimmed().isEmpty()) {
-        focus_table_on_search_done_ = false;
-        search_timer_->stop();
-        run_query();
-    }
-}
-
-void MainWindow::sync_scope_buttons() {
-    for (const auto& entry : scope_buttons_) {
-        if (entry.button != nullptr) {
-            entry.button->setChecked(has_field(current_fields_, entry.field));
-        }
-    }
 }
 
 void MainWindow::set_theme_id(const QString& theme_id) {
@@ -972,7 +1293,21 @@ void MainWindow::refresh_theme_icons() {
         qApp->setWindowIcon(win_icon);
     }
     if (search_icon_action_ != nullptr) {
-        search_icon_action_->setIcon(icon(IconId::Search, t.text_muted, 15));
+        search_icon_action_->setIcon(ai_search_mode_ ? icon(IconId::Sparkles, t.accent, 15)
+                                                     : icon(IconId::Search, t.text_muted, 15));
+    }
+    if (ai_search_btn_ != nullptr) {
+        ai_search_btn_->setIcon(
+            icon(IconId::Sparkles, ai_search_mode_ ? t.accent : t.text_secondary, 13));
+    }
+    if (add_filter_btn_ != nullptr) {
+        add_filter_btn_->setIcon(icon(IconId::Plus, t.text_secondary, 13));
+    }
+    if (chip_bar_ != nullptr) {
+        chip_bar_->refresh_theme_icons();
+    }
+    if (filter_popover_ != nullptr) {
+        filter_popover_->refresh_theme_icons();
     }
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setIcon(icon(IconId::AlertTriangle, t.status_warning, 14));
@@ -980,18 +1315,26 @@ void MainWindow::refresh_theme_icons() {
     if (merge_btn_ != nullptr) {
         merge_btn_->setIcon(icon(IconId::SharedRefs, t.text_secondary, 14));
     }
+    if (delete_btn_ != nullptr) {
+        delete_btn_->setIcon(icon(IconId::Trash, t.status_danger, 14));
+    }
     if (relation_clear_btn_ != nullptr) {
         relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
     }
     if (workspace_tabs_ != nullptr) {
         workspace_tabs_->setTabIcon(0, icon(IconId::Library, t.text_secondary, 14));
-        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+        workspace_tabs_->setTabIcon(1, icon(IconId::Map, t.text_secondary, 14));
+        const int offset = workspace_tabs_->pdf_tab_offset();
+        for (int i = offset; i < workspace_tabs_->count(); ++i) {
             workspace_tabs_->setTabIcon(i, icon(IconId::FileText, t.text_secondary, 14));
             if (auto* close_btn = qobject_cast<QToolButton*>(
                     workspace_tabs_->tabButton(i, QTabBar::RightSide))) {
                 close_btn->setIcon(icon(IconId::Close, t.text_muted, 13));
             }
         }
+    }
+    if (map_tab_ != nullptr) {
+        map_tab_->apply_theme();
     }
     sync_theme_menu_checks();
 }
@@ -1018,7 +1361,7 @@ void MainWindow::set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs) {
         pdf_color_actions_[idx]->setChecked(true);
     }
     if (propagate_to_tabs && workspace_tabs_ != nullptr) {
-        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+        for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
             if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
                 if (pdf_tab->color_mode() != mode) {
                     pdf_tab->set_color_mode(mode);
@@ -1091,13 +1434,28 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (workspace_tabs_ != nullptr) {
         workspace_tabs_->apply_ui_font(zoomed);
-        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+        if (map_tab_ != nullptr) {
+            map_tab_->apply_ui_font(zoomed);
+        }
+        for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
             if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
                 pdf_tab->apply_ui_font(zoomed);
             }
         }
     }
     search_edit_->setFont(zoomed);
+    if (add_filter_btn_ != nullptr) {
+        add_filter_btn_->setFont(zoomed);
+    }
+    if (chip_bar_ != nullptr) {
+        chip_bar_->apply_font(zoomed);
+    }
+    if (completer_popup_ != nullptr) {
+        completer_popup_->apply_font(zoomed);
+    }
+    if (filter_popover_ != nullptr) {
+        filter_popover_->apply_font(zoomed);
+    }
     if (relation_mode_badge_ != nullptr) {
         QFont badge_font = zoomed;
         badge_font.setPointSizeF(std::max(7.5, pt - 1.5));
@@ -1118,11 +1476,6 @@ void MainWindow::apply_zoom(bool show_status) {
     details_widget_->apply_font(zoomed);
     references_widget_->apply_font(zoomed);
     thumbnail_widget_->apply_font(zoomed);
-    for (const auto& entry : scope_buttons_) {
-        if (entry.button != nullptr) {
-            entry.button->setFont(zoomed);
-        }
-    }
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setFont(zoomed);
     }
@@ -1130,8 +1483,8 @@ void MainWindow::apply_zoom(bool show_status) {
     const QFontMetrics fm(zoomed);
     const int ctrl_h = std::max(30, fm.height() + 14);
     search_edit_->setFixedHeight(ctrl_h);
-    if (scope_frame_ != nullptr) {
-        scope_frame_->setFixedHeight(ctrl_h);
+    if (add_filter_btn_ != nullptr) {
+        add_filter_btn_->setFixedHeight(ctrl_h);
     }
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setFixedHeight(ctrl_h);
@@ -1244,7 +1597,7 @@ void MainWindow::capture_layout_into_settings() {
 
     settings_.open_pdf_tabs.clear();
     if (workspace_tabs_ != nullptr) {
-        for (int i = 1; i < workspace_tabs_->count(); ++i) {
+        for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
             if (const auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
                 settings_.pdf_positions[pdf_tab->doc_id().toUtf8().toStdString()] =
                     pdf_tab->reading_state();
@@ -1270,6 +1623,12 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 
 void MainWindow::resizeEvent(QResizeEvent* event) {
     QMainWindow::resizeEvent(event);
+    if (completer_popup_ != nullptr && completer_popup_->isVisible()) {
+        completer_popup_->reposition(search_edit_);
+    }
+    if (filter_popover_ != nullptr && filter_popover_->isVisible()) {
+        filter_popover_->reposition(add_filter_btn_);
+    }
     if (!restoring_layout_ && isVisible()) {
         schedule_layout_save();
     }
@@ -1307,10 +1666,12 @@ void MainWindow::update_inspector_for_row(int row) {
     }
 
     const QString query_text = search_edit_->text().trimmed();
+    const std::uint64_t ai_gen =
+        ai_search_gen_ ? ai_search_gen_->load(std::memory_order_relaxed) : 0;
     const QString inspector_key =
         paper->id + QLatin1Char('\n') + query_text + QLatin1Char('\n') +
-        QString::number(static_cast<int>(current_fields_)) + QLatin1Char('\n') +
-        QString::number(static_cast<int>(relation_mode_));
+        QString::number(static_cast<int>(relation_mode_)) + QLatin1Char('\n') +
+        QString::number(ai_gen) + QLatin1Char('\n') + QString::number(ai_synthesis_rev_);
     if (last_inspected_key_ == inspector_key) {
         return;
     }
@@ -1327,9 +1688,18 @@ void MainWindow::update_inspector_for_row(int row) {
         details_widget_->clear();
     }
 
-    if (relation_mode_ == RelationMode::None && !query_text.isEmpty()) {
+    if (relation_mode_ == RelationMode::AiSearch) {
+        const std::vector<AiChunkMatch> empty_chunks;
+        const auto ch_it = ai_chunk_matches_.find(id_utf8);
+        const auto reason_it = ai_paper_reasons_.find(id_utf8);
+        const QString reason = (reason_it != ai_paper_reasons_.end()) ? reason_it->second : QString{};
+        const auto snippets = Database::build_ai_chunk_snippets(
+            ch_it != ai_chunk_matches_.end() ? ch_it->second : empty_chunks,
+            ai_lexical_terms_, reason);
+        details_widget_->set_snippets(snippets);
+    } else if (relation_mode_ == RelationMode::None && !query_text.isEmpty()) {
         const auto snippets = db_->get_search_snippets(
-            id_utf8, query_text.toUtf8().toStdString(), current_fields_, 100);
+            id_utf8, query_text.toUtf8().toStdString(), kDefaultLibrarySearchFields, 100);
         details_widget_->set_snippets(snippets);
     } else {
         details_widget_->set_snippets({});
@@ -1562,9 +1932,23 @@ void MainWindow::show_co_cited_for_row(int row) {
 }
 
 void MainWindow::reset_relation_banner() {
+    if (ai_search_gen_) {
+        ai_search_gen_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (gemini_client_ != nullptr) {
+        gemini_client_->cancel_all();
+    }
+    ai_chunk_matches_.clear();
+    ai_paper_reasons_.clear();
+    ai_lexical_terms_.clear();
+
     relation_mode_ = RelationMode::None;
     relation_anchor_id_.clear();
     relation_anchor_title_.clear();
+    if (ai_answer_label_ != nullptr) {
+        ai_answer_label_->clear();
+        ai_answer_label_->hide();
+    }
     if (relation_banner_ != nullptr) {
         relation_banner_->hide();
     }
@@ -1627,6 +2011,15 @@ void MainWindow::clear_relation_mode() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::MouseButtonPress && filter_popover_ != nullptr &&
+        filter_popover_->isVisible()) {
+        QWidget* w = qobject_cast<QWidget*>(watched);
+        if (w != nullptr && w->window() == this->window() && w != filter_popover_ &&
+            !filter_popover_->isAncestorOf(w) && w != add_filter_btn_ &&
+            !add_filter_btn_->isAncestorOf(w)) {
+            filter_popover_->close_popover();
+        }
+    }
     if ((main_splitter_ != nullptr && watched == main_splitter_->handle(1)) ||
         (right_splitter_ != nullptr && watched == right_splitter_->handle(1))) {
         if (event->type() == QEvent::MouseButtonPress) {
@@ -1643,10 +2036,52 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             }
         }
     }
+    if (watched == search_edit_ && event->type() == QEvent::FocusOut) {
+        if (completer_popup_ != nullptr && completer_popup_->isVisible()) {
+            QTimer::singleShot(120, this, [this]() {
+                if (completer_popup_ != nullptr && completer_popup_->isVisible() &&
+                    search_edit_ != nullptr && !search_edit_->hasFocus() &&
+                    !completer_popup_->underMouse()) {
+                    completer_popup_->hide_popup();
+                }
+            });
+        }
+    }
+    if (watched == search_edit_ && event->type() == QEvent::ShortcutOverride) {
+        const auto* key_event = static_cast<const QKeyEvent*>(event);
+        if (completer_popup_ != nullptr && completer_popup_->isVisible() &&
+            (key_event->key() == Qt::Key_Tab || key_event->key() == Qt::Key_Escape)) {
+            event->accept();
+            return true;
+        }
+    }
     if (event->type() == QEvent::KeyPress) {
         const auto* key_event = static_cast<const QKeyEvent*>(event);
-        if (watched == search_edit_ && key_event->key() == Qt::Key_Down) {
-            if (model_->rowCount() > 0) {
+        if (watched == search_edit_) {
+            if ((key_event->key() == Qt::Key_Return || key_event->key() == Qt::Key_Enter) &&
+                (key_event->modifiers() & Qt::ShiftModifier)) {
+                if (completer_popup_ != nullptr && completer_popup_->isVisible()) {
+                    completer_popup_->hide_popup();
+                }
+                if (!search_edit_->text().trimmed().isEmpty()) {
+                    search_timer_->stop();
+                    if (!ai_search_mode_) {
+                        set_ai_search_mode(true, false);
+                    }
+                    run_ai_search();
+                    return true;
+                }
+            }
+            if (completer_popup_ != nullptr && completer_popup_->isVisible() &&
+                completer_popup_->handle_key_event(const_cast<QKeyEvent*>(key_event))) {
+                return true;
+            }
+            if (key_event->key() == Qt::Key_Space &&
+                (key_event->modifiers() & Qt::ControlModifier)) {
+                trigger_autocomplete(true);
+                return true;
+            }
+            if (key_event->key() == Qt::Key_Down && model_->rowCount() > 0) {
                 if (!table_view_->currentIndex().isValid()) {
                     table_view_->selectRow(0);
                 }
@@ -1656,6 +2091,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         } else if (watched == table_view_ &&
                    (key_event->key() == Qt::Key_Return || key_event->key() == Qt::Key_Enter)) {
             open_selected_paper();
+            return true;
+        } else if (watched == table_view_ && key_event->key() == Qt::Key_Delete &&
+                   !key_event->isAutoRepeat()) {
+            delete_selected_papers();
             return true;
         }
     }
@@ -1675,16 +2114,26 @@ void MainWindow::reload_database() {
     auto opened = Database::open_readonly(db_path_);
     if (!opened) {
         db_.reset();
+        search_facets_ = {};
         model_->set_papers({});
         clear_inspector();
+        update_merge_action_state();
         statusBar()->showMessage(QString::fromStdString(opened.error()));
         return;
     }
 
     db_ = std::move(*opened);
+    search_facets_ = db_->get_search_facets();
+    if (filter_popover_ != nullptr) {
+        filter_popover_->set_facets(search_facets_);
+    }
     reset_relation_banner();
     refresh_unresolved_badge_count();
+    update_chip_bar();
     run_query(true);
+    if (map_tab_ != nullptr) {
+        map_tab_->invalidate_and_reload_if_visible(db_path_);
+    }
 }
 
 void MainWindow::refresh_unresolved_badge_count() {
@@ -1722,32 +2171,30 @@ void MainWindow::run_query(bool immediate_sync) {
 
     const QString query_text = search_edit_->text();
     const std::string query_utf8 = query_text.toUtf8().toStdString();
-    const SearchField fields = current_fields_;
     const std::uint64_t gen =
         search_gen_->fetch_add(1, std::memory_order_relaxed) + 1;
 
     if (immediate_sync || search_pool_ == nullptr) {
         focus_table_on_search_done_ = false;
         const auto t0 = std::chrono::steady_clock::now();
-        auto res = db_->search(query_utf8, fields);
+        auto res = db_->search(query_utf8, kDefaultLibrarySearchFields);
         const auto t1 = std::chrono::steady_clock::now();
         const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        on_search_finished(gen, query_text, fields, elapsed_ms, std::move(res));
+        on_search_finished(gen, query_text, elapsed_ms, std::move(res));
         return;
     }
 
     search_pool_->clear();
     QPointer<MainWindow> owner(this);
     auto* task = new AsyncLibrarySearchTask(
-        owner, db_path_, db_->schema_caps(), search_gen_, gen, query_utf8, fields,
+        owner, db_path_, db_->schema_caps(), search_gen_, gen, query_utf8,
         [owner](std::uint64_t done_gen,
                 QString done_query,
-                SearchField done_fields,
                 double elapsed_ms,
                 std::expected<std::vector<Paper>, std::string> res) {
             if (!owner.isNull()) {
                 owner->on_search_finished(
-                    done_gen, done_query, done_fields, elapsed_ms, std::move(res));
+                    done_gen, done_query, elapsed_ms, std::move(res));
             }
         });
     search_pool_->start(task);
@@ -1755,7 +2202,6 @@ void MainWindow::run_query(bool immediate_sync) {
 
 void MainWindow::on_search_finished(std::uint64_t gen,
                                     const QString& query_text,
-                                    SearchField fields,
                                     double elapsed_ms,
                                     std::expected<std::vector<Paper>, std::string> res) {
     if (!db_ || !search_gen_ || gen != search_gen_->load(std::memory_order_relaxed)) {
@@ -1803,22 +2249,27 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     update_merge_action_state();
 
     const std::string query_utf8 = query_text.toUtf8().toStdString();
-    const ParsedSearch parsed = Database::parse_search_input(query_utf8, fields);
+    const ParsedQuery parsed = parse_search_query(query_utf8);
     const QString db_display = QString::fromStdString(db_path_.string());
     const QString filter_tag =
         filter_unresolved ? QStringLiteral(" [Unresolved filter]") : QString();
-    if (parsed.query.empty()) {
+    if (!parsed.root.has_value()) {
         statusBar()->showMessage(QStringLiteral("%1 papers%2  |  %3 ms  |  %4")
                                      .arg(count)
                                      .arg(filter_tag)
                                      .arg(elapsed_ms, 0, 'f', 1)
                                      .arg(db_display));
     } else {
-        const std::string label = search_fields_label(parsed.fields);
-        const QString field_str = QString::fromUtf8(label.data(), static_cast<int>(label.size()));
-        statusBar()->showMessage(QStringLiteral("%1 matches [%2]%3  |  %4 ms  |  %5")
+        QString filter_info;
+        if (!parsed.chips.empty()) {
+            filter_info.append(QStringLiteral(" [%1 %2]")
+                                   .arg(parsed.chips.size())
+                                   .arg(parsed.chips.size() == 1 ? QStringLiteral("filter")
+                                                                 : QStringLiteral("filters")));
+        }
+        statusBar()->showMessage(QStringLiteral("%1 matches%2%3  |  %4 ms  |  %5")
                                      .arg(count)
-                                     .arg(field_str, filter_tag)
+                                     .arg(filter_info, filter_tag)
                                      .arg(elapsed_ms, 0, 'f', 1)
                                      .arg(db_display));
     }
@@ -1853,16 +2304,40 @@ std::vector<int> MainWindow::selected_rows() const {
 
 void MainWindow::update_merge_action_state() {
     const std::size_t n = selected_rows().size();
-    const bool enabled = (n >= 2);
+    const bool has_db = db_.has_value();
+    const bool merge_enabled = has_db && (n >= 2);
+    const bool delete_enabled = has_db && (n >= 1);
     if (merge_btn_ != nullptr) {
-        merge_btn_->setEnabled(enabled);
-        merge_btn_->setText(enabled ? QStringLiteral("Merge (%1)").arg(n) : QStringLiteral("Merge"));
+        merge_btn_->setEnabled(merge_enabled);
+        merge_btn_->setText(merge_enabled ? QStringLiteral("Merge (%1)").arg(n)
+                                          : QStringLiteral("Merge"));
         merge_btn_->setToolTip(
-            enabled ? QStringLiteral("Merge selected records into one work with multiple PDF versions")
-                    : QStringLiteral("Select 2 or more papers (Ctrl+Click) to merge into one work"));
+            merge_enabled
+                ? QStringLiteral("Merge selected records into one work with multiple PDF versions")
+                : QStringLiteral("Select 2 or more papers (Ctrl+Click) to merge into one work"));
     }
     if (merge_menu_act_ != nullptr) {
-        merge_menu_act_->setEnabled(enabled);
+        merge_menu_act_->setEnabled(merge_enabled);
+    }
+    if (delete_btn_ != nullptr) {
+        delete_btn_->setEnabled(delete_enabled);
+        delete_btn_->setText(n >= 2 ? QStringLiteral("Delete (%1)").arg(n)
+                                    : QStringLiteral("Delete"));
+        if (!delete_enabled) {
+            delete_btn_->setToolTip(
+                QStringLiteral("Select one or more papers to remove from the database"));
+        } else if (n == 1) {
+            delete_btn_->setToolTip(QStringLiteral(
+                "Remove selected paper from the database (files on disk are not deleted)"));
+        } else {
+            delete_btn_->setToolTip(
+                QStringLiteral("Remove %1 selected papers from the database (files on disk are "
+                               "not deleted)")
+                    .arg(n));
+        }
+    }
+    if (delete_menu_act_ != nullptr) {
+        delete_menu_act_->setEnabled(delete_enabled);
     }
 }
 
@@ -1919,7 +2394,8 @@ void MainWindow::merge_selected_papers() {
 
     if (workspace_tabs_ != nullptr) {
         std::unordered_set<std::string> sec_set(secondary_ids.begin(), secondary_ids.end());
-        for (int i = workspace_tabs_->count() - 1; i >= 1; --i) {
+        const int offset = workspace_tabs_->pdf_tab_offset();
+        for (int i = workspace_tabs_->count() - 1; i >= offset; --i) {
             if (const auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
                 const std::string base_id =
                     pdf_tab->doc_id().section(QStringLiteral("::"), 0, 0).toUtf8().toStdString();
@@ -1944,6 +2420,116 @@ void MainWindow::merge_selected_papers() {
     statusBar()->showMessage(
         QStringLiteral("Merged %1 papers into \"%2\"").arg(secondary_ids.size() + 1).arg(primary_title),
         5000);
+}
+
+void MainWindow::delete_selected_papers() {
+    if (!db_) {
+        return;
+    }
+    const std::vector<int> rows = selected_rows();
+    if (rows.empty()) {
+        statusBar()->showMessage(
+            QStringLiteral("Select at least 1 paper to remove from the database."), 3000);
+        return;
+    }
+
+    const int first_row = rows.front();
+    std::vector<std::string> doc_ids;
+    std::vector<QString> titles;
+    doc_ids.reserve(rows.size());
+    titles.reserve(rows.size());
+    for (int row : rows) {
+        const Paper* paper = model_->paper_at(row);
+        if (paper == nullptr || paper->id.isEmpty()) {
+            continue;
+        }
+        doc_ids.push_back(paper->id.toUtf8().toStdString());
+        titles.push_back(paper->title.trimmed().isEmpty() ? paper->id : paper->title.trimmed());
+    }
+    if (doc_ids.empty()) {
+        return;
+    }
+
+    QMessageBox msg(this);
+    msg.setIcon(QMessageBox::Warning);
+    msg.setWindowTitle(QStringLiteral("Remove from Database"));
+    if (doc_ids.size() == 1) {
+        msg.setText(QStringLiteral("Remove \"%1\" from the Mouse database?").arg(titles.front()));
+        msg.setInformativeText(QStringLiteral(
+            "This removes its metadata, references, embeddings, and search index entry from the "
+            "database.\n\nNo files on disk will be deleted."));
+    } else {
+        msg.setText(
+            QStringLiteral("Remove %1 selected papers from the Mouse database?").arg(doc_ids.size()));
+        QStringList preview;
+        const std::size_t max_show = std::min<std::size_t>(titles.size(), 5);
+        for (std::size_t i = 0; i < max_show; ++i) {
+            preview.append(QStringLiteral("• %1").arg(titles[i]));
+        }
+        if (titles.size() > max_show) {
+            preview.append(QStringLiteral("... and %1 more.").arg(titles.size() - max_show));
+        }
+        msg.setInformativeText(
+            preview.join(QLatin1Char('\n')) +
+            QStringLiteral("\n\nThis removes their metadata, references, embeddings, and search "
+                           "index entries from the database.\nNo files on disk will be deleted."));
+    }
+    QPushButton* remove_btn =
+        msg.addButton(QStringLiteral("Remove from Database"), QMessageBox::DestructiveRole);
+    QPushButton* cancel_btn = msg.addButton(QMessageBox::Cancel);
+    msg.setDefaultButton(cancel_btn);
+    msg.setEscapeButton(cancel_btn);
+    msg.exec();
+    if (msg.clickedButton() != remove_btn) {
+        return;
+    }
+
+    const auto del_res = Database::delete_documents(db_path_, doc_ids);
+    if (!del_res) {
+        QMessageBox::warning(this, QStringLiteral("Remove Failed"),
+                             QString::fromStdString(del_res.error()));
+        return;
+    }
+
+    const std::unordered_set<std::string> del_set(doc_ids.begin(), doc_ids.end());
+    if (workspace_tabs_ != nullptr) {
+        const int offset = workspace_tabs_->pdf_tab_offset();
+        for (int i = workspace_tabs_->count() - 1; i >= offset; --i) {
+            if (const auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
+                const std::string base_id =
+                    pdf_tab->doc_id().section(QStringLiteral("::"), 0, 0).toUtf8().toStdString();
+                if (del_set.contains(base_id)) {
+                    close_tab(i);
+                }
+            }
+        }
+    }
+
+    std::erase_if(settings_.pdf_positions, [&del_set](const auto& entry) {
+        const std::string& key = entry.first;
+        const std::size_t sep = key.find("::");
+        const std::string base_id = (sep == std::string::npos) ? key : key.substr(0, sep);
+        return del_set.contains(base_id);
+    });
+    schedule_layout_save();
+
+    last_inspected_key_.clear();
+    reload_database();
+
+    if (model_->rowCount() > 0) {
+        const int next_row = std::min(first_row, model_->rowCount() - 1);
+        table_view_->selectRow(next_row);
+        update_inspector_for_row(next_row);
+        update_merge_action_state();
+    }
+
+    if (doc_ids.size() == 1) {
+        statusBar()->showMessage(
+            QStringLiteral("Removed \"%1\" from database").arg(titles.front()), 5000);
+    } else {
+        statusBar()->showMessage(
+            QStringLiteral("Removed %1 papers from database").arg(doc_ids.size()), 5000);
+    }
 }
 
 void MainWindow::open_selected_paper() {
@@ -1971,7 +2557,7 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         return nullptr;
     }
 
-    for (int i = 1; i < workspace_tabs_->count(); ++i) {
+    for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
         if (auto* existing = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
             if (existing->doc_id() == doc_id) {
                 if (switch_to_tab) {
@@ -2025,13 +2611,12 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         focus_table_on_search_done_ = false;
         reset_relation_banner();
         search_timer_->stop();
-        current_fields_ = SearchField::All;
-        sync_scope_buttons();
-        search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
+        const std::string tok = format_filter_token("text", clean.toUtf8().toStdString());
         {
             const QSignalBlocker blocker(search_edit_);
-            search_edit_->setText(clean);
+            search_edit_->setText(QString::fromUtf8(tok.data(), static_cast<int>(tok.size())));
         }
+        update_chip_bar();
         run_query();
     });
 
@@ -2054,7 +2639,7 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
             return;
         }
         const int idx = workspace_tabs_->indexOf(tab_ptr);
-        if (idx > 0) {
+        if (!workspace_tabs_->is_pinned_index(idx)) {
             close_tab(idx);
         }
     });
@@ -2090,7 +2675,7 @@ void MainWindow::open_paper_by_id_in_tab(const QString& doc_id,
     if (doc_id.isEmpty() || !db_) {
         return;
     }
-    for (int i = 1; i < workspace_tabs_->count(); ++i) {
+    for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
         if (auto* existing = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
             if (existing->doc_id() == doc_id) {
                 workspace_tabs_->setCurrentIndex(i);
@@ -2139,6 +2724,7 @@ void MainWindow::select_paper_by_id(const QString& doc_id) {
         if (!search_edit_->text().isEmpty()) {
             const QSignalBlocker blocker(search_edit_);
             search_edit_->clear();
+            update_chip_bar();
         }
         run_query(true);
         row = model_->row_for_id(doc_id);
@@ -2177,13 +2763,15 @@ void MainWindow::open_path_external(const QString& raw_path) {
 }
 
 void MainWindow::close_current_tab() {
-    if (workspace_tabs_ != nullptr && workspace_tabs_->currentIndex() > 0) {
+    if (workspace_tabs_ != nullptr &&
+        !workspace_tabs_->is_pinned_index(workspace_tabs_->currentIndex())) {
         close_tab(workspace_tabs_->currentIndex());
     }
 }
 
 void MainWindow::close_tab(int index) {
-    if (workspace_tabs_ == nullptr || index <= 0 || index >= workspace_tabs_->count()) {
+    if (workspace_tabs_ == nullptr || workspace_tabs_->is_pinned_index(index) ||
+        index >= workspace_tabs_->count()) {
         return;
     }
     QWidget* w = workspace_tabs_->widget(index);
@@ -2256,13 +2844,12 @@ void MainWindow::filter_by_author(const QString& author_name) {
     reset_relation_banner();
     search_timer_->stop();
 
-    current_fields_ = SearchField::Author;
-    sync_scope_buttons();
-    search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
+    const std::string tok = format_filter_token("author", clean.toUtf8().toStdString());
     {
         const QSignalBlocker blocker(search_edit_);
-        search_edit_->setText(QStringLiteral("\"%1\"").arg(clean));
+        search_edit_->setText(QString::fromUtf8(tok.data(), static_cast<int>(tok.size())));
     }
+    update_chip_bar();
     run_query();
 }
 
@@ -2276,10 +2863,12 @@ void MainWindow::filter_by_keyword(const QString& keyword) {
     reset_relation_banner();
     search_timer_->stop();
 
+    const std::string tok = format_filter_token("keyword", clean.toUtf8().toStdString());
     {
         const QSignalBlocker blocker(search_edit_);
-        search_edit_->setText(QStringLiteral("keyword:\"%1\"").arg(clean));
+        search_edit_->setText(QString::fromUtf8(tok.data(), static_cast<int>(tok.size())));
     }
+    update_chip_bar();
     run_query();
 }
 
@@ -2293,14 +2882,622 @@ void MainWindow::filter_by_title(const QString& title) {
     reset_relation_banner();
     search_timer_->stop();
 
-    current_fields_ = SearchField::Title;
-    sync_scope_buttons();
-    search_edit_->setPlaceholderText(placeholder_for_fields(current_fields_));
+    const std::string tok = format_filter_token("title", clean.toUtf8().toStdString());
     {
         const QSignalBlocker blocker(search_edit_);
-        search_edit_->setText(clean);
+        search_edit_->setText(QString::fromUtf8(tok.data(), static_cast<int>(tok.size())));
     }
+    update_chip_bar();
     run_query();
+}
+
+void MainWindow::update_chip_bar() {
+    if (chip_bar_ == nullptr || search_edit_ == nullptr) {
+        return;
+    }
+    const ParsedQuery parsed = parse_search_query(search_edit_->text().toUtf8().toStdString());
+    chip_bar_->set_state(parsed.chips, parsed.warnings);
+}
+
+void MainWindow::trigger_autocomplete(bool manual_trigger) {
+    if (completer_popup_ == nullptr || search_edit_ == nullptr) {
+        return;
+    }
+    const QString qtext = search_edit_->text();
+    const int cursor_chars = search_edit_->cursorPosition();
+    const std::string text_utf8 = qtext.toUtf8().toStdString();
+    const std::size_t cursor_bytes =
+        static_cast<std::size_t>(qtext.left(cursor_chars).toUtf8().size());
+
+    active_completion_ctx_ = analyze_completion_context(text_utf8, cursor_bytes, manual_trigger);
+    const auto suggestions = build_search_suggestions(active_completion_ctx_, search_facets_);
+    if (suggestions.empty()) {
+        completer_popup_->hide_popup();
+    } else {
+        completer_popup_->show_suggestions(
+            search_edit_, suggestions, active_completion_ctx_.passive);
+    }
+}
+
+void MainWindow::apply_completion_suggestion(const SearchCompleterPopup::Suggestion& item) {
+    if (search_edit_ == nullptr) {
+        return;
+    }
+    const QString qtext = search_edit_->text();
+    const QByteArray utf8 = qtext.toUtf8();
+    const int byte_len = static_cast<int>(utf8.size());
+    const int b_start = std::clamp(static_cast<int>(active_completion_ctx_.replace_start), 0, byte_len);
+    const int b_end = std::clamp(static_cast<int>(active_completion_ctx_.replace_end), b_start, byte_len);
+
+    const int char_start = QString::fromUtf8(utf8.left(b_start)).size();
+    const int char_end = QString::fromUtf8(utf8.left(b_end)).size();
+
+    QString updated = qtext.left(char_start) + item.insert_text + qtext.mid(char_end);
+    const int new_cursor = char_start + item.insert_text.size();
+
+    {
+        const QSignalBlocker blocker(search_edit_);
+        search_edit_->setText(updated);
+        search_edit_->setCursorPosition(new_cursor);
+    }
+    update_chip_bar();
+
+    if (item.keep_open) {
+        trigger_autocomplete(false);
+    } else {
+        if (completer_popup_ != nullptr) {
+            completer_popup_->hide_popup();
+        }
+        search_timer_->stop();
+        run_query();
+    }
+}
+
+void MainWindow::on_remove_chip_requested(std::size_t span_start, std::size_t span_end) {
+    if (search_edit_ == nullptr) {
+        return;
+    }
+    const std::string next =
+        remove_query_span(search_edit_->text().toUtf8().toStdString(), span_start, span_end);
+    {
+        const QSignalBlocker blocker(search_edit_);
+        search_edit_->setText(QString::fromUtf8(next.data(), static_cast<int>(next.size())));
+    }
+    update_chip_bar();
+    search_timer_->stop();
+    refresh_active_search();
+}
+
+void MainWindow::on_edit_chip_requested(std::size_t span_start, std::size_t span_end) {
+    if (search_edit_ == nullptr) {
+        return;
+    }
+    const QString qtext = search_edit_->text();
+    const QByteArray utf8 = qtext.toUtf8();
+    const int byte_len = static_cast<int>(utf8.size());
+    const int b_start = std::clamp(static_cast<int>(span_start), 0, byte_len);
+    const int b_end = std::clamp(static_cast<int>(span_end), b_start, byte_len);
+    const int char_start = QString::fromUtf8(utf8.left(b_start)).size();
+    const int char_end = QString::fromUtf8(utf8.left(b_end)).size();
+
+    search_edit_->setFocus();
+    search_edit_->setSelection(char_start, char_end - char_start);
+}
+
+void MainWindow::on_clear_all_chips_requested() {
+    if (search_edit_ == nullptr) {
+        return;
+    }
+    std::string text = search_edit_->text().toUtf8().toStdString();
+    const ParsedQuery parsed = parse_search_query(text);
+    std::vector<FilterChip> chips = parsed.chips;
+    std::ranges::sort(chips, [](const FilterChip& a, const FilterChip& b) {
+        return a.span_start > b.span_start;
+    });
+    for (const FilterChip& chip : chips) {
+        text = remove_query_span(text, chip.span_start, chip.span_end);
+    }
+    {
+        const QSignalBlocker blocker(search_edit_);
+        search_edit_->setText(QString::fromUtf8(text.data(), static_cast<int>(text.size())));
+    }
+    update_chip_bar();
+    search_timer_->stop();
+    refresh_active_search();
+}
+
+void MainWindow::set_ai_search_mode(bool enabled, bool run_if_non_empty) {
+    ai_search_mode_ = enabled;
+    if (ai_search_btn_ != nullptr) {
+        const QSignalBlocker blocker(ai_search_btn_);
+        ai_search_btn_->setChecked(enabled);
+    }
+    if (search_edit_ != nullptr) {
+        search_edit_->setProperty("aiMode", enabled);
+        search_edit_->setPlaceholderText(
+            enabled ? ai_search_placeholder() : standard_search_placeholder());
+        repolish_widget(search_edit_);
+    }
+    if (enabled && completer_popup_ != nullptr) {
+        completer_popup_->hide_popup();
+    }
+    refresh_theme_icons();
+
+    if (enabled && run_if_non_empty && search_edit_ != nullptr &&
+        !search_edit_->text().trimmed().isEmpty()) {
+        search_timer_->stop();
+        run_ai_search();
+    } else if (!enabled && relation_mode_ == RelationMode::AiSearch) {
+        clear_relation_mode();
+    }
+}
+
+void MainWindow::refresh_active_search() {
+    if (!ai_search_mode_) {
+        if (relation_mode_ != RelationMode::None) {
+            reset_relation_banner();
+        }
+        run_query();
+        return;
+    }
+
+    const QString raw_text = (search_edit_ != nullptr) ? search_edit_->text().trimmed() : QString{};
+    if (raw_text.isEmpty()) {
+        if (relation_mode_ == RelationMode::AiSearch) {
+            clear_relation_mode();
+        } else {
+            run_query();
+        }
+        return;
+    }
+
+    const SplitAiInput split = split_explicit_filters_and_question(raw_text);
+    if (split.clean_question.isEmpty()) {
+        if (relation_mode_ == RelationMode::AiSearch) {
+            reset_relation_banner();
+        }
+        run_query();
+        return;
+    }
+
+    run_ai_search();
+}
+
+void MainWindow::show_ai_banner_message(const QString& mode_prop,
+                                        const QString& badge_text,
+                                        const QString& message,
+                                        const QString& answer_html) {
+    if (relation_banner_ == nullptr) {
+        return;
+    }
+    relation_banner_->setProperty("mode", mode_prop);
+    if (relation_mode_badge_ != nullptr) {
+        relation_mode_badge_->setProperty("mode", mode_prop);
+        relation_mode_badge_->setText(badge_text);
+        repolish_widget(relation_mode_badge_);
+    }
+    if (relation_label_ != nullptr) {
+        relation_label_->setText(message);
+    }
+    if (ai_answer_label_ != nullptr) {
+        if (answer_html.isEmpty()) {
+            ai_answer_label_->clear();
+            ai_answer_label_->hide();
+        } else {
+            ai_answer_label_->setText(answer_html);
+            ai_answer_label_->show();
+        }
+    }
+    repolish_widget(relation_banner_);
+    relation_banner_->show();
+}
+
+void MainWindow::run_ai_search() {
+    if (!db_ || search_edit_ == nullptr || gemini_client_ == nullptr) {
+        return;
+    }
+
+    const QString raw_input = search_edit_->text().trimmed();
+    if (raw_input.isEmpty()) {
+        if (relation_mode_ == RelationMode::AiSearch) {
+            clear_relation_mode();
+        } else {
+            run_query();
+        }
+        return;
+    }
+
+    const SplitAiInput split = split_explicit_filters_and_question(raw_input);
+    if (split.clean_question.isEmpty()) {
+        if (relation_mode_ == RelationMode::AiSearch) {
+            reset_relation_banner();
+        }
+        run_query(false);
+        return;
+    }
+
+    const auto api_key = GeminiClient::discover_api_key();
+    if (!api_key.has_value()) {
+        if (ai_search_gen_) {
+            ai_search_gen_->fetch_add(1, std::memory_order_relaxed);
+        }
+        gemini_client_->cancel_all();
+        const ThemeTokens& tokens = ThemeManager::instance().tokens();
+        show_ai_banner_message(
+            QStringLiteral("lexical"), QStringLiteral("AI SETUP"),
+            QStringLiteral("Gemini API key not configured."),
+            QStringLiteral("Set <code>GEMINI_API_KEY</code> or save it securely in your OS keyring: "
+                           "<a href=\"mouse-action:api-keys\" style=\"color:%1; font-weight:600; "
+                           "text-decoration:underline;\">Configure API Key...</a>")
+                .arg(tokens.link.name()));
+        statusBar()->showMessage(
+            QStringLiteral("AI Search requires a Gemini API key (Settings -> API Keys...)"), 5000);
+        return;
+    }
+
+    if (search_gen_) {
+        search_gen_->fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::uint64_t gen =
+        ai_search_gen_->fetch_add(1, std::memory_order_relaxed) + 1;
+    gemini_client_->cancel_all();
+    ai_chunk_matches_.clear();
+    ai_paper_reasons_.clear();
+    ai_lexical_terms_.clear();
+
+    const QString clean_question = split.clean_question;
+    const std::string explicit_filters = split.explicit_filter_query;
+    const QString key = *api_key;
+
+    show_ai_banner_message(
+        QStringLiteral("ai"), QStringLiteral("AI SEARCH"),
+        QStringLiteral("Understanding question: \"%1\"...").arg(truncate_for_banner(clean_question)));
+    statusBar()->showMessage(QStringLiteral("AI Search: analyzing question..."));
+
+    QPointer<MainWindow> owner(this);
+    gemini_client_->understand_query(
+        key, clean_question,
+        [owner, gen, key, clean_question, explicit_filters](
+            std::expected<AiQueryUnderstanding, QString> u_res) {
+            if (owner.isNull() || !owner->ai_search_gen_ ||
+                owner->ai_search_gen_->load(std::memory_order_relaxed) != gen) {
+                return;
+            }
+
+            AiQueryUnderstanding understanding;
+            if (u_res.has_value()) {
+                understanding = std::move(*u_res);
+            } else {
+                understanding.semantic_query = clean_question;
+                understanding.used_llm = false;
+                for (const std::string& tok : extract_fallback_lexical_terms(clean_question)) {
+                    understanding.lexical_terms.push_back(
+                        QString::fromUtf8(tok.data(), static_cast<int>(tok.size())));
+                }
+            }
+
+            owner->start_ai_embedding_stage(
+                gen, key, clean_question, explicit_filters, understanding);
+        });
+}
+
+void MainWindow::start_ai_embedding_stage(std::uint64_t gen,
+                                          const QString& api_key,
+                                          const QString& clean_question,
+                                          const std::string& explicit_filter_query,
+                                          const AiQueryUnderstanding& understanding) {
+    if (!ai_search_gen_ || ai_search_gen_->load(std::memory_order_relaxed) != gen ||
+        gemini_client_ == nullptr) {
+        return;
+    }
+
+    std::vector<QString> desired_texts;
+    desired_texts.push_back(understanding.semantic_query);
+    if (clean_question.compare(understanding.semantic_query, Qt::CaseInsensitive) != 0) {
+        desired_texts.push_back(clean_question);
+    }
+
+    std::vector<QString> missing_texts;
+    std::vector<std::size_t> missing_indices;
+    std::vector<std::vector<float>> vectors(desired_texts.size());
+
+    for (std::size_t i = 0; i < desired_texts.size(); ++i) {
+        const QString cache_key = desired_texts[i].trimmed().toLower();
+        if (const auto cit = ai_embedding_cache_.constFind(cache_key);
+            cit != ai_embedding_cache_.constEnd()) {
+            vectors[i] = cit.value();
+        } else {
+            missing_texts.push_back(desired_texts[i]);
+            missing_indices.push_back(i);
+        }
+    }
+
+    if (missing_texts.empty()) {
+        start_ai_hybrid_retrieval(gen, api_key, clean_question, explicit_filter_query,
+                                    understanding, std::move(vectors));
+        return;
+    }
+
+    show_ai_banner_message(
+        QStringLiteral("ai"), QStringLiteral("AI SEARCH"),
+        QStringLiteral("Embedding query (%1)...")
+            .arg(truncate_for_banner(understanding.semantic_query)));
+    statusBar()->showMessage(QStringLiteral("AI Search: computing query embedding..."));
+
+    QPointer<MainWindow> owner(this);
+    gemini_client_->embed_queries(
+        api_key, missing_texts,
+        [owner, gen, api_key, clean_question, explicit_filter_query, understanding,
+         desired_texts, missing_indices, cached_vectors = std::move(vectors)](
+            std::expected<std::vector<std::vector<float>>, QString> emb_res) mutable {
+            if (owner.isNull() || !owner->ai_search_gen_ ||
+                owner->ai_search_gen_->load(std::memory_order_relaxed) != gen) {
+                return;
+            }
+            if (!emb_res) {
+                owner->show_ai_banner_message(QStringLiteral("lexical"), QStringLiteral("AI ERROR"),
+                                              emb_res.error());
+                owner->statusBar()->showMessage(emb_res.error(), 6000);
+                return;
+            }
+            if (owner->ai_embedding_cache_.size() >= 64) {
+                owner->ai_embedding_cache_.clear();
+            }
+            const auto& returned = *emb_res;
+            for (std::size_t mi = 0; mi < missing_indices.size() && mi < returned.size(); ++mi) {
+                const std::size_t slot = missing_indices[mi];
+                cached_vectors[slot] = returned[mi];
+                const QString cache_key = desired_texts[slot].trimmed().toLower();
+                owner->ai_embedding_cache_.insert(cache_key, returned[mi]);
+            }
+            owner->start_ai_hybrid_retrieval(gen, api_key, clean_question, explicit_filter_query,
+                                             understanding, std::move(cached_vectors));
+        });
+}
+
+void MainWindow::start_ai_hybrid_retrieval(std::uint64_t gen,
+                                           const QString& api_key,
+                                           const QString& clean_question,
+                                           const std::string& explicit_filter_query,
+                                           const AiQueryUnderstanding& understanding,
+                                           std::vector<std::vector<float>> query_embeddings) {
+    if (!db_ || !ai_search_gen_ || ai_search_gen_->load(std::memory_order_relaxed) != gen) {
+        return;
+    }
+
+    AiHybridQuery hq;
+    hq.query_embeddings = std::move(query_embeddings);
+    for (const QString& term : understanding.lexical_terms) {
+        hq.lexical_terms.push_back(term.toUtf8().toStdString());
+    }
+    hq.explicit_filter_query = explicit_filter_query;
+    hq.inferred_filter_query = build_inferred_filter_query(understanding.filters);
+    hq.unresolved_only = (unresolved_btn_ != nullptr && unresolved_btn_->isChecked());
+
+    ai_lexical_terms_ = hq.lexical_terms;
+
+    show_ai_banner_message(
+        QStringLiteral("ai"), QStringLiteral("AI SEARCH"),
+        QStringLiteral("Searching %1...")
+            .arg(truncate_for_banner(understanding.semantic_query)));
+    statusBar()->showMessage(QStringLiteral("AI Search: ranking library chunks..."));
+
+    if (search_pool_ == nullptr) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto res = db_->search_hybrid_ai(hq, 100);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        on_ai_hybrid_search_finished(
+            gen, api_key, clean_question, understanding, elapsed_ms, std::move(res));
+        return;
+    }
+
+    search_pool_->clear();
+    QPointer<MainWindow> owner(this);
+    auto* task = new AsyncAiHybridSearchTask(
+        owner, db_path_, db_->schema_caps(), ai_search_gen_, gen, std::move(hq),
+        [owner, api_key, clean_question, understanding](
+            std::uint64_t done_gen,
+            double elapsed_ms,
+            std::expected<AiHybridSearchResult, std::string> res) {
+            if (!owner.isNull()) {
+                owner->on_ai_hybrid_search_finished(
+                    done_gen, api_key, clean_question, understanding, elapsed_ms, std::move(res));
+            }
+        });
+    search_pool_->start(task);
+}
+
+void MainWindow::on_ai_hybrid_search_finished(std::uint64_t gen,
+                                              const QString& api_key,
+                                              const QString& clean_question,
+                                              const AiQueryUnderstanding& understanding,
+                                              double elapsed_ms,
+                                              std::expected<AiHybridSearchResult, std::string> res) {
+    if (!db_ || !ai_search_gen_ ||
+        ai_search_gen_->load(std::memory_order_relaxed) != gen) {
+        return;
+    }
+
+    if (!res) {
+        const QString err = QString::fromStdString(res.error());
+        show_ai_banner_message(QStringLiteral("lexical"), QStringLiteral("AI ERROR"), err);
+        statusBar()->showMessage(err, 5000);
+        return;
+    }
+
+    ai_chunk_matches_ = std::move(res->top_chunks);
+    ai_paper_reasons_.clear();
+    ++ai_synthesis_rev_;
+
+    const auto count = res->papers.size();
+    QString interpreted = understanding.semantic_query;
+    const std::string inferred_str = build_inferred_filter_query(understanding.filters);
+    if (!inferred_str.empty()) {
+        const QString iq =
+            QString::fromUtf8(inferred_str.data(), static_cast<int>(inferred_str.size()));
+        interpreted.append(res->relaxed_inferred_filters
+                               ? QStringLiteral("  [broadened past %1]").arg(iq)
+                               : QStringLiteral("  [%1]").arg(iq));
+    }
+
+    const QString banner =
+        QStringLiteral("AI results (%1) — %2").arg(count).arg(truncate_for_banner(interpreted));
+    const QString status =
+        QStringLiteral("AI hybrid: %1 results (%2 embedded, %3 lexical hits)  |  %4 ms  |  %5")
+            .arg(count)
+            .arg(res->embedded_doc_count)
+            .arg(res->lexical_hit_count)
+            .arg(elapsed_ms, 0, 'f', 1)
+            .arg(QString::fromStdString(db_path_.string()));
+
+    if (search_gen_) {
+        search_gen_->fetch_add(1, std::memory_order_relaxed);
+    }
+    focus_table_on_search_done_ = false;
+    relation_mode_ = RelationMode::AiSearch;
+    relation_anchor_id_.clear();
+    relation_anchor_title_ = clean_question;
+
+    show_ai_banner_message(QStringLiteral("ai"), QStringLiteral("AI SEARCH"), banner);
+    model_->set_metric_header(QStringLiteral("AI Match"));
+    table_view_->setColumnHidden(PaperTableModel::ColSimilarity, false);
+    table_view_->horizontalHeader()->setSortIndicatorShown(false);
+
+    model_->set_papers(std::move(res->papers));
+    if (count > 0) {
+        table_view_->selectRow(0);
+        update_inspector_for_row(0);
+    } else {
+        clear_inspector();
+    }
+    update_merge_action_state();
+    statusBar()->showMessage(status);
+
+    if (count > 0) {
+        start_ai_synthesis_stage(gen, api_key, clean_question);
+    }
+}
+
+void MainWindow::start_ai_synthesis_stage(std::uint64_t gen,
+                                          const QString& api_key,
+                                          const QString& clean_question) {
+    if (!db_ || !ai_search_gen_ || ai_search_gen_->load(std::memory_order_relaxed) != gen ||
+        gemini_client_ == nullptr || model_ == nullptr) {
+        return;
+    }
+
+    const int n = std::min(model_->rowCount(), 8);
+    if (n <= 0) {
+        return;
+    }
+
+    std::vector<AiCandidateSummary> candidates;
+    std::vector<SynthCandidateRef> candidate_refs;
+    candidates.reserve(static_cast<std::size_t>(n));
+    candidate_refs.reserve(static_cast<std::size_t>(n));
+
+    for (int row = 0; row < n; ++row) {
+        const Paper* p = model_->paper_at(row);
+        if (p == nullptr) {
+            continue;
+        }
+        const std::string pid_utf8 = p->id.toUtf8().toStdString();
+        QString excerpt;
+        if (const auto ch_it = ai_chunk_matches_.find(pid_utf8);
+            ch_it != ai_chunk_matches_.end() && !ch_it->second.empty()) {
+            excerpt = Database::extract_focused_excerpt(
+                ch_it->second.front().chunk_text, ai_lexical_terms_, 1100);
+        }
+        if (excerpt.isEmpty()) {
+            if (auto det = db_->get_paper_details(pid_utf8); det && det->has_value()) {
+                excerpt = (*det)->abstract_text.simplified().left(1100);
+            }
+        }
+        if (excerpt.isEmpty()) {
+            excerpt = p->title;
+        }
+
+        candidates.push_back(AiCandidateSummary{
+            p->id, p->title, p->authors, p->year, p->venue, excerpt,
+            p->similarity.value_or(0.0),
+        });
+        candidate_refs.push_back(SynthCandidateRef{p->id, make_short_candidate_label(*p)});
+    }
+
+    if (candidates.empty()) {
+        return;
+    }
+
+    if (ai_answer_label_ != nullptr) {
+        ai_answer_label_->setText(
+            QStringLiteral("<i>Summarizing top matches...</i>"));
+        ai_answer_label_->show();
+    }
+
+    QPointer<MainWindow> owner(this);
+    gemini_client_->synthesize_answer(
+        api_key, clean_question, candidates,
+        [owner, gen, candidate_refs = std::move(candidate_refs)](
+            std::expected<AiAnswerSynthesis, QString> synth_res) mutable {
+            if (owner.isNull() || !owner->ai_search_gen_ ||
+                owner->ai_search_gen_->load(std::memory_order_relaxed) != gen) {
+                return;
+            }
+            if (!synth_res || synth_res->answer_text.trimmed().isEmpty()) {
+                if (owner->ai_answer_label_ != nullptr) {
+                    owner->ai_answer_label_->clear();
+                    owner->ai_answer_label_->hide();
+                }
+                return;
+            }
+
+            owner->ai_paper_reasons_ = std::move(synth_res->reasons);
+            ++owner->ai_synthesis_rev_;
+
+            const ThemeTokens& tokens = ThemeManager::instance().tokens();
+            const QString answer_html = format_synthesized_answer_html(
+                synth_res->answer_text, candidate_refs, tokens.link);
+            if (owner->ai_answer_label_ != nullptr) {
+                owner->ai_answer_label_->setText(answer_html);
+                owner->ai_answer_label_->show();
+            }
+
+            const int cur_row = owner->selected_row();
+            if (cur_row >= 0) {
+                owner->update_inspector_for_row(cur_row);
+            }
+        });
+}
+
+void MainWindow::toggle_filter_popover() {
+    if (add_filter_btn_ == nullptr || search_edit_ == nullptr || filter_popover_ == nullptr) {
+        return;
+    }
+    if (filter_popover_->isVisible()) {
+        filter_popover_->close_popover();
+        return;
+    }
+    if (completer_popup_ != nullptr && completer_popup_->isVisible()) {
+        completer_popup_->hide_popup();
+    }
+    add_filter_btn_->setChecked(true);
+    filter_popover_->open_for_query(
+        add_filter_btn_, search_edit_->text().toUtf8().toStdString());
+}
+
+void MainWindow::open_api_keys_dialog() {
+    ApiKeysDialog dlg(this);
+    if (dlg.exec() == QDialog::Accepted) {
+        statusBar()->showMessage(QStringLiteral("Saved Gemini API key"), 3000);
+        if (ai_search_mode_ && search_edit_ != nullptr &&
+            !search_edit_->text().trimmed().isEmpty()) {
+            run_ai_search();
+        } else if (relation_mode_ == RelationMode::None && relation_banner_ != nullptr &&
+                   relation_banner_->isVisible()) {
+            reset_relation_banner();
+        }
+    }
 }
 
 void MainWindow::show_context_menu(const QPoint& pos) {
@@ -2316,11 +3513,16 @@ void MainWindow::show_context_menu(const QPoint& pos) {
             QStringLiteral("Find Similar to Selected (%1 papers)").arg(rows.size()));
         QAction* multi_merge_act = multi_menu.addAction(
             QStringLiteral("Merge Selected Papers (%1)...").arg(rows.size()));
+        multi_menu.addSeparator();
+        QAction* multi_del_act = multi_menu.addAction(
+            QStringLiteral("Remove Selected from Database (%1)...").arg(rows.size()));
         QAction* chosen = multi_menu.exec(table_view_->viewport()->mapToGlobal(pos));
         if (chosen == multi_sim_act) {
             show_similar_for_rows(rows);
         } else if (chosen == multi_merge_act) {
             merge_selected_papers();
+        } else if (chosen == multi_del_act) {
+            delete_selected_papers();
         }
         return;
     }
@@ -2372,6 +3574,8 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     QAction* cited_by_action =
         menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
+    menu.addSeparator();
+    QAction* delete_action = menu.addAction(QStringLiteral("Remove from Database..."));
 
     QAction* chosen = menu.exec(table_view_->viewport()->mapToGlobal(pos));
     if (chosen == open_tab_action) {
@@ -2400,6 +3604,8 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         show_references_for_row(row);
     } else if (chosen == cited_by_action) {
         show_cited_by_for_row(row);
+    } else if (chosen == delete_action) {
+        delete_selected_papers();
     }
 }
 

@@ -17,6 +17,9 @@ option(MOUSE_ENABLE_SANITIZERS "Enable ASan/UBSan in debug builds" OFF)
 find_package(Threads REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
 find_package(Qt6 QUIET COMPONENTS Pdf PdfWidgets)
+if(UNIX AND NOT APPLE)
+    find_package(Qt6 QUIET COMPONENTS DBus)
+endif()
 find_package(SQLite3 REQUIRED)
 find_path(MUPDF_INCLUDE_DIR NAMES mupdf/fitz.h)
 find_library(MUPDF_LIBRARY NAMES mupdf)
@@ -42,11 +45,30 @@ add_library(mouse_qt_core STATIC
     src/crossref.cpp
     src/database.hpp
     src/database.cpp
+    src/gemini_client.hpp
+    src/gemini_client.cpp
+    src/search_query.hpp
+    src/search_query.cpp
+    src/secret_store.hpp
+    src/secret_store.cpp
     src/settings.hpp
     src/settings.cpp
+    src/topic_map.hpp
+    src/topic_map.cpp
 )
 target_include_directories(mouse_qt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(mouse_qt_core PUBLIC Qt6::Core SQLite::SQLite3)
+target_link_libraries(mouse_qt_core PUBLIC Qt6::Core Qt6::Network SQLite::SQLite3)
+if(UNIX AND NOT APPLE AND Qt6DBus_FOUND)
+    target_link_libraries(mouse_qt_core PUBLIC Qt6::DBus)
+    target_compile_definitions(mouse_qt_core PRIVATE MOUSE_HAS_QT_DBUS=1)
+    message(STATUS "Mouse Qt: SecretStore using FreeDesktop Secret Service via Qt6::DBus")
+elseif(APPLE)
+    target_link_libraries(mouse_qt_core PUBLIC "-framework Security" "-framework CoreFoundation")
+    message(STATUS "Mouse Qt: SecretStore using macOS Keychain (Security.framework)")
+elseif(WIN32)
+    target_link_libraries(mouse_qt_core PUBLIC Advapi32)
+    message(STATUS "Mouse Qt: SecretStore using Windows Credential Manager")
+endif()
 mouse_configure_warnings(mouse_qt_core)
 
 add_library(mouse_qt_style STATIC
@@ -61,6 +83,8 @@ mouse_configure_warnings(mouse_qt_style)
 
 add_executable(mouse-qt
     src/main.cpp
+    src/api_keys_dialog.hpp
+    src/api_keys_dialog.cpp
     src/doi_crossref_dialog.hpp
     src/doi_crossref_dialog.cpp
     src/main_window.hpp
@@ -81,8 +105,16 @@ add_executable(mouse-qt
     src/pdf_thumbnail_widget.cpp
     src/pdf_viewer_tab.hpp
     src/pdf_viewer_tab.cpp
+    src/search_chip_bar.hpp
+    src/search_chip_bar.cpp
+    src/search_completer_popup.hpp
+    src/search_completer_popup.cpp
+    src/search_filter_popover.hpp
+    src/search_filter_popover.cpp
     src/selectable_pdf_view.hpp
     src/selectable_pdf_view.cpp
+    src/topic_map_widget.hpp
+    src/topic_map_widget.cpp
     src/url_opener.hpp
     src/url_opener.cpp
     src/workspace_tab_widget.hpp
@@ -135,6 +167,27 @@ target_link_libraries(mouse_qt_crossref_tests PRIVATE mouse_qt_core)
 mouse_configure_warnings(mouse_qt_crossref_tests)
 add_test(NAME crossref_test COMMAND mouse_qt_crossref_tests)
 
+add_executable(mouse_qt_topic_map_tests
+    tests/topic_map_test.cpp
+)
+target_link_libraries(mouse_qt_topic_map_tests PRIVATE mouse_qt_core)
+mouse_configure_warnings(mouse_qt_topic_map_tests)
+add_test(NAME topic_map_test COMMAND mouse_qt_topic_map_tests)
+
+add_executable(mouse_qt_gemini_tests
+    tests/gemini_client_test.cpp
+)
+target_link_libraries(mouse_qt_gemini_tests PRIVATE mouse_qt_core)
+mouse_configure_warnings(mouse_qt_gemini_tests)
+add_test(NAME gemini_client_test COMMAND mouse_qt_gemini_tests)
+
+add_executable(mouse_qt_secret_store_tests
+    tests/secret_store_test.cpp
+)
+target_link_libraries(mouse_qt_secret_store_tests PRIVATE mouse_qt_core)
+mouse_configure_warnings(mouse_qt_secret_store_tests)
+add_test(NAME secret_store_test COMMAND mouse_qt_secret_store_tests)
+
 add_executable(mouse_qt_theme_tests
     tests/theme_test.cpp
 )
@@ -145,12 +198,22 @@ set_tests_properties(theme_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscree
 
 add_executable(mouse_qt_ui_tests
     tests/ui_test.cpp
+    src/api_keys_dialog.hpp
+    src/api_keys_dialog.cpp
     src/paper_details_widget.hpp
     src/paper_details_widget.cpp
     src/paper_references_widget.hpp
     src/paper_references_widget.cpp
     src/paper_table_model.hpp
     src/paper_table_model.cpp
+    src/search_chip_bar.hpp
+    src/search_chip_bar.cpp
+    src/search_completer_popup.hpp
+    src/search_completer_popup.cpp
+    src/search_filter_popover.hpp
+    src/search_filter_popover.cpp
+    src/topic_map_widget.hpp
+    src/topic_map_widget.cpp
     src/workspace_tab_widget.hpp
     src/workspace_tab_widget.cpp
 )

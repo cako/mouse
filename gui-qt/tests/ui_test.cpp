@@ -1,25 +1,38 @@
+#include "api_keys_dialog.hpp"
 #include "icons.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
 #include "paper_table_model.hpp"
+#include "search_chip_bar.hpp"
+#include "search_completer_popup.hpp"
+#include "search_filter_popover.hpp"
 #include "theme.hpp"
+#include "topic_map_widget.hpp"
 #include "workspace_tab_widget.hpp"
 
 #include <QApplication>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QFrame>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStyleOptionViewItem>
 #include <QTableView>
 #include <QTabBar>
 #include <QToolButton>
 #include <QTreeWidget>
+#include <array>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #define MOUSE_CHECK(cond)                                                               \
@@ -895,6 +908,499 @@ void test_workspace_tabs_stationary_close_button(QApplication& app) {
     }
 }
 
+void test_search_chip_bar_and_completer(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"),
+                                          mouse::ThemeMode::Light);
+
+    mouse::SearchChipBar bar;
+    MOUSE_CHECK(!bar.isVisible());
+
+    const auto parsed = mouse::parse_search_query("author:Wapenaar -venue:SEG year:bad");
+    bar.set_state(parsed.chips, parsed.warnings);
+    bar.show();
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+    MOUSE_CHECK(bar.isVisible());
+
+    const auto chip_frames = bar.findChildren<QFrame*>(QStringLiteral("filterChip"));
+    MOUSE_CHECK(chip_frames.size() == 3);
+    MOUSE_CHECK(chip_frames[0]->property("negated").toBool() == false);
+    MOUSE_CHECK(chip_frames[1]->property("negated").toBool() == true);
+
+    auto* clear_btn = bar.findChild<QToolButton*>(QStringLiteral("clearChipsButton"));
+    MOUSE_CHECK(clear_btn != nullptr);
+
+    auto* warn_lbl = bar.findChild<QLabel*>(QStringLiteral("filterWarningChip"));
+    MOUSE_CHECK(warn_lbl != nullptr);
+    MOUSE_CHECK(warn_lbl->text().contains(QStringLiteral("Invalid year")));
+
+    std::optional<std::pair<std::size_t, std::size_t>> removed_span;
+    QObject::connect(&bar, &mouse::SearchChipBar::remove_chip_requested,
+                     [&](std::size_t s, std::size_t e) { removed_span = std::pair{s, e}; });
+
+    const auto close_btns = bar.findChildren<QToolButton*>(QStringLiteral("filterChipClose"));
+    MOUSE_CHECK(close_btns.size() == 3);
+    close_btns[0]->click();
+    MOUSE_CHECK(removed_span.has_value());
+    MOUSE_CHECK(removed_span->first == parsed.chips[0].span_start);
+    MOUSE_CHECK(removed_span->second == parsed.chips[0].span_end);
+
+    bool cleared_all = false;
+    QObject::connect(&bar, &mouse::SearchChipBar::clear_all_chips_requested,
+                     [&]() { cleared_all = true; });
+    clear_btn->click();
+    MOUSE_CHECK(cleared_all);
+
+    // Suggestion builder tests
+    mouse::SearchFacets facets;
+    facets.authors = {{QStringLiteral("A. B. Swapper"), 10},
+                      {QStringLiteral("Kees Wapenaar"), 5},
+                      {QStringLiteral("Wei Chan"), 4}};
+    facets.venues = {{QStringLiteral("Geophysical Journal International"), 5},
+                     {QStringLiteral("Geophysics"), 12}};
+    facets.max_year = 2025;
+
+    // Word-start ranking: `author:wap` ranks "Kees Wapenaar" ahead of "A. B. Swapper"
+    const auto auth_ctx = mouse::analyze_completion_context("author:wap", 10, false);
+    const auto auth_sugs = mouse::build_search_suggestions(auth_ctx, facets);
+    MOUSE_CHECK(auth_sugs.size() == 2);
+    MOUSE_CHECK(auth_sugs[0].label == QStringLiteral("Kees Wapenaar"));
+    MOUSE_CHECK(auth_sugs[1].label == QStringLiteral("A. B. Swapper"));
+
+    const auto venue_ctx = mouse::analyze_completion_context("venue:geo", 9, false);
+    const auto venue_sugs = mouse::build_search_suggestions(venue_ctx, facets);
+    MOUSE_CHECK(venue_sugs.size() == 2);
+    MOUSE_CHECK(venue_sugs[0].label == QStringLiteral("Geophysical Journal International"));
+
+    const auto has_ctx = mouse::analyze_completion_context("has:", 4, false);
+    const auto has_sugs = mouse::build_search_suggestions(has_ctx, facets);
+    MOUSE_CHECK(has_sugs.size() == 9);
+
+    const auto is_ctx = mouse::analyze_completion_context("is:", 3, false);
+    const auto is_sugs = mouse::build_search_suggestions(is_ctx, facets);
+    MOUSE_CHECK(is_sugs.size() == 4);
+
+    const auto key_ctx = mouse::analyze_completion_context("", 0, true);
+    const auto key_sugs = mouse::build_search_suggestions(key_ctx, facets);
+    MOUSE_CHECK(key_sugs.size() == 16);
+
+    // Child overlay positioning, passive mode, and active keyboard navigation
+    QWidget container;
+    container.resize(600, 400);
+    QLineEdit anchor(&container);
+    anchor.setGeometry(12, 10, 320, 32);
+    container.show();
+
+    mouse::SearchCompleterPopup popup(&container);
+    std::optional<mouse::SearchCompleterPopup::Suggestion> chosen;
+    QObject::connect(&popup, &mouse::SearchCompleterPopup::suggestion_chosen,
+                     [&](const mouse::SearchCompleterPopup::Suggestion& s) { chosen = s; });
+
+    // Passive mode: Enter returns false (submits search), Tab accepts row 0, Down+Enter accepts row 0
+    popup.show_suggestions(&anchor, venue_sugs, true);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(popup.isVisible());
+    MOUSE_CHECK(popup.current_row() == -1);
+    MOUSE_CHECK(popup.y() >= anchor.y() + anchor.height());
+    MOUSE_CHECK(container.rect().contains(popup.geometry()));
+
+    QKeyEvent passive_enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    MOUSE_CHECK(!popup.handle_key_event(&passive_enter));
+    MOUSE_CHECK(!popup.isVisible());
+    MOUSE_CHECK(!chosen.has_value());
+
+    popup.show_suggestions(&anchor, venue_sugs, true);
+    QKeyEvent tab_ev(QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier);
+    MOUSE_CHECK(popup.handle_key_event(&tab_ev));
+    MOUSE_CHECK(chosen.has_value());
+    MOUSE_CHECK(chosen->label == QStringLiteral("Geophysical Journal International"));
+    chosen.reset();
+
+    popup.show_suggestions(&anchor, venue_sugs, true);
+    QKeyEvent down_ev(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    MOUSE_CHECK(popup.handle_key_event(&down_ev));
+    MOUSE_CHECK(popup.current_row() == 0);
+    QKeyEvent enter_ev(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    MOUSE_CHECK(popup.handle_key_event(&enter_ev));
+    MOUSE_CHECK(chosen.has_value());
+    MOUSE_CHECK(chosen->label == QStringLiteral("Geophysical Journal International"));
+    chosen.reset();
+
+    // Active mode: starts at row 0, Down selects row 1, Esc hides
+    popup.show_suggestions(&anchor, venue_sugs, false);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(popup.isVisible());
+    MOUSE_CHECK(popup.suggestion_count() == 2);
+    MOUSE_CHECK(popup.current_row() == 0);
+    MOUSE_CHECK(popup.handle_key_event(&down_ev));
+    MOUSE_CHECK(popup.current_row() == 1);
+    MOUSE_CHECK(popup.handle_key_event(&enter_ev));
+    MOUSE_CHECK(chosen.has_value());
+    MOUSE_CHECK(chosen->label == QStringLiteral("Geophysics"));
+    MOUSE_CHECK(!popup.isVisible());
+
+    popup.show_suggestions(&anchor, venue_sugs, false);
+    QKeyEvent esc_ev(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    MOUSE_CHECK(popup.handle_key_event(&esc_ev));
+    MOUSE_CHECK(!popup.isVisible());
+}
+
+void test_search_filter_popover(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_dark"),
+                                          mouse::ThemeMode::Dark);
+
+    QWidget container;
+    container.resize(1000, 700);
+    QToolButton anchor(&container);
+    anchor.setGeometry(780, 10, 80, 32);
+    anchor.setText(QStringLiteral("Filter"));
+    container.show();
+
+    mouse::SearchFacets facets;
+    facets.authors = {{QStringLiteral("Kees Wapenaar"), 46}, {QStringLiteral("Wei Chan"), 12}};
+    facets.venues = {{QStringLiteral("Geophysics"), 120}, {QStringLiteral("GJI"), 40}};
+    facets.types = {{QStringLiteral("article"), 1500}, {QStringLiteral("preprint"), 200}};
+    facets.keywords = {{QStringLiteral("marchenko"), 25}};
+    facets.tags = {{QStringLiteral("fwi"), 18}};
+    facets.max_year = 2025;
+
+    mouse::SearchFilterPopover popover(&container);
+    popover.set_facets(facets);
+    const QFont zoomed = mouse::ThemeManager::instance().ui_font(13.0);
+    popover.apply_font(zoomed);
+
+    std::optional<QString> applied_query;
+    bool closed_fired = false;
+    QObject::connect(&popover, &mouse::SearchFilterPopover::apply_requested,
+                     [&](const QString& q) { applied_query = q; });
+    QObject::connect(&popover, &mouse::SearchFilterPopover::closed,
+                     [&]() { closed_fired = true; });
+
+    const std::string initial_q =
+        "seismic author:\"Kees Wapenaar\" year:2015..2024 has:tex is:unresolved -elastic";
+    popover.open_for_query(&anchor, initial_q);
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    MOUSE_CHECK(popover.isVisible());
+    MOUSE_CHECK(container.rect().contains(popover.geometry()));
+
+    auto* scroll = popover.findChild<QScrollArea*>();
+    auto* body = popover.findChild<QWidget*>(QStringLiteral("filterPopoverBody"));
+    MOUSE_CHECK(scroll != nullptr && body != nullptr);
+    MOUSE_CHECK(!scroll->verticalScrollBar()->isVisible());
+    MOUSE_CHECK(body->sizeHint().width() <= scroll->viewport()->width());
+
+    const QFontMetrics fm(zoomed);
+    const int min_year_w = fm.horizontalAdvance(QStringLiteral("From")) + 32;
+    for (const QComboBox* cb : popover.findChildren<QComboBox*>(QStringLiteral("filterCombo"))) {
+        const QPoint br = cb->mapTo(scroll->viewport(), cb->rect().bottomRight());
+        MOUSE_CHECK(br.x() <= scroll->viewport()->width());
+    }
+    for (const QToolButton* pill :
+         popover.findChildren<QToolButton*>(QStringLiteral("filterTogglePill"))) {
+        const QPoint br = pill->mapTo(scroll->viewport(), pill->rect().bottomRight());
+        MOUSE_CHECK(br.x() <= scroll->viewport()->width());
+        MOUSE_CHECK(pill->width() >= pill->sizeHint().width());
+    }
+
+    // Check pre-populated fields & pills
+    const auto combos = popover.findChildren<QComboBox*>(QStringLiteral("filterCombo"));
+    MOUSE_CHECK(combos.size() == 7);
+    MOUSE_CHECK(combos[0]->currentText() == QStringLiteral("Kees Wapenaar"));
+
+    const auto edits = popover.findChildren<QLineEdit*>();
+    bool found_year_from = false;
+    bool found_year_to = false;
+    bool found_exclude = false;
+    for (const QLineEdit* e : edits) {
+        const QPoint br = e->mapTo(&popover, e->rect().bottomRight());
+        MOUSE_CHECK(br.x() <= popover.width());
+        if (e->placeholderText() == QStringLiteral("From") &&
+            e->text() == QStringLiteral("2015")) {
+            found_year_from = true;
+            MOUSE_CHECK(e->width() >= min_year_w);
+        } else if (e->placeholderText() == QStringLiteral("To") &&
+                   e->text() == QStringLiteral("2024")) {
+            found_year_to = true;
+            MOUSE_CHECK(e->width() >= min_year_w);
+        } else if (e->placeholderText().contains(QStringLiteral("elastic")) &&
+                   e->text() == QStringLiteral("elastic")) {
+            found_exclude = true;
+        }
+    }
+    MOUSE_CHECK(found_year_from);
+    MOUSE_CHECK(found_year_to);
+    MOUSE_CHECK(found_exclude);
+
+    const auto pills = popover.findChildren<QToolButton*>(QStringLiteral("filterTogglePill"));
+    MOUSE_CHECK(pills.size() == 13);
+    QToolButton* pdf_pill = nullptr;
+    QToolButton* tex_pill = nullptr;
+    QToolButton* unres_pill = nullptr;
+    for (QToolButton* b : pills) {
+        if (b->text() == QStringLiteral("PDF")) {
+            pdf_pill = b;
+        } else if (b->text() == QStringLiteral("TeX")) {
+            tex_pill = b;
+        } else if (b->text() == QStringLiteral("Unresolved")) {
+            unres_pill = b;
+        }
+    }
+    MOUSE_CHECK(pdf_pill != nullptr && !pdf_pill->isChecked());
+    MOUSE_CHECK(tex_pill != nullptr && tex_pill->isChecked());
+    MOUSE_CHECK(unres_pill != nullptr && unres_pill->isChecked());
+
+    // Edit Venue, check PDF, clear To year -> >=2015, then click Apply Filters
+    combos[1]->setCurrentText(QStringLiteral("Geophysics"));
+    pdf_pill->setChecked(true);
+    for (QLineEdit* e : edits) {
+        if (e->placeholderText() == QStringLiteral("To")) {
+            e->clear();
+        }
+    }
+    QToolButton* preset_2020 = nullptr;
+    for (QToolButton* b : popover.findChildren<QToolButton*>(QStringLiteral("filterPresetBtn"))) {
+        if (b->text() == QStringLiteral("2020+")) {
+            preset_2020 = b;
+        }
+    }
+    MOUSE_CHECK(preset_2020 != nullptr);
+    preset_2020->click();
+
+    auto* apply_btn = popover.findChild<QPushButton*>(QStringLiteral("primaryButton"));
+    MOUSE_CHECK(apply_btn != nullptr);
+    apply_btn->click();
+
+    MOUSE_CHECK(closed_fired);
+    MOUSE_CHECK(!popover.isVisible());
+    MOUSE_CHECK(applied_query.has_value());
+    const std::string out_utf8 = applied_query->toUtf8().toStdString();
+    MOUSE_CHECK(out_utf8.find("seismic") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("author:\"Kees Wapenaar\"") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("venue:Geophysics") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("year:>=2020") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("is:unresolved") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("has:pdf") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("has:tex") != std::string::npos);
+    MOUSE_CHECK(out_utf8.find("-elastic") != std::string::npos);
+}
+
+void test_ai_snippets_rendering_and_jump(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    mouse::PaperDetailsWidget details_widget;
+    details_widget.resize(460, 620);
+    mouse::PaperDetails d;
+    d.id = QStringLiteral("waz_paper");
+    d.title = QStringLiteral("Amplitude-preserving 3D reverse time migration");
+    details_widget.set_details(d);
+
+    const std::vector<mouse::AiChunkMatch> chunks{
+        {0, 0.91,
+         QStringLiteral("Title: Test\nAuthors: Y. Zhang\n\n"
+                        "We derive true amplitude diffraction-stack weights for 3D WAZ RTM imaging.")},
+    };
+    const auto snips = mouse::Database::build_ai_chunk_snippets(
+        chunks, {"diffraction-stack", "WAZ", "RTM"},
+        QStringLiteral("Derives 3D WAZ RTM diffraction-stack amplitude weights."));
+    MOUSE_CHECK(snips.size() == 2);
+
+    details_widget.set_snippets(snips);
+    details_widget.show();
+    QCoreApplication::processEvents();
+
+    const auto labels =
+        details_widget.findChildren<QLabel*>(QStringLiteral("detailsSnippetLabel"));
+    MOUSE_CHECK(labels.size() == 2);
+    MOUSE_CHECK(labels[0]->text().contains(QStringLiteral("[AI Summary]")));
+    MOUSE_CHECK(labels[1]->text().contains(QStringLiteral("[AI Passage (91%)]")));
+
+    mouse::TextSnippet jumped;
+    bool jumped_emitted = false;
+    QObject::connect(&details_widget, &mouse::PaperDetailsWidget::snippet_clicked,
+                     [&](const mouse::TextSnippet& snip) {
+                         jumped_emitted = true;
+                         jumped = snip;
+                     });
+    emit labels[1]->linkActivated(QStringLiteral("mouse-jump-idx:1"));
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(jumped_emitted);
+    MOUSE_CHECK(jumped.search_term.compare(QStringLiteral("diffraction-stack"), Qt::CaseInsensitive) == 0);
+    MOUSE_CHECK(jumped.context_plain.contains(QStringLiteral("WAZ RTM")));
+}
+
+void test_workspace_tabs_with_pinned_map(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_dark"), mouse::ThemeMode::Dark);
+    mouse::WorkspaceTabWidget tabs;
+    auto* lib_page = new QWidget(&tabs);
+    auto* map_page = new QWidget(&tabs);
+    tabs.set_library_page(lib_page, QStringLiteral("Library"));
+    tabs.set_map_page(map_page, QStringLiteral("Map"));
+
+    MOUSE_CHECK(tabs.pdf_tab_offset() == 2);
+    MOUSE_CHECK(tabs.is_pinned_index(0));
+    MOUSE_CHECK(tabs.is_pinned_index(1));
+    MOUSE_CHECK(!tabs.is_pinned_index(2));
+    MOUSE_CHECK(tabs.count() == 2);
+
+    const QIcon doc_ic = mouse::icon(mouse::IconId::FileText, QColor(180, 180, 180), 14);
+    auto* pdf_page = new QWidget(&tabs);
+    const int pdf_idx = tabs.add_pdf_tab(pdf_page, doc_ic, QStringLiteral("Paper A"));
+    MOUSE_CHECK(pdf_idx == 2);
+
+    tabs.setCurrentIndex(1);
+    MOUSE_CHECK(tabs.currentIndex() == 1);
+    MOUSE_CHECK(tabs.currentWidget() == map_page);
+
+    // Pinned Map tab cannot be removed via removeTab
+    tabs.removeTab(1);
+    MOUSE_CHECK(tabs.count() == 3);
+    MOUSE_CHECK(tabs.currentIndex() == 1);
+
+    // PDF tab can be removed
+    tabs.removeTab(2);
+    MOUSE_CHECK(tabs.count() == 2);
+    MOUSE_CHECK(tabs.currentIndex() == 1);
+}
+
+void test_topic_map_widget_smoke(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_dark"), mouse::ThemeMode::Dark);
+
+    mouse::TopicMapTab tab(std::filesystem::path("/nonexistent/mouse.db"));
+    tab.resize(1000, 650);
+    tab.show();
+
+    std::vector<mouse::TopicMapInputDoc> inputs;
+    for (int i = 0; i < 6; ++i) {
+        mouse::TopicMapInputDoc d;
+        d.id = QStringLiteral("g0_%1").arg(i);
+        d.title = QStringLiteral("Seismic Imaging %1").arg(i);
+        d.authors_display = QStringLiteral("Author A");
+        d.year = 2023;
+        d.x = -200.0 + i * 20.0;
+        d.y = -100.0 + i * 15.0;
+        d.has_projection = true;
+        d.chunk_embeddings.push_back({1.0f, 0.0f, 0.05f * static_cast<float>(i), 0.0f});
+        inputs.push_back(std::move(d));
+    }
+    for (int i = 0; i < 6; ++i) {
+        mouse::TopicMapInputDoc d;
+        d.id = QStringLiteral("g1_%1").arg(i);
+        d.title = QStringLiteral("Neural Operators %1").arg(i);
+        d.authors_display = QStringLiteral("Author B");
+        d.year = 2024;
+        d.x = 200.0 + i * 20.0;
+        d.y = 100.0 + i * 15.0;
+        d.has_projection = true;
+        d.chunk_embeddings.push_back({0.0f, 1.0f, 0.0f, 0.05f * static_cast<float>(i)});
+        inputs.push_back(std::move(d));
+    }
+    {
+        mouse::TopicMapInputDoc bridge;
+        bridge.id = QStringLiteral("bridge_1");
+        bridge.title = QStringLiteral("Neural Seismic Operator");
+        bridge.authors_display = QStringLiteral("Author C");
+        bridge.year = 2025;
+        bridge.x = 0.0;
+        bridge.y = 0.0;
+        bridge.has_projection = true;
+        bridge.chunk_embeddings.push_back({1.0f, 0.0f, 0.0f, 0.0f});
+        bridge.chunk_embeddings.push_back({0.0f, 1.0f, 0.0f, 0.0f});
+        inputs.push_back(std::move(bridge));
+    }
+
+    tab.set_data_for_test(std::move(inputs));
+    app.processEvents();
+
+    MOUSE_CHECK(tab.groups_list()->count() >= 3);
+    MOUSE_CHECK(tab.papers_list()->count() == 13);
+
+    const QPixmap rendered = tab.canvas()->grab();
+    MOUSE_CHECK(!rendered.isNull());
+
+    const QPointF bridge_screen = tab.canvas()->world_to_screen_for_test(0.0, 0.0);
+    const int hit = tab.canvas()->hit_test_point_for_test(bridge_screen);
+    MOUSE_CHECK(hit >= 0);
+
+    QString activated_id;
+    QObject::connect(&tab, &mouse::TopicMapTab::paper_open_requested, &tab,
+                     [&](const QString& doc_id) { activated_id = doc_id; });
+
+    QMouseEvent dbl(QEvent::MouseButtonDblClick, bridge_screen, bridge_screen, Qt::LeftButton,
+                    Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(tab.canvas(), &dbl);
+    app.processEvents();
+    MOUSE_CHECK(!activated_id.isEmpty());
+}
+
+void test_api_keys_dialog(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+
+    mouse::ApiKeysDialog dlg(nullptr, false);
+    const QFont zoomed = mouse::ThemeManager::instance().ui_font(13.0);
+    dlg.setFont(zoomed);
+    for (QWidget* w : dlg.findChildren<QWidget*>()) {
+        w->setFont(zoomed);
+    }
+    dlg.show();
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents();
+    }
+
+    auto* key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("apiKeyInput"));
+    auto* vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("apiKeyVisibilityBtn"));
+    auto* oa_edit = dlg.findChild<QLineEdit*>(QStringLiteral("openalexKeyInput"));
+    auto* oa_vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("openalexKeyVisibilityBtn"));
+    auto* s2_edit = dlg.findChild<QLineEdit*>(QStringLiteral("s2KeyInput"));
+    auto* s2_vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("s2KeyVisibilityBtn"));
+    auto* test_btn = dlg.findChild<QPushButton*>(QStringLiteral("testKeyButton"));
+    auto* clear_btn = dlg.findChild<QPushButton*>(QStringLiteral("clearKeyButton"));
+    auto* save_btn = dlg.findChild<QPushButton*>(QStringLiteral("primaryButton"));
+    auto* cancel_btn = dlg.findChild<QPushButton*>(QStringLiteral("ghostButton"));
+
+    MOUSE_CHECK(key_edit != nullptr);
+    MOUSE_CHECK(vis_btn != nullptr);
+    MOUSE_CHECK(oa_edit != nullptr);
+    MOUSE_CHECK(oa_vis_btn != nullptr);
+    MOUSE_CHECK(s2_edit != nullptr);
+    MOUSE_CHECK(s2_vis_btn != nullptr);
+    MOUSE_CHECK(test_btn != nullptr);
+    MOUSE_CHECK(clear_btn != nullptr);
+    MOUSE_CHECK(save_btn != nullptr);
+    MOUSE_CHECK(cancel_btn != nullptr);
+
+    for (auto [edit, btn] : std::array<std::pair<QLineEdit*, QToolButton*>, 3>{
+             {{key_edit, vis_btn}, {oa_edit, oa_vis_btn}, {s2_edit, s2_vis_btn}}}) {
+        MOUSE_CHECK(edit->echoMode() == QLineEdit::Password);
+        MOUSE_CHECK(btn->text() == QStringLiteral("Show"));
+        btn->click();
+        QCoreApplication::processEvents();
+        MOUSE_CHECK(edit->echoMode() == QLineEdit::Normal);
+        MOUSE_CHECK(btn->text() == QStringLiteral("Hide"));
+        btn->click();
+        QCoreApplication::processEvents();
+        MOUSE_CHECK(edit->echoMode() == QLineEdit::Password);
+    }
+
+    // Ensure zoomed layout accommodates controls without zero/negative geometry.
+    auto* tab_widget = dlg.findChild<QTabWidget*>(QStringLiteral("apiKeysTabs"));
+    auto* gemini_list = dlg.findChild<QListWidget*>(QStringLiteral("geminiKeysList"));
+    auto* oa_list = dlg.findChild<QListWidget*>(QStringLiteral("openalexKeysList"));
+    auto* s2_list = dlg.findChild<QListWidget*>(QStringLiteral("s2KeysList"));
+    auto* add_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiAddKeyBtn"));
+    auto* active_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiSetActiveBtn"));
+    auto* remove_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiRemoveKeyBtn"));
+    MOUSE_CHECK(tab_widget != nullptr && tab_widget->count() == 3);
+    MOUSE_CHECK(gemini_list != nullptr && oa_list != nullptr && s2_list != nullptr);
+    MOUSE_CHECK(add_btn != nullptr && active_btn != nullptr && remove_btn != nullptr);
+    MOUSE_CHECK(dlg.width() >= 520);
+    MOUSE_CHECK(save_btn->isVisible() && save_btn->width() >= save_btn->sizeHint().width());
+    MOUSE_CHECK(cancel_btn->isVisible() && cancel_btn->width() >= cancel_btn->sizeHint().width());
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -914,6 +1420,12 @@ int main(int argc, char* argv[]) {
     test_references_raw_citation_and_details_snippets(app);
     test_workspace_tabs_library_pinned_on_overflow(app);
     test_workspace_tabs_stationary_close_button(app);
+    test_search_chip_bar_and_completer(app);
+    test_search_filter_popover(app);
+    test_ai_snippets_rendering_and_jump(app);
+    test_workspace_tabs_with_pinned_map(app);
+    test_topic_map_widget_smoke(app);
+    test_api_keys_dialog(app);
 
     std::cout << "All mouse_qt_ui_tests passed.\n";
     return 0;
