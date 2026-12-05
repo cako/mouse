@@ -31,7 +31,7 @@ enum Commands {
         /// Path to directory or PDF/DjVu file (supports ~ expansion)
         path: PathBuf,
 
-        /// Also run all downstream pipeline steps (enrich, fulltext, embed) on ingested documents
+        /// Run the complete downstream pipeline (local fulltext, online + Gemini enrichment, arXiv .tex, references, embeddings, and 2D projections)
         #[arg(short, long)]
         all: bool,
 
@@ -558,8 +558,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "→".cyan().bold()
                 );
                 run_local_fulltext_step(&database, &engine, force, limit).await?;
+                run_enrich_step(&database, &engine, true, force, limit, None).await?;
                 run_arxiv_fulltext_step(&database, &engine, force, limit).await?;
-                run_enrich_step(&database, &engine, false, force, limit, None).await?;
                 run_references_step(
                     &database,
                     &engine,
@@ -571,7 +571,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await?;
-                run_embed_step(&database, &engine, 4, None, force, limit).await?;
+                let semantic_projected =
+                    run_embed_step(&database, &engine, 4, None, force, limit).await?;
+                run_project_step(&database, 1, semantic_projected).await?;
+                print_status(&database)?;
             }
         }
 
@@ -674,33 +677,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_embed_step(&database, &engine, concurrency, batch_size, force, limit).await?;
+            let _ =
+                run_embed_step(&database, &engine, concurrency, batch_size, force, limit).await?;
         }
 
         Commands::Project { min_citations, db } => {
             let database = open_db(db.as_deref())?;
-            println!(
-                "\n{} Step: Recomputing 2D FIt-SNE Semantic Projections in Pure Rust (gemini-embedding-2, 768-d)...",
-                "🗺️".cyan()
-            );
-            let count_sem = database.recompute_projections_fit_sne(None)?;
-            println!(
-                "{} Successfully projected and clustered {} semantic library documents in SQLite",
-                "✓".green().bold(),
-                count_sem.to_string().cyan().bold()
-            );
-
-            println!(
-                "\n{} Step: Computing Reference Landscape Embeddings with Google gemini-embedding-2 768-d (min citations: {})...",
-                "🧠".cyan(),
-                min_citations
-            );
-            let count_ref = database.recompute_reference_landscape_fastembed(min_citations)?;
-            println!(
-                "{} Successfully projected and clustered {} reference landscape items in SQLite",
-                "✓".green().bold(),
-                count_ref.to_string().cyan().bold()
-            );
+            run_project_step(&database, min_citations, false).await?;
         }
 
         Commands::Status { db } => {
@@ -1742,7 +1725,7 @@ async fn run_embed_step(
     batch_size: Option<usize>,
     force: bool,
     limit: Option<usize>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     if !engine.has_embedding_client() {
         return Err(
             "No GEMINI_API_KEY or GOOGLE_API_KEY found in environment, .env, or ~/.mouse/.env."
@@ -1781,7 +1764,7 @@ async fn run_embed_step(
             "{}",
             "✓ All documents already have gemini-embedding-2 chunks in SQLite.".green()
         );
-        return Ok(());
+        return Ok(false);
     }
 
     println!(
@@ -1864,18 +1847,64 @@ async fn run_embed_step(
         "\n{} Recomputing 2D FIt-SNE Projections in Pure Rust...",
         "🗺️".cyan()
     );
-    match database.recompute_projections_fit_sne(None) {
+    let projected = match database.recompute_projections_fit_sne(None) {
         Ok(count) => {
             println!(
                 "{} Recomputed 2D projections & KMeans clusters for {} documents",
                 "✓".green().bold(),
                 count.to_string().green().bold()
             );
+            true
         }
         Err(e) => {
             eprintln!("Warning: Failed to recompute projections: {e}");
+            false
         }
+    };
+
+    Ok(projected)
+}
+
+async fn run_project_step(
+    database: &Database,
+    min_citations: usize,
+    skip_semantic: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !skip_semantic {
+        println!(
+            "\n{} Step: Recomputing 2D FIt-SNE Semantic Projections in Pure Rust (gemini-embedding-2, 768-d)...",
+            "🗺️".cyan()
+        );
+        let db_sem = database.clone();
+        let count_sem =
+            tokio::task::spawn_blocking(move || db_sem.recompute_projections_fit_sne(None))
+                .await
+                .map_err(|e| format!("Semantic projection task failed: {e}"))??;
+        println!(
+            "{} Successfully projected and clustered {} semantic library documents in SQLite",
+            "✓".green().bold(),
+            count_sem.to_string().cyan().bold()
+        );
     }
+
+    println!(
+        "\n{} Step: Computing Reference Landscape Embeddings with Google gemini-embedding-2 768-d (min citations: {})...",
+        "🧠".cyan(),
+        min_citations
+    );
+    let db_ref = database.clone();
+    let count_ref = tokio::task::spawn_blocking(move || {
+        mouse_core::run_blocking_safe(move || {
+            db_ref.recompute_reference_landscape_fastembed(min_citations)
+        })
+    })
+    .await
+    .map_err(|e| format!("Reference landscape projection task failed: {e}"))??;
+    println!(
+        "{} Successfully projected and clustered {} reference landscape items in SQLite",
+        "✓".green().bold(),
+        count_ref.to_string().cyan().bold()
+    );
 
     Ok(())
 }

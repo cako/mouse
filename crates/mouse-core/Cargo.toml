@@ -23,6 +23,10 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 thiserror = "1.0"
 url = "2"
 bhtsne = "0.7.13"
+secret-service = { version = "3", features = ["rt-tokio-crypto-rust"], optional = true }
+
+[features]
+keyring = ["dep:secret-service"]
 
 [dev-dependencies]
 tempfile = "3"

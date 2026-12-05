@@ -11,7 +11,7 @@ name = "mouse-mcp"
 path = "src/main.rs"
 
 [dependencies]
-mouse-core = { path = "../mouse-core" }
+mouse-core = { path = "../mouse-core", features = ["keyring"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "schemars", "transport-io"] }
 schemars = "1"
 serde.workspace = true

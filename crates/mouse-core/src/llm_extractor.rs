@@ -1040,8 +1040,23 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Searches for `GEMINI_API_KEY` or `GOOGLE_API_KEY` from environment, `.env` files, or `~/.mouse/.env`.
+/// Searches for `GEMINI_API_KEY` or `GOOGLE_API_KEY` from process environment,
+/// the OS keyring (when the `keyring` feature is enabled), `.env` files, or `~/.mouse/.env`.
 pub fn find_gemini_api_key() -> Option<String> {
+    for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Ok(val) = std::env::var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    #[cfg(feature = "keyring")]
+    if let Some(key) = crate::keyring::read_keyring_gemini_key() {
+        return Some(key);
+    }
+
     crate::http_client::find_env_var(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
 }
 

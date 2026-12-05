@@ -7,6 +7,8 @@ pub mod duplicates;
 pub mod embeddings;
 pub mod http_client;
 pub mod isbn;
+#[cfg(feature = "keyring")]
+pub mod keyring;
 pub mod llm_extractor;
 pub mod metadata_engine;
 pub mod model;
