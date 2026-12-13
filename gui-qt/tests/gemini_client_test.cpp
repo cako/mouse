@@ -245,6 +245,111 @@ void test_rate_limit_detection() {
         400, QByteArrayLiteral(R"({"error":{"message":"Rate limit reached for requests"}})")));
     assert(!mouse::GeminiClient::is_rate_limit_or_quota_error(
         400, QByteArrayLiteral(R"({"error":{"status":"INVALID_ARGUMENT","message":"Bad request"}})")));
+    assert(mouse::GeminiClient::is_rate_limit_or_quota_error(402, QByteArray{}));
+}
+
+void test_openrouter_support() {
+    assert(mouse::GeminiClient::detect_provider_for_key(QStringLiteral("sk-or-v1-abc")) ==
+           mouse::LlmProvider::OpenRouter);
+    assert(mouse::GeminiClient::detect_provider_for_key(QStringLiteral("AIzaSy123")) ==
+           mouse::LlmProvider::Gemini);
+
+    const QString bearer_redacted = mouse::GeminiClient::redact_api_key(
+        QStringLiteral("Authorization: Bearer sk-or-v1-secret123 failed"),
+        QStringLiteral("sk-or-v1-secret123"));
+    assert(!bearer_redacted.contains(QStringLiteral("sk-or-v1-secret123")));
+    assert(bearer_redacted.contains(QStringLiteral("Bearer REDACTED")));
+
+    const QString or_err = mouse::GeminiClient::extract_api_error_message(
+        401, QByteArrayLiteral(R"({"error":{"message":"Invalid token"}})"),
+        QStringLiteral("Unauthorized"), QStringLiteral("sk-or-v1-secret123"),
+        mouse::LlmProvider::OpenRouter);
+    assert(or_err.contains(QStringLiteral("OpenRouter API error (401)")));
+
+    // Understand query builder + OpenRouter chat completion response
+    const QByteArray uq_req = mouse::GeminiClient::build_openrouter_understand_query_body(
+        QStringLiteral("reverse time migration"));
+    const QJsonDocument uq_doc = QJsonDocument::fromJson(uq_req);
+    assert(uq_doc.object().value(QStringLiteral("model")).toString() ==
+           QStringLiteral("google/gemini-2.5-flash-lite"));
+    assert(uq_doc.object()
+               .value(QStringLiteral("response_format"))
+               .toObject()
+               .value(QStringLiteral("type"))
+               .toString() == QStringLiteral("json_object"));
+
+    const QByteArray uq_resp = R"json({
+        "choices": [{
+            "message": {
+                "content": "{\"semantic_query\": \"reverse time migration RTM\", \"lexical_terms\": [\"RTM\", \"migration\"], \"filters\": {\"author\": null, \"year_min\": 2010, \"year_max\": null, \"venue\": null}}"
+            }
+        }]
+    })json";
+    const auto uq_parsed = mouse::GeminiClient::parse_understand_query_response(
+        uq_resp, QStringLiteral("rtm"));
+    assert(uq_parsed.has_value());
+    assert(uq_parsed->semantic_query == QStringLiteral("reverse time migration RTM"));
+    assert(uq_parsed->filters.year_min == 2010);
+
+    // OpenRouter embeddings builder + out-of-order response sorted by index
+    const QByteArray emb_req = mouse::GeminiClient::build_openrouter_embed_batch_body(
+        {QStringLiteral("first"), QStringLiteral("second")},
+        QStringLiteral("google/gemini-embedding-2"), 4);
+    const QJsonDocument emb_doc = QJsonDocument::fromJson(emb_req);
+    assert(emb_doc.object().value(QStringLiteral("dimensions")).toInt() == 4);
+    assert(emb_doc.object().value(QStringLiteral("input")).toArray().size() == 2);
+
+    const QByteArray emb_resp = R"json({
+        "object": "list",
+        "data": [
+            {"index": 1, "embedding": [0.0, 3.0, 4.0, 0.0]},
+            {"index": 0, "embedding": [3.0, 4.0, 0.0, 0.0]}
+        ]
+    })json";
+    const auto emb_parsed = mouse::GeminiClient::parse_embed_batch_response(emb_resp, 2, 4);
+    assert(emb_parsed.has_value() && emb_parsed->size() == 2);
+    assert(std::abs((*emb_parsed)[0][0] - 0.6f) < 1e-4f);
+    assert(std::abs((*emb_parsed)[1][1] - 0.6f) < 1e-4f);
+
+    // Synthesize answer OpenRouter builder + response
+    const QByteArray synth_req = mouse::GeminiClient::build_openrouter_synthesize_answer_body(
+        QStringLiteral("rtm"),
+        {mouse::AiCandidateSummary{QStringLiteral("d1"), QStringLiteral("RTM Paper"),
+                                   QStringLiteral("Baysal"), 1983, QStringLiteral("Geophysics"),
+                                   QStringLiteral("Excerpt"), 0.9}});
+    assert(!synth_req.isEmpty());
+    const QByteArray synth_resp = R"json({
+        "choices": [{
+            "message": {
+                "content": [
+                    {"type": "text", "text": "{\"answer\": \"See [1].\", \"best_doc_ids\": [\"d1\"], \"reasons\": {\"d1\": \"Covers RTM.\"}}"}
+                ]
+            }
+        }]
+    })json";
+    const auto synth_parsed = mouse::GeminiClient::parse_synthesize_answer_response(synth_resp);
+    assert(synth_parsed.has_value());
+    assert(synth_parsed->answer_text == QStringLiteral("See [1]."));
+    assert(synth_parsed->best_doc_ids.size() == 1);
+
+    // Web search DOI grounding OpenRouter builder + response
+    const QByteArray doi_req = mouse::GeminiClient::build_openrouter_doi_search_grounding_body(
+        QStringLiteral("10.1190/test"));
+    const QJsonDocument doi_doc = QJsonDocument::fromJson(doi_req);
+    assert(doi_doc.object().value(QStringLiteral("plugins")).toArray().size() == 1);
+
+    const QByteArray doi_resp = R"json({
+        "choices": [{
+            "message": {
+                "content": "```json\n{\"found\": true, \"title\": \"Reverse Time Migration\", \"authors\": [{\"first_name\": \"Edip\", \"last_name\": \"Baysal\"}], \"year\": 1983, \"doi\": \"10.1190/test\"}\n```"
+            }
+        }]
+    })json";
+    const auto doi_parsed = mouse::GeminiClient::parse_doi_search_grounding_response(
+        doi_resp, QStringLiteral("10.1190/test"));
+    assert(doi_parsed.has_value() && doi_parsed->has_value());
+    assert((*doi_parsed)->source_name == QStringLiteral("OpenRouter (Web Search)"));
+    assert((*doi_parsed)->year == 1983);
 }
 
 }  // namespace
@@ -258,6 +363,7 @@ int main() {
     test_synthesize_answer_roundtrip();
     test_doi_search_grounding_roundtrip();
     test_rate_limit_detection();
+    test_openrouter_support();
     std::cout << "gemini_client_test: ALL PASSED\n";
     return 0;
 }

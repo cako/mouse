@@ -85,10 +85,22 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("Used for AI Free-Text Search & Google Search DOI fallback.")),
         QStringLiteral("Gemini"));
 
-    service_tabs_[1].service = ApiService::OpenAlex;
+    service_tabs_[1].service = ApiService::OpenRouter;
     tabs_->addTab(
         create_service_tab(
-            service_tabs_[1], QStringLiteral("openalexStatusLabel"),
+            service_tabs_[1], QStringLiteral("openrouterStatusLabel"),
+            QStringLiteral("openrouterKeysList"), QStringLiteral("openrouterKeyLabelInput"),
+            QStringLiteral("openrouterKeyInput"), QStringLiteral("openrouterKeyVisibilityBtn"),
+            QStringLiteral("openrouterAddKeyBtn"), QStringLiteral("openrouterSetActiveBtn"),
+            QStringLiteral("openrouterRemoveKeyBtn"),
+            QStringLiteral("Paste OPENROUTER_API_KEY (sk-or-...)"),
+            QStringLiteral("Unified LLM, embeddings & web search fallback (preferred when configured).")),
+        QStringLiteral("OpenRouter"));
+
+    service_tabs_[2].service = ApiService::OpenAlex;
+    tabs_->addTab(
+        create_service_tab(
+            service_tabs_[2], QStringLiteral("openalexStatusLabel"),
             QStringLiteral("openalexKeysList"), QStringLiteral("openalexKeyLabelInput"),
             QStringLiteral("openalexKeyInput"), QStringLiteral("openalexKeyVisibilityBtn"),
             QStringLiteral("openalexAddKeyBtn"), QStringLiteral("openalexSetActiveBtn"),
@@ -97,10 +109,10 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("Used for DOI metadata & batch reference resolution.")),
         QStringLiteral("OpenAlex"));
 
-    service_tabs_[2].service = ApiService::SemanticScholar;
+    service_tabs_[3].service = ApiService::SemanticScholar;
     tabs_->addTab(
         create_service_tab(
-            service_tabs_[2], QStringLiteral("s2StatusLabel"), QStringLiteral("s2KeysList"),
+            service_tabs_[3], QStringLiteral("s2StatusLabel"), QStringLiteral("s2KeysList"),
             QStringLiteral("s2KeyLabelInput"), QStringLiteral("s2KeyInput"),
             QStringLiteral("s2KeyVisibilityBtn"), QStringLiteral("s2AddKeyBtn"),
             QStringLiteral("s2SetActiveBtn"), QStringLiteral("s2RemoveKeyBtn"),
@@ -122,6 +134,13 @@ void ApiKeysDialog::setup_ui() {
     test_btn_ = new QPushButton(QStringLiteral("Test Gemini Key"), this);
     test_btn_->setObjectName(QStringLiteral("testKeyButton"));
     connect(test_btn_, &QPushButton::clicked, this, &ApiKeysDialog::on_test_clicked);
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (!test_btn_->isEnabled()) {
+            return;
+        }
+        test_btn_->setText(idx == 1 ? QStringLiteral("Test OpenRouter Key")
+                                    : QStringLiteral("Test Gemini Key"));
+    });
 
     clear_btn_ = new QPushButton(QStringLiteral("Remove All Stored"), this);
     clear_btn_->setObjectName(QStringLiteral("clearKeyButton"));
@@ -275,10 +294,11 @@ void ApiKeysDialog::refresh_tab(ServiceTabUi& tab) {
         SecretStore::resolve_api_key(tab.service, {}, allow_keyring_);
 
     if (active_secret.source == SecretSource::None) {
+        const bool is_llm_tab =
+            (tab.service == ApiService::Gemini || tab.service == ApiService::OpenRouter);
         tab.status_label->setText(
-            tab.service == ApiService::Gemini
-                ? QStringLiteral("Status: Not configured")
-                : QStringLiteral("Status: Not configured (using free tier)"));
+            is_llm_tab ? QStringLiteral("Status: Not configured")
+                       : QStringLiteral("Status: Not configured (using free tier)"));
     } else {
         const QString masked = SecretStore::mask_secret(active_secret.value);
         const QString failover_note =
@@ -429,35 +449,50 @@ void ApiKeysDialog::on_remove_selected_clicked(ServiceTabUi& tab) {
 void ApiKeysDialog::set_testing(bool active) {
     test_btn_->setEnabled(!active);
     save_btn_->setEnabled(!active);
-    test_btn_->setText(active ? QStringLiteral("Testing...") : QStringLiteral("Test Gemini Key"));
+    const bool openrouter_selected = (tabs_ != nullptr && tabs_->currentIndex() == 1);
+    if (active) {
+        test_btn_->setText(QStringLiteral("Testing..."));
+    } else {
+        test_btn_->setText(openrouter_selected ? QStringLiteral("Test OpenRouter Key")
+                                               : QStringLiteral("Test Gemini Key"));
+    }
 }
 
 void ApiKeysDialog::on_test_clicked() {
-    ServiceTabUi& gem_tab = service_tabs_[0];
-    QString candidate = gem_tab.key_edit->text().trimmed();
+    const bool test_openrouter = (tabs_ != nullptr && tabs_->currentIndex() == 1);
+    const LlmProvider provider =
+        test_openrouter ? LlmProvider::OpenRouter : LlmProvider::Gemini;
+    const ApiService service =
+        test_openrouter ? ApiService::OpenRouter : ApiService::Gemini;
+    ServiceTabUi& target_tab = service_tabs_[test_openrouter ? 1 : 0];
+    const QString provider_name =
+        test_openrouter ? QStringLiteral("OpenRouter") : QStringLiteral("Gemini");
+
+    QString candidate = target_tab.key_edit->text().trimmed();
     if (candidate.isEmpty()) {
-        const int row = gem_tab.list_widget->currentRow();
-        if (row >= 0 && static_cast<std::size_t>(row) < gem_tab.row_values.size()) {
-            candidate = gem_tab.row_values[static_cast<std::size_t>(row)];
+        const int row = target_tab.list_widget->currentRow();
+        if (row >= 0 && static_cast<std::size_t>(row) < target_tab.row_values.size()) {
+            candidate = target_tab.row_values[static_cast<std::size_t>(row)];
         }
     }
     if (candidate.isEmpty()) {
-        candidate = SecretStore::resolve_api_key(ApiService::Gemini, {}, allow_keyring_).value;
+        candidate = SecretStore::resolve_api_key(service, {}, allow_keyring_).value;
     }
     if (candidate.isEmpty()) {
         feedback_label_->setText(
-            QStringLiteral("Enter a Gemini API key first or store one before testing."));
+            QStringLiteral("Enter a %1 API key first or store one before testing.")
+                .arg(provider_name));
         feedback_label_->show();
         return;
     }
 
     set_testing(true);
     feedback_label_->setText(
-        QStringLiteral("Contacting Gemini API with %1...")
-            .arg(SecretStore::mask_secret(candidate)));
+        QStringLiteral("Contacting %1 API with %2...")
+            .arg(provider_name, SecretStore::mask_secret(candidate)));
     feedback_label_->show();
 
-    client_->test_api_key(candidate, [this](std::expected<QString, QString> res) {
+    client_->test_api_key(provider, candidate, [this](std::expected<QString, QString> res) {
         set_testing(false);
         if (res) {
             feedback_label_->setText(*res);
@@ -482,7 +517,7 @@ void ApiKeysDialog::on_clear_all_clicked() {
             QStringLiteral("Failed to remove stored keys: %1").arg(errs.join(QStringLiteral("; "))));
     } else {
         feedback_label_->setText(
-            QStringLiteral("Removed stored Gemini, OpenAlex, and Semantic Scholar API keys."));
+            QStringLiteral("Removed stored Gemini, OpenRouter, OpenAlex, and Semantic Scholar API keys."));
     }
     feedback_label_->show();
     refresh_all_tabs();

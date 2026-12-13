@@ -48,6 +48,9 @@ pub use isbn::{
     extract_isbn_from_filename, extract_isbn_from_text, normalize_isbn, BookMetadata, IsbnClient,
     IsbnError,
 };
+pub use llm_extractor::{
+    find_gemini_api_key, find_llm_credential, find_openrouter_api_key, LlmCredential, LlmProvider,
+};
 pub use metadata_engine::{
     compute_path_hash, estimate_reference_count, extract_fulltext_detailed,
     extract_references_snippet_from_text, locate_bibliography_for_doc, smart_extract_local,

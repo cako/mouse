@@ -20,6 +20,14 @@ use walkdir::WalkDir;
     long_about = "High-performance CLI for ingesting paper folders or files (PDF and DjVu), extracting metadata directly from document contents, querying CrossRef/arXiv APIs, extracting fulltext, and generating vector embeddings."
 )]
 struct Cli {
+    /// OpenRouter API key to use for LLM extraction, web search, and embeddings (overrides env/.env)
+    #[arg(long, global = true, value_name = "KEY")]
+    openrouter_key: Option<String>,
+
+    /// Force LLM/embedding provider ("openrouter", "gemini", or "auto")
+    #[arg(long, global = true, value_name = "PROVIDER")]
+    provider: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -258,6 +266,32 @@ fn truncate_msg(s: &str, max_len: usize) -> String {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
+    if let Some(ref raw_key) = cli.openrouter_key {
+        let key = raw_key.trim();
+        if !key.is_empty() {
+            std::env::set_var("OPENROUTER_API_KEY", key);
+            if cli.provider.is_none() {
+                std::env::set_var("MOUSE_LLM_PROVIDER", "openrouter");
+            }
+        }
+    }
+
+    if let Some(ref raw_prov) = cli.provider {
+        let lower = raw_prov.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "auto" => std::env::remove_var("MOUSE_LLM_PROVIDER"),
+            "openrouter" | "gemini" => std::env::set_var("MOUSE_LLM_PROVIDER", lower),
+            _ => {
+                eprintln!(
+                    "{} Invalid --provider '{}': expected 'openrouter', 'gemini', or 'auto'",
+                    "Error:".red().bold(),
+                    raw_prov
+                );
+                std::process::exit(2);
+            }
+        }
+    }
 
     match cli.command {
         Commands::Ingest {
@@ -553,9 +587,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             if all {
+                let llm_prov = engine.llm_provider_name().unwrap_or("None");
+                let emb_prov = engine.embedding_provider_name().unwrap_or("None");
                 println!(
-                    "\n{} Running complete downstream pipeline (--all)...",
-                    "→".cyan().bold()
+                    "\n{} Running complete downstream pipeline (--all) [LLM: {}, Embeddings: {}]...",
+                    "→".cyan().bold(),
+                    llm_prov.cyan().bold(),
+                    emb_prov.cyan().bold()
                 );
                 run_local_fulltext_step(&database, &engine, force, limit).await?;
                 run_enrich_step(&database, &engine, true, force, limit, None).await?;
@@ -896,10 +934,11 @@ async fn run_enrich_step(
     limit: Option<usize>,
     specific_id: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let llm_provider = engine.llm_provider_name().unwrap_or("Gemini");
     let mode_label = if allow_llm {
-        "CrossRef, arXiv & Gemini LLM Fallback"
+        format!("CrossRef, arXiv & {llm_provider} LLM Fallback")
     } else {
-        "CrossRef DOI & arXiv API"
+        "CrossRef DOI & arXiv API".to_string()
     };
     println!("\n{} Step: Online Enrichment ({mode_label})", "🌐".cyan());
 
@@ -997,10 +1036,13 @@ async fn run_enrich_step(
         match final_res {
             Ok(report) => {
                 success_count += 1;
-                let used_gemini = report.sources.iter().any(|s| s.contains("Gemini"));
+                let used_llm = report
+                    .sources
+                    .iter()
+                    .any(|s| s.contains("Gemini") || s.contains("OpenRouter"));
                 let changes = format_document_changes(&doc, &report.document);
                 print_enrich_outcome(&pb, &doc.file_name, &report.sources, &changes);
-                if used_gemini {
+                if used_llm {
                     tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
                 }
             }
@@ -1046,9 +1088,11 @@ async fn run_gemini_step(
     limit: Option<usize>,
     specific_id: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let provider_name = engine.llm_provider_name().unwrap_or("Gemini");
     println!(
-        "\n{} Step: Gemini LLM Extraction (Front Matter, Abstract, References)",
-        "✨".magenta()
+        "\n{} Step: {} LLM Extraction (Front Matter, Abstract, References)",
+        "✨".magenta(),
+        provider_name
     );
     let all = database.get_all_documents().unwrap_or_default();
     let total_in_db = all.len();
@@ -1133,7 +1177,8 @@ async fn run_gemini_step(
             Ok(updated) => {
                 success_count += 1;
                 let changes = format_document_changes(&doc, &updated);
-                print_enrich_outcome(&pb, &doc.file_name, &["Gemini LLM".to_string()], &changes);
+                let src_label = format!("{provider_name} LLM");
+                print_enrich_outcome(&pb, &doc.file_name, &[src_label], &changes);
             }
             Err(e) => {
                 fail_count += 1;
@@ -1160,8 +1205,9 @@ async fn run_gemini_step(
 
     pb.finish_and_clear();
     println!(
-        "{} Gemini LLM Extraction Finished in {:.2}s:",
+        "{} {} LLM Extraction Finished in {:.2}s:",
         "✓".green().bold(),
+        provider_name,
         start.elapsed().as_secs_f64()
     );
     println!(
@@ -1226,9 +1272,11 @@ async fn run_references_step(
         );
     }
 
+    let ref_provider = engine.llm_provider_name().unwrap_or("Gemini");
     println!(
-        "\n{} Step: Smart Reference Extraction (arXiv .bbl/.bib, Text Locator & Gemini OCR)",
-        "📚".cyan()
+        "\n{} Step: Smart Reference Extraction (arXiv .bbl/.bib, Text Locator & {} OCR)",
+        "📚".cyan(),
+        ref_provider
     );
     let all = database.get_all_documents().unwrap_or_default();
     let need_estimate = opts.under_extracted || opts.dry_run;
@@ -1461,8 +1509,8 @@ async fn run_references_step(
                     before_refs,
                     after_refs
                 ));
-                if source_label.starts_with("Gemini") {
-                    // Respect Gemini API rate limits
+                if source_label.starts_with("Gemini") || source_label.starts_with("OpenRouter") {
+                    // Respect LLM API rate limits
                     tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
                 }
             }
@@ -1481,7 +1529,7 @@ async fn run_references_step(
                         pb.println(format!(
                             "  {} {}",
                             "🛑".red(),
-                            "Stopping early after 5 consecutive Gemini rate-limit/quota errors; re-run later to resume."
+                            format!("Stopping early after 5 consecutive {ref_provider} rate-limit/quota errors; re-run later to resume.")
                                 .red()
                                 .bold()
                         ));
@@ -1728,7 +1776,7 @@ async fn run_embed_step(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !engine.has_embedding_client() {
         return Err(
-            "No GEMINI_API_KEY or GOOGLE_API_KEY found in environment, .env, or ~/.mouse/.env."
+            "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, .env, or ~/.mouse/.env."
                 .into(),
         );
     }
@@ -1737,10 +1785,12 @@ async fn run_embed_step(
     let eff_batch_size = batch_size
         .unwrap_or(mouse_core::DEFAULT_EMBED_BATCH_SIZE)
         .max(1);
+    let provider_label = engine.embedding_provider_name().unwrap_or("Gemini");
 
     println!(
-        "\n{} Step: Google Gemini Vector Embeddings ({}, {}-d, {}k ctx, {} concurrent workers)",
+        "\n{} Step: {} Vector Embeddings ({}, {}-d, {}k ctx, {} concurrent workers)",
         "🌐".cyan(),
+        provider_label,
         mouse_core::EMBEDDING_MODEL_ID,
         mouse_core::EMBEDDING_DIM,
         mouse_core::MAX_CONTEXT_TOKENS / 1024,
@@ -1887,9 +1937,13 @@ async fn run_project_step(
         );
     }
 
+    let emb_provider = mouse_core::find_llm_credential()
+        .map(|c| c.provider.display_name())
+        .unwrap_or("Gemini");
     println!(
-        "\n{} Step: Computing Reference Landscape Embeddings with Google gemini-embedding-2 768-d (min citations: {})...",
+        "\n{} Step: Computing Reference Landscape Embeddings with {} gemini-embedding-2 768-d (min citations: {})...",
         "🧠".cyan(),
+        emb_provider,
         min_citations
     );
     let db_ref = database.clone();

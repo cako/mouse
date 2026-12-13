@@ -36,6 +36,53 @@ pub fn create_blocking_http_client(
     }
 }
 
+fn dotenv_candidates() -> Vec<std::path::PathBuf> {
+    let mut candidates = vec![
+        std::path::PathBuf::from(".env"),
+        std::path::PathBuf::from("../.env"),
+        std::path::PathBuf::from("../../.env"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(std::path::PathBuf::from(home).join(".mouse").join(".env"));
+    }
+    candidates
+}
+
+/// Searches `.env`, `../.env`, `../../.env`, and `~/.mouse/.env` for the highest-priority
+/// non-empty variable among `var_names`, returning `(matched_name, value)`.
+///
+/// Within each file, `var_names` order takes precedence over file line order.
+pub fn find_first_env_var_in_dotenv(var_names: &[&str]) -> Option<(String, String)> {
+    for path in dotenv_candidates() {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for &var_name in var_names {
+            let prefix = format!("{var_name}=");
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+                if let Some(val) = line.strip_prefix(&prefix) {
+                    let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !cleaned.is_empty() {
+                        return Some((var_name.to_string(), cleaned.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Searches `.env`, `../.env`, `../../.env`, and `~/.mouse/.env` for the first non-empty
+/// value among `var_names`.
+pub fn find_env_var_in_dotenv(var_names: &[&str]) -> Option<String> {
+    find_first_env_var_in_dotenv(var_names).map(|(_, val)| val)
+}
+
 /// Searches for the first non-empty value among `var_names` in process environment,
 /// `.env`, `../.env`, `../../.env`, and `~/.mouse/.env`.
 pub fn find_env_var(var_names: &[&str]) -> Option<String> {
@@ -48,37 +95,7 @@ pub fn find_env_var(var_names: &[&str]) -> Option<String> {
         }
     }
 
-    let mut candidates = vec![
-        std::path::PathBuf::from(".env"),
-        std::path::PathBuf::from("../.env"),
-        std::path::PathBuf::from("../../.env"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(std::path::PathBuf::from(home).join(".mouse").join(".env"));
-    }
-
-    for path in candidates {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for raw_line in content.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
-                for &var_name in var_names {
-                    let prefix = format!("{var_name}=");
-                    if let Some(val) = line.strip_prefix(&prefix) {
-                        let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
-                        if !cleaned.is_empty() {
-                            return Some(cleaned.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
+    find_env_var_in_dotenv(var_names)
 }
 
 /// Safely execute a blocking closure that may use `reqwest::blocking`.

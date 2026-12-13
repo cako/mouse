@@ -274,6 +274,65 @@ void test_multi_key_pool_and_rotation() {
                .value == QStringLiteral("g-primary"));
 }
 
+void test_openrouter_and_llm_precedence() {
+    TempDir tmp;
+    const std::filesystem::path env_path = tmp.path / ".env";
+    {
+        std::ofstream ofs(env_path);
+        ofs << "GEMINI_API_KEY=AIzaDotEnv\n"
+               "OPENROUTER_API_KEY=sk-or-v1-dotenv\n";
+    }
+
+    EnvVarGuard g1("OPENROUTER_API_KEY");
+    EnvVarGuard g2("OPENROUTER_API_KEYS");
+    EnvVarGuard g3("GEMINI_API_KEY");
+    EnvVarGuard g4("GOOGLE_API_KEY");
+    EnvVarGuard g5("GEMINI_API_KEYS");
+    EnvVarGuard g6("GOOGLE_API_KEYS");
+    EnvVarGuard g7("MOUSE_LLM_PROVIDER");
+    mouse::SecretStore::clear_rate_limits(mouse::ApiService::OpenRouter);
+    mouse::SecretStore::clear_rate_limits(mouse::ApiService::Gemini);
+
+    // 1. In the same .env tier, OpenRouter is preferred over Gemini.
+    const auto resolved_dotenv = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_dotenv.service == mouse::ApiService::OpenRouter);
+    assert(resolved_dotenv.secret.value == QStringLiteral("sk-or-v1-dotenv"));
+
+    // 2. If OpenRouter key is rate-limited in the same tier while Gemini is healthy, Gemini is chosen.
+    mouse::SecretStore::report_key_rate_limited(
+        mouse::ApiService::OpenRouter, QStringLiteral("sk-or-v1-dotenv"), 60);
+    const auto resolved_failover = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_failover.service == mouse::ApiService::Gemini);
+    assert(resolved_failover.secret.value == QStringLiteral("AIzaDotEnv"));
+    mouse::SecretStore::clear_rate_limits(mouse::ApiService::OpenRouter);
+
+    // 3. Env Gemini beats .env OpenRouter (Environment > DotEnvFile).
+    setenv("GEMINI_API_KEY", "AIzaFromEnv", 1);
+    const auto resolved_env_gem = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_env_gem.service == mouse::ApiService::Gemini);
+    assert(resolved_env_gem.secret.value == QStringLiteral("AIzaFromEnv"));
+
+    // 4. Env OpenRouter beats Env Gemini.
+    setenv("OPENROUTER_API_KEY", "sk-or-v1-env", 1);
+    const auto resolved_env_or = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_env_or.service == mouse::ApiService::OpenRouter);
+    assert(resolved_env_or.secret.value == QStringLiteral("sk-or-v1-env"));
+
+    // 5. MOUSE_LLM_PROVIDER=gemini forces Gemini even when OPENROUTER_API_KEY is set.
+    setenv("MOUSE_LLM_PROVIDER", "gemini", 1);
+    const auto resolved_forced_gem = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_forced_gem.service == mouse::ApiService::Gemini);
+    assert(resolved_forced_gem.secret.value == QStringLiteral("AIzaFromEnv"));
+
+    // 6. sk-or- key in GEMINI_API_KEY auto-detects as OpenRouter.
+    unsetenv("OPENROUTER_API_KEY");
+    unsetenv("MOUSE_LLM_PROVIDER");
+    setenv("GEMINI_API_KEY", "sk-or-v1-in-gemini-slot", 1);
+    const auto resolved_prefix = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_prefix.service == mouse::ApiService::OpenRouter);
+    assert(resolved_prefix.secret.value == QStringLiteral("sk-or-v1-in-gemini-slot"));
+}
+
 int migrate_from_dotenv_cli(const std::filesystem::path& dotenv_path) {
     if (!std::filesystem::exists(dotenv_path)) {
         std::cerr << "Source .env not found: " << dotenv_path << "\n";
@@ -320,6 +379,7 @@ int main(int argc, char* argv[]) {
     test_upsert_and_resolve_dotenv();
     test_named_openalex_and_s2_keys();
     test_multi_key_pool_and_rotation();
+    test_openrouter_and_llm_precedence();
     std::cout << "secret_store_test: ALL PASSED\n";
     return 0;
 }

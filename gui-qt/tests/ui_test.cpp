@@ -1352,6 +1352,8 @@ void test_api_keys_dialog(QApplication& app) {
 
     auto* key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("apiKeyInput"));
     auto* vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("apiKeyVisibilityBtn"));
+    auto* or_edit = dlg.findChild<QLineEdit*>(QStringLiteral("openrouterKeyInput"));
+    auto* or_vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("openrouterKeyVisibilityBtn"));
     auto* oa_edit = dlg.findChild<QLineEdit*>(QStringLiteral("openalexKeyInput"));
     auto* oa_vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("openalexKeyVisibilityBtn"));
     auto* s2_edit = dlg.findChild<QLineEdit*>(QStringLiteral("s2KeyInput"));
@@ -1363,6 +1365,8 @@ void test_api_keys_dialog(QApplication& app) {
 
     MOUSE_CHECK(key_edit != nullptr);
     MOUSE_CHECK(vis_btn != nullptr);
+    MOUSE_CHECK(or_edit != nullptr);
+    MOUSE_CHECK(or_vis_btn != nullptr);
     MOUSE_CHECK(oa_edit != nullptr);
     MOUSE_CHECK(oa_vis_btn != nullptr);
     MOUSE_CHECK(s2_edit != nullptr);
@@ -1372,8 +1376,11 @@ void test_api_keys_dialog(QApplication& app) {
     MOUSE_CHECK(save_btn != nullptr);
     MOUSE_CHECK(cancel_btn != nullptr);
 
-    for (auto [edit, btn] : std::array<std::pair<QLineEdit*, QToolButton*>, 3>{
-             {{key_edit, vis_btn}, {oa_edit, oa_vis_btn}, {s2_edit, s2_vis_btn}}}) {
+    for (auto [edit, btn] : std::array<std::pair<QLineEdit*, QToolButton*>, 4>{
+             {{key_edit, vis_btn},
+              {or_edit, or_vis_btn},
+              {oa_edit, oa_vis_btn},
+              {s2_edit, s2_vis_btn}}}) {
         MOUSE_CHECK(edit->echoMode() == QLineEdit::Password);
         MOUSE_CHECK(btn->text() == QStringLiteral("Show"));
         btn->click();
@@ -1388,14 +1395,23 @@ void test_api_keys_dialog(QApplication& app) {
     // Ensure zoomed layout accommodates controls without zero/negative geometry.
     auto* tab_widget = dlg.findChild<QTabWidget*>(QStringLiteral("apiKeysTabs"));
     auto* gemini_list = dlg.findChild<QListWidget*>(QStringLiteral("geminiKeysList"));
+    auto* or_list = dlg.findChild<QListWidget*>(QStringLiteral("openrouterKeysList"));
     auto* oa_list = dlg.findChild<QListWidget*>(QStringLiteral("openalexKeysList"));
     auto* s2_list = dlg.findChild<QListWidget*>(QStringLiteral("s2KeysList"));
     auto* add_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiAddKeyBtn"));
     auto* active_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiSetActiveBtn"));
     auto* remove_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiRemoveKeyBtn"));
-    MOUSE_CHECK(tab_widget != nullptr && tab_widget->count() == 3);
-    MOUSE_CHECK(gemini_list != nullptr && oa_list != nullptr && s2_list != nullptr);
+    MOUSE_CHECK(tab_widget != nullptr && tab_widget->count() == 4);
+    MOUSE_CHECK(gemini_list != nullptr && or_list != nullptr && oa_list != nullptr &&
+                s2_list != nullptr);
     MOUSE_CHECK(add_btn != nullptr && active_btn != nullptr && remove_btn != nullptr);
+    MOUSE_CHECK(test_btn->text() == QStringLiteral("Test Gemini Key"));
+    tab_widget->setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(test_btn->text() == QStringLiteral("Test OpenRouter Key"));
+    tab_widget->setCurrentIndex(0);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(test_btn->text() == QStringLiteral("Test Gemini Key"));
     MOUSE_CHECK(dlg.width() >= 520);
     MOUSE_CHECK(save_btn->isVisible() && save_btn->width() >= save_btn->sizeHint().width());
     MOUSE_CHECK(cancel_btn->isVisible() && cancel_btn->width() >= cancel_btn->sizeHint().width());

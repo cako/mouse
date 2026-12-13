@@ -19,7 +19,7 @@ namespace mouse {
 class GeminiClient;
 
 /// Modal dialog for configuring, testing, and rotating multiple API keys per service
-/// (Gemini, OpenAlex, Semantic Scholar) stored in the OS keyring or `~/.mouse/.env`.
+/// (Gemini, OpenRouter, OpenAlex, Semantic Scholar) stored in the OS keyring or `~/.mouse/.env`.
 class ApiKeysDialog final : public QDialog {
     Q_OBJECT
 
@@ -69,7 +69,7 @@ private:
     GeminiClient* client_ = nullptr;
     QLabel* backend_label_ = nullptr;
     QTabWidget* tabs_ = nullptr;
-    std::array<ServiceTabUi, 3> service_tabs_{};
+    std::array<ServiceTabUi, 4> service_tabs_{};
     QLabel* feedback_label_ = nullptr;
     QPushButton* test_btn_ = nullptr;
     QPushButton* clear_btn_ = nullptr;

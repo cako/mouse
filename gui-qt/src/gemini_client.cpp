@@ -91,44 +91,79 @@ namespace {
     return AuthorName{trimmed.left(last_sp).trimmed(), trimmed.mid(last_sp + 1).trimmed()};
 }
 
-[[nodiscard]] std::expected<QJsonObject, QString> extract_gemini_candidate_json(
-    const QByteArray& body) {
+[[nodiscard]] std::expected<QJsonObject, QString> extract_llm_candidate_json(
+    const QByteArray& body,
+    bool* out_is_openrouter = nullptr) {
+    if (out_is_openrouter != nullptr) {
+        *out_is_openrouter = false;
+    }
     QJsonParseError err{};
     const QJsonDocument doc = QJsonDocument::fromJson(body, &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
         return std::unexpected(
-            QStringLiteral("Invalid Gemini JSON response: %1").arg(err.errorString()));
+            QStringLiteral("Invalid LLM JSON response: %1").arg(err.errorString()));
     }
     const QJsonObject root = doc.object();
-    const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
-    if (candidates.isEmpty() || !candidates.at(0).isObject()) {
-        return std::unexpected(QStringLiteral("Gemini response missing candidates array"));
-    }
-    const QJsonObject cand = candidates.at(0).toObject();
-    const QJsonObject content_obj = cand.value(QStringLiteral("content")).toObject();
-    const QJsonValue parts_val = content_obj.value(QStringLiteral("parts"));
-    const QJsonArray parts = parts_val.toArray();
-    if (!parts_val.isArray() || parts.isEmpty()) {
-        const QString finish = cand.value(QStringLiteral("finishReason"))
-                                   .toString(QStringLiteral("unknown"));
-        return std::unexpected(
-            QStringLiteral("Missing candidate parts in Gemini response (finishReason=%1)")
-                .arg(finish));
-    }
+
     QString combined_text;
-    for (const QJsonValue& part : parts) {
-        if (part.isObject()) {
-            const QString t = part.toObject().value(QStringLiteral("text")).toString();
-            if (!t.isEmpty()) {
-                if (!combined_text.isEmpty()) {
-                    combined_text.append(QLatin1Char('\n'));
+    if (root.contains(QStringLiteral("choices"))) {
+        if (out_is_openrouter != nullptr) {
+            *out_is_openrouter = true;
+        }
+        const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+        if (choices.isEmpty() || !choices.at(0).isObject()) {
+            return std::unexpected(QStringLiteral("OpenRouter response missing choices array"));
+        }
+        const QJsonObject msg = choices.at(0).toObject().value(QStringLiteral("message")).toObject();
+        const QJsonValue content_val = msg.value(QStringLiteral("content"));
+        if (content_val.isString()) {
+            combined_text = content_val.toString();
+        } else if (content_val.isArray()) {
+            for (const QJsonValue& part : content_val.toArray()) {
+                if (part.isObject()) {
+                    const QString t = part.toObject().value(QStringLiteral("text")).toString();
+                    if (!t.isEmpty()) {
+                        if (!combined_text.isEmpty()) {
+                            combined_text.append(QLatin1Char('\n'));
+                        }
+                        combined_text.append(t);
+                    }
                 }
-                combined_text.append(t);
             }
         }
-    }
-    if (combined_text.trimmed().isEmpty()) {
-        return std::unexpected(QStringLiteral("Gemini candidate contained empty text"));
+        if (combined_text.trimmed().isEmpty()) {
+            return std::unexpected(QStringLiteral("OpenRouter choice contained empty content"));
+        }
+    } else {
+        const QJsonArray candidates = root.value(QStringLiteral("candidates")).toArray();
+        if (candidates.isEmpty() || !candidates.at(0).isObject()) {
+            return std::unexpected(QStringLiteral("Gemini response missing candidates array"));
+        }
+        const QJsonObject cand = candidates.at(0).toObject();
+        const QJsonObject content_obj = cand.value(QStringLiteral("content")).toObject();
+        const QJsonValue parts_val = content_obj.value(QStringLiteral("parts"));
+        const QJsonArray parts = parts_val.toArray();
+        if (!parts_val.isArray() || parts.isEmpty()) {
+            const QString finish = cand.value(QStringLiteral("finishReason"))
+                                       .toString(QStringLiteral("unknown"));
+            return std::unexpected(
+                QStringLiteral("Missing candidate parts in Gemini response (finishReason=%1)")
+                    .arg(finish));
+        }
+        for (const QJsonValue& part : parts) {
+            if (part.isObject()) {
+                const QString t = part.toObject().value(QStringLiteral("text")).toString();
+                if (!t.isEmpty()) {
+                    if (!combined_text.isEmpty()) {
+                        combined_text.append(QLatin1Char('\n'));
+                    }
+                    combined_text.append(t);
+                }
+            }
+        }
+        if (combined_text.trimmed().isEmpty()) {
+            return std::unexpected(QStringLiteral("Gemini candidate contained empty text"));
+        }
     }
 
     const QString json_slice =
@@ -137,7 +172,7 @@ namespace {
     const QJsonDocument inner_doc = QJsonDocument::fromJson(json_slice.toUtf8(), &inner_err);
     if (inner_err.error != QJsonParseError::NoError || !inner_doc.isObject()) {
         return std::unexpected(
-            QStringLiteral("Gemini structured output JSON error: %1").arg(inner_err.errorString()));
+            QStringLiteral("LLM structured output JSON error: %1").arg(inner_err.errorString()));
     }
     return inner_doc.object();
 }
@@ -196,6 +231,74 @@ namespace {
     return QJsonDocument(payload).toJson(QJsonDocument::Compact);
 }
 
+[[nodiscard]] QByteArray make_openrouter_chat_payload(const QString& model,
+                                                      const QString& prompt,
+                                                      double temperature,
+                                                      bool json_object_mode,
+                                                      bool web_search) {
+    QJsonObject msg;
+    msg.insert(QStringLiteral("role"), QStringLiteral("user"));
+    msg.insert(QStringLiteral("content"), prompt);
+
+    QJsonArray messages;
+    messages.append(msg);
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("model"), model);
+    payload.insert(QStringLiteral("messages"), messages);
+    payload.insert(QStringLiteral("temperature"), temperature);
+    if (json_object_mode) {
+        QJsonObject fmt;
+        fmt.insert(QStringLiteral("type"), QStringLiteral("json_object"));
+        payload.insert(QStringLiteral("response_format"), fmt);
+    }
+    if (web_search && !model.endsWith(QStringLiteral(":online"))) {
+        QJsonObject web_plugin;
+        web_plugin.insert(QStringLiteral("id"), QStringLiteral("web"));
+        web_plugin.insert(QStringLiteral("max_results"), 5);
+        QJsonArray plugins;
+        plugins.append(web_plugin);
+        payload.insert(QStringLiteral("plugins"), plugins);
+    }
+    return QJsonDocument(payload).toJson(QJsonDocument::Compact);
+}
+
+[[nodiscard]] QString openrouter_base_url() {
+    if (const auto custom = SecretStore::resolve_config_var(QStringLiteral("OPENROUTER_BASE_URL"))) {
+        QString trimmed = custom->trimmed();
+        while (trimmed.endsWith(QLatin1Char('/'))) {
+            trimmed.chop(1);
+        }
+        if (!trimmed.isEmpty()) {
+            return trimmed;
+        }
+    }
+    return QString::fromUtf8(GeminiClient::kOpenRouterApiBaseUrl);
+}
+
+[[nodiscard]] QString openrouter_model_or_default(const char* env_name, const char* fallback) {
+    if (const auto custom = SecretStore::resolve_config_var(QString::fromUtf8(env_name))) {
+        return *custom;
+    }
+    return QString::fromUtf8(fallback);
+}
+
+[[nodiscard]] QNetworkRequest make_openrouter_request(const QUrl& url,
+                                                      const QString& api_key,
+                                                      int timeout_ms,
+                                                      bool json_body = true) {
+    QNetworkRequest req(url);
+    if (json_body) {
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    }
+    req.setRawHeader("Authorization",
+                     QStringLiteral("Bearer %1").arg(api_key).toUtf8());
+    req.setRawHeader("HTTP-Referer", "https://github.com/mouse-app/mouse");
+    req.setRawHeader("X-Title", "Mouse");
+    req.setTransferTimeout(timeout_ms);
+    return req;
+}
+
 [[nodiscard]] QUrl build_endpoint_url(const QString& resource_and_action, const QString& api_key) {
     QUrl url(QString::fromUtf8(GeminiClient::kApiBaseUrl) + QLatin1Char('/') +
              resource_and_action);
@@ -242,13 +345,29 @@ std::optional<QString> GeminiClient::parse_env_file_for_key(std::string_view con
         QString::fromUtf8(content.data(), static_cast<int>(content.size())));
 }
 
-std::optional<QString> GeminiClient::discover_api_key(
+LlmProvider GeminiClient::detect_provider_for_key(const QString& api_key) {
+    return api_key.trimmed().startsWith(QStringLiteral("sk-or-")) ? LlmProvider::OpenRouter
+                                                                 : LlmProvider::Gemini;
+}
+
+std::optional<LlmCredential> GeminiClient::discover_llm_credential(
     const std::vector<std::filesystem::path>& extra_env_files) {
-    const ResolvedSecret resolved = SecretStore::resolve_gemini_api_key(extra_env_files, true);
-    if (resolved.source == SecretSource::None || resolved.value.isEmpty()) {
+    const ResolvedLlmSecret resolved = SecretStore::resolve_llm_api_key(extra_env_files, true);
+    if (resolved.secret.source == SecretSource::None || resolved.secret.value.isEmpty()) {
         return std::nullopt;
     }
-    return resolved.value;
+    const LlmProvider provider = (resolved.service == ApiService::OpenRouter)
+                                     ? LlmProvider::OpenRouter
+                                     : detect_provider_for_key(resolved.secret.value);
+    return LlmCredential{provider, resolved.secret.value};
+}
+
+std::optional<QString> GeminiClient::discover_api_key(
+    const std::vector<std::filesystem::path>& extra_env_files) {
+    if (const auto cred = discover_llm_credential(extra_env_files)) {
+        return cred->api_key;
+    }
+    return std::nullopt;
 }
 
 QString GeminiClient::redact_api_key(const QString& text, const QString& api_key) {
@@ -257,6 +376,10 @@ QString GeminiClient::redact_api_key(const QString& text, const QString& api_key
         QStringLiteral("([?&]key=)[^&\\s\"']+"),
         QRegularExpression::CaseInsensitiveOption);
     out.replace(key_param_re, QStringLiteral("\\1REDACTED"));
+    static const QRegularExpression bearer_re(
+        QStringLiteral("(Bearer\\s+)[^\\s\"']+"),
+        QRegularExpression::CaseInsensitiveOption);
+    out.replace(bearer_re, QStringLiteral("\\1REDACTED"));
     if (!api_key.isEmpty()) {
         out.replace(api_key, QStringLiteral("REDACTED"));
     }
@@ -286,35 +409,48 @@ bool GeminiClient::l2_normalize(std::vector<float>& vec) {
     return true;
 }
 
-QByteArray GeminiClient::build_understand_query_body(const QString& raw_query) {
-    const QString prompt = QStringLiteral(
-        "You are an expert scientific research librarian specializing in geophysics, physics, "
-        "applied mathematics, computer science, and engineering.\n"
-        "Rewrite the user's natural-language paper search question into structured search data.\n"
-        "Return ONLY a valid JSON object matching this exact schema:\n"
-        "{\n"
-        "  \"semantic_query\": \"concise technical description preserving acronyms AND expanding domain acronyms inline (e.g. 'true amplitude diffraction-stack weights for 3D wide-azimuth reverse time migration WAZ RTM')\",\n"
-        "  \"lexical_terms\": [\"2 to 6 high-signal technical terms, phrases, or acronyms — no filler words\"],\n"
-        "  \"filters\": {\n"
-        "    \"author\": null,\n"
-        "    \"year_min\": null,\n"
-        "    \"year_max\": null,\n"
-        "    \"venue\": null\n"
-        "  }\n"
-        "}\n"
-        "Rules:\n"
-        "- Strip conversational phrasing ('hey', 'where was that paper', 'did someone show').\n"
-        "- Keep 'filters' fields strictly null UNLESS the user explicitly specified an author name, year/range, or venue/journal.\n"
-        "- Keep 'lexical_terms' focused on distinctive technical concepts, equations, methods, or acronyms.\n\n"
-        "User question: %1")
+namespace {
+
+[[nodiscard]] QString build_understand_query_prompt(const QString& raw_query) {
+    return QStringLiteral(
+               "You are an expert scientific research librarian specializing in geophysics, physics, "
+               "applied mathematics, computer science, and engineering.\n"
+               "Rewrite the user's natural-language paper search question into structured search data.\n"
+               "Return ONLY a valid JSON object matching this exact schema:\n"
+               "{\n"
+               "  \"semantic_query\": \"concise technical description preserving acronyms AND expanding domain acronyms inline (e.g. 'true amplitude diffraction-stack weights for 3D wide-azimuth reverse time migration WAZ RTM')\",\n"
+               "  \"lexical_terms\": [\"2 to 6 high-signal technical terms, phrases, or acronyms — no filler words\"],\n"
+               "  \"filters\": {\n"
+               "    \"author\": null,\n"
+               "    \"year_min\": null,\n"
+               "    \"year_max\": null,\n"
+               "    \"venue\": null\n"
+               "  }\n"
+               "}\n"
+               "Rules:\n"
+               "- Strip conversational phrasing ('hey', 'where was that paper', 'did someone show').\n"
+               "- Keep 'filters' fields strictly null UNLESS the user explicitly specified an author name, year/range, or venue/journal.\n"
+               "- Keep 'lexical_terms' focused on distinctive technical concepts, equations, methods, or acronyms.\n\n"
+               "User question: %1")
         .arg(raw_query.trimmed());
-    return make_generate_content_payload(prompt, 0.1);
+}
+
+}  // namespace
+
+QByteArray GeminiClient::build_understand_query_body(const QString& raw_query) {
+    return make_generate_content_payload(build_understand_query_prompt(raw_query), 0.1);
+}
+
+QByteArray GeminiClient::build_openrouter_understand_query_body(const QString& raw_query,
+                                                               const QString& model) {
+    return make_openrouter_chat_payload(model, build_understand_query_prompt(raw_query), 0.1, true,
+                                        false);
 }
 
 std::expected<AiQueryUnderstanding, QString> GeminiClient::parse_understand_query_response(
     const QByteArray& body,
     const QString& fallback_raw_query) {
-    auto obj_res = extract_gemini_candidate_json(body);
+    auto obj_res = extract_llm_candidate_json(body);
     if (!obj_res) {
         return std::unexpected(obj_res.error());
     }
@@ -383,6 +519,21 @@ QByteArray GeminiClient::build_embed_batch_body(const std::vector<QString>& text
     return QJsonDocument(payload).toJson(QJsonDocument::Compact);
 }
 
+QByteArray GeminiClient::build_openrouter_embed_batch_body(const std::vector<QString>& texts,
+                                                            const QString& model,
+                                                            int output_dim) {
+    QJsonArray input_arr;
+    for (const QString& text : texts) {
+        input_arr.append(text.trimmed());
+    }
+    QJsonObject payload;
+    payload.insert(QStringLiteral("model"), model);
+    payload.insert(QStringLiteral("input"), input_arr);
+    payload.insert(QStringLiteral("dimensions"), output_dim);
+    payload.insert(QStringLiteral("encoding_format"), QStringLiteral("float"));
+    return QJsonDocument(payload).toJson(QJsonDocument::Compact);
+}
+
 std::expected<std::vector<std::vector<float>>, QString> GeminiClient::parse_embed_batch_response(
     const QByteArray& body,
     int expected_count,
@@ -395,9 +546,71 @@ std::expected<std::vector<std::vector<float>>, QString> GeminiClient::parse_embe
     const QJsonDocument doc = QJsonDocument::fromJson(body, &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
         return std::unexpected(
-            QStringLiteral("Invalid Gemini embedding JSON: %1").arg(err.errorString()));
+            QStringLiteral("Invalid embedding JSON: %1").arg(err.errorString()));
     }
     const QJsonObject root = doc.object();
+
+    if (root.contains(QStringLiteral("data"))) {
+        const QJsonArray data_arr = root.value(QStringLiteral("data")).toArray();
+        if (data_arr.size() != expected_count) {
+            return std::unexpected(QStringLiteral("Embedding count mismatch: expected %1, got %2")
+                                        .arg(expected_count)
+                                        .arg(data_arr.size()));
+        }
+        std::vector<std::optional<std::vector<float>>> ordered(
+            static_cast<std::size_t>(expected_count));
+        for (int pos = 0; pos < data_arr.size(); ++pos) {
+            const QJsonObject item = data_arr.at(pos).toObject();
+            int idx = pos;
+            if (item.contains(QStringLiteral("index"))) {
+                const QJsonValue idx_val = item.value(QStringLiteral("index"));
+                if (!idx_val.isDouble()) {
+                    return std::unexpected(
+                        QStringLiteral("Non-integer index in OpenRouter embedding response"));
+                }
+                idx = idx_val.toInt(-1);
+            }
+            if (idx < 0 || idx >= expected_count) {
+                return std::unexpected(
+                    QStringLiteral("Out-of-range embedding index %1").arg(idx));
+            }
+            if (ordered[static_cast<std::size_t>(idx)].has_value()) {
+                return std::unexpected(
+                    QStringLiteral("Duplicate embedding index %1").arg(idx));
+            }
+            const QJsonArray vals = item.value(QStringLiteral("embedding")).toArray();
+            if (vals.size() != expected_dim) {
+                return std::unexpected(
+                    QStringLiteral("Embedding dimension mismatch: expected %1, got %2")
+                        .arg(expected_dim)
+                        .arg(vals.size()));
+            }
+            std::vector<float> vec;
+            vec.reserve(static_cast<std::size_t>(expected_dim));
+            for (const QJsonValue& v : vals) {
+                if (!v.isDouble()) {
+                    return std::unexpected(QStringLiteral("Non-numeric embedding component"));
+                }
+                vec.push_back(static_cast<float>(v.toDouble()));
+            }
+            if (!l2_normalize(vec)) {
+                return std::unexpected(QStringLiteral("Zero or non-finite embedding vector"));
+            }
+            ordered[static_cast<std::size_t>(idx)] = std::move(vec);
+        }
+
+        std::vector<std::vector<float>> result;
+        result.reserve(static_cast<std::size_t>(expected_count));
+        for (int i = 0; i < expected_count; ++i) {
+            auto& slot = ordered[static_cast<std::size_t>(i)];
+            if (!slot.has_value()) {
+                return std::unexpected(
+                    QStringLiteral("Missing embedding index %1 in OpenRouter response").arg(i));
+            }
+            result.push_back(std::move(*slot));
+        }
+        return result;
+    }
 
     QJsonArray embedding_objs;
     if (root.contains(QStringLiteral("embeddings"))) {
@@ -440,7 +653,9 @@ std::expected<std::vector<std::vector<float>>, QString> GeminiClient::parse_embe
     return result;
 }
 
-QByteArray GeminiClient::build_synthesize_answer_body(
+namespace {
+
+[[nodiscard]] QString build_synthesize_answer_prompt(
     const QString& raw_query,
     const std::vector<AiCandidateSummary>& candidates) {
     QString candidate_block;
@@ -455,28 +670,43 @@ QByteArray GeminiClient::build_synthesize_answer_body(
                      year_str, c.title, venue_str, c.excerpt.trimmed()));
     }
 
-    const QString prompt = QStringLiteral(
-        "You are helping a researcher locate the exact paper(s) in their personal library that answer their question.\n"
-        "Strictly base your answer ONLY on the numbered candidate papers and excerpts below.\n"
-        "Do NOT invent claims or papers outside the candidates.\n"
-        "Refer to specific papers inline using bracket numbers like [1] or [2].\n"
-        "Return ONLY a valid JSON object matching this exact schema:\n"
-        "{\n"
-        "  \"answer\": \"1 to 2 concise sentences naming the best matching paper(s) with [1]/[2] markers and summarizing what they show, or stating clearly if none of the candidates directly address the question.\",\n"
-        "  \"best_doc_ids\": [\"doc_id values of the 1-3 strongest matches\"],\n"
-        "  \"reasons\": {\n"
-        "    \"doc_id\": \"One short grounded sentence explaining how this paper relates to the question.\"\n"
-        "  }\n"
-        "}\n\n"
-        "Question: %1\n\n"
-        "Candidates:\n%2")
+    return QStringLiteral(
+               "You are helping a researcher locate the exact paper(s) in their personal library that answer their question.\n"
+               "Strictly base your answer ONLY on the numbered candidate papers and excerpts below.\n"
+               "Do NOT invent claims or papers outside the candidates.\n"
+               "Refer to specific papers inline using bracket numbers like [1] or [2].\n"
+               "Return ONLY a valid JSON object matching this exact schema:\n"
+               "{\n"
+               "  \"answer\": \"1 to 2 concise sentences naming the best matching paper(s) with [1]/[2] markers and summarizing what they show, or stating clearly if none of the candidates directly address the question.\",\n"
+               "  \"best_doc_ids\": [\"doc_id values of the 1-3 strongest matches\"],\n"
+               "  \"reasons\": {\n"
+               "    \"doc_id\": \"One short grounded sentence explaining how this paper relates to the question.\"\n"
+               "  }\n"
+               "}\n\n"
+               "Question: %1\n\n"
+               "Candidates:\n%2")
         .arg(raw_query.trimmed(), candidate_block);
-    return make_generate_content_payload(prompt, 0.15);
+}
+
+}  // namespace
+
+QByteArray GeminiClient::build_synthesize_answer_body(
+    const QString& raw_query,
+    const std::vector<AiCandidateSummary>& candidates) {
+    return make_generate_content_payload(build_synthesize_answer_prompt(raw_query, candidates), 0.15);
+}
+
+QByteArray GeminiClient::build_openrouter_synthesize_answer_body(
+    const QString& raw_query,
+    const std::vector<AiCandidateSummary>& candidates,
+    const QString& model) {
+    return make_openrouter_chat_payload(
+        model, build_synthesize_answer_prompt(raw_query, candidates), 0.15, true, false);
 }
 
 std::expected<AiAnswerSynthesis, QString> GeminiClient::parse_synthesize_answer_response(
     const QByteArray& body) {
-    auto obj_res = extract_gemini_candidate_json(body);
+    auto obj_res = extract_llm_candidate_json(body);
     if (!obj_res) {
         return std::unexpected(obj_res.error());
     }
@@ -508,7 +738,10 @@ std::expected<AiAnswerSynthesis, QString> GeminiClient::parse_synthesize_answer_
 QString GeminiClient::extract_api_error_message(int http_status,
                                                 const QByteArray& body,
                                                 const QString& fallback,
-                                                const QString& api_key) {
+                                                const QString& api_key,
+                                                LlmProvider provider) {
+    const QString label =
+        (provider == LlmProvider::OpenRouter) ? QStringLiteral("OpenRouter") : QStringLiteral("Gemini");
     QString msg;
     QJsonParseError err{};
     const QJsonDocument doc = QJsonDocument::fromJson(body, &err);
@@ -517,13 +750,13 @@ QString GeminiClient::extract_api_error_message(int http_status,
         const QString api_msg = err_obj.value(QStringLiteral("message")).toString().trimmed();
         if (!api_msg.isEmpty()) {
             msg = (http_status > 0)
-                      ? QStringLiteral("Gemini API error (%1): %2").arg(http_status).arg(api_msg)
+                      ? QStringLiteral("%1 API error (%2): %3").arg(label).arg(http_status).arg(api_msg)
                       : api_msg;
         }
     }
     if (msg.isEmpty()) {
         if (http_status > 0) {
-            msg = QStringLiteral("Gemini HTTP %1: %2").arg(http_status).arg(fallback);
+            msg = QStringLiteral("%1 HTTP %2: %3").arg(label).arg(http_status).arg(fallback);
         } else {
             msg = fallback;
         }
@@ -532,7 +765,7 @@ QString GeminiClient::extract_api_error_message(int http_status,
 }
 
 bool GeminiClient::is_rate_limit_or_quota_error(int http_status, const QByteArray& body) {
-    if (http_status == 429) {
+    if (http_status == 429 || http_status == 402) {
         return true;
     }
     QJsonParseError err{};
@@ -548,16 +781,20 @@ bool GeminiClient::is_rate_limit_or_quota_error(int http_status, const QByteArra
     const QString msg = err_obj.value(QStringLiteral("message")).toString().toLower();
     return msg.contains(QStringLiteral("quota")) || msg.contains(QStringLiteral("rate limit")) ||
            msg.contains(QStringLiteral("rate-limit")) ||
-           msg.contains(QStringLiteral("too many requests"));
+           msg.contains(QStringLiteral("too many requests")) ||
+           msg.contains(QStringLiteral("insufficient credits"));
 }
 
-std::optional<QString> GeminiClient::pick_next_untried_gemini_key(
+std::optional<QString> GeminiClient::pick_next_untried_key(
+    LlmProvider provider,
     const std::vector<QString>& tried_keys) {
     if (tried_keys.size() >= 6) {
         return std::nullopt;
     }
+    const ApiService service =
+        (provider == LlmProvider::OpenRouter) ? ApiService::OpenRouter : ApiService::Gemini;
     const std::vector<QString> candidates =
-        SecretStore::resolve_api_key_values_for_retry(ApiService::Gemini);
+        SecretStore::resolve_api_key_values_for_retry(service);
     for (const QString& cand : candidates) {
         if (std::find(tried_keys.begin(), tried_keys.end(), cand) == tried_keys.end()) {
             return cand;
@@ -584,28 +821,47 @@ void GeminiClient::understand_query(
     const QString& api_key,
     const QString& raw_query,
     std::function<void(std::expected<AiQueryUnderstanding, QString>)> callback) {
+    understand_query(detect_provider_for_key(api_key), api_key, raw_query, std::move(callback));
+}
+
+void GeminiClient::understand_query(
+    LlmProvider provider,
+    const QString& api_key,
+    const QString& raw_query,
+    std::function<void(std::expected<AiQueryUnderstanding, QString>)> callback) {
     const QString clean = api_key.trimmed();
-    dispatch_understand_query({clean}, clean, raw_query, std::move(callback));
+    dispatch_understand_query(provider, {clean}, clean, raw_query, std::move(callback));
 }
 
 void GeminiClient::dispatch_understand_query(
+    LlmProvider provider,
     std::vector<QString> tried_keys,
     const QString& current_key,
     const QString& raw_query,
     std::function<void(std::expected<AiQueryUnderstanding, QString>)> callback) {
-    const QUrl url = build_endpoint_url(
-        QStringLiteral("models/%1:generateContent").arg(QString::fromUtf8(kDefaultLlmModel)),
-        current_key);
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setTransferTimeout(12000);
+    QNetworkRequest req;
+    QByteArray body;
+    if (provider == LlmProvider::OpenRouter) {
+        const QString model =
+            openrouter_model_or_default("OPENROUTER_MODEL", kOpenRouterDefaultLlmModel);
+        const QUrl url(openrouter_base_url() + QStringLiteral("/chat/completions"));
+        req = make_openrouter_request(url, current_key, 12000);
+        body = build_openrouter_understand_query_body(raw_query, model);
+    } else {
+        const QUrl url = build_endpoint_url(
+            QStringLiteral("models/%1:generateContent").arg(QString::fromUtf8(kDefaultLlmModel)),
+            current_key);
+        req = QNetworkRequest(url);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        req.setTransferTimeout(12000);
+        body = build_understand_query_body(raw_query);
+    }
 
-    const QByteArray body = build_understand_query_body(raw_query);
     QNetworkReply* reply = nam_->post(req, body);
     track_reply(reply);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, tried_keys = std::move(tried_keys), current_key, raw_query,
+            [this, reply, provider, tried_keys = std::move(tried_keys), current_key, raw_query,
              cb = std::move(callback)]() mutable {
                 untrack_reply(reply);
                 const auto err_code = reply->error();
@@ -620,17 +876,21 @@ void GeminiClient::dispatch_understand_query(
                 }
                 if (err_code != QNetworkReply::NoError || status < 200 || status >= 300) {
                     if (is_rate_limit_or_quota_error(status, payload)) {
+                        const ApiService svc = (provider == LlmProvider::OpenRouter)
+                                                   ? ApiService::OpenRouter
+                                                   : ApiService::Gemini;
                         SecretStore::report_key_rate_limited(
-                            ApiService::Gemini, current_key, quota_cooldown_seconds(payload));
-                        if (auto next_key = pick_next_untried_gemini_key(tried_keys)) {
+                            svc, current_key, quota_cooldown_seconds(payload));
+                        if (auto next_key = pick_next_untried_key(provider, tried_keys)) {
                             tried_keys.push_back(*next_key);
                             dispatch_understand_query(
-                                std::move(tried_keys), *next_key, raw_query, std::move(cb));
+                                provider, std::move(tried_keys), *next_key, raw_query,
+                                std::move(cb));
                             return;
                         }
                     }
-                    cb(std::unexpected(
-                        extract_api_error_message(status, payload, net_err, current_key)));
+                    cb(std::unexpected(extract_api_error_message(
+                        status, payload, net_err, current_key, provider)));
                     return;
                 }
                 cb(parse_understand_query_response(payload, raw_query));
@@ -641,33 +901,59 @@ void GeminiClient::embed_queries(
     const QString& api_key,
     const std::vector<QString>& texts,
     std::function<void(std::expected<std::vector<std::vector<float>>, QString>)> callback) {
+    embed_queries(detect_provider_for_key(api_key), api_key, texts, std::move(callback));
+}
+
+void GeminiClient::embed_queries(
+    LlmProvider provider,
+    const QString& api_key,
+    const std::vector<QString>& texts,
+    std::function<void(std::expected<std::vector<std::vector<float>>, QString>)> callback) {
     if (texts.empty()) {
         callback(std::vector<std::vector<float>>{});
         return;
     }
     const QString clean = api_key.trimmed();
-    dispatch_embed_queries({clean}, clean, texts, std::move(callback));
+    const auto custom_or_model =
+        SecretStore::resolve_config_var(QStringLiteral("OPENROUTER_EMBEDDING_MODEL"));
+    const QString or_model = custom_or_model.value_or(QString::fromUtf8(kOpenRouterEmbeddingModel));
+    const bool allow_or_fallback =
+        !custom_or_model.has_value() && or_model == QString::fromUtf8(kOpenRouterEmbeddingModel);
+    dispatch_embed_queries(
+        provider, {clean}, clean, texts, or_model, allow_or_fallback, std::move(callback));
 }
 
 void GeminiClient::dispatch_embed_queries(
+    LlmProvider provider,
     std::vector<QString> tried_keys,
     const QString& current_key,
     const std::vector<QString>& texts,
+    const QString& openrouter_model,
+    bool allow_openrouter_fallback,
     std::function<void(std::expected<std::vector<std::vector<float>>, QString>)> callback) {
-    const QUrl url = build_endpoint_url(
-        QStringLiteral("%1:batchEmbedContents").arg(QString::fromUtf8(kEmbeddingModelResource)),
-        current_key);
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setTransferTimeout(20000);
+    QNetworkRequest req;
+    QByteArray body;
+    if (provider == LlmProvider::OpenRouter) {
+        const QUrl url(openrouter_base_url() + QStringLiteral("/embeddings"));
+        req = make_openrouter_request(url, current_key, 20000);
+        body = build_openrouter_embed_batch_body(texts, openrouter_model, kEmbeddingDim);
+    } else {
+        const QUrl url = build_endpoint_url(
+            QStringLiteral("%1:batchEmbedContents").arg(QString::fromUtf8(kEmbeddingModelResource)),
+            current_key);
+        req = QNetworkRequest(url);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        req.setTransferTimeout(20000);
+        body = build_embed_batch_body(texts, kEmbeddingDim);
+    }
 
     const int expected_count = static_cast<int>(texts.size());
-    const QByteArray body = build_embed_batch_body(texts, kEmbeddingDim);
     QNetworkReply* reply = nam_->post(req, body);
     track_reply(reply);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, tried_keys = std::move(tried_keys), current_key, texts, expected_count,
+            [this, reply, provider, tried_keys = std::move(tried_keys), current_key, texts,
+             openrouter_model, allow_openrouter_fallback, expected_count,
              cb = std::move(callback)]() mutable {
                 untrack_reply(reply);
                 const auto err_code = reply->error();
@@ -680,19 +966,30 @@ void GeminiClient::dispatch_embed_queries(
                 if (err_code == QNetworkReply::OperationCanceledError) {
                     return;
                 }
+                if (provider == LlmProvider::OpenRouter && allow_openrouter_fallback &&
+                    status == 404) {
+                    dispatch_embed_queries(
+                        provider, std::move(tried_keys), current_key, texts,
+                        QString::fromUtf8(kOpenRouterEmbeddingFallbackModel), false, std::move(cb));
+                    return;
+                }
                 if (err_code != QNetworkReply::NoError || status < 200 || status >= 300) {
                     if (is_rate_limit_or_quota_error(status, payload)) {
+                        const ApiService svc = (provider == LlmProvider::OpenRouter)
+                                                   ? ApiService::OpenRouter
+                                                   : ApiService::Gemini;
                         SecretStore::report_key_rate_limited(
-                            ApiService::Gemini, current_key, quota_cooldown_seconds(payload));
-                        if (auto next_key = pick_next_untried_gemini_key(tried_keys)) {
+                            svc, current_key, quota_cooldown_seconds(payload));
+                        if (auto next_key = pick_next_untried_key(provider, tried_keys)) {
                             tried_keys.push_back(*next_key);
                             dispatch_embed_queries(
-                                std::move(tried_keys), *next_key, texts, std::move(cb));
+                                provider, std::move(tried_keys), *next_key, texts,
+                                openrouter_model, allow_openrouter_fallback, std::move(cb));
                             return;
                         }
                     }
-                    cb(std::unexpected(
-                        extract_api_error_message(status, payload, net_err, current_key)));
+                    cb(std::unexpected(extract_api_error_message(
+                        status, payload, net_err, current_key, provider)));
                     return;
                 }
                 cb(parse_embed_batch_response(payload, expected_count, kEmbeddingDim));
@@ -704,34 +1001,56 @@ void GeminiClient::synthesize_answer(
     const QString& raw_query,
     const std::vector<AiCandidateSummary>& candidates,
     std::function<void(std::expected<AiAnswerSynthesis, QString>)> callback) {
+    synthesize_answer(detect_provider_for_key(api_key), api_key, raw_query, candidates,
+                      std::move(callback));
+}
+
+void GeminiClient::synthesize_answer(
+    LlmProvider provider,
+    const QString& api_key,
+    const QString& raw_query,
+    const std::vector<AiCandidateSummary>& candidates,
+    std::function<void(std::expected<AiAnswerSynthesis, QString>)> callback) {
     if (candidates.empty()) {
         callback(AiAnswerSynthesis{});
         return;
     }
     const QString clean = api_key.trimmed();
-    dispatch_synthesize_answer({clean}, clean, raw_query, candidates, std::move(callback));
+    dispatch_synthesize_answer(provider, {clean}, clean, raw_query, candidates,
+                               std::move(callback));
 }
 
 void GeminiClient::dispatch_synthesize_answer(
+    LlmProvider provider,
     std::vector<QString> tried_keys,
     const QString& current_key,
     const QString& raw_query,
     const std::vector<AiCandidateSummary>& candidates,
     std::function<void(std::expected<AiAnswerSynthesis, QString>)> callback) {
-    const QUrl url = build_endpoint_url(
-        QStringLiteral("models/%1:generateContent").arg(QString::fromUtf8(kDefaultLlmModel)),
-        current_key);
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setTransferTimeout(18000);
+    QNetworkRequest req;
+    QByteArray body;
+    if (provider == LlmProvider::OpenRouter) {
+        const QString model =
+            openrouter_model_or_default("OPENROUTER_MODEL", kOpenRouterDefaultLlmModel);
+        const QUrl url(openrouter_base_url() + QStringLiteral("/chat/completions"));
+        req = make_openrouter_request(url, current_key, 18000);
+        body = build_openrouter_synthesize_answer_body(raw_query, candidates, model);
+    } else {
+        const QUrl url = build_endpoint_url(
+            QStringLiteral("models/%1:generateContent").arg(QString::fromUtf8(kDefaultLlmModel)),
+            current_key);
+        req = QNetworkRequest(url);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        req.setTransferTimeout(18000);
+        body = build_synthesize_answer_body(raw_query, candidates);
+    }
 
-    const QByteArray body = build_synthesize_answer_body(raw_query, candidates);
     QNetworkReply* reply = nam_->post(req, body);
     track_reply(reply);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, tried_keys = std::move(tried_keys), current_key, raw_query, candidates,
-             cb = std::move(callback)]() mutable {
+            [this, reply, provider, tried_keys = std::move(tried_keys), current_key, raw_query,
+             candidates, cb = std::move(callback)]() mutable {
                 untrack_reply(reply);
                 const auto err_code = reply->error();
                 const int status =
@@ -745,18 +1064,21 @@ void GeminiClient::dispatch_synthesize_answer(
                 }
                 if (err_code != QNetworkReply::NoError || status < 200 || status >= 300) {
                     if (is_rate_limit_or_quota_error(status, payload)) {
+                        const ApiService svc = (provider == LlmProvider::OpenRouter)
+                                                   ? ApiService::OpenRouter
+                                                   : ApiService::Gemini;
                         SecretStore::report_key_rate_limited(
-                            ApiService::Gemini, current_key, quota_cooldown_seconds(payload));
-                        if (auto next_key = pick_next_untried_gemini_key(tried_keys)) {
+                            svc, current_key, quota_cooldown_seconds(payload));
+                        if (auto next_key = pick_next_untried_key(provider, tried_keys)) {
                             tried_keys.push_back(*next_key);
                             dispatch_synthesize_answer(
-                                std::move(tried_keys), *next_key, raw_query, candidates,
+                                provider, std::move(tried_keys), *next_key, raw_query, candidates,
                                 std::move(cb));
                             return;
                         }
                     }
-                    cb(std::unexpected(
-                        extract_api_error_message(status, payload, net_err, current_key)));
+                    cb(std::unexpected(extract_api_error_message(
+                        status, payload, net_err, current_key, provider)));
                     return;
                 }
                 cb(parse_synthesize_answer_response(payload));
@@ -765,21 +1087,33 @@ void GeminiClient::dispatch_synthesize_answer(
 
 void GeminiClient::test_api_key(const QString& api_key,
                                 std::function<void(std::expected<QString, QString>)> callback) {
+    test_api_key(detect_provider_for_key(api_key), api_key, std::move(callback));
+}
+
+void GeminiClient::test_api_key(LlmProvider provider,
+                                const QString& api_key,
+                                std::function<void(std::expected<QString, QString>)> callback) {
     const QString clean_key = api_key.trimmed();
     if (clean_key.isEmpty()) {
         callback(std::unexpected(QStringLiteral("API key is empty")));
         return;
     }
 
-    const QUrl url = build_endpoint_url(QString::fromUtf8(kEmbeddingModelResource), clean_key);
-    QNetworkRequest req(url);
-    req.setTransferTimeout(10000);
+    QNetworkRequest req;
+    if (provider == LlmProvider::OpenRouter) {
+        const QUrl url(openrouter_base_url() + QStringLiteral("/key"));
+        req = make_openrouter_request(url, clean_key, 10000, false);
+    } else {
+        const QUrl url = build_endpoint_url(QString::fromUtf8(kEmbeddingModelResource), clean_key);
+        req = QNetworkRequest(url);
+        req.setTransferTimeout(10000);
+    }
 
     QNetworkReply* reply = nam_->get(req);
     track_reply(reply);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, clean_key, cb = std::move(callback)]() mutable {
+            [this, reply, provider, clean_key, cb = std::move(callback)]() mutable {
                 untrack_reply(reply);
                 const auto err_code = reply->error();
                 const int status =
@@ -792,11 +1126,25 @@ void GeminiClient::test_api_key(const QString& api_key,
                     return;
                 }
                 if (err_code != QNetworkReply::NoError || status < 200 || status >= 300) {
-                    cb(std::unexpected(
-                        extract_api_error_message(status, payload, net_err, clean_key)));
+                    cb(std::unexpected(extract_api_error_message(
+                        status, payload, net_err, clean_key, provider)));
                     return;
                 }
                 const QJsonDocument doc = QJsonDocument::fromJson(payload);
+                if (provider == LlmProvider::OpenRouter) {
+                    const QString lbl = doc.object()
+                                            .value(QStringLiteral("data"))
+                                            .toObject()
+                                            .value(QStringLiteral("label"))
+                                            .toString()
+                                            .trimmed();
+                    if (!lbl.isEmpty()) {
+                        cb(QStringLiteral("Valid OpenRouter API key (%1)").arg(lbl));
+                    } else {
+                        cb(QStringLiteral("Valid OpenRouter API key"));
+                    }
+                    return;
+                }
                 const QString display =
                     doc.object().value(QStringLiteral("displayName")).toString().trimmed();
                 if (!display.isEmpty()) {
@@ -807,16 +1155,19 @@ void GeminiClient::test_api_key(const QString& api_key,
             });
 }
 
-QByteArray GeminiClient::build_doi_search_grounding_body(const QString& doi,
-                                                         const QString& title_hint,
-                                                         const QString& author_hint) {
+namespace {
+
+[[nodiscard]] QString build_doi_search_prompt(const QString& doi,
+                                              const QString& title_hint,
+                                              const QString& author_hint) {
     QStringList hints;
     const QString norm_doi = normalize_doi(doi);
     if (!norm_doi.isEmpty()) {
         hints.append(QStringLiteral("- DOI: %1").arg(norm_doi));
     }
     const QString clean_title = title_hint.trimmed();
-    if (!clean_title.isEmpty() && clean_title.compare(QStringLiteral("Untitled"), Qt::CaseInsensitive) != 0) {
+    if (!clean_title.isEmpty() &&
+        clean_title.compare(QStringLiteral("Untitled"), Qt::CaseInsensitive) != 0) {
         hints.append(QStringLiteral("- Title: %1").arg(clean_title));
     }
     const QString clean_author = author_hint.trimmed();
@@ -824,27 +1175,35 @@ QByteArray GeminiClient::build_doi_search_grounding_body(const QString& doi,
         hints.append(QStringLiteral("- Author: %1").arg(clean_author));
     }
 
-    const QString prompt = QStringLiteral(
-        "Use Google Search to find the authoritative publisher or academic catalog page for this publication:\n"
-        "%1\n\n"
-        "Rules:\n"
-        "1. Only report facts directly supported by search results. Never fabricate or guess authors, titles, venues, or years.\n"
-        "2. If you cannot verify the exact publication from search results, return {\"found\": false}.\n"
-        "3. Return ONLY a single raw JSON object (no markdown fences or commentary) matching this schema:\n"
-        "{\n"
-        "  \"found\": true,\n"
-        "  \"title\": \"Exact paper or chapter title\",\n"
-        "  \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n"
-        "  \"publication_date\": \"YYYY-MM-DD or YYYY-MM or YYYY or null\",\n"
-        "  \"year\": 1983,\n"
-        "  \"venue\": \"Journal, conference, or book/proceedings title or null\",\n"
-        "  \"publisher\": \"Publisher organization or null\",\n"
-        "  \"doi\": \"10.xxxx/... or null\",\n"
-        "  \"arxiv_id\": \"arXiv ID or null\",\n"
-        "  \"author_keywords\": [\"keyword1\"],\n"
-        "  \"abstract_text\": \"Abstract text if found, else null\"\n"
-        "}")
-                               .arg(hints.join(QLatin1Char('\n')));
+    return QStringLiteral(
+               "Use Google Search to find the authoritative publisher or academic catalog page for this publication:\n"
+               "%1\n\n"
+               "Rules:\n"
+               "1. Only report facts directly supported by search results. Never fabricate or guess authors, titles, venues, or years.\n"
+               "2. If you cannot verify the exact publication from search results, return {\"found\": false}.\n"
+               "3. Return ONLY a single raw JSON object (no markdown fences or commentary) matching this schema:\n"
+               "{\n"
+               "  \"found\": true,\n"
+               "  \"title\": \"Exact paper or chapter title\",\n"
+               "  \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n"
+               "  \"publication_date\": \"YYYY-MM-DD or YYYY-MM or YYYY or null\",\n"
+               "  \"year\": 1983,\n"
+               "  \"venue\": \"Journal, conference, or book/proceedings title or null\",\n"
+               "  \"publisher\": \"Publisher organization or null\",\n"
+               "  \"doi\": \"10.xxxx/... or null\",\n"
+               "  \"arxiv_id\": \"arXiv ID or null\",\n"
+               "  \"author_keywords\": [\"keyword1\"],\n"
+               "  \"abstract_text\": \"Abstract text if found, else null\"\n"
+               "}")
+        .arg(hints.join(QLatin1Char('\n')));
+}
+
+}  // namespace
+
+QByteArray GeminiClient::build_doi_search_grounding_body(const QString& doi,
+                                                         const QString& title_hint,
+                                                         const QString& author_hint) {
+    const QString prompt = build_doi_search_prompt(doi, title_hint, author_hint);
 
     QJsonObject text_part;
     text_part.insert(QStringLiteral("text"), prompt);
@@ -867,10 +1226,19 @@ QByteArray GeminiClient::build_doi_search_grounding_body(const QString& doi,
     return QJsonDocument(payload).toJson(QJsonDocument::Compact);
 }
 
+QByteArray GeminiClient::build_openrouter_doi_search_grounding_body(const QString& doi,
+                                                                    const QString& title_hint,
+                                                                    const QString& author_hint,
+                                                                    const QString& model) {
+    return make_openrouter_chat_payload(
+        model, build_doi_search_prompt(doi, title_hint, author_hint), 0.1, false, true);
+}
+
 std::expected<std::optional<CrossRefWork>, QString>
 GeminiClient::parse_doi_search_grounding_response(const QByteArray& body,
                                                   const QString& expected_doi) {
-    auto obj_res = extract_gemini_candidate_json(body);
+    bool is_openrouter = false;
+    auto obj_res = extract_llm_candidate_json(body, &is_openrouter);
     if (!obj_res) {
         return std::unexpected(obj_res.error());
     }
@@ -910,7 +1278,8 @@ GeminiClient::parse_doi_search_grounding_response(const QByteArray& body,
     CrossRefWork work;
     work.doi = resolved_doi;
     work.title = title;
-    work.source_name = QStringLiteral("Gemini (Google Search)");
+    work.source_name = is_openrouter ? QStringLiteral("OpenRouter (Web Search)")
+                                     : QStringLiteral("Gemini (Google Search)");
     work.publication_date =
         clean_nullable_json_string(obj.value(QStringLiteral("publication_date")))
             .value_or(QString());
@@ -979,6 +1348,17 @@ void GeminiClient::lookup_doi_with_search(
     const QString& title_hint,
     const QString& author_hint,
     std::function<void(std::expected<std::optional<CrossRefWork>, QString>)> callback) {
+    lookup_doi_with_search(detect_provider_for_key(api_key), api_key, doi, title_hint, author_hint,
+                           std::move(callback));
+}
+
+void GeminiClient::lookup_doi_with_search(
+    LlmProvider provider,
+    const QString& api_key,
+    const QString& doi,
+    const QString& title_hint,
+    const QString& author_hint,
+    std::function<void(std::expected<std::optional<CrossRefWork>, QString>)> callback) {
     const QString norm_doi = normalize_doi(doi);
     if (norm_doi.isEmpty()) {
         callback(std::optional<CrossRefWork>{std::nullopt});
@@ -986,13 +1366,23 @@ void GeminiClient::lookup_doi_with_search(
     }
 
     const QString clean = api_key.trimmed();
-    const QByteArray body = build_doi_search_grounding_body(norm_doi, title_hint, author_hint);
-    dispatch_doi_search_grounding({clean}, clean, norm_doi, body,
-                                  QString::fromUtf8(kGroundedSearchModel), true,
-                                  std::move(callback));
+    if (provider == LlmProvider::OpenRouter) {
+        const QString model =
+            openrouter_model_or_default("OPENROUTER_SEARCH_MODEL", kOpenRouterGroundedSearchModel);
+        const QByteArray body =
+            build_openrouter_doi_search_grounding_body(norm_doi, title_hint, author_hint, model);
+        dispatch_doi_search_grounding(provider, {clean}, clean, norm_doi, body, model, false,
+                                      std::move(callback));
+    } else {
+        const QByteArray body = build_doi_search_grounding_body(norm_doi, title_hint, author_hint);
+        dispatch_doi_search_grounding(provider, {clean}, clean, norm_doi, body,
+                                      QString::fromUtf8(kGroundedSearchModel), true,
+                                      std::move(callback));
+    }
 }
 
 void GeminiClient::dispatch_doi_search_grounding(
+    LlmProvider provider,
     std::vector<QString> tried_keys,
     const QString& current_key,
     const QString& expected_doi,
@@ -1000,18 +1390,24 @@ void GeminiClient::dispatch_doi_search_grounding(
     const QString& model,
     bool allow_fallback_model,
     std::function<void(std::expected<std::optional<CrossRefWork>, QString>)> callback) {
-    const QUrl url =
-        build_endpoint_url(QStringLiteral("models/%1:generateContent").arg(model), current_key);
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    req.setTransferTimeout(25000);
+    QNetworkRequest req;
+    if (provider == LlmProvider::OpenRouter) {
+        const QUrl url(openrouter_base_url() + QStringLiteral("/chat/completions"));
+        req = make_openrouter_request(url, current_key, 25000);
+    } else {
+        const QUrl url =
+            build_endpoint_url(QStringLiteral("models/%1:generateContent").arg(model), current_key);
+        req = QNetworkRequest(url);
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        req.setTransferTimeout(25000);
+    }
 
     QNetworkReply* reply = nam_->post(req, body);
     track_reply(reply);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, tried_keys = std::move(tried_keys), current_key, expected_doi, body,
-             model, allow_fallback_model, cb = std::move(callback)]() mutable {
+            [this, reply, provider, tried_keys = std::move(tried_keys), current_key, expected_doi,
+             body, model, allow_fallback_model, cb = std::move(callback)]() mutable {
                 untrack_reply(reply);
                 const auto err_code = reply->error();
                 const int status =
@@ -1023,34 +1419,37 @@ void GeminiClient::dispatch_doi_search_grounding(
                 if (err_code == QNetworkReply::OperationCanceledError) {
                     return;
                 }
-                if (allow_fallback_model && status == 404) {
+                if (provider == LlmProvider::Gemini && allow_fallback_model && status == 404) {
                     dispatch_doi_search_grounding(
-                        std::move(tried_keys), current_key, expected_doi, body,
+                        provider, std::move(tried_keys), current_key, expected_doi, body,
                         QString::fromUtf8(kDefaultLlmModel), false, std::move(cb));
                     return;
                 }
                 if (err_code != QNetworkReply::NoError || status < 200 || status >= 300) {
                     if (is_rate_limit_or_quota_error(status, payload)) {
+                        const ApiService svc = (provider == LlmProvider::OpenRouter)
+                                                   ? ApiService::OpenRouter
+                                                   : ApiService::Gemini;
                         SecretStore::report_key_rate_limited(
-                            ApiService::Gemini, current_key, quota_cooldown_seconds(payload));
-                        if (auto next_key = pick_next_untried_gemini_key(tried_keys)) {
+                            svc, current_key, quota_cooldown_seconds(payload));
+                        if (auto next_key = pick_next_untried_key(provider, tried_keys)) {
                             tried_keys.push_back(*next_key);
                             dispatch_doi_search_grounding(
-                                std::move(tried_keys), *next_key, expected_doi, body, model,
-                                allow_fallback_model, std::move(cb));
+                                provider, std::move(tried_keys), *next_key, expected_doi, body,
+                                model, allow_fallback_model, std::move(cb));
                             return;
                         }
                     }
-                    cb(std::unexpected(
-                        extract_api_error_message(status, payload, net_err, current_key)));
+                    cb(std::unexpected(extract_api_error_message(
+                        status, payload, net_err, current_key, provider)));
                     return;
                 }
 
                 auto parsed = parse_doi_search_grounding_response(payload, expected_doi);
-                if (!parsed && allow_fallback_model &&
+                if (provider == LlmProvider::Gemini && !parsed && allow_fallback_model &&
                     parsed.error().contains(QStringLiteral("Missing candidate parts"))) {
                     dispatch_doi_search_grounding(
-                        std::move(tried_keys), current_key, expected_doi, body,
+                        provider, std::move(tried_keys), current_key, expected_doi, body,
                         QString::fromUtf8(kDefaultLlmModel), false, std::move(cb));
                     return;
                 }

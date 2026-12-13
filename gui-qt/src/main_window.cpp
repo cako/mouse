@@ -3116,8 +3116,8 @@ void MainWindow::run_ai_search() {
         return;
     }
 
-    const auto api_key = GeminiClient::discover_api_key();
-    if (!api_key.has_value()) {
+    const auto cred = GeminiClient::discover_llm_credential();
+    if (!cred.has_value()) {
         if (ai_search_gen_) {
             ai_search_gen_->fetch_add(1, std::memory_order_relaxed);
         }
@@ -3125,13 +3125,13 @@ void MainWindow::run_ai_search() {
         const ThemeTokens& tokens = ThemeManager::instance().tokens();
         show_ai_banner_message(
             QStringLiteral("lexical"), QStringLiteral("AI SETUP"),
-            QStringLiteral("Gemini API key not configured."),
-            QStringLiteral("Set <code>GEMINI_API_KEY</code> or save it securely in your OS keyring: "
+            QStringLiteral("LLM API key not configured."),
+            QStringLiteral("Set <code>OPENROUTER_API_KEY</code> or <code>GEMINI_API_KEY</code>, or save one securely in your OS keyring: "
                            "<a href=\"mouse-action:api-keys\" style=\"color:%1; font-weight:600; "
                            "text-decoration:underline;\">Configure API Key...</a>")
                 .arg(tokens.link.name()));
         statusBar()->showMessage(
-            QStringLiteral("AI Search requires a Gemini API key (Settings -> API Keys...)"), 5000);
+            QStringLiteral("AI Search requires an OpenRouter or Gemini API key (Settings -> API Keys...)"), 5000);
         return;
     }
 
@@ -3147,7 +3147,9 @@ void MainWindow::run_ai_search() {
 
     const QString clean_question = split.clean_question;
     const std::string explicit_filters = split.explicit_filter_query;
-    const QString key = *api_key;
+    ai_search_provider_ = cred->provider;
+    const LlmProvider provider = cred->provider;
+    const QString key = cred->api_key;
 
     show_ai_banner_message(
         QStringLiteral("ai"), QStringLiteral("AI SEARCH"),
@@ -3156,7 +3158,7 @@ void MainWindow::run_ai_search() {
 
     QPointer<MainWindow> owner(this);
     gemini_client_->understand_query(
-        key, clean_question,
+        provider, key, clean_question,
         [owner, gen, key, clean_question, explicit_filters](
             std::expected<AiQueryUnderstanding, QString> u_res) {
             if (owner.isNull() || !owner->ai_search_gen_ ||
@@ -3226,7 +3228,7 @@ void MainWindow::start_ai_embedding_stage(std::uint64_t gen,
 
     QPointer<MainWindow> owner(this);
     gemini_client_->embed_queries(
-        api_key, missing_texts,
+        ai_search_provider_, api_key, missing_texts,
         [owner, gen, api_key, clean_question, explicit_filter_query, understanding,
          desired_texts, missing_indices, cached_vectors = std::move(vectors)](
             std::expected<std::vector<std::vector<float>>, QString> emb_res) mutable {
@@ -3437,7 +3439,7 @@ void MainWindow::start_ai_synthesis_stage(std::uint64_t gen,
 
     QPointer<MainWindow> owner(this);
     gemini_client_->synthesize_answer(
-        api_key, clean_question, candidates,
+        ai_search_provider_, api_key, clean_question, candidates,
         [owner, gen, candidate_refs = std::move(candidate_refs)](
             std::expected<AiAnswerSynthesis, QString> synth_res) mutable {
             if (owner.isNull() || !owner->ai_search_gen_ ||

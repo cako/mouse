@@ -18,6 +18,7 @@ enum class SecretSource {
 
 enum class ApiService {
     Gemini,
+    OpenRouter,
     OpenAlex,
     SemanticScholar,
 };
@@ -40,6 +41,11 @@ struct ResolvedKeyEntry {
     QString source_detail;
 };
 
+struct ResolvedLlmSecret {
+    ApiService service = ApiService::Gemini;
+    ResolvedSecret secret;
+};
+
 /// Cross-platform encrypted API key storage (FreeDesktop Secret Service, macOS Keychain,
 /// Windows Credential Manager) with `~/.mouse/.env` (`0600`) fallback.
 class SecretStore {
@@ -47,6 +53,8 @@ public:
     static constexpr const char* kServiceName = "mouse";
     static constexpr const char* kGeminiAccount = "gemini_api_key";
     static constexpr const char* kGeminiLabel = "Mouse - Gemini API Key";
+    static constexpr const char* kOpenRouterAccount = "openrouter_api_key";
+    static constexpr const char* kOpenRouterLabel = "Mouse - OpenRouter API Key";
     static constexpr const char* kOpenAlexAccount = "openalex_api_key";
     static constexpr const char* kOpenAlexLabel = "Mouse - OpenAlex API Key";
     static constexpr const char* kSemanticScholarAccount = "semantic_scholar_api_key";
@@ -196,6 +204,32 @@ public:
     /// Removes stored Gemini API key entries from both the OS keyring and `~/.mouse/.env`.
     [[nodiscard]] static std::expected<void, QString> clear_gemini_api_key(
         bool allow_keyring = true);
+
+    /// Resolves the OpenRouter API key in order: env (`OPENROUTER_API_KEY`) -> OS keyring -> `.env` files.
+    [[nodiscard]] static ResolvedSecret resolve_openrouter_api_key(
+        const std::vector<std::filesystem::path>& extra_env_files = {},
+        bool allow_keyring = true);
+
+    /// Saves the OpenRouter API key to the OS keyring (preferred) or `~/.mouse/.env` fallback.
+    [[nodiscard]] static std::expected<SecretSource, QString> save_openrouter_api_key(
+        const QString& api_key,
+        bool allow_keyring = true);
+
+    /// Removes stored OpenRouter API key entries from both the OS keyring and `~/.mouse/.env`.
+    [[nodiscard]] static std::expected<void, QString> clear_openrouter_api_key(
+        bool allow_keyring = true);
+
+    /// Resolves the best available LLM credential across OpenRouter and Gemini.
+    /// Respects `MOUSE_LLM_PROVIDER` (`"openrouter"` / `"gemini"`), then checks
+    /// `Environment > OS Keyring > .env` (preferring OpenRouter on tier ties unless rate-limited).
+    [[nodiscard]] static ResolvedLlmSecret resolve_llm_api_key(
+        const std::vector<std::filesystem::path>& extra_env_files = {},
+        bool allow_keyring = true);
+
+    /// Reads an optional non-secret config variable (e.g. `OPENROUTER_MODEL`) from env or `.env`.
+    [[nodiscard]] static std::optional<QString> resolve_config_var(
+        const QString& var_name,
+        const std::vector<std::filesystem::path>& extra_env_files = {});
 
     /// Resolves the OpenAlex API key in order: env (`OPENALEX_API_KEY`) -> OS keyring -> `.env` files.
     [[nodiscard]] static ResolvedSecret resolve_openalex_api_key(

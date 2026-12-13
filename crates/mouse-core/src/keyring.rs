@@ -1,7 +1,7 @@
 //! OS keyring credential resolution via FreeDesktop Secret Service.
 //!
-//! Reads the Gemini API key pool stored by `mouse-gui-qt` (or `mouse-cli`)
-//! under service `"mouse"` and username `"gemini_api_key"`.
+//! Reads API key pools stored by `mouse-gui-qt` (or `mouse-cli`)
+//! under service `"mouse"` and usernames `"gemini_api_key"` / `"openrouter_api_key"`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -72,18 +72,29 @@ pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Reads the active Gemini API key from the OS keyring (FreeDesktop Secret Service).
+/// Reads the active API key for `username` from the OS keyring (FreeDesktop Secret Service).
 ///
 /// Queries the default collection for attributes matching `mouse-gui-qt`'s `SecretStore`:
-/// `application = "mouse"`, `service = "mouse"`, `username = "gemini_api_key"`.
+/// `application = "mouse"`, `service = "mouse"`, `username = <username>`.
 ///
 /// Returns `None` and logs at `tracing::debug!` on any error (D-Bus unavailable,
 /// collection locked, item missing, or invalid payload).
-pub fn read_keyring_gemini_key() -> Option<String> {
-    crate::http_client::run_blocking_safe(read_keyring_gemini_key_blocking)
+pub fn read_keyring_key(username: &str) -> Option<String> {
+    let uname = username.to_string();
+    crate::http_client::run_blocking_safe(move || read_keyring_key_blocking(&uname))
 }
 
-fn read_keyring_gemini_key_blocking() -> Option<String> {
+/// Reads the active Gemini API key from the OS keyring (`username = "gemini_api_key"`).
+pub fn read_keyring_gemini_key() -> Option<String> {
+    read_keyring_key("gemini_api_key")
+}
+
+/// Reads the active OpenRouter API key from the OS keyring (`username = "openrouter_api_key"`).
+pub fn read_keyring_openrouter_key() -> Option<String> {
+    read_keyring_key("openrouter_api_key")
+}
+
+fn read_keyring_key_blocking(username: &str) -> Option<String> {
     let ss = match SecretService::connect(EncryptionType::Dh) {
         Ok(ss) => ss,
         Err(e) => {
@@ -117,7 +128,7 @@ fn read_keyring_gemini_key_blocking() -> Option<String> {
     let mut attrs = HashMap::new();
     attrs.insert("application", "mouse");
     attrs.insert("service", "mouse");
-    attrs.insert("username", "gemini_api_key");
+    attrs.insert("username", username);
 
     let items = match collection.search_items(attrs) {
         Ok(items) => items,
@@ -128,7 +139,7 @@ fn read_keyring_gemini_key_blocking() -> Option<String> {
     };
 
     let Some(item) = items.into_iter().next() else {
-        tracing::debug!("OS keyring has no entry for mouse/gemini_api_key");
+        tracing::debug!("OS keyring has no entry for mouse/{username}");
         return None;
     };
 

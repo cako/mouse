@@ -947,15 +947,21 @@ void DoiCrossRefDialog::start_gemini_search_fallback(std::uint64_t generation) {
         return;
     }
 
-    const ResolvedSecret gemini_secret = SecretStore::resolve_gemini_api_key();
-    if (gemini_secret.value.isEmpty()) {
+    const ResolvedLlmSecret llm_secret = SecretStore::resolve_llm_api_key();
+    if (llm_secret.secret.value.isEmpty()) {
         finish_fetch_failure();
         return;
     }
 
+    const LlmProvider provider = (llm_secret.service == ApiService::OpenRouter)
+                                     ? LlmProvider::OpenRouter
+                                     : GeminiClient::detect_provider_for_key(llm_secret.secret.value);
+    const QString search_label = (provider == LlmProvider::OpenRouter)
+                                     ? QStringLiteral("OpenRouter (Web Search)")
+                                     : QStringLiteral("Gemini (Google Search)");
+
     tried_gemini_search_ = true;
-    set_status(QStringLiteral(
-        "All 5 scholarly sources failed. Trying Gemini (Google Search Grounding)..."));
+    set_status(QStringLiteral("All 5 scholarly sources failed. Trying %1...").arg(search_label));
 
     QString title_hint = details_.title.trimmed();
     if (title_hint.compare(QStringLiteral("Untitled"), Qt::CaseInsensitive) == 0) {
@@ -967,8 +973,9 @@ void DoiCrossRefDialog::start_gemini_search_fallback(std::uint64_t generation) {
     }
 
     gemini_client_->lookup_doi_with_search(
-        gemini_secret.value, active_fetch_id_, title_hint, author_hint,
-        [this, generation](std::expected<std::optional<CrossRefWork>, QString> res) {
+        provider, llm_secret.secret.value, active_fetch_id_, title_hint, author_hint,
+        [this, generation, search_label](
+            std::expected<std::optional<CrossRefWork>, QString> res) {
             if (generation != fetch_generation_) {
                 return;
             }
@@ -978,17 +985,16 @@ void DoiCrossRefDialog::start_gemini_search_fallback(std::uint64_t generation) {
                     fetched_work_->doi = active_fetch_id_;
                 }
                 if (fetched_work_->source_name.isEmpty()) {
-                    fetched_work_->source_name = QStringLiteral("Gemini (Google Search)");
+                    fetched_work_->source_name = search_label;
                 }
                 finalize_fetch_success();
                 return;
             }
             if (res && !res->has_value()) {
-                attempt_errors_.append(QStringLiteral("Gemini (Google Search): not found"));
+                attempt_errors_.append(QStringLiteral("%1: not found").arg(search_label));
             } else if (!res) {
                 all_404_ = false;
-                attempt_errors_.append(
-                    QStringLiteral("Gemini (Google Search): %1").arg(res.error()));
+                attempt_errors_.append(QStringLiteral("%1: %2").arg(search_label, res.error()));
             }
             finish_fetch_failure();
         });

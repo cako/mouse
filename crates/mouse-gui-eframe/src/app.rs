@@ -46,6 +46,7 @@ pub struct MouseApp {
     last_rescan_time: Option<Instant>,
     last_import_time: Option<(String, Instant)>,
     gemini_key_detected: bool,
+    llm_provider_label: Option<&'static str>,
     mathpix_key_detected: bool,
     clipboard: Option<Clipboard>,
     starred_ids: Vec<String>,
@@ -85,10 +86,11 @@ impl MouseApp {
         let filtered_indices = (0..count).collect();
         let selected_document_id = documents.first().map(|a| a.id.clone());
 
-        // Check for Gemini & Mathpix API keys in env or .env
+        // Check for OpenRouter / Gemini & Mathpix API keys
         let env_content = std::fs::read_to_string(".env").unwrap_or_default();
-        let gemini_key_detected =
-            std::env::var("GEMINI_API_KEY").is_ok() || env_content.contains("GEMINI_API_KEY=");
+        let llm_cred = mouse_core::find_llm_credential();
+        let gemini_key_detected = llm_cred.is_some();
+        let llm_provider_label = llm_cred.map(|c| c.provider.display_name());
         let mathpix_key_detected =
             std::env::var("MATHPIX_API_KEY").is_ok() || env_content.contains("MATHPIX_API_KEY=");
 
@@ -117,6 +119,7 @@ impl MouseApp {
             last_rescan_time: None,
             last_import_time: None,
             gemini_key_detected,
+            llm_provider_label,
             mathpix_key_detected,
             clipboard,
             starred_ids: Vec::new(),
@@ -645,11 +648,15 @@ impl MouseApp {
                     self.rescan();
                 }
 
-                // Gemini & Mathpix API key status pills
+                // LLM & Mathpix API key status pills
                 if self.gemini_key_detected {
+                    let pill_label = match self.llm_provider_label {
+                        Some("OpenRouter") => "● OpenRouter Active",
+                        _ => "● Gemini Active",
+                    };
                     render_pill(
                         ui,
-                        "● Gemini Active",
+                        pill_label,
                         colors.success,
                         colors.bg_surface,
                         colors.border,
@@ -1838,9 +1845,12 @@ impl MouseApp {
                 .show(ui, |ui| {
                     render_submodule_status(
                         ui,
-                        "Google Gemini 2.0 / 1.5",
+                        match self.llm_provider_label {
+                            Some("OpenRouter") => "OpenRouter (Gemini 2.5)",
+                            _ => "Google Gemini 2.0 / 1.5",
+                        },
                         if self.gemini_key_detected {
-                            "Key Present in .env"
+                            "Key Configured"
                         } else {
                             "Missing Key"
                         },

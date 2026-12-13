@@ -2,7 +2,7 @@ use crate::arxiv::ArxivClient;
 use crate::crossref::CrossRefClient;
 use crate::db::Database;
 use crate::isbn::IsbnClient;
-use crate::llm_extractor::{GeminiExtractor, LlmExtractedMetadata};
+use crate::llm_extractor::{GeminiExtractor, LlmExtractedMetadata, LlmProvider};
 use crate::model::{
     Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
     ReferenceNode,
@@ -430,9 +430,19 @@ impl MetadataEngine {
         &self.db
     }
 
-    /// Returns true if a Gemini API key was found for `gemini-embedding-2`.
+    /// Returns true if an LLM credential (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`) was found.
     pub fn has_embedding_client(&self) -> bool {
         self.embedder.is_some()
+    }
+
+    /// Returns the active LLM provider name (`"OpenRouter"` or `"Gemini"`), if configured.
+    pub fn llm_provider_name(&self) -> Option<&'static str> {
+        self.llm.as_ref().map(|l| l.provider_name())
+    }
+
+    /// Returns the active embedding provider name (`"OpenRouter"` or `"Gemini"`), if configured.
+    pub fn embedding_provider_name(&self) -> Option<&'static str> {
+        self.embedder.as_ref().map(|e| e.provider_name())
     }
 
     /// Primary processing pipeline for a single document file or collection of files.
@@ -1513,8 +1523,13 @@ impl MetadataEngine {
                         updated.isbn.as_deref(),
                     ) {
                         Ok(Some(grounded)) => {
+                            let src_label = if llm.provider() == LlmProvider::OpenRouter {
+                                "OpenRouter (Web Search)"
+                            } else {
+                                "Gemini (Google Search)"
+                            };
                             apply_grounded_llm_metadata_to_doc(&mut updated, grounded);
-                            sources.push("Gemini (Google Search)".to_string());
+                            sources.push(src_label.to_string());
                             resolved = true;
                             resolved_via_gemini_search = true;
                         }
@@ -1546,12 +1561,17 @@ impl MetadataEngine {
 
                 // 4b. PDF text LLM extraction fallback
                 if !resolved && updated.file_path.exists() {
-                    tracing::info!("Identifiers unresolved; routing document to Gemini Flash...");
+                    let llm_src = if llm.provider() == LlmProvider::OpenRouter {
+                        "OpenRouter LLM"
+                    } else {
+                        "Gemini LLM"
+                    };
+                    tracing::info!("Identifiers unresolved; routing document to {llm_src}...");
                     match self.extract_with_llm(&updated) {
                         Ok(gemini_doc) => {
                             return Ok(EnrichmentReport {
                                 document: gemini_doc,
-                                sources: vec!["Gemini LLM".to_string()],
+                                sources: vec![llm_src.to_string()],
                             });
                         }
                         Err(e) => {
@@ -1759,10 +1779,15 @@ impl MetadataEngine {
         if allow_search_grounding {
             let llm = self.llm.as_ref().ok_or_else(|| {
                 EngineError::Extractor(
-                    "CrossRef, OpenAlex, and Semantic Scholar did not find this DOI, and no GEMINI_API_KEY was found for Google Search Grounding."
+                    "CrossRef, OpenAlex, and Semantic Scholar did not find this DOI, and no OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY was found for web search grounding."
                         .to_string(),
                 )
             })?;
+            let search_source = if llm.provider() == LlmProvider::OpenRouter {
+                "OpenRouter (Web Search)"
+            } else {
+                "Gemini (Google Search)"
+            };
             match llm.lookup_doi_with_search(&clean_doi) {
                 Ok(Some(grounded)) => {
                     return Ok(finalize(
@@ -1778,17 +1803,17 @@ impl MetadataEngine {
                         grounded.author_keywords,
                         grounded.references,
                         None,
-                        "Gemini (Google Search)",
+                        search_source,
                     ));
                 }
                 Ok(None) => {
                     return Err(EngineError::Extractor(format!(
-                        "DOI {clean_doi} was not found via CrossRef, OpenAlex, Semantic Scholar, or Gemini Google Search Grounding."
+                        "DOI {clean_doi} was not found via CrossRef, OpenAlex, Semantic Scholar, or {search_source}."
                     )));
                 }
                 Err(e) => {
                     return Err(EngineError::Extractor(format!(
-                        "CrossRef/OpenAlex/Semantic Scholar returned not found for {clean_doi}, and Gemini Google Search Grounding failed: {e}"
+                        "CrossRef/OpenAlex/Semantic Scholar returned not found for {clean_doi}, and {search_source} failed: {e}"
                     )));
                 }
             }
@@ -1861,7 +1886,10 @@ impl MetadataEngine {
     /// If Gemini discovers a DOI or arXiv ID, it also queries CrossRef/arXiv to pull verified authoritative records.
     pub fn extract_with_llm(&self, doc: &Document) -> Result<Document, EngineError> {
         let llm = self.llm.as_ref().ok_or_else(|| {
-            EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+            EngineError::Extractor(
+                "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, or .env"
+                    .to_string(),
+            )
         })?;
 
         let is_book = doc.doc_type() == DocumentType::Book;
@@ -2015,7 +2043,7 @@ impl MetadataEngine {
     ) -> Result<Document, EngineError> {
         let embedder = self.embedder.as_ref().ok_or_else(|| {
             EngineError::Extractor(
-                "No GEMINI_API_KEY or GOOGLE_API_KEY found in environment, .env, or ~/.mouse/.env"
+                "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, .env, or ~/.mouse/.env"
                     .to_string(),
             )
         })?;
@@ -2108,8 +2136,12 @@ impl MetadataEngine {
 
         if extracted_refs.is_empty() {
             let llm = self.llm.as_ref().ok_or_else(|| {
-                EngineError::Extractor("No GEMINI_API_KEY found in environment or .env".to_string())
+                EngineError::Extractor(
+                    "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, or .env"
+                        .to_string(),
+                )
             })?;
+            let is_openrouter = llm.provider() == LlmProvider::OpenRouter;
 
             let ref_text_opt = locate_bibliography_for_doc(&updated);
 
@@ -2124,13 +2156,17 @@ impl MetadataEngine {
                 match llm.extract_references_from_text(&ref_text) {
                     Ok(refs) if !refs.is_empty() => {
                         extracted_refs = refs;
-                        source_label = "Gemini text".to_string();
+                        source_label = if is_openrouter {
+                            "OpenRouter text".to_string()
+                        } else {
+                            "Gemini text".to_string()
+                        };
                     }
                     Ok(_) => {}
                     Err(e) => {
                         let es = e.to_string();
                         tracing::warn!(
-                            "Gemini text reference extraction failed for \"{}\": {es}",
+                            "LLM text reference extraction failed for \"{}\": {es}",
                             updated.title
                         );
                         last_llm_err = Some(es);
@@ -2146,7 +2182,7 @@ impl MetadataEngine {
                 .unwrap_or(false);
             if extracted_refs.is_empty() && !hit_rate_limit && updated.file_path.exists() {
                 tracing::info!(
-                    "Falling back to Gemini Vision OCR for references on \"{}\"",
+                    "Falling back to LLM Vision OCR for references on \"{}\"",
                     updated.title
                 );
                 let total_pages = get_pdf_page_count(&updated.file_path).unwrap_or(1);
@@ -2156,13 +2192,17 @@ impl MetadataEngine {
                     match llm.extract_references_from_images(&images) {
                         Ok(refs) if !refs.is_empty() => {
                             extracted_refs = refs;
-                            source_label = "Gemini vision".to_string();
+                            source_label = if is_openrouter {
+                                "OpenRouter vision".to_string()
+                            } else {
+                                "Gemini vision".to_string()
+                            };
                         }
                         Ok(_) => {}
                         Err(e) => {
                             let es = e.to_string();
                             tracing::warn!(
-                                "Gemini vision reference extraction failed for \"{}\": {es}",
+                                "LLM vision reference extraction failed for \"{}\": {es}",
                                 updated.title
                             );
                             last_llm_err = Some(es);

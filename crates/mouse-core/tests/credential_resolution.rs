@@ -8,7 +8,9 @@
 //! These tests should PASS on the unfixed code (before keyring integration is added)
 //! to ensure they can catch regressions after the keyring feature is implemented.
 
-use mouse_core::llm_extractor::find_gemini_api_key;
+use mouse_core::llm_extractor::{
+    find_gemini_api_key, find_llm_credential, find_openrouter_api_key, LlmCredential, LlmProvider,
+};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -19,6 +21,8 @@ struct EnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     original_gemini: Option<OsString>,
     original_google: Option<OsString>,
+    original_openrouter: Option<OsString>,
+    original_provider: Option<OsString>,
     original_home: Option<OsString>,
     original_cwd: PathBuf,
 }
@@ -30,6 +34,8 @@ impl EnvGuard {
             _lock: lock,
             original_gemini: std::env::var_os("GEMINI_API_KEY"),
             original_google: std::env::var_os("GOOGLE_API_KEY"),
+            original_openrouter: std::env::var_os("OPENROUTER_API_KEY"),
+            original_provider: std::env::var_os("MOUSE_LLM_PROVIDER"),
             original_home: std::env::var_os("HOME"),
             original_cwd: std::env::current_dir().expect("Failed to get current dir"),
         }
@@ -46,6 +52,14 @@ impl Drop for EnvGuard {
         match &self.original_google {
             Some(val) => std::env::set_var("GOOGLE_API_KEY", val),
             None => std::env::remove_var("GOOGLE_API_KEY"),
+        }
+        match &self.original_openrouter {
+            Some(val) => std::env::set_var("OPENROUTER_API_KEY", val),
+            None => std::env::remove_var("OPENROUTER_API_KEY"),
+        }
+        match &self.original_provider {
+            Some(val) => std::env::set_var("MOUSE_LLM_PROVIDER", val),
+            None => std::env::remove_var("MOUSE_LLM_PROVIDER"),
         }
         match &self.original_home {
             Some(val) => std::env::set_var("HOME", val),
@@ -156,4 +170,121 @@ fn test_find_gemini_api_key_from_dotenv_file() {
         "Expected GEMINI_API_KEY value from .env file, got {:?}",
         result
     );
+}
+
+#[test]
+fn test_find_openrouter_and_llm_credential_precedence() {
+    let _guard = EnvGuard::lock();
+    let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+    std::env::set_current_dir(temp_dir.path()).expect("Failed to change to temp dir");
+    std::env::set_var("HOME", temp_dir.path());
+
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("GEMINI_API_KEY");
+    std::env::remove_var("GOOGLE_API_KEY");
+    std::env::remove_var("MOUSE_LLM_PROVIDER");
+
+    // 1. .env file: OPENROUTER_API_KEY beats GEMINI_API_KEY even if GEMINI appears first
+    std::fs::write(
+        temp_dir.path().join(".env"),
+        "GEMINI_API_KEY=AIzaDotEnv\nOPENROUTER_API_KEY=sk-or-v1-dotenv\n",
+    )
+    .expect("Failed to write .env");
+
+    #[cfg(feature = "keyring")]
+    let keyring_or_key = mouse_core::keyring::read_keyring_openrouter_key();
+    #[cfg(not(feature = "keyring"))]
+    let keyring_or_key: Option<String> = None;
+
+    if let Some(ref kr_or) = keyring_or_key {
+        assert_eq!(find_openrouter_api_key(), Some(kr_or.clone()));
+    } else {
+        assert_eq!(
+            find_openrouter_api_key(),
+            Some("sk-or-v1-dotenv".to_string())
+        );
+    }
+
+    // When keyring has no OpenRouter/Gemini key, .env OpenRouter wins
+    #[cfg(feature = "keyring")]
+    let keyring_has_any =
+        keyring_or_key.is_some() || mouse_core::keyring::read_keyring_gemini_key().is_some();
+    #[cfg(not(feature = "keyring"))]
+    let keyring_has_any = false;
+
+    if !keyring_has_any {
+        assert_eq!(
+            find_llm_credential(),
+            Some(LlmCredential {
+                provider: LlmProvider::OpenRouter,
+                api_key: "sk-or-v1-dotenv".to_string(),
+            })
+        );
+    }
+
+    // 2. Env GEMINI_API_KEY beats .env OPENROUTER_API_KEY (Environment > .env)
+    std::env::set_var("GEMINI_API_KEY", "AIzaFromEnv");
+    assert_eq!(
+        find_llm_credential(),
+        Some(LlmCredential {
+            provider: LlmProvider::Gemini,
+            api_key: "AIzaFromEnv".to_string(),
+        })
+    );
+
+    // 3. Env OPENROUTER_API_KEY beats Env GEMINI_API_KEY (same tier)
+    std::env::set_var("OPENROUTER_API_KEY", "sk-or-v1-env");
+    assert_eq!(
+        find_llm_credential(),
+        Some(LlmCredential {
+            provider: LlmProvider::OpenRouter,
+            api_key: "sk-or-v1-env".to_string(),
+        })
+    );
+
+    // 4. MOUSE_LLM_PROVIDER=gemini forces Gemini even when OPENROUTER_API_KEY is set
+    std::env::set_var("MOUSE_LLM_PROVIDER", "gemini");
+    assert_eq!(
+        find_llm_credential(),
+        Some(LlmCredential {
+            provider: LlmProvider::Gemini,
+            api_key: "AIzaFromEnv".to_string(),
+        })
+    );
+
+    // 5. sk-or- key pasted into GEMINI_API_KEY auto-detects as OpenRouter
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("MOUSE_LLM_PROVIDER");
+    std::env::set_var("GEMINI_API_KEY", "sk-or-v1-pasted-in-gemini");
+    assert_eq!(
+        find_llm_credential(),
+        Some(LlmCredential {
+            provider: LlmProvider::OpenRouter,
+            api_key: "sk-or-v1-pasted-in-gemini".to_string(),
+        })
+    );
+
+    // 6. ~/.mouse/.env OPENROUTER_API_KEY beats ./.env GEMINI_API_KEY
+    std::env::remove_var("GEMINI_API_KEY");
+    std::fs::write(
+        temp_dir.path().join(".env"),
+        "GEMINI_API_KEY=AIzaRepoDotEnv\n",
+    )
+    .expect("Failed to write repo .env");
+    let mouse_dir = temp_dir.path().join(".mouse");
+    std::fs::create_dir_all(&mouse_dir).expect("Failed to create .mouse dir");
+    std::fs::write(
+        mouse_dir.join(".env"),
+        "OPENROUTER_API_KEY=sk-or-v1-home-mouse-dotenv\n",
+    )
+    .expect("Failed to write ~/.mouse/.env");
+    if !keyring_has_any {
+        assert_eq!(
+            find_llm_credential(),
+            Some(LlmCredential {
+                provider: LlmProvider::OpenRouter,
+                api_key: "sk-or-v1-home-mouse-dotenv".to_string(),
+            })
+        );
+    }
 }

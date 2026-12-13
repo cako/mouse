@@ -19,6 +19,37 @@ pub struct LlmExtractedMetadata {
     pub references: Vec<ReferenceNode>,
 }
 
+pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const OPENROUTER_API_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const OPENROUTER_DEFAULT_MODEL: &str = "google/gemini-2.5-flash-lite";
+pub const OPENROUTER_DEFAULT_SEARCH_MODEL: &str = "google/gemini-2.5-flash";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmProvider {
+    Gemini,
+    OpenRouter,
+}
+
+impl LlmProvider {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            LlmProvider::Gemini => "Gemini",
+            LlmProvider::OpenRouter => "OpenRouter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmCredential {
+    pub provider: LlmProvider,
+    pub api_key: String,
+}
+
+/// Returns true if `api_key` matches OpenRouter's `sk-or-` key prefix.
+pub fn is_openrouter_key(api_key: &str) -> bool {
+    api_key.trim().starts_with("sk-or-")
+}
+
 #[derive(Debug)]
 pub enum LlmError {
     NoApiKey,
@@ -30,7 +61,10 @@ pub enum LlmError {
 impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LlmError::NoApiKey => write!(f, "No GEMINI_API_KEY found in environment or .env"),
+            LlmError::NoApiKey => write!(
+                f,
+                "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, or .env"
+            ),
             LlmError::Network(s) => write!(f, "Network error: {s}"),
             LlmError::Status(c, s) => write!(f, "API status {c}: {s}"),
             LlmError::Json(s) => write!(f, "JSON error: {s}"),
@@ -41,22 +75,212 @@ impl std::fmt::Display for LlmError {
 impl std::error::Error for LlmError {}
 
 pub struct GeminiExtractor {
+    provider: LlmProvider,
     api_key: String,
     client: reqwest::blocking::Client,
     model: String,
+    search_model: String,
+    base_url: String,
 }
 
 impl GeminiExtractor {
-    /// Initializes GeminiExtractor with key from environment or `.env`
+    /// Initializes GeminiExtractor using the highest-priority configured LLM credential
+    /// (OpenRouter or Gemini) from environment, OS keyring, or `.env`.
     pub fn new() -> Result<Self, LlmError> {
-        let api_key = find_gemini_api_key().ok_or(LlmError::NoApiKey)?;
-        let client = crate::create_blocking_http_client(120, None);
+        let cred = find_llm_credential().ok_or(LlmError::NoApiKey)?;
+        Ok(Self::with_credential(cred))
+    }
 
-        Ok(Self {
-            api_key,
+    /// Initializes the extractor with an explicit `LlmCredential`.
+    pub fn with_credential(cred: LlmCredential) -> Self {
+        let client = crate::create_blocking_http_client(120, Some("Mouse/0.1"));
+        let (model, search_model, base_url) = match cred.provider {
+            LlmProvider::Gemini => (
+                "gemini-flash-lite-latest".to_string(),
+                "gemini-flash-latest".to_string(),
+                GEMINI_API_BASE_URL.to_string(),
+            ),
+            LlmProvider::OpenRouter => (
+                crate::http_client::find_env_var(&["OPENROUTER_MODEL"])
+                    .unwrap_or_else(|| OPENROUTER_DEFAULT_MODEL.to_string()),
+                crate::http_client::find_env_var(&["OPENROUTER_SEARCH_MODEL"])
+                    .unwrap_or_else(|| OPENROUTER_DEFAULT_SEARCH_MODEL.to_string()),
+                crate::http_client::find_env_var(&["OPENROUTER_BASE_URL"])
+                    .unwrap_or_else(|| OPENROUTER_API_BASE_URL.to_string())
+                    .trim_end_matches('/')
+                    .to_string(),
+            ),
+        };
+
+        Self {
+            provider: cred.provider,
+            api_key: cred.api_key,
             client,
-            model: "gemini-flash-lite-latest".to_string(),
-        })
+            model,
+            search_model,
+            base_url,
+        }
+    }
+
+    /// Overrides the API base URL (useful for testing against mock servers).
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn provider(&self) -> LlmProvider {
+        self.provider
+    }
+
+    pub fn provider_name(&self) -> &'static str {
+        self.provider.display_name()
+    }
+
+    fn send_json_post(
+        &self,
+        url: &str,
+        body: &Value,
+        openrouter_auth: bool,
+    ) -> Result<(u16, String), LlmError> {
+        let client = self.client.clone();
+        let url_owned = url.to_string();
+        let body_owned = body.clone();
+        let api_key = self.api_key.clone();
+        let (status_code, text_res) = crate::run_blocking_safe(move || {
+            let mut req = client.post(&url_owned).json(&body_owned);
+            if openrouter_auth {
+                req = req
+                    .bearer_auth(&api_key)
+                    .header("HTTP-Referer", "https://github.com/mouse-app/mouse")
+                    .header("X-Title", "Mouse");
+            }
+            let resp = match req.send() {
+                Ok(r) => r,
+                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+            };
+            let code = resp.status().as_u16();
+            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+            (code, txt)
+        });
+        let text = text_res?;
+        Ok((status_code, text))
+    }
+
+    fn post_chat_text(&self, prompt: &str, json_object_mode: bool) -> Result<String, LlmError> {
+        match self.provider {
+            LlmProvider::Gemini => {
+                let url = format!(
+                    "{}/models/{}:generateContent?key={}",
+                    self.base_url, self.model, self.api_key
+                );
+                let body = json!({
+                    "contents": [{ "parts": [{ "text": prompt }] }],
+                    "generationConfig": { "responseMimeType": "application/json" }
+                });
+                let (status_code, text) = self.send_json_post(&url, &body, false)?;
+                if !(200..300).contains(&status_code) {
+                    return Err(LlmError::Status(status_code, text));
+                }
+                let resp_json: Value =
+                    serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                resp_json
+                    .pointer("/candidates/0/content/parts/0/text")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        LlmError::Json("Missing candidate text in Gemini response".to_string())
+                    })
+            }
+            LlmProvider::OpenRouter => {
+                let url = format!("{}/chat/completions", self.base_url);
+                let mut body = json!({
+                    "model": self.model,
+                    "messages": [{ "role": "user", "content": prompt }],
+                });
+                if json_object_mode {
+                    body["response_format"] = json!({ "type": "json_object" });
+                }
+                let (status_code, text) = self.send_json_post(&url, &body, true)?;
+                if !(200..300).contains(&status_code) {
+                    return Err(LlmError::Status(status_code, text));
+                }
+                let resp_json: Value =
+                    serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                extract_openrouter_content(&resp_json)
+            }
+        }
+    }
+
+    fn post_chat_with_images(
+        &self,
+        image_bytes: &[Vec<u8>],
+        prompt: &str,
+    ) -> Result<String, LlmError> {
+        match self.provider {
+            LlmProvider::Gemini => {
+                let mut parts = Vec::with_capacity(image_bytes.len() + 1);
+                for bytes in image_bytes {
+                    parts.push(json!({
+                        "inline_data": {
+                            "mime_type": "image/png",
+                            "data": base64_encode(bytes)
+                        }
+                    }));
+                }
+                parts.push(json!({ "text": prompt }));
+
+                let url = format!(
+                    "{}/models/{}:generateContent?key={}",
+                    self.base_url, self.model, self.api_key
+                );
+                let body = json!({
+                    "contents": [{ "parts": parts }],
+                    "generationConfig": { "responseMimeType": "application/json" }
+                });
+                let (status_code, text) = self.send_json_post(&url, &body, false)?;
+                if !(200..300).contains(&status_code) {
+                    return Err(LlmError::Status(status_code, text));
+                }
+                let resp_json: Value =
+                    serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                resp_json
+                    .pointer("/candidates/0/content/parts/0/text")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        LlmError::Json(
+                            "Missing candidate text in Gemini vision response".to_string(),
+                        )
+                    })
+            }
+            LlmProvider::OpenRouter => {
+                let mut content_parts = Vec::with_capacity(image_bytes.len() + 1);
+                for bytes in image_bytes {
+                    let data_url = format!("data:image/png;base64,{}", base64_encode(bytes));
+                    content_parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": data_url }
+                    }));
+                }
+                content_parts.push(json!({
+                    "type": "text",
+                    "text": prompt
+                }));
+
+                let url = format!("{}/chat/completions", self.base_url);
+                let body = json!({
+                    "model": self.model,
+                    "messages": [{ "role": "user", "content": content_parts }],
+                });
+                let (status_code, text) = self.send_json_post(&url, &body, true)?;
+                if !(200..300).contains(&status_code) {
+                    return Err(LlmError::Status(status_code, text));
+                }
+                let resp_json: Value =
+                    serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                extract_openrouter_content(&resp_json)
+            }
+        }
     }
 
     /// Single-shot comprehensive metadata & references extraction to minimize token cost and API calls.
@@ -96,53 +320,22 @@ PAPER TEXT:\n\
 ---"
         );
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model, self.api_key
-        );
-
-        let body = json!({
-            "contents": [
-                {
-                    "parts": [
-                        { "text": prompt }
-                    ]
+        let text_part = self.post_chat_text(&prompt, true)?;
+        let stripped = strip_code_fences(&text_part);
+        let parsed: Value = match serde_json::from_str(stripped) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(obj_slice) = extract_json_object(&text_part) {
+                    serde_json::from_str(obj_slice).map_err(|e2| {
+                        LlmError::Json(format!("Failed to parse LLM JSON: {e2} - Raw: {text_part}"))
+                    })?
+                } else {
+                    return Err(LlmError::Json(format!(
+                        "Failed to parse LLM JSON: {e} - Raw: {text_part}"
+                    )));
                 }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json"
             }
-        });
-
-        let client = self.client.clone();
-        let (status_code, text_res) = crate::run_blocking_safe(move || {
-            let resp = match client.post(&url).json(&body).send() {
-                Ok(r) => r,
-                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-            };
-            let code = resp.status().as_u16();
-            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-            (code, txt)
-        });
-
-        let text = text_res?;
-        if status_code < 200 || status_code >= 300 {
-            return Err(LlmError::Status(status_code, text));
-        }
-
-        let resp_json: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-
-        let text_part = resp_json
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| {
-                LlmError::Json("Missing candidate text in Gemini response".to_string())
-            })?;
-
-        let parsed: Value = serde_json::from_str(text_part).map_err(|e| {
-            LlmError::Json(format!("Failed to parse LLM JSON: {e} - Raw: {text_part}"))
-        })?;
+        };
 
         parse_llm_json(&parsed)
     }
@@ -235,54 +428,13 @@ BIBLIOGRAPHY TEXT:\n\
 ---"
         );
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model, self.api_key
-        );
+        let text_part = self.post_chat_text(&prompt, false)?;
+        let clean_json = strip_code_fences(&text_part);
 
-        let body = json!({
-            "contents": [
-                {
-                    "parts": [
-                        { "text": prompt }
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json"
-            }
-        });
-
-        let client = self.client.clone();
-        let (status_code, text_res) = crate::run_blocking_safe(move || {
-            let resp = match client.post(&url).json(&body).send() {
-                Ok(r) => r,
-                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-            };
-            let code = resp.status().as_u16();
-            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-            (code, txt)
-        });
-
-        let text = text_res?;
-        if status_code < 200 || status_code >= 300 {
-            return Err(LlmError::Status(status_code, text));
-        }
-
-        let resp_json: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-
-        let text_part = resp_json
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| {
-                LlmError::Json("Missing candidate text in Gemini response".to_string())
-            })?;
-
-        let parsed: Value = match serde_json::from_str(text_part) {
+        let parsed: Value = match serde_json::from_str(clean_json) {
             Ok(v) => v,
             Err(e) => {
-                if let Some(repaired) = try_repair_json_array(text_part) {
+                if let Some(repaired) = try_repair_json_array(clean_json) {
                     serde_json::from_str(&repaired).map_err(|e2| {
                         LlmError::Json(format!(
                             "Failed to parse LLM JSON: {e} (repair also failed: {e2}) - Raw: {text_part}"
@@ -314,66 +466,15 @@ BIBLIOGRAPHY TEXT:\n\
             return Ok(Vec::new());
         }
 
-        let mut parts = Vec::new();
-        for bytes in image_bytes {
-            let b64 = base64_encode(bytes);
-            parts.push(json!({
-                "inline_data": {
-                    "mime_type": "image/png",
-                    "data": b64
-                }
-            }));
-        }
-        parts.push(json!({
-            "text": "You are an expert academic bibliography and citation extractor. Perform OCR on these research paper bibliography / references pages.\nExtract EVERY cited reference into a clean JSON array matching this schema:\n[\n  {\n    \"title\": \"Cited title\",\n    \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n    \"year\": 2015,\n    \"venue\": \"Cited journal or conference name\",\n    \"doi\": \"10.xxxx/... or null\",\n    \"raw_citation\": \"Unstructured citation text\"\n  }\n]"
-        }));
+        let prompt = "You are an expert academic bibliography and citation extractor. Perform OCR on these research paper bibliography / references pages.\nExtract EVERY cited reference into a clean JSON array matching this schema:\n[\n  {\n    \"title\": \"Cited title\",\n    \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n    \"year\": 2015,\n    \"venue\": \"Cited journal or conference name\",\n    \"doi\": \"10.xxxx/... or null\",\n    \"raw_citation\": \"Unstructured citation text\"\n  }\n]";
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model, self.api_key
-        );
+        let text_part = self.post_chat_with_images(image_bytes, prompt)?;
+        let clean_json = strip_code_fences(&text_part);
 
-        let body = json!({
-            "contents": [
-                {
-                    "parts": parts
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json"
-            }
-        });
-
-        let client = self.client.clone();
-        let (status_code, text_res) = crate::run_blocking_safe(move || {
-            let resp = match client.post(&url).json(&body).send() {
-                Ok(r) => r,
-                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-            };
-            let code = resp.status().as_u16();
-            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-            (code, txt)
-        });
-
-        let text = text_res?;
-        if status_code < 200 || status_code >= 300 {
-            return Err(LlmError::Status(status_code, text));
-        }
-
-        let resp_json: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-
-        let text_part = resp_json
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| {
-                LlmError::Json("Missing candidate text in Gemini vision response".to_string())
-            })?;
-
-        let parsed: Value = match serde_json::from_str(text_part) {
+        let parsed: Value = match serde_json::from_str(clean_json) {
             Ok(v) => v,
             Err(e) => {
-                if let Some(repaired) = try_repair_json_array(text_part) {
+                if let Some(repaired) = try_repair_json_array(clean_json) {
                     serde_json::from_str(&repaired).map_err(|e2| {
                         LlmError::Json(format!(
                             "Failed to parse LLM vision JSON: {e} (repair also failed: {e2}) - Raw: {text_part}"
@@ -446,52 +547,18 @@ PAPERS BATCH:\n\
             serde_json::to_string_pretty(&papers_payload).unwrap_or_default()
         );
 
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model, self.api_key
-        );
+        let text_part = self.post_chat_text(&prompt, false)?;
+        let clean_json = strip_code_fences(&text_part);
 
-        let body = json!({
-            "contents": [
-                {
-                    "parts": [
-                        { "text": prompt }
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json"
-            }
-        });
-
-        let client = self.client.clone();
-        let (status_code, text_res) = crate::run_blocking_safe(move || {
-            let resp = match client.post(&url).json(&body).send() {
-                Ok(r) => r,
-                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-            };
-            let code = resp.status().as_u16();
-            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-            (code, txt)
-        });
-
-        let text = text_res?;
-        if status_code < 200 || status_code >= 300 {
-            return Err(LlmError::Status(status_code, text));
-        }
-
-        let resp_json: Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-        let text_part = resp_json
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| LlmError::Json("Missing candidate text".to_string()))?;
-
-        let parsed_arr: Value = serde_json::from_str(text_part)
+        let parsed_arr: Value = serde_json::from_str(clean_json)
             .map_err(|e| LlmError::Json(format!("Failed to parse batch JSON: {e}")))?;
 
+        let items = parsed_arr
+            .as_array()
+            .or_else(|| parsed_arr.get("papers").and_then(|p| p.as_array()));
+
         let mut results = Vec::new();
-        if let Some(arr) = parsed_arr.as_array() {
+        if let Some(arr) = items {
             for item in arr {
                 let p_id = item
                     .get("paper_id")
@@ -574,6 +641,25 @@ Rules:\n\
 }}"
         );
 
+        if self.provider == LlmProvider::OpenRouter {
+            let url = format!("{}/chat/completions", self.base_url);
+            let mut body = json!({
+                "model": self.search_model,
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            if !self.search_model.ends_with(":online") {
+                body["plugins"] = json!([{ "id": "web", "max_results": 5 }]);
+            }
+            let (status_code, text) = self.send_json_post(&url, &body, true)?;
+            if !(200..300).contains(&status_code) {
+                return Err(LlmError::Status(status_code, text));
+            }
+            let resp_json: Value =
+                serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+            let content = extract_openrouter_content(&resp_json)?;
+            return parse_grounded_search_text(&content, expected_doi.as_deref());
+        }
+
         // Gemini rejects combining `tools: [{ "google_search": {} }]` with `responseMimeType: "application/json"`.
         let body = json!({
             "contents": [
@@ -588,31 +674,19 @@ Rules:\n\
             ]
         });
 
-        let mut models = vec!["gemini-flash-latest".to_string()];
-        if self.model != "gemini-flash-latest" {
+        let mut models = vec![self.search_model.clone()];
+        if self.model != self.search_model {
             models.push(self.model.clone());
         }
 
         let mut last_err: Option<LlmError> = None;
         for model in models {
             let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                model, self.api_key
+                "{}/models/{}:generateContent?key={}",
+                self.base_url, model, self.api_key
             );
-            let client = self.client.clone();
-            let req_body = body.clone();
-            let (status_code, text_res) = crate::run_blocking_safe(move || {
-                let resp = match client.post(&url).json(&req_body).send() {
-                    Ok(r) => r,
-                    Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
-                };
-                let code = resp.status().as_u16();
-                let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
-                (code, txt)
-            });
-
-            let text = match text_res {
-                Ok(t) => t,
+            let (status_code, text) = match self.send_json_post(&url, &body, false) {
+                Ok(res) => res,
                 Err(e) => {
                     last_err = Some(e);
                     continue;
@@ -649,17 +723,76 @@ Rules:\n\
     }
 }
 
+/// Strips optional markdown code fences (` ```json ... ``` ` or ` ``` ... ``` `) from raw LLM output.
+pub fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed;
+    }
+    let Some(first_nl) = trimmed.find('\n') else {
+        return trimmed;
+    };
+    let inner = &trimmed[first_nl + 1..];
+    if let Some(last_fence) = inner.rfind("```") {
+        inner[..last_fence].trim()
+    } else {
+        inner.trim()
+    }
+}
+
+/// Extracts the assistant message text from an OpenRouter `/chat/completions` JSON response.
+pub fn extract_openrouter_content(resp_json: &Value) -> Result<String, LlmError> {
+    if let Some(err_msg) = resp_json.pointer("/error/message").and_then(|m| m.as_str()) {
+        let code = resp_json
+            .pointer("/error/code")
+            .and_then(|c| c.as_u64())
+            .unwrap_or(500) as u16;
+        return Err(LlmError::Status(code, err_msg.to_string()));
+    }
+
+    let content_val = resp_json
+        .pointer("/choices/0/message/content")
+        .ok_or_else(|| {
+            LlmError::Json("Missing choices[0].message.content in OpenRouter response".to_string())
+        })?;
+
+    if let Some(s) = content_val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(LlmError::Json(
+                "Empty content in OpenRouter response".to_string(),
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    if let Some(arr) = content_val.as_array() {
+        let mut combined = String::new();
+        for part in arr {
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(t);
+                }
+            }
+        }
+        let trimmed = combined.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    Err(LlmError::Json(
+        "Missing text content in OpenRouter response".to_string(),
+    ))
+}
+
 /// Extracts the outermost balanced `{ ... }` JSON object from raw LLM output,
 /// stripping optional markdown code fences and ignoring braces inside JSON strings.
 pub fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let stripped = if let Some(rest) = trimmed.strip_prefix("```json") {
-        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
-    } else if let Some(rest) = trimmed.strip_prefix("```") {
-        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
-    } else {
-        trimmed
-    };
+    let stripped = strip_code_fences(raw);
 
     let start = stripped.find('{')?;
     let bytes = stripped.as_bytes();
@@ -694,6 +827,76 @@ pub fn extract_json_object(raw: &str) -> Option<&str> {
     }
 
     None
+}
+
+/// Parses grounded search JSON text returned by either Gemini Search Grounding
+/// or OpenRouter web search into `Option<LlmExtractedMetadata>`.
+pub fn parse_grounded_search_text(
+    combined: &str,
+    expected_doi: Option<&str>,
+) -> Result<Option<LlmExtractedMetadata>, LlmError> {
+    if combined.trim().is_empty() {
+        return Err(LlmError::Json(
+            "Missing candidate text in grounded search response".to_string(),
+        ));
+    }
+
+    let json_slice = extract_json_object(combined).ok_or_else(|| {
+        LlmError::Json(format!(
+            "Failed to locate JSON object in grounded search response: {combined}"
+        ))
+    })?;
+
+    let parsed: Value = serde_json::from_str(json_slice).map_err(|e| {
+        LlmError::Json(format!(
+            "Failed to parse grounded search JSON: {e} - Raw: {json_slice}"
+        ))
+    })?;
+
+    if parsed.get("found").and_then(|v| v.as_bool()) == Some(false) {
+        return Ok(None);
+    }
+
+    let mut meta = parse_llm_json(&parsed)?;
+    if meta.title.is_empty()
+        || meta.title == "Untitled"
+        || !crate::text_utils::is_plausible_title(&meta.title)
+    {
+        return Ok(None);
+    }
+
+    meta.doi = meta
+        .doi
+        .as_deref()
+        .map(crate::model::normalize_doi)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+
+    if let Some(exp) = expected_doi {
+        let exp_norm = crate::model::normalize_doi(exp);
+        if !exp_norm.is_empty() {
+            match meta.doi.as_deref() {
+                None => {
+                    meta.doi = Some(exp_norm);
+                }
+                Some(found) => {
+                    let found_l = found.to_lowercase();
+                    let exp_l = exp_norm.to_lowercase();
+                    let compatible = found.eq_ignore_ascii_case(&exp_norm)
+                        || exp_l.starts_with(&found_l)
+                        || found_l.starts_with(&exp_l);
+                    if !compatible {
+                        return Ok(None);
+                    }
+                    // If search returned the parent book DOI for a chapter DOI, keep the chapter DOI.
+                    if exp_l.starts_with(&found_l) && exp_norm.len() > found.len() {
+                        meta.doi = Some(exp_norm);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(meta))
 }
 
 /// Parses a Gemini `generateContent` response with Google Search grounding into `Option<LlmExtractedMetadata>`.
@@ -750,62 +953,7 @@ pub fn parse_grounded_search_response(
         ));
     }
 
-    let json_slice = extract_json_object(&combined).ok_or_else(|| {
-        LlmError::Json(format!(
-            "Failed to locate JSON object in grounded Gemini response: {combined}"
-        ))
-    })?;
-
-    let parsed: Value = serde_json::from_str(json_slice).map_err(|e| {
-        LlmError::Json(format!(
-            "Failed to parse grounded Gemini JSON: {e} - Raw: {json_slice}"
-        ))
-    })?;
-
-    if parsed.get("found").and_then(|v| v.as_bool()) == Some(false) {
-        return Ok(None);
-    }
-
-    let mut meta = parse_llm_json(&parsed)?;
-    if meta.title.is_empty()
-        || meta.title == "Untitled"
-        || !crate::text_utils::is_plausible_title(&meta.title)
-    {
-        return Ok(None);
-    }
-
-    meta.doi = meta
-        .doi
-        .as_deref()
-        .map(crate::model::normalize_doi)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
-
-    if let Some(exp) = expected_doi {
-        let exp_norm = crate::model::normalize_doi(exp);
-        if !exp_norm.is_empty() {
-            match meta.doi.as_deref() {
-                None => {
-                    meta.doi = Some(exp_norm);
-                }
-                Some(found) => {
-                    let found_l = found.to_lowercase();
-                    let exp_l = exp_norm.to_lowercase();
-                    let compatible = found.eq_ignore_ascii_case(&exp_norm)
-                        || exp_l.starts_with(&found_l)
-                        || found_l.starts_with(&exp_l);
-                    if !compatible {
-                        return Ok(None);
-                    }
-                    // If search returned the parent book DOI for a chapter DOI, keep the chapter DOI.
-                    if exp_l.starts_with(&found_l) && exp_norm.len() > found.len() {
-                        meta.doi = Some(exp_norm);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(Some(meta))
+    parse_grounded_search_text(&combined, expected_doi)
 }
 
 fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
@@ -1040,15 +1188,28 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+fn read_non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn provider_for_key(default_provider: LlmProvider, api_key: String) -> LlmCredential {
+    let provider = if is_openrouter_key(&api_key) {
+        LlmProvider::OpenRouter
+    } else {
+        default_provider
+    };
+    LlmCredential { provider, api_key }
+}
+
 /// Searches for `GEMINI_API_KEY` or `GOOGLE_API_KEY` from process environment,
 /// the OS keyring (when the `keyring` feature is enabled), `.env` files, or `~/.mouse/.env`.
 pub fn find_gemini_api_key() -> Option<String> {
     for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
-        if let Ok(val) = std::env::var(name) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+        if let Some(val) = read_non_empty_env(name) {
+            return Some(val);
         }
     }
 
@@ -1057,7 +1218,86 @@ pub fn find_gemini_api_key() -> Option<String> {
         return Some(key);
     }
 
-    crate::http_client::find_env_var(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    crate::http_client::find_env_var_in_dotenv(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+}
+
+/// Searches for `OPENROUTER_API_KEY` from process environment,
+/// the OS keyring (when the `keyring` feature is enabled), `.env` files, or `~/.mouse/.env`.
+pub fn find_openrouter_api_key() -> Option<String> {
+    if let Some(val) = read_non_empty_env("OPENROUTER_API_KEY") {
+        return Some(val);
+    }
+
+    #[cfg(feature = "keyring")]
+    if let Some(key) = crate::keyring::read_keyring_openrouter_key() {
+        return Some(key);
+    }
+
+    crate::http_client::find_env_var_in_dotenv(&["OPENROUTER_API_KEY"])
+}
+
+/// Resolves the highest-priority LLM credential across OpenRouter and Gemini.
+///
+/// Precedence:
+/// 1. Optional `MOUSE_LLM_PROVIDER` (`"openrouter"` or `"gemini"`, env or `.env`) forces that provider.
+/// 2. Otherwise checks source tiers in order: **Environment > OS Keyring > `.env` files**.
+///    Within the same tier, `OPENROUTER_API_KEY` is preferred over `GEMINI_API_KEY`/`GOOGLE_API_KEY`.
+/// 3. Any key starting with `"sk-or-"` is treated as `LlmProvider::OpenRouter`.
+pub fn find_llm_credential() -> Option<LlmCredential> {
+    if let Some(pref) = crate::http_client::find_env_var(&["MOUSE_LLM_PROVIDER"]) {
+        let lower = pref.trim().to_ascii_lowercase();
+        if lower == "openrouter" {
+            return find_openrouter_api_key().map(|k| LlmCredential {
+                provider: LlmProvider::OpenRouter,
+                api_key: k,
+            });
+        }
+        if lower == "gemini" || lower == "google" {
+            return find_gemini_api_key().map(|k| provider_for_key(LlmProvider::Gemini, k));
+        }
+    }
+
+    // Tier 1: Process environment
+    if let Some(k) = read_non_empty_env("OPENROUTER_API_KEY") {
+        return Some(LlmCredential {
+            provider: LlmProvider::OpenRouter,
+            api_key: k,
+        });
+    }
+    for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Some(k) = read_non_empty_env(name) {
+            return Some(provider_for_key(LlmProvider::Gemini, k));
+        }
+    }
+
+    // Tier 2: OS keyring
+    #[cfg(feature = "keyring")]
+    {
+        if let Some(k) = crate::keyring::read_keyring_openrouter_key() {
+            return Some(LlmCredential {
+                provider: LlmProvider::OpenRouter,
+                api_key: k,
+            });
+        }
+        if let Some(k) = crate::keyring::read_keyring_gemini_key() {
+            return Some(provider_for_key(LlmProvider::Gemini, k));
+        }
+    }
+
+    // Tier 3: .env files (OPENROUTER_API_KEY across all dotenv candidates beats Gemini in dotenv)
+    if let Some(val) = crate::http_client::find_env_var_in_dotenv(&["OPENROUTER_API_KEY"]) {
+        return Some(LlmCredential {
+            provider: LlmProvider::OpenRouter,
+            api_key: val,
+        });
+    }
+    if let Some(val) =
+        crate::http_client::find_env_var_in_dotenv(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    {
+        return Some(provider_for_key(LlmProvider::Gemini, val));
+    }
+
+    None
 }
 
 /// Splits a bibliography text into chunks of at most `max_chars` without breaking mid-line.
@@ -1293,5 +1533,53 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_openrouter_helpers_and_grounded_search() {
+        assert!(is_openrouter_key("sk-or-v1-abc123"));
+        assert!(!is_openrouter_key("AIzaSyDummy"));
+
+        assert_eq!(
+            strip_code_fences("```json\n[{\"title\":\"A\"}]\n```"),
+            "[{\"title\":\"A\"}]"
+        );
+
+        let or_str_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "```json\n{\"found\": true, \"title\": \"Wave Equation Migration\", \"authors\": [{\"first_name\": \"Jon\", \"last_name\": \"Claerbout\"}], \"year\": 1985, \"doi\": \"10.1190/test\"}\n```"
+                }
+            }]
+        });
+        let content = extract_openrouter_content(&or_str_resp).expect("content string");
+        let meta = parse_grounded_search_text(&content, Some("10.1190/test"))
+            .expect("parse")
+            .expect("found");
+        assert_eq!(meta.title, "Wave Equation Migration");
+        assert_eq!(meta.year, Some(1985));
+
+        let or_parts_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "{\"found\": false}" }
+                    ]
+                }
+            }]
+        });
+        let content_parts = extract_openrouter_content(&or_parts_resp).expect("content parts");
+        assert!(parse_grounded_search_text(&content_parts, None)
+            .unwrap()
+            .is_none());
+
+        let err_resp = serde_json::json!({
+            "error": { "code": 402, "message": "Insufficient credits" }
+        });
+        assert!(matches!(
+            extract_openrouter_content(&err_resp),
+            Err(LlmError::Status(402, _))
+        ));
     }
 }

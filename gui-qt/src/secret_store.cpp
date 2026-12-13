@@ -810,6 +810,18 @@ struct ServiceSpec {
                 QStringLiteral("GEMINI_API_KEYS"),
                 {QStringLiteral("GEMINI_API_KEY"), QStringLiteral("GEMINI_API_KEYS")},
             };
+        case ApiService::OpenRouter:
+            return ServiceSpec{
+                ApiService::OpenRouter,
+                SecretStore::kOpenRouterAccount,
+                SecretStore::kOpenRouterLabel,
+                "OpenRouter",
+                {QStringLiteral("OPENROUTER_API_KEY")},
+                {QStringLiteral("OPENROUTER_API_KEYS")},
+                QStringLiteral("OPENROUTER_API_KEY"),
+                QStringLiteral("OPENROUTER_API_KEYS"),
+                {QStringLiteral("OPENROUTER_API_KEY"), QStringLiteral("OPENROUTER_API_KEYS")},
+            };
         case ApiService::OpenAlex:
             return ServiceSpec{
                 ApiService::OpenAlex,
@@ -1533,6 +1545,110 @@ std::expected<SecretSource, QString> SecretStore::save_gemini_api_key(const QStr
 
 std::expected<void, QString> SecretStore::clear_gemini_api_key(bool allow_keyring) {
     return clear_api_keys(ApiService::Gemini, allow_keyring);
+}
+
+ResolvedSecret SecretStore::resolve_openrouter_api_key(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    return resolve_api_key(ApiService::OpenRouter, extra_env_files, allow_keyring);
+}
+
+std::expected<SecretSource, QString> SecretStore::save_openrouter_api_key(const QString& api_key,
+                                                                          bool allow_keyring) {
+    return add_api_key(ApiService::OpenRouter, api_key, {}, true, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::clear_openrouter_api_key(bool allow_keyring) {
+    return clear_api_keys(ApiService::OpenRouter, allow_keyring);
+}
+
+std::optional<QString> SecretStore::resolve_config_var(
+    const QString& var_name,
+    const std::vector<std::filesystem::path>& extra_env_files) {
+    const QByteArray utf8 = var_name.toUtf8();
+    if (const char* env_val = std::getenv(utf8.constData())) {
+        const QString clean = QString::fromUtf8(env_val).trimmed();
+        if (!clean.isEmpty()) {
+            return clean;
+        }
+    }
+    const QStringList names{var_name};
+    for (const std::filesystem::path& path : build_dotenv_candidates(extra_env_files)) {
+        const QString text = read_env_text(path);
+        if (text.isEmpty()) {
+            continue;
+        }
+        if (const auto hit = parse_env_file_for_named_key(text, names)) {
+            return hit;
+        }
+    }
+    return std::nullopt;
+}
+
+ResolvedLlmSecret SecretStore::resolve_llm_api_key(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    auto finalize_gemini = [](ResolvedSecret s) -> ResolvedLlmSecret {
+        const ApiService svc = s.value.trimmed().startsWith(QStringLiteral("sk-or-"))
+                                   ? ApiService::OpenRouter
+                                   : ApiService::Gemini;
+        return ResolvedLlmSecret{svc, std::move(s)};
+    };
+
+    if (const auto pref =
+            resolve_config_var(QStringLiteral("MOUSE_LLM_PROVIDER"), extra_env_files)) {
+        const QString lower = pref->trimmed().toLower();
+        if (lower == QStringLiteral("openrouter")) {
+            return ResolvedLlmSecret{
+                ApiService::OpenRouter,
+                resolve_api_key(ApiService::OpenRouter, extra_env_files, allow_keyring),
+            };
+        }
+        if (lower == QStringLiteral("gemini") || lower == QStringLiteral("google")) {
+            return finalize_gemini(
+                resolve_api_key(ApiService::Gemini, extra_env_files, allow_keyring));
+        }
+    }
+
+    const std::vector<ResolvedKeyEntry> or_entries =
+        resolve_api_keys(ApiService::OpenRouter, extra_env_files, allow_keyring);
+    const std::vector<ResolvedKeyEntry> gem_entries =
+        resolve_api_keys(ApiService::Gemini, extra_env_files, allow_keyring);
+
+    auto pick_healthy_in_tier = [](ApiService svc, const std::vector<ResolvedKeyEntry>& entries,
+                                   SecretSource tier) -> std::optional<ResolvedSecret> {
+        for (const ResolvedKeyEntry& entry : entries) {
+            if (entry.source == tier && !is_key_rate_limited(svc, entry.value)) {
+                return ResolvedSecret{entry.value, entry.source, entry.source_detail};
+            }
+        }
+        return std::nullopt;
+    };
+
+    for (SecretSource tier :
+         {SecretSource::Environment, SecretSource::OsKeyring, SecretSource::DotEnvFile}) {
+        if (auto or_hit = pick_healthy_in_tier(ApiService::OpenRouter, or_entries, tier)) {
+            return ResolvedLlmSecret{ApiService::OpenRouter, std::move(*or_hit)};
+        }
+        if (auto gem_hit = pick_healthy_in_tier(ApiService::Gemini, gem_entries, tier)) {
+            return finalize_gemini(std::move(*gem_hit));
+        }
+    }
+
+    if (!or_entries.empty()) {
+        return ResolvedLlmSecret{
+            ApiService::OpenRouter,
+            ResolvedSecret{or_entries.front().value, or_entries.front().source,
+                           or_entries.front().source_detail},
+        };
+    }
+    if (!gem_entries.empty()) {
+        return finalize_gemini(ResolvedSecret{
+            gem_entries.front().value, gem_entries.front().source,
+            gem_entries.front().source_detail});
+    }
+
+    return {};
 }
 
 ResolvedSecret SecretStore::resolve_openalex_api_key(

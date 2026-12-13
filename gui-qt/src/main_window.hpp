@@ -211,6 +211,7 @@ private:
     std::shared_ptr<std::atomic<std::uint64_t>> ai_search_gen_;
     std::uint64_t ai_synthesis_rev_ = 0;
     bool ai_search_mode_ = false;
+    LlmProvider ai_search_provider_ = LlmProvider::Gemini;
     GeminiClient* gemini_client_ = nullptr;
     QHash<QString, std::vector<float>> ai_embedding_cache_;
     std::unordered_map<std::string, std::vector<AiChunkMatch>> ai_chunk_matches_;
