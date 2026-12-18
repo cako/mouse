@@ -1,19 +1,9 @@
 #pragma once
 
-#include "settings.hpp"
+#include "document_backend.hpp"
 
-#include <QImage>
-#include <QPointF>
-#include <QPolygonF>
-#include <QRectF>
-#include <QSize>
-#include <QSizeF>
-#include <QString>
 #include <array>
-#include <atomic>
-#include <memory>
 #include <mutex>
-#include <vector>
 
 #ifdef MOUSE_HAS_MUPDF
 #include <mupdf/fitz.h>
@@ -21,41 +11,11 @@
 
 namespace mouse {
 
-struct PdfOutlineNode {
-    QString title;
-    int page = -1;
-    QPointF location_pt;
-    QString uri;
-    std::vector<PdfOutlineNode> children;
-};
-
-struct PdfPageLink {
-    QRectF rect_pt;
-    int dest_page = -1;
-    QPointF dest_pt;
-    QString external_uri;
-};
-
-struct PdfTextSelection {
-    QString text;
-    std::vector<QPolygonF> quads_pt;
-};
-
-struct PdfSearchHit {
-    int page = 0;
-    std::vector<QPolygonF> quads_pt;
-    QPointF location_pt;
-    QString context;
-};
-
-/// Applies a reading tone (Sepia or hue-preserving Dark inversion) in-place on ARGB32 images.
-void apply_pdf_color_mode(QImage& img, PdfColorMode mode);
-
 #ifdef MOUSE_HAS_MUPDF
 /// Thread-safe MuPDF document wrapper with cached display lists, structured text, and links.
-class MuPdfDocument final {
+class MuPdfDocument final : public DocumentBackend {
 public:
-    ~MuPdfDocument();
+    ~MuPdfDocument() override;
 
     MuPdfDocument(const MuPdfDocument&) = delete;
     MuPdfDocument& operator=(const MuPdfDocument&) = delete;
@@ -63,21 +23,22 @@ public:
     [[nodiscard]] static std::shared_ptr<MuPdfDocument> open(const QString& file_path,
                                                              QString* error_out = nullptr);
 
-    [[nodiscard]] int page_count() const noexcept { return page_count_; }
-    [[nodiscard]] QSizeF page_point_size(int page) const;
+    [[nodiscard]] int page_count() const noexcept override { return page_count_; }
+    [[nodiscard]] QSizeF page_point_size(int page) const override;
 
-    [[nodiscard]] std::vector<PdfOutlineNode> load_outline() const;
-    [[nodiscard]] std::vector<PdfPageLink> page_links(int page) const;
+    [[nodiscard]] std::vector<PdfOutlineNode> load_outline() const override;
+    [[nodiscard]] std::vector<PdfPageLink> page_links(int page) const override;
 
     [[nodiscard]] QImage render_page(int page,
                                      QSize target_px,
                                      PdfColorMode color_mode,
-                                     std::atomic<bool>* abort_flag = nullptr) const;
+                                     std::atomic<bool>* abort_flag = nullptr) const override;
 
-    [[nodiscard]] PdfTextSelection select_range(int page, QPointF a_pt, QPointF b_pt) const;
-    [[nodiscard]] PdfTextSelection select_word_at(int page, QPointF pt) const;
-    [[nodiscard]] PdfTextSelection select_all_text(int page) const;
-    [[nodiscard]] std::vector<PdfSearchHit> search_page(int page, const QString& query) const;
+    [[nodiscard]] PdfTextSelection select_range(int page, QPointF a_pt, QPointF b_pt) const override;
+    [[nodiscard]] PdfTextSelection select_word_at(int page, QPointF pt) const override;
+    [[nodiscard]] PdfTextSelection select_all_text(int page) const override;
+    [[nodiscard]] std::vector<PdfSearchHit> search_page(int page,
+                                                        const QString& query) const override;
 
 private:
     MuPdfDocument() = default;

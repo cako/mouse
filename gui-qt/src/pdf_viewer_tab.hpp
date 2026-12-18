@@ -13,8 +13,8 @@
 #include <unordered_map>
 #include <vector>
 
-#ifdef MOUSE_HAS_MUPDF
-#include "mupdf_document.hpp"
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+#include "document_backend.hpp"
 #endif
 
 class QAction;
@@ -77,7 +77,7 @@ public:
     };
 
     [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
-#ifdef MOUSE_HAS_MUPDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
     [[nodiscard]] static int select_best_search_hit(const std::vector<PdfSearchHit>& hits,
                                                     int target_occurrence,
                                                     const QString& context_hint);
@@ -174,7 +174,7 @@ private:
     QString pending_context_hint_;
     QString pending_fallback_token_;
 
-#ifdef MOUSE_HAS_MUPDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
     [[nodiscard]] ContentBounds probe_page_bounds(int zero_page);
     [[nodiscard]] ContentBounds effective_content_bounds(int zero_page);
     void populate_outline();
@@ -186,7 +186,7 @@ private:
     QTreeView* outline_view_ = nullptr;
     QLabel* outline_empty_label_ = nullptr;
     QStandardItemModel* outline_model_ = nullptr;
-    std::shared_ptr<MuPdfDocument> mupdf_doc_;
+    std::shared_ptr<DocumentBackend> mupdf_doc_;
     MuPdfView* mupdf_view_ = nullptr;
     std::vector<PdfSearchHit> search_hits_;
     int search_result_idx_ = -1;

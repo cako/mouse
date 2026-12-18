@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mupdf_document.hpp"
+#include "document_backend.hpp"
 #include "settings.hpp"
 
 #include <QAbstractScrollArea>
@@ -31,7 +31,7 @@ class QWheelEvent;
 
 namespace mouse {
 
-#ifdef MOUSE_HAS_MUPDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
 /// High-performance, multi-threaded MuPDF viewport with 200 MB LRU page cache,
 /// ±2 page prefetching, baked reading tones, smooth wheel scrolling, text selection,
 /// search highlighting, and clickable PDF links.
@@ -42,8 +42,8 @@ public:
     explicit MuPdfView(QWidget* parent = nullptr);
     ~MuPdfView() override;
 
-    void set_document(std::shared_ptr<MuPdfDocument> doc);
-    [[nodiscard]] std::shared_ptr<MuPdfDocument> document() const noexcept { return doc_; }
+    void set_document(std::shared_ptr<DocumentBackend> doc);
+    [[nodiscard]] std::shared_ptr<DocumentBackend> document() const noexcept { return doc_; }
 
     void set_zoom_mode(PdfZoomMode mode);
     [[nodiscard]] PdfZoomMode zoom_mode() const noexcept { return zoom_mode_; }
@@ -146,7 +146,7 @@ private:
     [[nodiscard]] const PdfPageLink* link_at(const PageHit& hit) const;
     void update_drag_selection(const PageHit& cur);
 
-    std::shared_ptr<MuPdfDocument> doc_;
+    std::shared_ptr<DocumentBackend> doc_;
     PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
     double zoom_factor_ = 1.0;
     PdfColorMode color_mode_ = PdfColorMode::Normal;

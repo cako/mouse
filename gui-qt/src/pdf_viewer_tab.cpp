@@ -2,7 +2,7 @@
 #include "icons.hpp"
 #include "theme.hpp"
 
-#ifdef MOUSE_HAS_MUPDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
 #include "mupdf_pdf_view.hpp"
 #elif defined(MOUSE_HAS_QT_PDF)
 #include "selectable_pdf_view.hpp"
@@ -62,7 +62,7 @@
 #include <QPdfPageNavigator>
 #include <QPdfSearchModel>
 #include <QPdfView>
-#elif !defined(MOUSE_HAS_MUPDF)
+#elif !defined(MOUSE_HAS_MUPDF) && !defined(MOUSE_HAS_DJVU)
 #include <QProcess>
 #endif
 
@@ -136,7 +136,7 @@ void append_outline_items(QStandardItem* parent, const std::vector<PdfOutlineNod
 class AsyncPdfSearchTask final : public QRunnable {
 public:
     AsyncPdfSearchTask(QPointer<PdfViewerTab> owner,
-                       std::shared_ptr<MuPdfDocument> doc,
+                       std::shared_ptr<DocumentBackend> doc,
                        std::shared_ptr<std::atomic<uint64_t>> gen_counter,
                        uint64_t gen,
                        QString query,
@@ -184,7 +184,7 @@ public:
 
 private:
     QPointer<PdfViewerTab> owner_;
-    std::shared_ptr<MuPdfDocument> doc_;
+    std::shared_ptr<DocumentBackend> doc_;
     std::shared_ptr<std::atomic<uint64_t>> gen_counter_;
     uint64_t gen_ = 0;
     QString query_;
@@ -401,7 +401,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     connect(outline_view_, &QTreeView::activated, this, jump_bookmark);
 
     QString open_err;
-    mupdf_doc_ = MuPdfDocument::open(resolved_path_, &open_err);
+    mupdf_doc_ = open_document_backend(resolved_path_, &open_err);
     if (mupdf_doc_) {
         doc_ready_ = true;
         page_count_ = std::max(1, mupdf_doc_->page_count());
@@ -442,7 +442,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         }
     } else {
         emit status_message(
-            QStringLiteral("Failed to load PDF: %1 (%2)").arg(resolved_path_, open_err));
+            QStringLiteral("Failed to load document: %1 (%2)").arg(resolved_path_, open_err));
     }
 #elif defined(MOUSE_HAS_QT_PDF)
     pdf_doc_ = new QPdfDocument(this);

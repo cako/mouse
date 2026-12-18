@@ -8,54 +8,6 @@
 
 namespace mouse {
 
-void apply_pdf_color_mode(QImage& img, PdfColorMode mode) {
-    if (img.isNull() || mode == PdfColorMode::Normal) {
-        return;
-    }
-    if (img.format() != QImage::Format_ARGB32 &&
-        img.format() != QImage::Format_ARGB32_Premultiplied) {
-        img = img.convertToFormat(QImage::Format_ARGB32);
-    }
-    const int w = img.width();
-    const int h = img.height();
-
-    if (mode == PdfColorMode::Sepia) {
-        for (int y = 0; y < h; ++y) {
-            auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
-            for (int x = 0; x < w; ++x) {
-                const QRgb px = line[x];
-                const int a = qAlpha(px);
-                const int r = (qRed(px) * 250) / 255;
-                const int g = (qGreen(px) * 237) / 255;
-                const int b = (qBlue(px) * 209) / 255;
-                line[x] = qRgba(r, g, b, a);
-            }
-        }
-    } else if (mode == PdfColorMode::Dark) {
-        // Hue-preserving lightness inversion mapped into [24, 232] for dark reading.
-        for (int y = 0; y < h; ++y) {
-            auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
-            for (int x = 0; x < w; ++x) {
-                const QRgb px = line[x];
-                const int a = qAlpha(px);
-                const int r = qRed(px);
-                const int g = qGreen(px);
-                const int b = qBlue(px);
-                const int max_c = std::max({r, g, b});
-                const int min_c = std::min({r, g, b});
-                const int sum_mm = max_c + min_c;
-                const int inv_r = std::clamp(255 - sum_mm + r, 0, 255);
-                const int inv_g = std::clamp(255 - sum_mm + g, 0, 255);
-                const int inv_b = std::clamp(255 - sum_mm + b, 0, 255);
-                const int out_r = 24 + (inv_r * 208) / 255;
-                const int out_g = 24 + (inv_g * 208) / 255;
-                const int out_b = 24 + (inv_b * 208) / 255;
-                line[x] = qRgba(out_r, out_g, out_b, a);
-            }
-        }
-    }
-}
-
 #ifdef MOUSE_HAS_MUPDF
 
 namespace {

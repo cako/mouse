@@ -1,7 +1,10 @@
 #include "pdf_viewer_tab.hpp"
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+#include "document_backend.hpp"
+#include "mupdf_pdf_view.hpp"
+#endif
 #ifdef MOUSE_HAS_MUPDF
 #include "mupdf_document.hpp"
-#include "mupdf_pdf_view.hpp"
 #endif
 
 #include <QAbstractScrollArea>
@@ -13,7 +16,9 @@
 #include <QImage>
 #include <QLineEdit>
 #include <QPainter>
+#include <QProcess>
 #include <QScrollBar>
+#include <QStandardPaths>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
@@ -518,6 +523,95 @@ int main(int argc, char* argv[]) {
     // Verify clean destruction (no dangling worker callbacks or Qt6 warnings).
     delete tab;
     QCoreApplication::processEvents();
+
+#ifdef MOUSE_HAS_DJVU
+    if (!QStandardPaths::findExecutable(QStringLiteral("c44")).isEmpty() &&
+        !QStandardPaths::findExecutable(QStringLiteral("djvused")).isEmpty()) {
+        const auto ppm_path = dir.path / "djvu_page.ppm";
+        const auto djvu_path = dir.path / "sample.djvu";
+        {
+            std::ofstream ppm(ppm_path, std::ios::binary);
+            ppm << "P6\n200 260\n255\n";
+            for (int y = 0; y < 260; ++y) {
+                for (int x = 0; x < 200; ++x) {
+                    const unsigned char v = (x >= 40 && x < 160 && y >= 40 && y < 60) ? 10 : 250;
+                    ppm.put(static_cast<char>(v));
+                    ppm.put(static_cast<char>(v));
+                    ppm.put(static_cast<char>(v));
+                }
+            }
+        }
+        QProcess c44;
+        c44.start(QStringLiteral("c44"),
+                  {QString::fromStdString(ppm_path.string()),
+                   QString::fromStdString(djvu_path.string())});
+        MOUSE_REQUIRE(c44.waitForFinished(5000) && c44.exitCode() == 0);
+
+        const auto script_path = dir.path / "djvu_text.dsed";
+        {
+            std::ofstream dsed(script_path);
+            dsed << "select 1\n"
+                 << "set-txt\n"
+                 << "(page 0 0 200 260\n"
+                 << "  (line 40 200 160 220\n"
+                 << "    (word 40 200 95 220 \"Hello\")\n"
+                 << "    (word 100 200 160 220 \"DjVu\")))\n"
+                 << ".\n"
+                 << "set-outline\n"
+                 << "(bookmarks (\"Introduction\" \"#1\"))\n"
+                 << ".\n"
+                 << "save\n";
+        }
+        QProcess djvused;
+        djvused.start(QStringLiteral("djvused"),
+                      {QString::fromStdString(djvu_path.string()), QStringLiteral("-f"),
+                       QString::fromStdString(script_path.string())});
+        MOUSE_REQUIRE(djvused.waitForFinished(5000) && djvused.exitCode() == 0);
+
+        QString djvu_err;
+        auto djvu_doc =
+            mouse::open_document_backend(QString::fromStdString(djvu_path.string()), &djvu_err);
+        MOUSE_REQUIRE(djvu_doc != nullptr);
+        MOUSE_REQUIRE(djvu_doc->page_count() == 1);
+        const QSizeF djvu_pt = djvu_doc->page_point_size(0);
+        MOUSE_REQUIRE(djvu_pt.width() > 0.0 && djvu_pt.height() > 0.0);
+
+        const QImage djvu_normal =
+            djvu_doc->render_page(0, QSize(200, 260), mouse::PdfColorMode::Normal);
+        const QImage djvu_dark =
+            djvu_doc->render_page(0, QSize(200, 260), mouse::PdfColorMode::Dark);
+        MOUSE_REQUIRE(!djvu_normal.isNull());
+        MOUSE_REQUIRE(!djvu_dark.isNull());
+        MOUSE_REQUIRE(qRed(djvu_dark.pixel(5, 5)) < 40);
+
+        const auto outline = djvu_doc->load_outline();
+        MOUSE_REQUIRE(outline.size() == 1);
+        MOUSE_REQUIRE(outline[0].title == QStringLiteral("Introduction"));
+        MOUSE_REQUIRE(outline[0].page == 0);
+
+        const auto djvu_all = djvu_doc->select_all_text(0);
+        MOUSE_REQUIRE(djvu_all.text == QStringLiteral("Hello DjVu"));
+        MOUSE_REQUIRE(djvu_all.quads_pt.size() == 2);
+
+        const auto djvu_hits = djvu_doc->search_page(0, QStringLiteral("DjVu"));
+        MOUSE_REQUIRE(djvu_hits.size() == 1);
+        MOUSE_REQUIRE(djvu_hits[0].context.contains(QStringLiteral("Hello DjVu")));
+
+        auto* djvu_tab = new mouse::PdfViewerTab(
+            QStringLiteral("djvu_doc"),
+            QStringLiteral("Sample DjVu"),
+            QString::fromStdString(djvu_path.string()),
+            mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0},
+            mouse::PdfColorMode::Normal,
+            true);
+        djvu_tab->resize(800, 600);
+        djvu_tab->show();
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(djvu_tab->reading_state().page == 1);
+        delete djvu_tab;
+        QCoreApplication::processEvents();
+    }
+#endif
 
     std::cout << "All mouse_qt_pdf_viewer_tests passed.\n";
     return 0;

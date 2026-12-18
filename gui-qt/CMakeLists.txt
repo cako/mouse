@@ -23,6 +23,8 @@ endif()
 find_package(SQLite3 REQUIRED)
 find_path(MUPDF_INCLUDE_DIR NAMES mupdf/fitz.h)
 find_library(MUPDF_LIBRARY NAMES mupdf)
+find_path(DJVU_INCLUDE_DIR NAMES libdjvu/ddjvuapi.h)
+find_library(DJVU_LIBRARY NAMES djvulibre)
 
 function(mouse_configure_warnings target_name)
     target_compile_options(${target_name} PRIVATE
@@ -91,6 +93,10 @@ add_executable(mouse-qt
     src/main_window.cpp
     src/merge_papers_dialog.hpp
     src/merge_papers_dialog.cpp
+    src/djvu_document.hpp
+    src/djvu_document.cpp
+    src/document_backend.hpp
+    src/document_backend.cpp
     src/mupdf_document.hpp
     src/mupdf_document.cpp
     src/mupdf_pdf_view.hpp
@@ -135,6 +141,12 @@ elseif(Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND)
     message(STATUS "Mouse Qt: building with native Qt6::PdfWidgets (QPdfView)")
 else()
     message(STATUS "Mouse Qt: MuPDF and Qt6PdfWidgets not found; using pdftoppm page-viewer fallback")
+endif()
+if(DJVU_INCLUDE_DIR AND DJVU_LIBRARY)
+    target_include_directories(mouse-qt SYSTEM PRIVATE ${DJVU_INCLUDE_DIR})
+    target_link_libraries(mouse-qt PRIVATE ${DJVU_LIBRARY} Threads::Threads)
+    target_compile_definitions(mouse-qt PRIVATE MOUSE_HAS_DJVU=1)
+    message(STATUS "Mouse Qt: DjVu support enabled (${DJVU_LIBRARY})")
 endif()
 mouse_configure_warnings(mouse-qt)
 
@@ -222,9 +234,13 @@ mouse_configure_warnings(mouse_qt_ui_tests)
 add_test(NAME ui_test COMMAND mouse_qt_ui_tests)
 set_tests_properties(ui_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-if((MUPDF_INCLUDE_DIR AND MUPDF_LIBRARY) OR (Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND))
+if((MUPDF_INCLUDE_DIR AND MUPDF_LIBRARY) OR (DJVU_INCLUDE_DIR AND DJVU_LIBRARY) OR (Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND))
     add_executable(mouse_qt_pdf_viewer_tests
         tests/pdf_viewer_test.cpp
+        src/djvu_document.hpp
+        src/djvu_document.cpp
+        src/document_backend.hpp
+        src/document_backend.cpp
         src/mupdf_document.hpp
         src/mupdf_document.cpp
         src/mupdf_pdf_view.hpp
@@ -239,9 +255,14 @@ if((MUPDF_INCLUDE_DIR AND MUPDF_LIBRARY) OR (Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUN
         target_include_directories(mouse_qt_pdf_viewer_tests SYSTEM PRIVATE ${MUPDF_INCLUDE_DIR})
         target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE ${MUPDF_LIBRARY} Threads::Threads)
         target_compile_definitions(mouse_qt_pdf_viewer_tests PRIVATE MOUSE_HAS_MUPDF=1)
-    else()
+    elseif(Qt6Pdf_FOUND AND Qt6PdfWidgets_FOUND AND NOT (DJVU_INCLUDE_DIR AND DJVU_LIBRARY))
         target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE Qt6::Pdf Qt6::PdfWidgets)
         target_compile_definitions(mouse_qt_pdf_viewer_tests PRIVATE MOUSE_HAS_QT_PDF=1)
+    endif()
+    if(DJVU_INCLUDE_DIR AND DJVU_LIBRARY)
+        target_include_directories(mouse_qt_pdf_viewer_tests SYSTEM PRIVATE ${DJVU_INCLUDE_DIR})
+        target_link_libraries(mouse_qt_pdf_viewer_tests PRIVATE ${DJVU_LIBRARY} Threads::Threads)
+        target_compile_definitions(mouse_qt_pdf_viewer_tests PRIVATE MOUSE_HAS_DJVU=1)
     endif()
     mouse_configure_warnings(mouse_qt_pdf_viewer_tests)
     add_test(NAME pdf_viewer_test COMMAND mouse_qt_pdf_viewer_tests)

@@ -1,7 +1,7 @@
 #include "mupdf_pdf_view.hpp"
 #include "theme.hpp"
 
-#ifdef MOUSE_HAS_MUPDF
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
@@ -63,7 +63,7 @@ QThreadPool* mupdf_render_pool() {
 class PageRenderTask final : public QRunnable {
 public:
     PageRenderTask(QPointer<MuPdfView> view,
-                   std::shared_ptr<MuPdfDocument> doc,
+                   std::shared_ptr<DocumentBackend> doc,
                    std::shared_ptr<std::atomic<bool>> cancel_token,
                    uint64_t epoch,
                    int page,
@@ -114,7 +114,7 @@ public:
 
 private:
     QPointer<MuPdfView> view_;
-    std::shared_ptr<MuPdfDocument> doc_;
+    std::shared_ptr<DocumentBackend> doc_;
     std::shared_ptr<std::atomic<bool>> cancel_token_;
     uint64_t epoch_ = 0;
     int page_ = 0;
@@ -167,7 +167,7 @@ MuPdfView::~MuPdfView() {
     fallback_cache_.clear();
 }
 
-void MuPdfView::set_document(std::shared_ptr<MuPdfDocument> doc) {
+void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     stop_smooth_scroll();
     doc_ = std::move(doc);
     current_page_ = 0;
