@@ -1,6 +1,13 @@
+use crate::http_client::send_with_backoff;
 use crate::model::{Author, ReferenceNode};
 use crate::publisher::normalize_publisher;
 use serde_json::Value;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static LAST_CROSSREF_REQ: Mutex<Option<Instant>> = Mutex::new(None);
+const CROSSREF_MIN_SPACING: Duration = Duration::from_millis(200);
+const CROSSREF_MAX_RETRIES: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct CrossRefMetadata {
@@ -60,7 +67,12 @@ impl CrossRefClient {
         let client = self.client.clone();
 
         crate::run_blocking_safe(move || {
-            let resp = client.get(&url).send()?;
+            let resp = send_with_backoff(
+                &LAST_CROSSREF_REQ,
+                CROSSREF_MIN_SPACING,
+                CROSSREF_MAX_RETRIES,
+                || client.get(&url),
+            )?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().unwrap_or_default();
@@ -108,19 +120,26 @@ impl CrossRefClient {
 
             let search_with_author =
                 |auth_opt: Option<&str>| -> Result<Option<Value>, CrossRefError> {
-                    let mut req = client
-                        .get(url)
-                        .query(&[("query.title", title_s.as_str()), ("rows", "5")]);
-                    if books_only {
-                        req = req.query(&[(
-                            "filter",
-                            "type:book,type:monograph,type:edited-book,type:reference-book",
-                        )]);
-                    }
-                    if let Some(a) = auth_opt {
-                        req = req.query(&[("query.author", a)]);
-                    }
-                    let resp = req.send()?;
+                    let resp = send_with_backoff(
+                        &LAST_CROSSREF_REQ,
+                        CROSSREF_MIN_SPACING,
+                        CROSSREF_MAX_RETRIES,
+                        || {
+                            let mut req = client
+                                .get(url)
+                                .query(&[("query.title", title_s.as_str()), ("rows", "5")]);
+                            if books_only {
+                                req = req.query(&[(
+                                    "filter",
+                                    "type:book,type:monograph,type:edited-book,type:reference-book",
+                                )]);
+                            }
+                            if let Some(a) = auth_opt {
+                                req = req.query(&[("query.author", a)]);
+                            }
+                            req
+                        },
+                    )?;
                     if !resp.status().is_success() {
                         return Ok(None);
                     }
@@ -351,12 +370,23 @@ impl CrossRefClient {
             let filter_val = format!(
                 "isbn:{clean_isbn},type:book,type:monograph,type:edited-book,type:reference-book,type:book-series,type:book-set"
             );
-            let resp = client
-                .get("https://api.crossref.org/works")
-                .query(&[("filter", filter_val.as_str()), ("rows", "5")])
-                .send()?;
-            if !resp.status().is_success() {
+            let resp = send_with_backoff(
+                &LAST_CROSSREF_REQ,
+                CROSSREF_MIN_SPACING,
+                CROSSREF_MAX_RETRIES,
+                || {
+                    client
+                        .get("https://api.crossref.org/works")
+                        .query(&[("filter", filter_val.as_str()), ("rows", "5")])
+                },
+            )?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
                 return Ok(None);
+            }
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(CrossRefError::Status(status.as_u16(), body));
             }
             let body_val: Value = resp
                 .json()

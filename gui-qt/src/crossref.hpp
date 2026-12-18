@@ -14,6 +14,7 @@ namespace mouse {
 struct CrossRefWork {
     QString doi;
     QString arxiv_id;
+    QString isbn;
     QString title;
     QString venue;
     QString venue_short;
@@ -50,6 +51,33 @@ struct ResolvedRefMetadata {
 
 /// Validates normalized arXiv identifier (new `YYMM.NNNNN[vN]` or legacy `cat/YYMMNNN[vN]`).
 [[nodiscard]] bool is_valid_arxiv_id(const QString& normalized_arxiv_id);
+
+/// Validates a clean 10-character ISBN-10 string (9 digits + digit or `'X'`/`'x'`).
+[[nodiscard]] bool is_valid_isbn10(const QString& digits);
+
+/// Validates a clean 13-digit ISBN-13 string (`978...` or `979...`).
+[[nodiscard]] bool is_valid_isbn13(const QString& digits);
+
+/// Converts a valid ISBN-10 into its canonical 13-digit ISBN-13 representation.
+[[nodiscard]] QString isbn10_to_isbn13(const QString& isbn10);
+
+/// Strips prefixes/hyphens/spaces and returns checksum-verified 13-digit ISBN-13, or empty if invalid.
+[[nodiscard]] QString normalize_isbn(const QString& raw);
+
+/// Validates normalized 13-digit ISBN-13.
+[[nodiscard]] bool is_valid_isbn(const QString& normalized_isbn);
+
+/// Parses a CrossRef `/works?filter=isbn:...` JSON response into `CrossRefWork`.
+[[nodiscard]] std::expected<CrossRefWork, QString> parse_crossref_isbn_search_json(
+    const QByteArray& json_bytes);
+
+/// Parses an Open Library `/api/books?bibkeys=ISBN:...&jscmd=data` JSON response into `CrossRefWork`.
+[[nodiscard]] std::expected<CrossRefWork, QString> parse_open_library_json(
+    const QByteArray& json_bytes);
+
+/// Parses a Google Books `/books/v1/volumes?q=isbn:...` JSON response into `CrossRefWork`.
+[[nodiscard]] std::expected<CrossRefWork, QString> parse_google_books_json(
+    const QByteArray& json_bytes);
 
 /// Parses a CrossRef `/works/<doi>` JSON response into `CrossRefWork`.
 [[nodiscard]] std::expected<CrossRefWork, QString> parse_crossref_work_json(

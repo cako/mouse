@@ -1,7 +1,7 @@
 use crate::arxiv::ArxivClient;
 use crate::crossref::CrossRefClient;
 use crate::db::Database;
-use crate::isbn::IsbnClient;
+use crate::isbn::{BookMetadata, IsbnClient};
 use crate::llm_extractor::{GeminiExtractor, LlmExtractedMetadata, LlmProvider};
 use crate::model::{
     Author, Document, DocumentFile, DocumentType, FileRole, FulltextFormat, ProcessingStatus,
@@ -1822,6 +1822,17 @@ impl MetadataEngine {
         Err(EngineError::Extractor(format!(
             "DOI {clean_doi} not found in CrossRef, OpenAlex, or Semantic Scholar (re-run with Gemini search grounding to check web results)."
         )))
+    }
+
+    /// Resolves book metadata for a single ISBN-10 or ISBN-13 across local cache,
+    /// CrossRef, Open Library, and Google Books while respecting per-API rate limits.
+    pub fn resolve_isbn(&self, isbn: &str) -> Result<BookMetadata, EngineError> {
+        let mut meta = self
+            .isbn_client
+            .fetch_by_isbn(isbn)
+            .map_err(|e| EngineError::Extractor(e.to_string()))?;
+        meta.title = clean_title(&meta.title);
+        Ok(meta)
     }
 
     /// Fetches the original LaTeX source (.tex) directly from arXiv (using local cache),

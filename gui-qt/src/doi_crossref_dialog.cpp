@@ -9,11 +9,16 @@
 #include <QAbstractItemView>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QDir>
+#include <QFile>
 #include <QFont>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -23,6 +28,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSignalBlocker>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -32,6 +38,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <chrono>
+#include <unordered_map>
 
 namespace mouse {
 
@@ -43,6 +50,164 @@ constexpr const char* kArxivUserAgent =
     "MouseAcademicClient/0.1 (https://github.com/cdacosta/mouse; "
     "mailto:mouse-app@users.noreply.github.com)";
 constexpr std::chrono::milliseconds kArxivMinSpacing{3000};
+constexpr std::uint64_t kBucketArxiv = 1;
+constexpr std::uint64_t kBucketCrossRef = 2;
+constexpr std::uint64_t kBucketOpenLibrary = 3;
+constexpr std::uint64_t kBucketGoogleBooks = 4;
+
+[[nodiscard]] std::unordered_map<std::uint64_t, std::chrono::steady_clock::time_point>&
+rate_limit_map() {
+    static std::unordered_map<std::uint64_t, std::chrono::steady_clock::time_point> map;
+    return map;
+}
+
+[[nodiscard]] int rate_limit_wait_ms(std::uint64_t bucket, int min_spacing_ms) {
+    if (bucket == 0 || min_spacing_ms <= 0) {
+        return 0;
+    }
+    auto& map = rate_limit_map();
+    const auto it = map.find(bucket);
+    if (it == map.end()) {
+        return 0;
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - it->second);
+    if (elapsed.count() < min_spacing_ms) {
+        return static_cast<int>(min_spacing_ms - elapsed.count());
+    }
+    return 0;
+}
+
+void mark_rate_limit_request(std::uint64_t bucket) {
+    if (bucket != 0) {
+        rate_limit_map()[bucket] = std::chrono::steady_clock::now();
+    }
+}
+
+[[nodiscard]] std::optional<int> parse_retry_after_ms(const QNetworkReply* reply) {
+    if (reply == nullptr || !reply->hasRawHeader("Retry-After")) {
+        return std::nullopt;
+    }
+    bool ok = false;
+    const int secs = QString::fromLatin1(reply->rawHeader("Retry-After")).trimmed().toInt(&ok);
+    if (!ok || secs < 0) {
+        return std::nullopt;
+    }
+    return std::min(secs, 30) * 1000;
+}
+
+[[nodiscard]] QString isbn_cache_file_path(const QString& isbn13) {
+    const QString home = QDir::homePath();
+    if (home.isEmpty() || isbn13.isEmpty()) {
+        return {};
+    }
+    return home + QStringLiteral("/.mouse/cache/isbn/") + isbn13 + QStringLiteral(".json");
+}
+
+[[nodiscard]] std::optional<CrossRefWork> read_isbn_cache(const QString& isbn13) {
+    const QString path = isbn_cache_file_path(isbn13);
+    if (path.isEmpty()) {
+        return std::nullopt;
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return std::nullopt;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) {
+        return std::nullopt;
+    }
+    const QJsonObject obj = doc.object();
+    const QString title = obj.value(QStringLiteral("title")).toString().simplified();
+    if (title.isEmpty()) {
+        return std::nullopt;
+    }
+    CrossRefWork work;
+    work.title = title;
+    work.isbn = normalize_isbn(obj.value(QStringLiteral("isbn")).toString());
+    if (work.isbn.isEmpty()) {
+        work.isbn = isbn13;
+    }
+    work.doi = normalize_doi(obj.value(QStringLiteral("doi")).toString());
+    work.publication_date = obj.value(QStringLiteral("publication_date")).toString().simplified();
+    if (obj.value(QStringLiteral("year")).isDouble()) {
+        work.year = obj.value(QStringLiteral("year")).toInt();
+    }
+    work.publisher = obj.value(QStringLiteral("publisher")).toString().simplified();
+    work.abstract_text = obj.value(QStringLiteral("abstract_text")).toString().simplified();
+    work.source_name = obj.value(QStringLiteral("source")).toString().simplified();
+    if (work.source_name.isEmpty()) {
+        work.source_name = QStringLiteral("ISBN Cache");
+    }
+    work.document_type = QStringLiteral("book");
+    for (const QJsonValue& aval : obj.value(QStringLiteral("authors")).toArray()) {
+        if (!aval.isObject()) {
+            continue;
+        }
+        const QJsonObject aobj = aval.toObject();
+        AuthorName a;
+        a.first_name = aobj.value(QStringLiteral("first_name")).toString().simplified();
+        a.last_name = aobj.value(QStringLiteral("last_name")).toString().simplified();
+        if (!a.first_name.isEmpty() || !a.last_name.isEmpty()) {
+            work.authors.push_back(std::move(a));
+        }
+    }
+    for (const QJsonValue& sval : obj.value(QStringLiteral("subjects")).toArray()) {
+        const QString s = sval.toString().simplified();
+        if (!s.isEmpty()) {
+            work.keywords.push_back(s);
+        }
+    }
+    return work;
+}
+
+void write_isbn_cache(const CrossRefWork& work) {
+    if (work.isbn.isEmpty() || work.title.isEmpty()) {
+        return;
+    }
+    const QString path = isbn_cache_file_path(work.isbn);
+    if (path.isEmpty()) {
+        return;
+    }
+    const QFileInfo fi(path);
+    QDir().mkpath(fi.absolutePath());
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("title"), work.title);
+    QJsonArray authors_arr;
+    for (const AuthorName& a : work.authors) {
+        QJsonObject aobj;
+        aobj.insert(QStringLiteral("first_name"), a.first_name);
+        aobj.insert(QStringLiteral("last_name"), a.last_name);
+        authors_arr.append(aobj);
+    }
+    obj.insert(QStringLiteral("authors"), authors_arr);
+    if (work.year.has_value()) {
+        obj.insert(QStringLiteral("year"), *work.year);
+    } else {
+        obj.insert(QStringLiteral("year"), QJsonValue::Null);
+    }
+    obj.insert(QStringLiteral("publication_date"),
+               work.publication_date.isEmpty() ? QJsonValue::Null : QJsonValue(work.publication_date));
+    obj.insert(QStringLiteral("publisher"),
+               work.publisher.isEmpty() ? QJsonValue::Null : QJsonValue(work.publisher));
+    obj.insert(QStringLiteral("isbn"), work.isbn);
+    obj.insert(QStringLiteral("doi"), work.doi.isEmpty() ? QJsonValue::Null : QJsonValue(work.doi));
+    obj.insert(QStringLiteral("abstract_text"),
+               work.abstract_text.isEmpty() ? QJsonValue::Null : QJsonValue(work.abstract_text));
+    QJsonArray subj_arr;
+    for (const QString& k : work.keywords) {
+        subj_arr.append(k);
+    }
+    obj.insert(QStringLiteral("subjects"), subj_arr);
+    obj.insert(QStringLiteral("source"),
+               work.source_name.isEmpty() ? QStringLiteral("ISBN") : work.source_name);
+
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+    }
+}
 
 [[nodiscard]] QString join_authors(const std::vector<AuthorName>& authors) {
     QStringList names;
@@ -90,12 +255,15 @@ DoiCrossRefDialog::DoiCrossRefDialog(std::filesystem::path db_path,
       details_(std::move(details)),
       original_doi_(normalize_doi(details_.doi)),
       original_arxiv_id_(normalize_arxiv_id(details_.arxiv_id)),
+      original_isbn_(normalize_isbn(details_.isbn)),
       doi_input_(original_doi_),
       arxiv_input_(original_arxiv_id_),
+      isbn_input_(original_isbn_),
       doi_unlocked_(original_doi_.isEmpty()),
       arxiv_unlocked_(original_arxiv_id_.isEmpty()),
+      isbn_unlocked_(original_isbn_.isEmpty()),
       mode_(initial_mode) {
-    setWindowTitle(QStringLiteral("Resolve Metadata (DOI / arXiv)"));
+    setWindowTitle(QStringLiteral("Resolve Metadata (DOI / arXiv / ISBN)"));
     setModal(true);
     resize(800, 640);
 
@@ -107,12 +275,20 @@ DoiCrossRefDialog::DoiCrossRefDialog(std::filesystem::path db_path,
                 doi_unlocked_ = true;
             }
         }
-    } else {
+    } else if (mode_ == LookupMode::Arxiv) {
         const QString clean_initial = normalize_arxiv_id(initial_identifier);
         if (!clean_initial.isEmpty()) {
             arxiv_input_ = clean_initial;
             if (clean_initial.compare(original_arxiv_id_, Qt::CaseInsensitive) != 0) {
                 arxiv_unlocked_ = true;
+            }
+        }
+    } else {
+        const QString clean_initial = normalize_isbn(initial_identifier);
+        if (!clean_initial.isEmpty()) {
+            isbn_input_ = clean_initial;
+            if (clean_initial.compare(original_isbn_, Qt::CaseInsensitive) != 0) {
+                isbn_unlocked_ = true;
             }
         }
     }
@@ -184,16 +360,24 @@ void DoiCrossRefDialog::setup_ui() {
     arxiv_mode_btn_->setText(QStringLiteral("arXiv"));
     arxiv_mode_btn_->setCheckable(true);
 
+    isbn_mode_btn_ = new QToolButton(mode_frame_);
+    isbn_mode_btn_->setObjectName(QStringLiteral("scopeButton"));
+    isbn_mode_btn_->setText(QStringLiteral("ISBN"));
+    isbn_mode_btn_->setCheckable(true);
+
     mode_group_ = new QButtonGroup(this);
     mode_group_->setExclusive(true);
     mode_group_->addButton(doi_mode_btn_, 0);
     mode_group_->addButton(arxiv_mode_btn_, 1);
+    mode_group_->addButton(isbn_mode_btn_, 2);
 
     doi_mode_btn_->setChecked(mode_ == LookupMode::Doi);
     arxiv_mode_btn_->setChecked(mode_ == LookupMode::Arxiv);
+    isbn_mode_btn_->setChecked(mode_ == LookupMode::Isbn);
 
     seg_layout->addWidget(doi_mode_btn_);
     seg_layout->addWidget(arxiv_mode_btn_);
+    seg_layout->addWidget(isbn_mode_btn_);
 
     mode_row->addWidget(mode_lbl);
     mode_row->addWidget(mode_frame_);
@@ -289,6 +473,8 @@ void DoiCrossRefDialog::setup_ui() {
             [this]() { set_lookup_mode(LookupMode::Doi); });
     connect(arxiv_mode_btn_, &QToolButton::clicked, this,
             [this]() { set_lookup_mode(LookupMode::Arxiv); });
+    connect(isbn_mode_btn_, &QToolButton::clicked, this,
+            [this]() { set_lookup_mode(LookupMode::Isbn); });
     connect(id_edit_, &QLineEdit::textChanged, this,
             &DoiCrossRefDialog::on_identifier_text_changed);
     connect(unlock_cb_, &QCheckBox::toggled, this, &DoiCrossRefDialog::on_unlock_toggled);
@@ -307,15 +493,19 @@ void DoiCrossRefDialog::set_lookup_mode(LookupMode new_mode) {
     if (new_mode == mode_ || is_fetching_) {
         doi_mode_btn_->setChecked(mode_ == LookupMode::Doi);
         arxiv_mode_btn_->setChecked(mode_ == LookupMode::Arxiv);
+        isbn_mode_btn_->setChecked(mode_ == LookupMode::Isbn);
         return;
     }
 
     if (mode_ == LookupMode::Doi) {
         doi_input_ = id_edit_->text();
         doi_unlocked_ = unlock_cb_->isChecked();
-    } else {
+    } else if (mode_ == LookupMode::Arxiv) {
         arxiv_input_ = id_edit_->text();
         arxiv_unlocked_ = unlock_cb_->isChecked();
+    } else {
+        isbn_input_ = id_edit_->text();
+        isbn_unlocked_ = unlock_cb_->isChecked();
     }
 
     mode_ = new_mode;
@@ -331,10 +521,15 @@ void DoiCrossRefDialog::apply_mode_ui() {
 
     doi_mode_btn_->setChecked(mode_ == LookupMode::Doi);
     arxiv_mode_btn_->setChecked(mode_ == LookupMode::Arxiv);
+    isbn_mode_btn_->setChecked(mode_ == LookupMode::Isbn);
 
     const QString orig = current_original_id();
-    const bool unlocked = (mode_ == LookupMode::Doi) ? doi_unlocked_ : arxiv_unlocked_;
-    const QString& text = (mode_ == LookupMode::Doi) ? doi_input_ : arxiv_input_;
+    const bool unlocked = (mode_ == LookupMode::Doi)
+                              ? doi_unlocked_
+                              : ((mode_ == LookupMode::Arxiv) ? arxiv_unlocked_ : isbn_unlocked_);
+    const QString& text = (mode_ == LookupMode::Doi)
+                              ? doi_input_
+                              : ((mode_ == LookupMode::Arxiv) ? arxiv_input_ : isbn_input_);
 
     if (mode_ == LookupMode::Doi) {
         id_label_->setText(QStringLiteral("DOI:"));
@@ -351,7 +546,7 @@ void DoiCrossRefDialog::apply_mode_ui() {
         set_status(QStringLiteral(
             "Enter or verify the DOI, click \"Fetch Metadata\" to preview changes across "
             "CrossRef/OpenAlex/DataCite/Semantic Scholar/doi.org, then click \"Apply Metadata Update\"."));
-    } else {
+    } else if (mode_ == LookupMode::Arxiv) {
         id_label_->setText(QStringLiteral("arXiv ID:"));
         id_edit_->setPlaceholderText(
             QStringLiteral("2301.00001, hep-th/9901001, or https://arxiv.org/abs/..."));
@@ -366,6 +561,22 @@ void DoiCrossRefDialog::apply_mode_ui() {
         set_status(QStringLiteral(
             "Enter or verify the arXiv ID, click \"Fetch Metadata\" to query arXiv (with "
             "Semantic Scholar fallback), then click \"Apply Metadata Update\"."));
+    } else {
+        id_label_->setText(QStringLiteral("ISBN:"));
+        id_edit_->setPlaceholderText(
+            QStringLiteral("978-0-387-33646-6 or 0-387-40122-9"));
+        unlock_cb_->setText(QStringLiteral("Unlock ISBN"));
+        save_id_btn_->setText(QStringLiteral("Save ISBN Only"));
+        if (!orig.isEmpty()) {
+            lock_warning_label_->setText(
+                QStringLiteral("Locked: this paper already has ISBN \"%1\". Check \"Unlock ISBN\" "
+                               "only if you intentionally want to replace it.")
+                    .arg(orig));
+        }
+        set_status(QStringLiteral(
+            "Enter or verify the ISBN-10/ISBN-13, click \"Fetch Metadata\" to query "
+            "CrossRef/Open Library/Google Books (respecting rate limits & local cache), then click "
+            "\"Apply Metadata Update\"."));
     }
 
     if (!orig.isEmpty()) {
@@ -384,17 +595,34 @@ void DoiCrossRefDialog::apply_mode_ui() {
 }
 
 QString DoiCrossRefDialog::current_original_id() const {
-    return (mode_ == LookupMode::Doi) ? original_doi_ : original_arxiv_id_;
+    if (mode_ == LookupMode::Doi) {
+        return original_doi_;
+    }
+    if (mode_ == LookupMode::Arxiv) {
+        return original_arxiv_id_;
+    }
+    return original_isbn_;
 }
 
 QString DoiCrossRefDialog::normalized_current_input() const {
-    return (mode_ == LookupMode::Doi) ? normalize_doi(id_edit_->text())
-                                      : normalize_arxiv_id(id_edit_->text());
+    if (mode_ == LookupMode::Doi) {
+        return normalize_doi(id_edit_->text());
+    }
+    if (mode_ == LookupMode::Arxiv) {
+        return normalize_arxiv_id(id_edit_->text());
+    }
+    return normalize_isbn(id_edit_->text());
 }
 
 bool DoiCrossRefDialog::is_current_input_valid() const {
     const QString norm = normalized_current_input();
-    return (mode_ == LookupMode::Doi) ? is_valid_doi(norm) : is_valid_arxiv_id(norm);
+    if (mode_ == LookupMode::Doi) {
+        return is_valid_doi(norm);
+    }
+    if (mode_ == LookupMode::Arxiv) {
+        return is_valid_arxiv_id(norm);
+    }
+    return is_valid_isbn(norm);
 }
 
 void DoiCrossRefDialog::on_identifier_text_changed(const QString&) {
@@ -403,9 +631,11 @@ void DoiCrossRefDialog::on_identifier_text_changed(const QString&) {
         const QString norm = normalized_current_input();
         if (mode_ == LookupMode::Doi) {
             matches = (norm.compare(fetched_work_->doi, Qt::CaseInsensitive) == 0);
-        } else {
+        } else if (mode_ == LookupMode::Arxiv) {
             matches = (strip_arxiv_version(norm).compare(
                            strip_arxiv_version(fetched_work_->arxiv_id), Qt::CaseInsensitive) == 0);
+        } else {
+            matches = (norm == fetched_work_->isbn);
         }
         if (!matches) {
             fetched_work_.reset();
@@ -443,7 +673,7 @@ void DoiCrossRefDialog::update_action_states() {
             norm_status_label_->setText(
                 QStringLiteral("Normalized DOI: %1  (expected format 10.xxxx/...)").arg(norm));
         }
-    } else {
+    } else if (mode_ == LookupMode::Arxiv) {
         if (norm.isEmpty()) {
             norm_status_label_->setText(QStringLiteral("Normalized arXiv ID: (empty)"));
         } else if (valid) {
@@ -453,10 +683,17 @@ void DoiCrossRefDialog::update_action_states() {
                 QStringLiteral("Normalized arXiv ID: %1  (expected YYMM.NNNNN or cat/YYMMNNN)")
                     .arg(norm));
         }
+    } else {
+        if (norm.isEmpty()) {
+            norm_status_label_->setText(QStringLiteral("Normalized ISBN-13: (empty or invalid checksum)"));
+        } else {
+            norm_status_label_->setText(QStringLiteral("Normalized ISBN-13: %1  ✓").arg(norm));
+        }
     }
 
     doi_mode_btn_->setEnabled(!busy);
     arxiv_mode_btn_->setEnabled(!busy);
+    isbn_mode_btn_->setEnabled(!busy);
     id_edit_->setEnabled(!busy);
     unlock_cb_->setEnabled(!busy);
     fetch_btn_->setEnabled(!busy && valid);
@@ -535,6 +772,7 @@ void DoiCrossRefDialog::populate_preview_table(const CrossRefWork* work) {
     const std::vector<PreviewRow> rows{
         {QStringLiteral("DOI"), details_.doi, work ? work->doi : QString()},
         {QStringLiteral("arXiv ID"), details_.arxiv_id, work ? work->arxiv_id : QString()},
+        {QStringLiteral("ISBN"), details_.isbn, work ? work->isbn : QString()},
         {QStringLiteral("Title"), details_.title, work ? work->title : QString()},
         {QStringLiteral("Authors"), cur_authors, new_authors},
         {QStringLiteral("Year / Date"), cur_year, new_year},
@@ -606,12 +844,29 @@ void DoiCrossRefDialog::abort_active_fetch() {
 void DoiCrossRefDialog::fetch_metadata() {
     const QString norm = normalized_current_input();
     if (!is_current_input_valid()) {
-        set_status(mode_ == LookupMode::Doi
-                       ? QStringLiteral("Enter a valid DOI (10.xxxx/...) before fetching.")
-                       : QStringLiteral(
-                             "Enter a valid arXiv ID (YYMM.NNNNN or cat/YYMMNNN) before fetching."),
-                   true);
+        QString msg;
+        if (mode_ == LookupMode::Doi) {
+            msg = QStringLiteral("Enter a valid DOI (10.xxxx/...) before fetching.");
+        } else if (mode_ == LookupMode::Arxiv) {
+            msg = QStringLiteral(
+                "Enter a valid arXiv ID (YYMM.NNNNN or cat/YYMMNNN) before fetching.");
+        } else {
+            msg = QStringLiteral("Enter a valid ISBN-10 or ISBN-13 before fetching.");
+        }
+        set_status(msg, true);
         return;
+    }
+
+    if (mode_ == LookupMode::Isbn) {
+        if (auto cached = read_isbn_cache(norm)) {
+            fetched_work_ = std::move(*cached);
+            populate_preview_table(&*fetched_work_);
+            update_action_states();
+            set_status(QStringLiteral("Loaded ISBN %1 from local cache (%2). Review changes and "
+                                      "click \"Apply Metadata Update\".")
+                           .arg(norm, fetched_work_->source_name));
+            return;
+        }
     }
 
     const bool was_fetching = is_fetching_;
@@ -658,6 +913,9 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = ua,
             .parser = &parse_crossref_work_json,
             .is_arxiv = false,
+            .min_spacing_ms = 200,
+            .rate_limit_bucket = kBucketCrossRef,
+            .retries_remaining = 2,
             .extra_header_name = {},
             .extra_header_value = {},
             .api_service = {},
@@ -726,7 +984,7 @@ void DoiCrossRefDialog::fetch_metadata() {
             .api_key = {},
             .tried_keys = {},
         });
-    } else {
+    } else if (mode_ == LookupMode::Arxiv) {
         const QString base_id = strip_arxiv_version(norm);
         const QString encoded_base =
             QString::fromLatin1(QUrl::toPercentEncoding(base_id, "/"));
@@ -739,6 +997,9 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = QString::fromLatin1(kArxivUserAgent),
             .parser = &parse_arxiv_atom_xml,
             .is_arxiv = true,
+            .min_spacing_ms = static_cast<int>(kArxivMinSpacing.count()),
+            .rate_limit_bucket = kBucketArxiv,
+            .retries_remaining = 1,
             .extra_header_name = {},
             .extra_header_value = {},
             .api_service = {},
@@ -758,6 +1019,9 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = QString::fromLatin1(kDefaultUserAgent),
             .parser = &parse_semanticscholar_work_json,
             .is_arxiv = false,
+            .min_spacing_ms = 1100,
+            .rate_limit_bucket = 0,
+            .retries_remaining = 1,
             .extra_header_name = s2_header_name,
             .extra_header_value = s2_header_val,
             .api_service =
@@ -766,6 +1030,79 @@ void DoiCrossRefDialog::fetch_metadata() {
             .api_key = s2_secret.value,
             .tried_keys = s2_secret.value.isEmpty() ? std::vector<QString>{}
                                                     : std::vector<QString>{s2_secret.value},
+        });
+    } else {
+        const QString ua = QString::fromLatin1(kDefaultUserAgent);
+
+        QUrl cr_url(QStringLiteral("https://api.crossref.org/works"));
+        QUrlQuery cr_q;
+        cr_q.addQueryItem(
+            QStringLiteral("filter"),
+            QStringLiteral("isbn:%1,type:book,type:monograph,type:edited-book,"
+                           "type:reference-book,type:book-series,type:book-set")
+                .arg(norm));
+        cr_q.addQueryItem(QStringLiteral("rows"), QStringLiteral("5"));
+        cr_url.setQuery(cr_q);
+
+        QUrl ol_url(QStringLiteral("https://openlibrary.org/api/books"));
+        QUrlQuery ol_q;
+        ol_q.addQueryItem(QStringLiteral("bibkeys"), QStringLiteral("ISBN:") + norm);
+        ol_q.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
+        ol_q.addQueryItem(QStringLiteral("jscmd"), QStringLiteral("data"));
+        ol_url.setQuery(ol_q);
+
+        QUrl gb_url(QStringLiteral("https://www.googleapis.com/books/v1/volumes"));
+        QUrlQuery gb_q;
+        gb_q.addQueryItem(QStringLiteral("q"), QStringLiteral("isbn:") + norm);
+        gb_url.setQuery(gb_q);
+
+        pending_steps_.push_back(FetchStep{
+            .source_name = QStringLiteral("CrossRef (ISBN)"),
+            .url = cr_url,
+            .accept_header = QByteArray("application/json"),
+            .user_agent = ua,
+            .parser = &parse_crossref_isbn_search_json,
+            .is_arxiv = false,
+            .min_spacing_ms = 200,
+            .rate_limit_bucket = kBucketCrossRef,
+            .retries_remaining = 2,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
+        });
+        pending_steps_.push_back(FetchStep{
+            .source_name = QStringLiteral("Open Library"),
+            .url = ol_url,
+            .accept_header = QByteArray("application/json"),
+            .user_agent = ua,
+            .parser = &parse_open_library_json,
+            .is_arxiv = false,
+            .min_spacing_ms = 1000,
+            .rate_limit_bucket = kBucketOpenLibrary,
+            .retries_remaining = 2,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
+        });
+        pending_steps_.push_back(FetchStep{
+            .source_name = QStringLiteral("Google Books"),
+            .url = gb_url,
+            .accept_header = QByteArray("application/json"),
+            .user_agent = ua,
+            .parser = &parse_google_books_json,
+            .is_arxiv = false,
+            .min_spacing_ms = 1000,
+            .rate_limit_bucket = kBucketGoogleBooks,
+            .retries_remaining = 2,
+            .extra_header_name = {},
+            .extra_header_value = {},
+            .api_service = {},
+            .api_key = {},
+            .tried_keys = {},
         });
     }
 
@@ -803,30 +1140,22 @@ void DoiCrossRefDialog::start_next_step(std::uint64_t generation) {
                        .arg(prev_name, last_error_short_, step.source_name));
     }
 
-    if (step.is_arxiv) {
-        static bool s_has_arxiv_request = false;
-        static std::chrono::steady_clock::time_point s_last_arxiv_request{};
-        if (s_has_arxiv_request) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - s_last_arxiv_request);
-            if (elapsed < kArxivMinSpacing) {
-                const auto wait_ms = (kArxivMinSpacing - elapsed).count();
-                set_status(
-                    QStringLiteral("Waiting %1 ms before querying arXiv API rate limit...")
-                        .arg(wait_ms));
-                QTimer::singleShot(static_cast<int>(wait_ms), this, [this, generation]() {
-                    if (generation != fetch_generation_) {
-                        return;
-                    }
-                    s_last_arxiv_request = std::chrono::steady_clock::now();
-                    dispatch_current_step(generation);
-                });
+    const int wait_ms = rate_limit_wait_ms(step.rate_limit_bucket, step.min_spacing_ms);
+    if (wait_ms > 0) {
+        const std::uint64_t bucket = step.rate_limit_bucket;
+        set_status(QStringLiteral("Waiting %1 ms for %2 API rate limit...")
+                       .arg(wait_ms)
+                       .arg(step.source_name));
+        QTimer::singleShot(wait_ms, this, [this, generation, bucket]() {
+            if (generation != fetch_generation_) {
                 return;
             }
-        }
-        s_has_arxiv_request = true;
-        s_last_arxiv_request = std::chrono::steady_clock::now();
+            mark_rate_limit_request(bucket);
+            dispatch_current_step(generation);
+        });
+        return;
     }
+    mark_rate_limit_request(step.rate_limit_bucket);
 
     dispatch_current_step(generation);
 }
@@ -861,6 +1190,7 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
 
         const int http_status =
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const std::optional<int> retry_after_ms = parse_retry_after_ms(reply);
         const QByteArray payload = reply->readAll();
         const QNetworkReply::NetworkError net_err = reply->error();
         const QString err_str = reply->errorString();
@@ -868,6 +1198,27 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
 
         const FetchStep& cur_step = pending_steps_[step_index_];
         if (net_err != QNetworkReply::NoError || http_status < 200 || http_status >= 300) {
+            if ((http_status == 429 || http_status == 503) && cur_step.retries_remaining > 0 &&
+                !cur_step.api_service.has_value()) {
+                FetchStep& mut_step = pending_steps_[step_index_];
+                const int attempt_num = 3 - mut_step.retries_remaining;
+                --mut_step.retries_remaining;
+                const int wait_ms =
+                    retry_after_ms.value_or(std::min(1000 * (1 << attempt_num), 15000));
+                const std::uint64_t bucket = mut_step.rate_limit_bucket;
+                set_status(QStringLiteral("%1 returned HTTP %2; retrying in %3 ms...")
+                               .arg(mut_step.source_name)
+                               .arg(http_status)
+                               .arg(wait_ms));
+                QTimer::singleShot(wait_ms, this, [this, generation, bucket]() {
+                    if (generation != fetch_generation_) {
+                        return;
+                    }
+                    mark_rate_limit_request(bucket);
+                    dispatch_current_step(generation);
+                });
+                return;
+            }
             if (http_status == 429 && cur_step.api_service.has_value() &&
                 !cur_step.api_key.isEmpty()) {
                 SecretStore::report_key_rate_limited(*cur_step.api_service, cur_step.api_key, 65);
@@ -926,8 +1277,14 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
         if (mode_ == LookupMode::Arxiv && fetched_work_->arxiv_id.isEmpty()) {
             fetched_work_->arxiv_id = active_fetch_id_;
         }
+        if (mode_ == LookupMode::Isbn && fetched_work_->isbn.isEmpty()) {
+            fetched_work_->isbn = active_fetch_id_;
+        }
         if (fetched_work_->source_name.isEmpty()) {
             fetched_work_->source_name = cur_step.source_name;
+        }
+        if (mode_ == LookupMode::Isbn) {
+            write_isbn_cache(*fetched_work_);
         }
 
         if (fetched_work_->references.empty() &&
@@ -1163,16 +1520,23 @@ void DoiCrossRefDialog::save_identifier_only() {
     }
     const QString norm = normalized_current_input();
     if (!is_current_input_valid()) {
-        set_status(mode_ == LookupMode::Doi
-                       ? QStringLiteral("Enter a valid DOI before saving.")
-                       : QStringLiteral("Enter a valid arXiv ID before saving."),
-                   true);
+        QString err_msg;
+        if (mode_ == LookupMode::Doi) {
+            err_msg = QStringLiteral("Enter a valid DOI before saving.");
+        } else if (mode_ == LookupMode::Arxiv) {
+            err_msg = QStringLiteral("Enter a valid arXiv ID before saving.");
+        } else {
+            err_msg = QStringLiteral("Enter a valid ISBN before saving.");
+        }
+        set_status(err_msg, true);
         return;
     }
 
     const QString orig = current_original_id();
-    const QString label =
-        (mode_ == LookupMode::Doi) ? QStringLiteral("DOI") : QStringLiteral("arXiv ID");
+    const QString label = (mode_ == LookupMode::Doi)
+                              ? QStringLiteral("DOI")
+                              : ((mode_ == LookupMode::Arxiv) ? QStringLiteral("arXiv ID")
+                                                              : QStringLiteral("ISBN"));
     if (!orig.isEmpty() && norm.compare(orig, Qt::CaseInsensitive) != 0) {
         const auto ans = QMessageBox::question(
             this, QStringLiteral("Replace Existing %1?").arg(label),
@@ -1185,14 +1549,25 @@ void DoiCrossRefDialog::save_identifier_only() {
 
     const std::string doc_id = details_.id.toUtf8().toStdString();
     const std::string val = norm.toUtf8().toStdString();
-    auto res = (mode_ == LookupMode::Doi)
-                   ? Database::update_document_doi(db_path_, doc_id, val)
-                   : Database::update_document_arxiv_id(db_path_, doc_id, val);
+    std::expected<void, std::string> res;
+    if (mode_ == LookupMode::Doi) {
+        res = Database::update_document_doi(db_path_, doc_id, val);
+    } else if (mode_ == LookupMode::Arxiv) {
+        res = Database::update_document_arxiv_id(db_path_, doc_id, val);
+    } else {
+        res = Database::update_document_isbn(db_path_, doc_id, val);
+    }
     if (!res) {
         set_status(QString::fromStdString(res.error()), true);
         return;
     }
-    outcome_ = (mode_ == LookupMode::Doi) ? Outcome::SavedDoiOnly : Outcome::SavedArxivOnly;
+    if (mode_ == LookupMode::Doi) {
+        outcome_ = Outcome::SavedDoiOnly;
+    } else if (mode_ == LookupMode::Arxiv) {
+        outcome_ = Outcome::SavedArxivOnly;
+    } else {
+        outcome_ = Outcome::SavedIsbnOnly;
+    }
     accept();
 }
 
@@ -1210,6 +1585,11 @@ void DoiCrossRefDialog::apply_metadata_update() {
         fetched_work_->arxiv_id.compare(original_arxiv_id_, Qt::CaseInsensitive) != 0) {
         replacements.append(QStringLiteral("arXiv ID \"%1\" with \"%2\"")
                                 .arg(original_arxiv_id_, fetched_work_->arxiv_id));
+    }
+    if (!original_isbn_.isEmpty() && !fetched_work_->isbn.isEmpty() &&
+        fetched_work_->isbn.compare(original_isbn_, Qt::CaseInsensitive) != 0) {
+        replacements.append(
+            QStringLiteral("ISBN \"%1\" with \"%2\"").arg(original_isbn_, fetched_work_->isbn));
     }
     if (!replacements.isEmpty()) {
         const QString src = fetched_work_->source_name.isEmpty() ? QStringLiteral("fetched")

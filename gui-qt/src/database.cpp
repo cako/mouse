@@ -650,6 +650,7 @@ void sqlite_enrichment_status(sqlite3_context* ctx, int argc, sqlite3_value** ar
     caps.has_journal_vol_pages =
         doc_cols.contains("journal") && doc_cols.contains("volume") && doc_cols.contains("pages");
     caps.has_arxiv_id_col = doc_cols.contains("arxiv_id");
+    caps.has_isbn_col = doc_cols.contains("isbn");
     caps.has_updated_at_col = doc_cols.contains("updated_at");
     caps.has_tex_content_col = doc_cols.contains("tex_content");
     caps.has_decompiled_content_col = doc_cols.contains("decompiled_content");
@@ -1878,7 +1879,21 @@ std::vector<PaperFile> Database::get_paper_files(std::string_view doc_id) const 
 
 std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_details(
     std::string_view id) const {
-    auto stmt_res = prepare_stmt(db_.get(), kGetPaperDetailsBasicSql);
+    const std::string details_sql =
+        std::string(
+            "SELECT d.id, d.title, COALESCE(d.document_type, 'document'), d.year, "
+            "COALESCE(d.publication_date, ''), COALESCE(d.venue, ''), "
+            "COALESCE(d.venue_short, ''), COALESCE(d.publisher, ''), "
+            "COALESCE(d.doi, ''), COALESCE(d.arxiv_id, ''), COALESCE(d.abstract_text, ''), "
+            "COALESCE(d.file_name, ''), d.file_path, COALESCE(d.file_size_bytes, 0), "
+            "d.has_et_al, "
+            "COALESCE((SELECT GROUP_CONCAT(TRIM(a.first_name || ' ' || a.last_name), ', ' ORDER BY a.position) "
+            "          FROM document_authors a WHERE a.document_id = d.id), ''), "
+            "COALESCE((SELECT GROUP_CONCAT(k.keyword, ', ') "
+            "          FROM document_keywords k WHERE k.document_id = d.id), ''), ") +
+        (caps_.has_isbn_col ? "COALESCE(d.isbn, '') " : "'' ") +
+        "FROM documents d WHERE d.id = ?1";
+    auto stmt_res = prepare_stmt(db_.get(), details_sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
@@ -1922,6 +1937,7 @@ std::expected<std::optional<PaperDetails>, std::string> Database::get_paper_deta
         details.full_authors.append(QStringLiteral(" et al."));
     }
     details.keywords = column_qstring(stmt, 16);
+    details.isbn = column_qstring(stmt, 17);
 
     if (caps_.has_references_graph) {
         if (auto ref_stmt = prepare_stmt(
@@ -4414,6 +4430,13 @@ std::expected<void, std::string> Database::update_document_arxiv_id(
     return update_single_document_column(db_path, doc_id, "arxiv_id", normalized_arxiv_id);
 }
 
+std::expected<void, std::string> Database::update_document_isbn(
+    const std::filesystem::path& db_path,
+    std::string_view doc_id,
+    std::string_view normalized_isbn) {
+    return update_single_document_column(db_path, doc_id, "isbn", normalized_isbn);
+}
+
 std::expected<int, std::string> Database::update_references_by_doi(
     const std::filesystem::path& db_path,
     const std::vector<ResolvedRefMetadata>& resolved) {
@@ -4575,6 +4598,7 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     const bool has_volume_col = column_exists(db.get(), "documents", "volume");
     const bool has_pages_col = column_exists(db.get(), "documents", "pages");
     const bool has_arxiv_col = column_exists(db.get(), "documents", "arxiv_id");
+    const bool has_isbn_col = column_exists(db.get(), "documents", "isbn");
     const bool has_doc_type_col = column_exists(db.get(), "documents", "document_type");
     const bool has_updated_at_col = column_exists(db.get(), "documents", "updated_at");
 
@@ -4584,6 +4608,7 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     QString existing_tags_raw;
     QString existing_doi;
     QString existing_arxiv_id;
+    QString existing_isbn;
     QString existing_doc_type;
     int existing_has_et_al = 0;
     {
@@ -4594,7 +4619,8 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
             (has_tags_col ? "COALESCE(tags, '[]'), " : "'[]', ") +
             "COALESCE(doi, ''), " +
             (has_arxiv_col ? "COALESCE(arxiv_id, ''), " : "'', ") +
-            (has_doc_type_col ? "COALESCE(document_type, 'document') " : "'document' ") +
+            (has_doc_type_col ? "COALESCE(document_type, 'document'), " : "'document', ") +
+            (has_isbn_col ? "COALESCE(isbn, '') " : "'' ") +
             "FROM documents WHERE id = ?1 LIMIT 1";
         auto sel_stmt = prepare_stmt(db.get(), sel_sql);
         if (!sel_stmt) {
@@ -4614,6 +4640,7 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
         existing_doi = column_qstring(sel_stmt->get(), 5);
         existing_arxiv_id = column_qstring(sel_stmt->get(), 6);
         existing_doc_type = column_qstring(sel_stmt->get(), 7);
+        existing_isbn = column_qstring(sel_stmt->get(), 8);
     }
 
     QStringList updated_tags;
@@ -4652,6 +4679,8 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
         work.doi.trimmed().isEmpty() ? existing_doi.trimmed() : work.doi.trimmed();
     const QString final_arxiv_id =
         work.arxiv_id.trimmed().isEmpty() ? existing_arxiv_id.trimmed() : work.arxiv_id.trimmed();
+    const QString final_isbn =
+        work.isbn.trimmed().isEmpty() ? existing_isbn.trimmed() : work.isbn.trimmed();
     const QString final_title =
         work.title.trimmed().isEmpty() ? existing_title : work.title.trimmed();
     const QString final_abs =
@@ -4681,6 +4710,7 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     int vol_param = -1;
     int pages_param = -1;
     int arxiv_param = -1;
+    int isbn_param = -1;
     if (has_tags_col) {
         upd_sql += ", tags = ?" + std::to_string(next_param);
         tags_param = next_param++;
@@ -4696,6 +4726,10 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
     if (has_arxiv_col) {
         upd_sql += ", arxiv_id = ?" + std::to_string(next_param);
         arxiv_param = next_param++;
+    }
+    if (has_isbn_col) {
+        upd_sql += ", isbn = ?" + std::to_string(next_param);
+        isbn_param = next_param++;
     }
     const int id_param = next_param++;
     upd_sql += " WHERE id = ?" + std::to_string(id_param);
@@ -4740,6 +4774,9 @@ std::expected<void, std::string> Database::apply_crossref_metadata(
         }
         if (arxiv_param > 0) {
             ok = ok && bind_opt_qstr(arxiv_param, final_arxiv_id);
+        }
+        if (isbn_param > 0) {
+            ok = ok && bind_opt_qstr(isbn_param, final_isbn);
         }
         ok = ok && bind_utf8(s, id_param, doc_id);
         if (!ok) {
@@ -5077,6 +5114,7 @@ std::expected<void, std::string> Database::update_document_metadata(
     const bool has_venue_short_col = column_exists(db.get(), "documents", "venue_short");
     const bool has_publisher_col = column_exists(db.get(), "documents", "publisher");
     const bool has_arxiv_col = column_exists(db.get(), "documents", "arxiv_id");
+    const bool has_isbn_col = column_exists(db.get(), "documents", "isbn");
     const bool has_updated_at_col = column_exists(db.get(), "documents", "updated_at");
 
     QString existing_fulltext;
@@ -5114,6 +5152,7 @@ std::expected<void, std::string> Database::update_document_metadata(
     int venue_short_param = -1;
     int publisher_param = -1;
     int arxiv_param = -1;
+    int isbn_param = -1;
 
     if (has_doc_type_col) {
         upd_sql += ", document_type = ?" + std::to_string(next_param);
@@ -5134,6 +5173,10 @@ std::expected<void, std::string> Database::update_document_metadata(
     if (has_arxiv_col) {
         upd_sql += ", arxiv_id = ?" + std::to_string(next_param);
         arxiv_param = next_param++;
+    }
+    if (has_isbn_col) {
+        upd_sql += ", isbn = ?" + std::to_string(next_param);
+        isbn_param = next_param++;
     }
     if (has_updated_at_col) {
         upd_sql += ", updated_at = CURRENT_TIMESTAMP";
@@ -5182,6 +5225,9 @@ std::expected<void, std::string> Database::update_document_metadata(
         }
         if (arxiv_param > 0) {
             ok = ok && bind_opt_qstr(arxiv_param, meta.arxiv_id);
+        }
+        if (isbn_param > 0) {
+            ok = ok && bind_opt_qstr(isbn_param, meta.isbn);
         }
         ok = ok && bind_utf8(s, id_param, doc_id);
         if (!ok || sqlite3_step(s) != SQLITE_DONE) {

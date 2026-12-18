@@ -40,6 +40,7 @@ public:
     void set_live_resize_active(bool active);
     void set_doi_fetching(bool fetching);
     void set_arxiv_fetching(bool fetching);
+    void set_isbn_fetching(bool fetching);
     void set_edit_unlocked(bool unlocked);
     [[nodiscard]] bool is_edit_unlocked() const noexcept;
 
@@ -62,6 +63,7 @@ signals:
     void copy_citation_requested(CitationFormat format);
     void crossref_search_requested(const QString& candidate_doi);
     void arxiv_search_requested(const QString& candidate_arxiv_id);
+    void isbn_search_requested(const QString& candidate_isbn);
     void metadata_save_requested(const QString& doc_id, const EditablePaperMetadata& metadata);
     void status_message(const QString& msg);
 
@@ -89,6 +91,7 @@ private:
     void emit_save_metadata();
     void update_doi_controls();
     void update_arxiv_controls();
+    void update_isbn_controls();
     void update_similar_button();
     void refresh_icons();
     void refresh_link_colors();
@@ -135,6 +138,10 @@ private:
     QLabel* arxiv_val_ = nullptr;
     QLineEdit* arxiv_edit_ = nullptr;
     QToolButton* arxiv_search_btn_ = nullptr;
+    QWidget* isbn_row_widget_ = nullptr;
+    QLabel* isbn_val_ = nullptr;
+    QLineEdit* isbn_edit_ = nullptr;
+    QToolButton* isbn_search_btn_ = nullptr;
     QWidget* keywords_row_widget_ = nullptr;
     QLabel* keywords_val_ = nullptr;
     QLineEdit* keywords_edit_ = nullptr;
@@ -162,6 +169,7 @@ private:
     QString current_file_path_;
     QString saved_doi_;
     QString saved_arxiv_id_;
+    QString saved_isbn_;
     std::optional<PaperDetails> current_details_;
     std::vector<TextSnippet> current_snippets_;
 
@@ -174,6 +182,7 @@ private:
     bool syncing_geometry_ = false;
     bool doi_fetching_ = false;
     bool arxiv_fetching_ = false;
+    bool isbn_fetching_ = false;
     bool snippets_expanded_ = false;
 };
 

@@ -1,11 +1,22 @@
 use crate::crossref::CrossRefClient;
+use crate::http_client::{find_env_var, send_with_backoff};
 use crate::model::Author;
 use crate::publisher::normalize_publisher;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+static LAST_OPEN_LIBRARY_REQ: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_GOOGLE_BOOKS_REQ: Mutex<Option<Instant>> = Mutex::new(None);
+
+const OPEN_LIBRARY_MIN_SPACING: Duration = Duration::from_millis(1000);
+const GOOGLE_BOOKS_MIN_SPACING: Duration = Duration::from_millis(1000);
+const ISBN_API_MAX_RETRIES: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookMetadata {
     pub title: String,
     pub authors: Vec<Author>,
@@ -229,6 +240,8 @@ pub fn extract_isbn_from_filename(file_name: &str) -> Option<String> {
 pub struct IsbnClient {
     client: reqwest::blocking::Client,
     crossref: CrossRefClient,
+    google_books_api_key: Option<String>,
+    cache_dir: Option<PathBuf>,
 }
 
 impl Default for IsbnClient {
@@ -237,27 +250,67 @@ impl Default for IsbnClient {
     }
 }
 
+fn default_isbn_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".mouse").join("cache").join("isbn"))
+}
+
 impl IsbnClient {
     pub fn new() -> Self {
+        Self::with_cache_dir(default_isbn_cache_dir())
+    }
+
+    pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
         let client = crate::create_blocking_http_client(
             12,
             Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
+        let google_books_api_key = find_env_var(&["GOOGLE_BOOKS_API_KEY"]);
         Self {
             client,
             crossref: CrossRefClient::new(),
+            google_books_api_key,
+            cache_dir,
         }
     }
 
-    /// Resolves book metadata by ISBN across CrossRef ISBN, Open Library, and Google Books.
+    fn read_cache(&self, isbn: &str) -> Option<BookMetadata> {
+        let dir = self.cache_dir.as_ref()?;
+        let path = dir.join(format!("{isbn}.json"));
+        let content = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    fn write_cache(&self, meta: &BookMetadata) {
+        let Some(dir) = self.cache_dir.as_ref() else {
+            return;
+        };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let path = dir.join(format!("{}.json", meta.isbn));
+        if let Ok(json) = serde_json::to_string_pretty(meta) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    /// Resolves book metadata by ISBN across local cache, CrossRef ISBN, Open Library, and Google Books.
     pub fn fetch_by_isbn(&self, raw_isbn: &str) -> Result<BookMetadata, IsbnError> {
         let isbn =
             normalize_isbn(raw_isbn).ok_or_else(|| IsbnError::InvalidIsbn(raw_isbn.to_string()))?;
 
+        if let Some(cached) = self.read_cache(&isbn) {
+            tracing::debug!("ISBN cache hit for {}", isbn);
+            return Ok(cached);
+        }
+
+        let mut last_err: Option<IsbnError> = None;
+
         // 1. CrossRef ISBN filter (best for STEM academic books & DOI resolution)
-        if let Ok(Some(cr)) = self.crossref.fetch_by_isbn(&isbn) {
-            if !cr.title.is_empty() && cr.title != "Untitled" {
-                return Ok(BookMetadata {
+        match self.crossref.fetch_by_isbn(&isbn) {
+            Ok(Some(cr)) if !cr.title.is_empty() && cr.title != "Untitled" => {
+                let meta = BookMetadata {
                     title: cr.title,
                     authors: cr.authors,
                     year: cr.year,
@@ -268,21 +321,49 @@ impl IsbnClient {
                     abstract_text: cr.abstract_text,
                     subjects: cr.author_keywords,
                     source: "CrossRef (ISBN)".to_string(),
+                };
+                self.write_cache(&meta);
+                return Ok(meta);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("CrossRef ISBN lookup failed for {}: {:?}", isbn, e);
+                last_err = Some(match e {
+                    crate::crossref::CrossRefError::Network(s) => IsbnError::Network(s),
+                    crate::crossref::CrossRefError::Status(c, s) => IsbnError::Status(c, s),
+                    crate::crossref::CrossRefError::Json(s) => IsbnError::Json(s),
+                    crate::crossref::CrossRefError::NotFound => IsbnError::NotFound,
                 });
             }
         }
 
-        // 2. Open Library Books API (free, keyless)
-        if let Some(ol) = self.fetch_open_library(&isbn)? {
-            return Ok(ol);
+        // 2. Open Library Books API (free, keyless, rate-limited to 1 req/s)
+        match self.fetch_open_library(&isbn) {
+            Ok(Some(ol)) => {
+                self.write_cache(&ol);
+                return Ok(ol);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("Open Library ISBN lookup failed for {}: {}", isbn, e);
+                last_err = Some(e);
+            }
         }
 
-        // 3. Google Books Volumes API (free, keyless)
-        if let Some(gb) = self.fetch_google_books(&isbn)? {
-            return Ok(gb);
+        // 3. Google Books Volumes API (optional GOOGLE_BOOKS_API_KEY, rate-limited to 1 req/s)
+        match self.fetch_google_books(&isbn) {
+            Ok(Some(gb)) => {
+                self.write_cache(&gb);
+                return Ok(gb);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("Google Books ISBN lookup failed for {}: {}", isbn, e);
+                last_err = Some(e);
+            }
         }
 
-        Err(IsbnError::NotFound)
+        Err(last_err.unwrap_or(IsbnError::NotFound))
     }
 
     fn fetch_open_library(&self, isbn: &str) -> Result<Option<BookMetadata>, IsbnError> {
@@ -292,36 +373,55 @@ impl IsbnClient {
         let isbn_owned = isbn.to_string();
 
         crate::run_blocking_safe(move || {
-            let Ok(resp) = client.get(&url).send() else {
-                return Ok(None);
-            };
-            if !resp.status().is_success() {
+            let resp = send_with_backoff(
+                &LAST_OPEN_LIBRARY_REQ,
+                OPEN_LIBRARY_MIN_SPACING,
+                ISBN_API_MAX_RETRIES,
+                || client.get(&url),
+            )?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
                 return Ok(None);
             }
-            let body: Value = match resp.json() {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(IsbnError::Status(status.as_u16(), body));
+            }
+            let body: Value = resp.json().map_err(|e| IsbnError::Json(e.to_string()))?;
             Ok(parse_open_library_response(&body, &isbn_owned))
         })
     }
 
     fn fetch_google_books(&self, isbn: &str) -> Result<Option<BookMetadata>, IsbnError> {
-        let url = format!("https://www.googleapis.com/books/v1/volumes?q=isbn:{isbn}");
+        let query_val = format!("isbn:{isbn}");
         let client = self.client.clone();
         let isbn_owned = isbn.to_string();
+        let api_key = self.google_books_api_key.clone();
 
         crate::run_blocking_safe(move || {
-            let Ok(resp) = client.get(&url).send() else {
-                return Ok(None);
-            };
-            if !resp.status().is_success() {
+            let resp = send_with_backoff(
+                &LAST_GOOGLE_BOOKS_REQ,
+                GOOGLE_BOOKS_MIN_SPACING,
+                ISBN_API_MAX_RETRIES,
+                || {
+                    let mut req = client
+                        .get("https://www.googleapis.com/books/v1/volumes")
+                        .query(&[("q", query_val.as_str())]);
+                    if let Some(ref key) = api_key {
+                        req = req.query(&[("key", key.as_str())]);
+                    }
+                    req
+                },
+            )?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
                 return Ok(None);
             }
-            let body: Value = match resp.json() {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(IsbnError::Status(status.as_u16(), body));
+            }
+            let body: Value = resp.json().map_err(|e| IsbnError::Json(e.to_string()))?;
             Ok(parse_google_books_response(&body, &isbn_owned))
         })
     }

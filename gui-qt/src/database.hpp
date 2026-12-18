@@ -152,6 +152,7 @@ public:
         bool has_journal_vol_pages = false;
         bool has_ref_full_cols = false;
         bool has_arxiv_id_col = false;
+        bool has_isbn_col = false;
         bool has_updated_at_col = false;
         bool has_ref_ext_cols = false;
         bool has_tex_content_col = false;
@@ -293,6 +294,12 @@ public:
         const std::filesystem::path& db_path,
         std::string_view doc_id,
         std::string_view normalized_arxiv_id);
+
+    /// Atomically updates a document's ISBN-13 on a short-lived read-write connection.
+    [[nodiscard]] static std::expected<void, std::string> update_document_isbn(
+        const std::filesystem::path& db_path,
+        std::string_view doc_id,
+        std::string_view normalized_isbn);
 
     /// Atomically updates missing metadata on `references_graph` rows matching normalized DOIs.
     [[nodiscard]] static std::expected<int, std::string> update_references_by_doi(

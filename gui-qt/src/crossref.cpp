@@ -276,20 +276,112 @@ bool is_valid_arxiv_id(const QString& normalized_arxiv_id) {
     return arxiv_re.match(normalized_arxiv_id).hasMatch();
 }
 
-std::expected<CrossRefWork, QString> parse_crossref_work_json(const QByteArray& json_bytes) {
-    QJsonParseError err{};
-    const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-        return std::unexpected(
-            QStringLiteral("Invalid CrossRef JSON: %1").arg(err.errorString()));
+bool is_valid_isbn10(const QString& digits) {
+    if (digits.size() != 10) {
+        return false;
+    }
+    int sum = 0;
+    for (int i = 0; i < 10; ++i) {
+        const QChar ch = digits.at(i);
+        int val = 0;
+        if (i < 9) {
+            if (!ch.isDigit()) {
+                return false;
+            }
+            val = ch.digitValue();
+        } else if (ch.isDigit()) {
+            val = ch.digitValue();
+        } else if (ch == QLatin1Char('X') || ch == QLatin1Char('x')) {
+            val = 10;
+        } else {
+            return false;
+        }
+        sum += (10 - i) * val;
+    }
+    return (sum % 11) == 0;
+}
+
+bool is_valid_isbn13(const QString& digits) {
+    if (digits.size() != 13 ||
+        (!digits.startsWith(QStringLiteral("978")) && !digits.startsWith(QStringLiteral("979")))) {
+        return false;
+    }
+    int sum = 0;
+    for (int i = 0; i < 13; ++i) {
+        const QChar ch = digits.at(i);
+        if (!ch.isDigit()) {
+            return false;
+        }
+        const int d = ch.digitValue();
+        const int weight = (i % 2 == 0) ? 1 : 3;
+        sum += weight * d;
+    }
+    return (sum % 10) == 0;
+}
+
+QString isbn10_to_isbn13(const QString& isbn10) {
+    QString clean;
+    clean.reserve(10);
+    for (const QChar ch : isbn10) {
+        if (ch != QLatin1Char('-') && !ch.isSpace()) {
+            clean.append(ch);
+        }
+    }
+    if (!is_valid_isbn10(clean)) {
+        return {};
+    }
+    const QString prefix = QStringLiteral("978") + clean.left(9);
+    int sum = 0;
+    for (int i = 0; i < prefix.size(); ++i) {
+        const int d = prefix.at(i).digitValue();
+        const int weight = (i % 2 == 0) ? 1 : 3;
+        sum += weight * d;
+    }
+    const int check = (10 - (sum % 10)) % 10;
+    return prefix + QString::number(check);
+}
+
+QString normalize_isbn(const QString& raw) {
+    QString trimmed = raw.trimmed();
+    const QString lower = trimmed.toLower();
+    constexpr const char* kPrefixes[] = {
+        "e-isbn-13:", "e-isbn-10:", "e-isbn:",  "eisbn:",
+        "isbn-13:",   "isbn-10:",   "isbn13:",  "isbn10:",  "isbn:",
+        "e-isbn-13",  "e-isbn-10",  "e-isbn",   "eisbn",
+        "isbn-13",    "isbn-10",    "isbn13",   "isbn10",   "isbn",
+    };
+    for (const char* prefix : kPrefixes) {
+        const QString p = QString::fromLatin1(prefix);
+        if (lower.startsWith(p)) {
+            trimmed = trimmed.mid(p.size());
+            break;
+        }
     }
 
-    const QJsonObject root = doc.object();
-    const QJsonValue msg_val = root.value(QStringLiteral("message"));
-    if (!msg_val.isObject()) {
-        return std::unexpected(QStringLiteral("CrossRef response is missing 'message' object."));
+    QString clean;
+    clean.reserve(trimmed.size());
+    for (const QChar ch : trimmed) {
+        if (ch != QLatin1Char('-') && ch != QLatin1Char(':') && !ch.isSpace()) {
+            clean.append(ch);
+        }
     }
-    const QJsonObject msg = msg_val.toObject();
+
+    if (clean.size() == 13 && is_valid_isbn13(clean)) {
+        return clean;
+    }
+    if (clean.size() == 10 && is_valid_isbn10(clean)) {
+        return isbn10_to_isbn13(clean);
+    }
+    return {};
+}
+
+bool is_valid_isbn(const QString& normalized_isbn) {
+    return is_valid_isbn13(normalized_isbn);
+}
+
+namespace {
+
+[[nodiscard]] CrossRefWork parse_crossref_message_object(const QJsonObject& msg) {
 
     CrossRefWork work;
     work.source_name = QStringLiteral("CrossRef");
@@ -374,6 +466,257 @@ std::expected<CrossRefWork, QString> parse_crossref_work_json(const QByteArray& 
             ref.raw_citation = parts.join(QStringLiteral(". "));
         }
         work.references.push_back(std::move(ref));
+    }
+
+    return work;
+}
+
+[[nodiscard]] int book_work_rank(const QString& work_type) {
+    if (work_type == QStringLiteral("book") || work_type == QStringLiteral("monograph") ||
+        work_type == QStringLiteral("edited-book") ||
+        work_type == QStringLiteral("reference-book")) {
+        return 2;
+    }
+    if (work_type == QStringLiteral("book-series") || work_type == QStringLiteral("book-set")) {
+        return 1;
+    }
+    return 0;
+}
+
+[[nodiscard]] bool is_generic_book_part_title(const QString& title) {
+    const QString lower = title.trimmed().toLower();
+    return lower == QStringLiteral("references") || lower == QStringLiteral("bibliography") ||
+           lower == QStringLiteral("index") || lower == QStringLiteral("author index") ||
+           lower == QStringLiteral("subject index") || lower == QStringLiteral("preface") ||
+           lower == QStringLiteral("foreword") || lower == QStringLiteral("introduction") ||
+           lower == QStringLiteral("contents") || lower == QStringLiteral("table of contents") ||
+           lower == QStringLiteral("title page") || lower == QStringLiteral("frontmatter") ||
+           lower == QStringLiteral("backmatter") || lower == QStringLiteral("copyright");
+}
+
+[[nodiscard]] std::optional<int> parse_year_from_date_str(const QString& s) {
+    static const QRegularExpression year_re(QStringLiteral(R"(\b(1[89]\d{2}|20\d{2})\b)"));
+    const QRegularExpressionMatch m = year_re.match(s);
+    if (!m.hasMatch()) {
+        return std::nullopt;
+    }
+    bool ok = false;
+    const int y = m.captured(1).toInt(&ok);
+    return ok ? std::optional<int>(y) : std::nullopt;
+}
+
+}  // namespace
+
+std::expected<CrossRefWork, QString> parse_crossref_work_json(const QByteArray& json_bytes) {
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::unexpected(
+            QStringLiteral("Invalid CrossRef JSON: %1").arg(err.errorString()));
+    }
+
+    const QJsonObject root = doc.object();
+    const QJsonValue msg_val = root.value(QStringLiteral("message"));
+    if (!msg_val.isObject()) {
+        return std::unexpected(QStringLiteral("CrossRef response is missing 'message' object."));
+    }
+    return parse_crossref_message_object(msg_val.toObject());
+}
+
+std::expected<CrossRefWork, QString> parse_crossref_isbn_search_json(const QByteArray& json_bytes) {
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::unexpected(
+            QStringLiteral("Invalid CrossRef JSON: %1").arg(err.errorString()));
+    }
+
+    const QJsonArray items =
+        doc.object().value(QStringLiteral("message")).toObject().value(QStringLiteral("items")).toArray();
+    bool found_best = false;
+    int best_rank = 0;
+    for (const QJsonValue& val : items) {
+        if (!val.isObject()) {
+            continue;
+        }
+        const QJsonObject obj = val.toObject();
+        const QString work_type = obj.value(QStringLiteral("type")).toString();
+        const int rank = book_work_rank(work_type);
+        const QString title = first_json_string(obj, "title");
+        if (rank <= 0 || title.isEmpty() || is_generic_book_part_title(title)) {
+            continue;
+        }
+        if (!found_best || rank > best_rank) {
+            found_best = true;
+            best_rank = rank;
+        }
+    }
+    if (!found_best) {
+        return std::unexpected(QStringLiteral("No book-level CrossRef match found for ISBN."));
+    }
+
+    // Re-read from items to avoid dangling pointer to temporary QJsonObject.
+    for (const QJsonValue& val : items) {
+        if (!val.isObject()) {
+            continue;
+        }
+        const QJsonObject obj = val.toObject();
+        const QString work_type = obj.value(QStringLiteral("type")).toString();
+        const int rank = book_work_rank(work_type);
+        const QString title = first_json_string(obj, "title");
+        if (rank == best_rank && !title.isEmpty() && !is_generic_book_part_title(title)) {
+            CrossRefWork work = parse_crossref_message_object(obj);
+            work.source_name = QStringLiteral("CrossRef (ISBN)");
+            const QJsonArray isbns = obj.value(QStringLiteral("ISBN")).toArray();
+            if (!isbns.isEmpty()) {
+                work.isbn = normalize_isbn(isbns.first().toString());
+            }
+            return work;
+        }
+    }
+    return std::unexpected(QStringLiteral("No book-level CrossRef match found for ISBN."));
+}
+
+std::expected<CrossRefWork, QString> parse_open_library_json(const QByteArray& json_bytes) {
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::unexpected(
+            QStringLiteral("Invalid Open Library JSON: %1").arg(err.errorString()));
+    }
+
+    const QJsonObject root = doc.object();
+    QJsonObject entry;
+    QString found_isbn;
+    for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
+        if (it.key().startsWith(QStringLiteral("ISBN:")) && it.value().isObject()) {
+            found_isbn = normalize_isbn(it.key().mid(5));
+            entry = it.value().toObject();
+            break;
+        }
+    }
+    if (entry.isEmpty()) {
+        return std::unexpected(QStringLiteral("Open Library returned no entry for this ISBN."));
+    }
+
+    const QString raw_title = entry.value(QStringLiteral("title")).toString().simplified();
+    if (raw_title.isEmpty()) {
+        return std::unexpected(QStringLiteral("Open Library entry is missing title."));
+    }
+    const QString subtitle = entry.value(QStringLiteral("subtitle")).toString().simplified();
+
+    CrossRefWork work;
+    work.source_name = QStringLiteral("Open Library");
+    work.document_type = QStringLiteral("book");
+    work.isbn = found_isbn;
+    work.title = subtitle.isEmpty() ? raw_title : (raw_title + QStringLiteral(": ") + subtitle);
+
+    const QJsonArray authors_arr = entry.value(QStringLiteral("authors")).toArray();
+    for (const QJsonValue& aval : authors_arr) {
+        if (!aval.isObject()) {
+            continue;
+        }
+        const QString name = aval.toObject().value(QStringLiteral("name")).toString().simplified();
+        if (!name.isEmpty()) {
+            work.authors.push_back(split_author_name(name));
+        }
+    }
+
+    work.publication_date = entry.value(QStringLiteral("publish_date")).toString().simplified();
+    work.year = parse_year_from_date_str(work.publication_date);
+
+    const QJsonArray pubs_arr = entry.value(QStringLiteral("publishers")).toArray();
+    if (!pubs_arr.isEmpty() && pubs_arr.first().isObject()) {
+        work.publisher = pubs_arr.first().toObject().value(QStringLiteral("name")).toString().simplified();
+    }
+
+    const QJsonArray subj_arr = entry.value(QStringLiteral("subjects")).toArray();
+    for (const QJsonValue& sval : subj_arr) {
+        if (!sval.isObject()) {
+            continue;
+        }
+        const QString s = sval.toObject().value(QStringLiteral("name")).toString().simplified();
+        if (!s.isEmpty()) {
+            work.keywords.push_back(s);
+            if (work.keywords.size() >= 10) {
+                break;
+            }
+        }
+    }
+
+    QString notes = entry.value(QStringLiteral("notes")).toString().simplified();
+    if (notes.isEmpty()) {
+        const QJsonArray excerpts = entry.value(QStringLiteral("excerpts")).toArray();
+        if (!excerpts.isEmpty() && excerpts.first().isObject()) {
+            notes = excerpts.first().toObject().value(QStringLiteral("text")).toString().simplified();
+        }
+    }
+    work.abstract_text = notes;
+    return work;
+}
+
+std::expected<CrossRefWork, QString> parse_google_books_json(const QByteArray& json_bytes) {
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::unexpected(
+            QStringLiteral("Invalid Google Books JSON: %1").arg(err.errorString()));
+    }
+
+    const QJsonArray items = doc.object().value(QStringLiteral("items")).toArray();
+    if (items.isEmpty() || !items.first().isObject()) {
+        return std::unexpected(QStringLiteral("Google Books returned no items for this ISBN."));
+    }
+    const QJsonObject info = items.first().toObject().value(QStringLiteral("volumeInfo")).toObject();
+    const QString raw_title = info.value(QStringLiteral("title")).toString().simplified();
+    if (raw_title.isEmpty()) {
+        return std::unexpected(QStringLiteral("Google Books entry is missing title."));
+    }
+    const QString subtitle = info.value(QStringLiteral("subtitle")).toString().simplified();
+
+    CrossRefWork work;
+    work.source_name = QStringLiteral("Google Books");
+    work.document_type = QStringLiteral("book");
+    work.title = subtitle.isEmpty() ? raw_title : (raw_title + QStringLiteral(": ") + subtitle);
+
+    const QJsonArray authors_arr = info.value(QStringLiteral("authors")).toArray();
+    for (const QJsonValue& aval : authors_arr) {
+        const QString name = aval.toString().simplified();
+        if (!name.isEmpty()) {
+            work.authors.push_back(split_author_name(name));
+        }
+    }
+
+    work.publication_date = info.value(QStringLiteral("publishedDate")).toString().simplified();
+    work.year = parse_year_from_date_str(work.publication_date);
+    work.publisher = info.value(QStringLiteral("publisher")).toString().simplified();
+    work.abstract_text = strip_html_entities(info.value(QStringLiteral("description")).toString());
+
+    const QJsonArray cats = info.value(QStringLiteral("categories")).toArray();
+    for (const QJsonValue& cval : cats) {
+        const QString c = cval.toString().simplified();
+        if (!c.isEmpty()) {
+            work.keywords.push_back(c);
+            if (work.keywords.size() >= 10) {
+                break;
+            }
+        }
+    }
+
+    const QJsonArray id_arr = info.value(QStringLiteral("industryIdentifiers")).toArray();
+    for (const QJsonValue& ival : id_arr) {
+        if (!ival.isObject()) {
+            continue;
+        }
+        const QJsonObject iobj = ival.toObject();
+        const QString type = iobj.value(QStringLiteral("type")).toString();
+        if (type == QStringLiteral("ISBN_13")) {
+            work.isbn = normalize_isbn(iobj.value(QStringLiteral("identifier")).toString());
+            break;
+        }
+        if (type == QStringLiteral("ISBN_10") && work.isbn.isEmpty()) {
+            work.isbn = normalize_isbn(iobj.value(QStringLiteral("identifier")).toString());
+        }
     }
 
     return work;

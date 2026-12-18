@@ -130,3 +130,58 @@ fn test_parse_open_library_and_google_books_responses() {
     );
     assert_eq!(gb.source, "Google Books");
 }
+
+#[test]
+fn test_isbn_cache_hit_skips_network_and_rejects_invalid_isbn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = IsbnClient::with_cache_dir(Some(dir.path().to_path_buf()));
+
+    let cached_meta = BookMetadata {
+        title: "Cached Book Title".to_string(),
+        authors: vec![Author::parse("Ada Lovelace")],
+        year: Some(2024),
+        publication_date: Some("2024".to_string()),
+        publisher: Some("MIT Press".to_string()),
+        isbn: "9780387336466".to_string(),
+        doi: None,
+        abstract_text: Some("Cached abstract".to_string()),
+        subjects: vec!["Mathematics".to_string()],
+        source: "Open Library".to_string(),
+    };
+    client.write_cache(&cached_meta);
+
+    // Passing ISBN-10 should normalize to ISBN-13 and hit the local cache.
+    let loaded = client
+        .fetch_by_isbn("0-387-33646-X")
+        .expect("should resolve from cache");
+    assert_eq!(loaded, cached_meta);
+
+    // Invalid ISBN should fail immediately without hitting network.
+    assert!(matches!(
+        client.fetch_by_isbn("not-an-isbn"),
+        Err(IsbnError::InvalidIsbn(_))
+    ));
+}
+
+#[test]
+fn test_parse_retry_after_header() {
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    let mut headers = HeaderMap::new();
+    assert_eq!(crate::http_client::parse_retry_after(&headers), None);
+
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    assert_eq!(
+        crate::http_client::parse_retry_after(&headers),
+        Some(Duration::from_secs(5))
+    );
+
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+    assert_eq!(
+        crate::http_client::parse_retry_after(&headers),
+        Some(Duration::from_secs(30))
+    );
+
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("invalid"));
+    assert_eq!(crate::http_client::parse_retry_after(&headers), None);
+}

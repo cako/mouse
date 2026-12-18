@@ -114,7 +114,7 @@ void test_paper_details_no_clipping_at_zoom_3(QApplication& app) {
     MOUSE_CHECK(cite_br.x() <= vp->width());
 
     const auto icon_btns = details_widget.findChildren<QToolButton*>(QStringLiteral("iconButton"));
-    MOUSE_CHECK(icon_btns.size() == 5);
+    MOUSE_CHECK(icon_btns.size() == 6);
     for (const QToolButton* btn : icon_btns) {
         const QPoint br = btn->mapTo(vp, btn->rect().bottomRight());
         MOUSE_CHECK(br.x() <= vp->width());

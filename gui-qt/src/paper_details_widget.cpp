@@ -574,6 +574,32 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     arxiv_row_layout->addWidget(arxiv_edit_, 1);
     arxiv_row_layout->addWidget(arxiv_search_btn_);
 
+    isbn_row_widget_ = new QWidget(meta_card_);
+    isbn_row_widget_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    auto* isbn_row_layout = new QHBoxLayout(isbn_row_widget_);
+    isbn_row_layout->setContentsMargins(0, 0, 0, 0);
+    isbn_row_layout->setSpacing(4);
+
+    isbn_val_ = make_value_label(isbn_row_widget_, true, false);
+
+    isbn_edit_ = new QLineEdit(isbn_row_widget_);
+    isbn_edit_->setPlaceholderText(QStringLiteral("e.g. 978-0-387-33646-6"));
+    isbn_edit_->hide();
+
+    isbn_search_btn_ = new QToolButton(isbn_row_widget_);
+    isbn_search_btn_->setObjectName(QStringLiteral("iconButton"));
+    isbn_search_btn_->setProperty("role", QStringLiteral("isbnSearch"));
+    isbn_search_btn_->setFocusPolicy(Qt::NoFocus);
+    isbn_search_btn_->setAutoRaise(false);
+    isbn_search_btn_->setIconSize(QSize(14, 14));
+    isbn_search_btn_->setFixedSize(26, 26);
+    isbn_search_btn_->setToolTip(
+        QStringLiteral("Search CrossRef / Open Library / Google Books with this ISBN"));
+
+    isbn_row_layout->addWidget(isbn_val_, 1);
+    isbn_row_layout->addWidget(isbn_edit_, 1);
+    isbn_row_layout->addWidget(isbn_search_btn_);
+
     keywords_val_ = make_value_label(meta_card_, true, false);
     keywords_row_widget_ = make_editable_row(
         meta_card_, keywords_val_, keywords_edit_, QStringLiteral("comma-separated keywords"));
@@ -614,6 +640,7 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     add_meta_row(QStringLiteral("Publisher"), publisher_row_widget_);
     add_meta_row(QStringLiteral("DOI"), doi_row_widget_);
     add_meta_row(QStringLiteral("arXiv"), arxiv_row_widget_);
+    add_meta_row(QStringLiteral("ISBN"), isbn_row_widget_);
     add_meta_row(QStringLiteral("Keywords"), keywords_row_widget_);
     add_meta_row(QStringLiteral("File"), file_row_widget_);
     body->addWidget(meta_card_);
@@ -739,6 +766,22 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     };
     connect(arxiv_search_btn_, &QToolButton::clicked, this, trigger_arxiv_search);
     connect(arxiv_edit_, &QLineEdit::returnPressed, this, trigger_arxiv_search);
+
+    connect(isbn_edit_, &QLineEdit::textChanged, this, [this](const QString&) {
+        update_isbn_controls();
+    });
+    auto trigger_isbn_search = [this]() {
+        const QString raw = is_edit_unlocked() ? isbn_edit_->text() : saved_isbn_;
+        const QString norm = normalize_isbn(raw);
+        if (!is_valid_isbn(norm)) {
+            emit status_message(
+                QStringLiteral("Enter a valid ISBN-10 or ISBN-13 to search book metadata"));
+            return;
+        }
+        emit isbn_search_requested(norm);
+    };
+    connect(isbn_search_btn_, &QToolButton::clicked, this, trigger_isbn_search);
+    connect(isbn_edit_, &QLineEdit::returnPressed, this, trigger_isbn_search);
     connect(similar_btn_, &QPushButton::clicked, this, &PaperDetailsWidget::find_similar_requested);
     connect(references_btn_, &QPushButton::clicked, this,
             &PaperDetailsWidget::find_references_requested);
@@ -783,8 +826,10 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
     current_file_path_ = details.file_path;
     saved_doi_ = normalize_doi(details.doi);
     saved_arxiv_id_ = normalize_arxiv_id(details.arxiv_id);
+    saved_isbn_ = normalize_isbn(details.isbn);
     doi_fetching_ = false;
     arxiv_fetching_ = false;
+    isbn_fetching_ = false;
 
     type_label_->setText(format_doc_type(details.document_type));
     if (details.enrichment_status == EnrichmentStatus::Unresolved) {
@@ -914,6 +959,20 @@ void PaperDetailsWidget::restore_read_only_rows() {
     }
     form_layout_->setRowVisible(arxiv_row_widget_, true);
 
+    if (saved_isbn_.isEmpty()) {
+        isbn_val_->setTextFormat(Qt::PlainText);
+        isbn_val_->setText(QStringLiteral("(none)"));
+        isbn_val_->setEnabled(false);
+        isbn_val_->setToolTip(
+            QStringLiteral("No ISBN recorded — click lock icon to edit metadata"));
+    } else {
+        isbn_val_->setEnabled(true);
+        isbn_val_->setTextFormat(Qt::PlainText);
+        isbn_val_->setText(saved_isbn_);
+        isbn_val_->setToolTip(QStringLiteral("ISBN-13: %1").arg(saved_isbn_));
+    }
+    form_layout_->setRowVisible(isbn_row_widget_, true);
+
     set_rich_form_row(keywords_row_widget_, keywords_val_, build_clickable_keywords_html(details),
                       QStringLiteral("Click a keyword to filter library"));
 
@@ -954,6 +1013,10 @@ void PaperDetailsWidget::populate_edit_fields() {
         const QSignalBlocker blocker(arxiv_edit_);
         arxiv_edit_->setText(saved_arxiv_id_);
     }
+    {
+        const QSignalBlocker blocker(isbn_edit_);
+        isbn_edit_->setText(saved_isbn_);
+    }
     keywords_edit_->setText(join_keywords_for_edit(details));
     abstract_edit_->setPlainText(details.abstract_text.trimmed());
 }
@@ -973,19 +1036,20 @@ void PaperDetailsWidget::set_edit_unlocked(bool unlocked) {
         title_edit_->show();
         edit_actions_bar_->show();
 
-        for (QWidget* row_w : {authors_row_widget_, venue_row_widget_, date_row_widget_,
-                               publisher_row_widget_, arxiv_row_widget_, keywords_row_widget_}) {
+        for (QWidget* row_w :
+             {authors_row_widget_, venue_row_widget_, date_row_widget_, publisher_row_widget_,
+              arxiv_row_widget_, isbn_row_widget_, keywords_row_widget_}) {
             form_layout_->setRowVisible(row_w, true);
         }
         form_layout_->setRowVisible(venue_short_edit_, true);
         venue_short_edit_->show();
 
         for (QLabel* lbl : {authors_val_, venue_val_, date_val_, publisher_val_,
-                            doi_val_, arxiv_val_, keywords_val_}) {
+                            doi_val_, arxiv_val_, isbn_val_, keywords_val_}) {
             lbl->hide();
         }
         for (QLineEdit* ed : {authors_edit_, venue_edit_, date_edit_, publisher_edit_,
-                              doi_edit_, arxiv_edit_, keywords_edit_}) {
+                              doi_edit_, arxiv_edit_, isbn_edit_, keywords_edit_}) {
             ed->show();
         }
 
@@ -1006,11 +1070,11 @@ void PaperDetailsWidget::set_edit_unlocked(bool unlocked) {
         abstract_edit_->hide();
 
         for (QLineEdit* ed : {authors_edit_, venue_edit_, date_edit_, publisher_edit_,
-                              doi_edit_, arxiv_edit_, keywords_edit_}) {
+                              doi_edit_, arxiv_edit_, isbn_edit_, keywords_edit_}) {
             ed->hide();
         }
         for (QLabel* lbl : {authors_val_, venue_val_, date_val_, publisher_val_,
-                            doi_val_, arxiv_val_, keywords_val_}) {
+                            doi_val_, arxiv_val_, isbn_val_, keywords_val_}) {
             lbl->show();
         }
 
@@ -1020,6 +1084,7 @@ void PaperDetailsWidget::set_edit_unlocked(bool unlocked) {
 
     update_doi_controls();
     update_arxiv_controls();
+    update_isbn_controls();
     refresh_doi_icons();
     content_dirty_ = true;
     sync_content_geometry(true);
@@ -1054,6 +1119,7 @@ void PaperDetailsWidget::emit_save_metadata() {
     meta.publisher = publisher_edit_->text().trimmed();
     meta.doi = normalize_doi(doi_edit_->text());
     meta.arxiv_id = normalize_arxiv_id(arxiv_edit_->text());
+    meta.isbn = normalize_isbn(isbn_edit_->text());
     meta.keywords = parse_keywords_text(keywords_edit_->text());
     meta.abstract_text = abstract_edit_->toPlainText().trimmed();
 
@@ -1158,8 +1224,10 @@ void PaperDetailsWidget::clear() {
     current_file_path_.clear();
     saved_doi_.clear();
     saved_arxiv_id_.clear();
+    saved_isbn_.clear();
     doi_fetching_ = false;
     arxiv_fetching_ = false;
+    isbn_fetching_ = false;
     set_edit_unlocked(false);
     edit_lock_btn_->setEnabled(false);
     update_similar_button();
@@ -1194,12 +1262,12 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
 
     const double base_pt = base_font.pointSizeF();
     const QFont mono = ThemeManager::instance().mono_font(base_pt > 0.0 ? base_pt - 0.5 : -1.0);
-    for (QLabel* mlbl : {doi_val_, arxiv_val_, date_val_}) {
+    for (QLabel* mlbl : {doi_val_, arxiv_val_, isbn_val_, date_val_}) {
         if (mlbl != nullptr) {
             mlbl->setFont(mono);
         }
     }
-    for (QLineEdit* med : {doi_edit_, arxiv_edit_, date_edit_}) {
+    for (QLineEdit* med : {doi_edit_, arxiv_edit_, isbn_edit_, date_edit_}) {
         if (med != nullptr) {
             med->setFont(mono);
         }
@@ -1208,7 +1276,8 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
     const int btn_sz = std::max(24, QFontMetrics(base_font).height() + 8);
     const int icon_sz = std::max(13, btn_sz - 10);
     for (QToolButton* btn :
-         {edit_lock_btn_, doi_search_btn_, arxiv_search_btn_, reveal_btn_, copy_path_btn_}) {
+         {edit_lock_btn_, doi_search_btn_, arxiv_search_btn_, isbn_search_btn_, reveal_btn_,
+          copy_path_btn_}) {
         if (btn != nullptr) {
             btn->setFont(base_font);
             btn->setFixedSize(btn_sz, btn_sz);
@@ -1372,6 +1441,15 @@ void PaperDetailsWidget::set_arxiv_fetching(bool fetching) {
     refresh_doi_icons();
 }
 
+void PaperDetailsWidget::set_isbn_fetching(bool fetching) {
+    if (isbn_fetching_ == fetching) {
+        return;
+    }
+    isbn_fetching_ = fetching;
+    update_isbn_controls();
+    refresh_doi_icons();
+}
+
 void PaperDetailsWidget::update_doi_controls() {
     const QString candidate =
         normalize_doi(is_edit_unlocked() ? doi_edit_->text() : saved_doi_);
@@ -1402,6 +1480,24 @@ void PaperDetailsWidget::update_arxiv_controls() {
     } else {
         arxiv_search_btn_->setToolTip(QStringLiteral(
             "Unlock metadata and enter a valid arXiv ID (e.g. 2401.12345) to search arXiv"));
+    }
+}
+
+void PaperDetailsWidget::update_isbn_controls() {
+    const QString candidate =
+        normalize_isbn(is_edit_unlocked() ? isbn_edit_->text() : saved_isbn_);
+    const bool valid = is_valid_isbn(candidate);
+    isbn_search_btn_->setEnabled(!isbn_fetching_ && valid);
+    if (isbn_fetching_) {
+        isbn_search_btn_->setToolTip(QStringLiteral("Fetching metadata by ISBN..."));
+    } else if (valid) {
+        isbn_search_btn_->setToolTip(
+            QStringLiteral("Search CrossRef / Open Library / Google Books for \"%1\" & preview "
+                           "metadata update")
+                .arg(candidate));
+    } else {
+        isbn_search_btn_->setToolTip(QStringLiteral(
+            "Unlock metadata and enter a valid ISBN-10/ISBN-13 to search book metadata"));
     }
 }
 
@@ -1478,6 +1574,7 @@ void PaperDetailsWidget::refresh_link_colors() {
         form_layout_->setRowVisible(authors_row_widget_, true);
         form_layout_->setRowVisible(keywords_row_widget_, true);
         form_layout_->setRowVisible(arxiv_row_widget_, true);
+        form_layout_->setRowVisible(isbn_row_widget_, true);
     }
     content_dirty_ = true;
     sync_content_geometry(true);
@@ -1497,6 +1594,10 @@ void PaperDetailsWidget::refresh_doi_icons() {
     if (arxiv_search_btn_ != nullptr) {
         arxiv_search_btn_->setIcon(icon(arxiv_fetching_ ? IconId::Hourglass : IconId::Search,
                                         arxiv_fetching_ ? t.accent : t.text_secondary, 13));
+    }
+    if (isbn_search_btn_ != nullptr) {
+        isbn_search_btn_->setIcon(icon(isbn_fetching_ ? IconId::Hourglass : IconId::Search,
+                                       isbn_fetching_ ? t.accent : t.text_secondary, 13));
     }
 }
 

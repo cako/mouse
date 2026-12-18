@@ -455,6 +455,99 @@ void test_parse_openalex_works_batch_json() {
     assert(mouse::parse_openalex_works_batch_json("invalid").empty());
 }
 
+void test_normalize_and_validate_isbn() {
+    assert(mouse::is_valid_isbn10(QStringLiteral("0387401229")));
+    assert(mouse::is_valid_isbn10(QStringLiteral("038733646X")));
+    assert(!mouse::is_valid_isbn10(QStringLiteral("0387401220")));
+
+    assert(mouse::is_valid_isbn13(QStringLiteral("9780387336466")));
+    assert(!mouse::is_valid_isbn13(QStringLiteral("9780387336460")));
+
+    assert(mouse::isbn10_to_isbn13(QStringLiteral("0-387-33646-X")) ==
+           QStringLiteral("9780387336466"));
+    assert(mouse::normalize_isbn(QStringLiteral("ISBN-13: 978-0-387-33646-6")) ==
+           QStringLiteral("9780387336466"));
+    assert(mouse::normalize_isbn(QStringLiteral("ISBN-10: 0-387-40122-9")) ==
+           QStringLiteral("9780387401225"));
+    assert(mouse::normalize_isbn(QStringLiteral("ISBN: 000-0-000-00000-0")).isEmpty());
+}
+
+void test_parse_isbn_providers() {
+    const QByteArray cr_payload = R"json({
+        "message": {
+            "items": [
+                {
+                    "type": "book-chapter",
+                    "title": ["Chapter 1"],
+                    "DOI": "10.1007/chap1"
+                },
+                {
+                    "type": "monograph",
+                    "title": ["Techniques of Constructive Analysis"],
+                    "publisher": "Springer New York",
+                    "DOI": "10.1007/978-0-387-33646-6",
+                    "ISBN": ["9780387336466"],
+                    "issued": {"date-parts": [[2007]]},
+                    "author": [{"given": "Douglas S.", "family": "Bridges"}]
+                }
+            ]
+        }
+    })json";
+    const auto cr = mouse::parse_crossref_isbn_search_json(cr_payload);
+    assert(cr.has_value());
+    assert(cr->source_name == QStringLiteral("CrossRef (ISBN)"));
+    assert(cr->title == QStringLiteral("Techniques of Constructive Analysis"));
+    assert(cr->isbn == QStringLiteral("9780387336466"));
+    assert(cr->doi == QStringLiteral("10.1007/978-0-387-33646-6"));
+    assert(cr->year == 2007);
+
+    const QByteArray ol_payload = R"json({
+        "ISBN:9780387336466": {
+            "title": "Techniques of Constructive Analysis",
+            "subtitle": "Universitext",
+            "authors": [{"name": "Douglas S. Bridges"}],
+            "publishers": [{"name": "Springer New York"}],
+            "publish_date": "2007",
+            "subjects": [{"name": "Constructive mathematics"}],
+            "notes": "Introduction to constructive analysis."
+        }
+    })json";
+    const auto ol = mouse::parse_open_library_json(ol_payload);
+    assert(ol.has_value());
+    assert(ol->source_name == QStringLiteral("Open Library"));
+    assert(ol->title == QStringLiteral("Techniques of Constructive Analysis: Universitext"));
+    assert(ol->isbn == QStringLiteral("9780387336466"));
+    assert(ol->year == 2007);
+    assert(ol->publisher == QStringLiteral("Springer New York"));
+    assert(ol->authors.size() == 1);
+    assert(ol->authors[0].last_name == QStringLiteral("Bridges"));
+
+    const QByteArray gb_payload = R"json({
+        "items": [{
+            "volumeInfo": {
+                "title": "Lie Groups, Lie Algebras, and Representations",
+                "subtitle": "An Elementary Introduction",
+                "authors": ["Brian C. Hall"],
+                "publisher": "Springer-Verlag",
+                "publishedDate": "2003-05-15",
+                "description": "Graduate text on Lie theory.",
+                "categories": ["Mathematics"],
+                "industryIdentifiers": [
+                    {"type": "ISBN_13", "identifier": "9780387401225"}
+                ]
+            }
+        }]
+    })json";
+    const auto gb = mouse::parse_google_books_json(gb_payload);
+    assert(gb.has_value());
+    assert(gb->source_name == QStringLiteral("Google Books"));
+    assert(gb->title == QStringLiteral("Lie Groups, Lie Algebras, and Representations: An Elementary Introduction"));
+    assert(gb->isbn == QStringLiteral("9780387401225"));
+    assert(gb->year == 2003);
+    assert(gb->authors.size() == 1);
+    assert(gb->authors[0].last_name == QStringLiteral("Hall"));
+}
+
 }  // namespace
 
 int main() {
@@ -467,6 +560,8 @@ int main() {
     test_parse_csl_json();
     test_parse_arxiv_atom_xml();
     test_parse_openalex_works_batch_json();
+    test_normalize_and_validate_isbn();
+    test_parse_isbn_providers();
     std::cout << "All mouse_qt_crossref_tests passed.\n";
     return 0;
 }

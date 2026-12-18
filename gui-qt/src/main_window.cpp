@@ -944,6 +944,11 @@ void MainWindow::setup_ui() {
                 edit_metadata_lookup_for_row(
                     selected_row(), DoiCrossRefDialog::LookupMode::Arxiv, candidate_arxiv_id, true);
             });
+    connect(details_widget_, &PaperDetailsWidget::isbn_search_requested, this,
+            [this](const QString& candidate_isbn) {
+                edit_metadata_lookup_for_row(
+                    selected_row(), DoiCrossRefDialog::LookupMode::Isbn, candidate_isbn, true);
+            });
     connect(details_widget_, &PaperDetailsWidget::metadata_save_requested, this,
             [this](const QString& doc_id, const EditablePaperMetadata& metadata) {
                 const auto res = Database::update_document_metadata(
@@ -3638,6 +3643,9 @@ void MainWindow::edit_metadata_lookup_for_row(int row,
     if (mode == DoiCrossRefDialog::LookupMode::Arxiv) {
         connect(&dlg, &DoiCrossRefDialog::fetching_changed, details_widget_,
                 &PaperDetailsWidget::set_arxiv_fetching);
+    } else if (mode == DoiCrossRefDialog::LookupMode::Isbn) {
+        connect(&dlg, &DoiCrossRefDialog::fetching_changed, details_widget_,
+                &PaperDetailsWidget::set_isbn_fetching);
     } else {
         connect(&dlg, &DoiCrossRefDialog::fetching_changed, details_widget_,
                 &PaperDetailsWidget::set_doi_fetching);
@@ -3645,6 +3653,7 @@ void MainWindow::edit_metadata_lookup_for_row(int row,
     const int res = dlg.exec();
     details_widget_->set_doi_fetching(false);
     details_widget_->set_arxiv_fetching(false);
+    details_widget_->set_isbn_fetching(false);
     if (res != QDialog::Accepted) {
         return;
     }
@@ -3661,6 +3670,8 @@ void MainWindow::edit_metadata_lookup_for_row(int row,
         statusBar()->showMessage(QStringLiteral("Saved DOI"), 3000);
     } else if (dlg.outcome() == DoiCrossRefDialog::Outcome::SavedArxivOnly) {
         statusBar()->showMessage(QStringLiteral("Saved arXiv ID"), 3000);
+    } else if (dlg.outcome() == DoiCrossRefDialog::Outcome::SavedIsbnOnly) {
+        statusBar()->showMessage(QStringLiteral("Saved ISBN"), 3000);
     }
 }
 

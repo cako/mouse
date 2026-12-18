@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Safely construct a `reqwest::blocking::Client`.
 ///
@@ -115,5 +116,58 @@ where
             .unwrap_or_else(|_| panic!("run_blocking_safe thread panicked"))
     } else {
         f()
+    }
+}
+
+/// Enforces a minimum spacing between consecutive requests sharing `last_req`.
+pub fn wait_for_rate_limit(last_req: &Mutex<Option<Instant>>, min_spacing: Duration) {
+    let mut last = last_req.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = *last {
+        let elapsed = t.elapsed();
+        if elapsed < min_spacing {
+            std::thread::sleep(min_spacing - elapsed);
+        }
+    }
+    *last = Some(Instant::now());
+}
+
+/// Parses an integer-seconds `Retry-After` HTTP header, capped at 30 seconds.
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(30)))
+}
+
+/// Executes a blocking HTTP request with per-API minimum spacing and exponential
+/// backoff on HTTP 429 (Too Many Requests) and 503 (Service Unavailable).
+pub fn send_with_backoff<F>(
+    last_req: &Mutex<Option<Instant>>,
+    min_spacing: Duration,
+    max_retries: usize,
+    mut build_req: F,
+) -> Result<reqwest::blocking::Response, reqwest::Error>
+where
+    F: FnMut() -> reqwest::blocking::RequestBuilder,
+{
+    let mut attempt = 0usize;
+    loop {
+        wait_for_rate_limit(last_req, min_spacing);
+        let resp = build_req().send()?;
+        let status = resp.status().as_u16();
+        if (status == 429 || status == 503) && attempt < max_retries {
+            let wait = parse_retry_after(resp.headers())
+                .unwrap_or_else(|| Duration::from_millis(1000 * (1u64 << attempt)))
+                .min(Duration::from_secs(30));
+            tracing::warn!(
+                "HTTP {status} rate limit/unavailable; retrying in {}ms (attempt {}/{})",
+                wait.as_millis(),
+                attempt + 1,
+                max_retries
+            );
+            std::thread::sleep(wait);
+            attempt += 1;
+            continue;
+        }
+        return Ok(resp);
     }
 }

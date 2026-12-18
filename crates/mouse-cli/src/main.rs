@@ -220,12 +220,16 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Look up metadata for a single DOI via CrossRef, OpenAlex, Semantic Scholar, and optional Gemini Search Grounding
+    /// Look up metadata for a single DOI or ISBN (CrossRef, OpenAlex, Semantic Scholar, Open Library, Google Books)
     Lookup {
-        /// DOI or https://doi.org/... URL to look up
-        doi: String,
+        /// DOI, https://doi.org/... URL, or ISBN-10/ISBN-13 to look up
+        query: String,
 
-        /// Fall back to Gemini with Google Search Grounding when scholarly APIs return 404
+        /// Force ISBN lookup mode (auto-detected when omitted)
+        #[arg(long)]
+        isbn: bool,
+
+        /// Fall back to Gemini with Google Search Grounding when scholarly APIs return 404 (DOI mode)
         #[arg(long)]
         gemini: bool,
 
@@ -735,63 +739,124 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mouse_mcp::serve_stdio(expanded.as_deref()).await?;
         }
 
-        Commands::Lookup { doi, gemini, json } => {
+        Commands::Lookup {
+            query,
+            isbn,
+            gemini,
+            json,
+        } => {
             let db = Database::open_in_memory()?;
             let engine = MetadataEngine::new(db);
-            let doi_query = doi.clone();
-            let res = tokio::task::spawn_blocking(move || engine.resolve_doi(&doi_query, gemini))
-                .await
-                .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+            let is_isbn = isbn || mouse_core::normalize_isbn(&query).is_some();
 
-            match res {
-                Ok(meta) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&meta)?);
-                    } else {
-                        println!(
-                            "{} Resolved DOI {} via {}",
-                            "✓".green().bold(),
-                            meta.doi.cyan().bold(),
-                            meta.source.green()
-                        );
-                        println!("  Title:     {}", meta.title.bold());
-                        if !meta.authors.is_empty() {
-                            let authors_str = meta
-                                .authors
-                                .iter()
-                                .map(|a| a.display_name())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            println!("  Authors:   {authors_str}");
-                        }
-                        if let Some(ref date) = meta.publication_date {
-                            println!("  Date:      {date}");
-                        } else if let Some(y) = meta.year {
-                            println!("  Year:      {y}");
-                        }
-                        if let Some(ref venue) = meta.venue {
-                            println!("  Venue:     {venue}");
-                        }
-                        if let Some(ref publisher) = meta.publisher {
-                            println!("  Publisher: {publisher}");
-                        }
-                        if let Some(ref aid) = meta.arxiv_id {
-                            println!("  arXiv:     {aid}");
-                        }
-                        if let Some(cites) = meta.global_citations {
-                            println!("  Citations: {cites}");
-                        }
-                        if !meta.references.is_empty() {
-                            println!("  Refs:      {}", meta.references.len());
-                        }
-                        if let Some(ref abs) = meta.abstract_text {
-                            println!("  Abstract:  {}", truncate_msg(abs, 280));
+            if is_isbn {
+                let isbn_query = query.clone();
+                let res = tokio::task::spawn_blocking(move || engine.resolve_isbn(&isbn_query))
+                    .await
+                    .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
+                match res {
+                    Ok(meta) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&meta)?);
+                        } else {
+                            println!(
+                                "{} Resolved ISBN {} via {}",
+                                "✓".green().bold(),
+                                meta.isbn.cyan().bold(),
+                                meta.source.green()
+                            );
+                            println!("  Title:     {}", meta.title.bold());
+                            if !meta.authors.is_empty() {
+                                let authors_str = meta
+                                    .authors
+                                    .iter()
+                                    .map(|a| a.display_name())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                println!("  Authors:   {authors_str}");
+                            }
+                            if let Some(ref date) = meta.publication_date {
+                                println!("  Date:      {date}");
+                            } else if let Some(y) = meta.year {
+                                println!("  Year:      {y}");
+                            }
+                            if let Some(ref publisher) = meta.publisher {
+                                println!("  Publisher: {publisher}");
+                            }
+                            if let Some(ref doi) = meta.doi {
+                                println!("  DOI:       {doi}");
+                            }
+                            if !meta.subjects.is_empty() {
+                                println!("  Subjects:  {}", meta.subjects.join(", "));
+                            }
+                            if let Some(ref abs) = meta.abstract_text {
+                                println!("  Abstract:  {}", truncate_msg(abs, 280));
+                            }
                         }
                     }
+                    Err(e) => {
+                        eprintln!("{} {e}", "Error:".red().bold());
+                        std::process::exit(1);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("{} {e}", "Error:".red().bold());
-                    std::process::exit(1);
+            } else {
+                let doi_query = query.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || engine.resolve_doi(&doi_query, gemini))
+                        .await
+                        .unwrap_or_else(|e| Err(mouse_core::EngineError::Extractor(e.to_string())));
+
+                match res {
+                    Ok(meta) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&meta)?);
+                        } else {
+                            println!(
+                                "{} Resolved DOI {} via {}",
+                                "✓".green().bold(),
+                                meta.doi.cyan().bold(),
+                                meta.source.green()
+                            );
+                            println!("  Title:     {}", meta.title.bold());
+                            if !meta.authors.is_empty() {
+                                let authors_str = meta
+                                    .authors
+                                    .iter()
+                                    .map(|a| a.display_name())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                println!("  Authors:   {authors_str}");
+                            }
+                            if let Some(ref date) = meta.publication_date {
+                                println!("  Date:      {date}");
+                            } else if let Some(y) = meta.year {
+                                println!("  Year:      {y}");
+                            }
+                            if let Some(ref venue) = meta.venue {
+                                println!("  Venue:     {venue}");
+                            }
+                            if let Some(ref publisher) = meta.publisher {
+                                println!("  Publisher: {publisher}");
+                            }
+                            if let Some(ref aid) = meta.arxiv_id {
+                                println!("  arXiv:     {aid}");
+                            }
+                            if let Some(cites) = meta.global_citations {
+                                println!("  Citations: {cites}");
+                            }
+                            if !meta.references.is_empty() {
+                                println!("  Refs:      {}", meta.references.len());
+                            }
+                            if let Some(ref abs) = meta.abstract_text {
+                                println!("  Abstract:  {}", truncate_msg(abs, 280));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{} {e}", "Error:".red().bold());
+                        std::process::exit(1);
+                    }
                 }
             }
         }

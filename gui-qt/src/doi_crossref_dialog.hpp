@@ -39,12 +39,14 @@ public:
     enum class LookupMode {
         Doi,
         Arxiv,
+        Isbn,
     };
 
     enum class Outcome {
         None,
         SavedDoiOnly,
         SavedArxivOnly,
+        SavedIsbnOnly,
         AppliedCrossRef,
         AppliedMetadata = AppliedCrossRef,
     };
@@ -79,6 +81,9 @@ private:
         QString user_agent;
         std::expected<CrossRefWork, QString> (*parser)(const QByteArray&) = nullptr;
         bool is_arxiv = false;
+        int min_spacing_ms = 0;
+        std::uint64_t rate_limit_bucket = 0;
+        int retries_remaining = 0;
         QByteArray extra_header_name;
         QByteArray extra_header_value;
         std::optional<ApiService> api_service;
@@ -110,10 +115,13 @@ private:
     PaperDetails details_;
     QString original_doi_;
     QString original_arxiv_id_;
+    QString original_isbn_;
     QString doi_input_;
     QString arxiv_input_;
+    QString isbn_input_;
     bool doi_unlocked_ = false;
     bool arxiv_unlocked_ = false;
+    bool isbn_unlocked_ = false;
     LookupMode mode_ = LookupMode::Doi;
 
     std::optional<CrossRefWork> fetched_work_;
@@ -125,6 +133,7 @@ private:
     QFrame* mode_frame_ = nullptr;
     QToolButton* doi_mode_btn_ = nullptr;
     QToolButton* arxiv_mode_btn_ = nullptr;
+    QToolButton* isbn_mode_btn_ = nullptr;
     QButtonGroup* mode_group_ = nullptr;
 
     QFrame* lock_callout_ = nullptr;

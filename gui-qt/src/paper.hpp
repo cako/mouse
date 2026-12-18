@@ -96,6 +96,7 @@ struct PaperDetails {
     QString publisher;
     QString doi;
     QString arxiv_id;
+    QString isbn;
     QString keywords;
     std::vector<QString> keyword_list;
     QString abstract_text;
@@ -122,6 +123,7 @@ struct EditablePaperMetadata {
     QString publisher;
     QString doi;
     QString arxiv_id;
+    QString isbn;
     std::vector<QString> keywords;
     QString abstract_text;
 };
