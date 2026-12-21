@@ -6,12 +6,15 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDesktopServices>
+#include <QEnterEvent>
+#include <QEvent>
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QPointer>
 #include <QResizeEvent>
@@ -39,6 +42,10 @@ constexpr int kMaxRenderDimPx = 3600;
 constexpr std::size_t kMaxCacheBytes = 200ull * 1024ull * 1024ull;
 constexpr double kSmoothWheelStepPx = 120.0;
 constexpr double kSmoothScrollRate = 18.0;
+constexpr int kLinkHoverDelayMs = 110;
+constexpr int kLinkHideGraceMs = 380;
+constexpr double kPreviewMaxHeightPt = 75.0;
+constexpr std::size_t kMaxPreviewPageCache = 4;
 
 struct ScopedFlag {
     bool& flag;
@@ -126,6 +133,214 @@ private:
 
 }  // namespace
 
+/// Floating Evince-style popup showing a cropped preview of an internal PDF link destination.
+class LinkPreviewPopup final : public QWidget {
+public:
+    explicit LinkPreviewPopup(QWidget* parent = nullptr)
+        : QWidget(parent,
+                  Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
+                      Qt::WindowDoesNotAcceptFocus) {
+        setObjectName(QStringLiteral("linkPreviewPopup"));
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setAttribute(Qt::WA_ShowWithoutActivating, true);
+        setFocusPolicy(Qt::NoFocus);
+        setCursor(Qt::PointingHandCursor);
+        setMouseTracking(true);
+    }
+
+    void set_callbacks(std::function<void(int, QPointF, QPointF)> on_clicked,
+                       std::function<void()> on_enter,
+                       std::function<void()> on_leave) {
+        on_clicked_ = std::move(on_clicked);
+        on_enter_ = std::move(on_enter);
+        on_leave_ = std::move(on_leave);
+    }
+
+    void show_preview(const QPixmap& pixmap,
+                      int dest_page,
+                      const QPointF& dest_pt,
+                      const QPointF& crop_origin_pt,
+                      double logical_scale_x,
+                      double logical_scale_y,
+                      const QPointF& marker_rel,
+                      const QPoint& global_cursor_pos,
+                      const QWidget* anchor_widget) {
+        if (pixmap.isNull()) {
+            hide();
+            return;
+        }
+        pixmap_ = pixmap;
+        dest_page_ = dest_page;
+        dest_pt_ = dest_pt;
+        crop_origin_pt_ = crop_origin_pt;
+        logical_scale_x_ = logical_scale_x;
+        logical_scale_y_ = logical_scale_y;
+        marker_rel_ = marker_rel;
+
+        const QSizeF img_logical = pixmap_.deviceIndependentSize();
+        const int w = std::max(160, static_cast<int>(std::ceil(img_logical.width())) + 2);
+        const int h = kHeaderHeightPx + static_cast<int>(std::ceil(img_logical.height())) + 2;
+        setFixedSize(w, h);
+
+        QScreen* screen = QGuiApplication::screenAt(global_cursor_pos);
+        if (screen == nullptr && anchor_widget != nullptr) {
+            screen = anchor_widget->screen();
+        }
+        if (screen == nullptr) {
+            screen = QGuiApplication::primaryScreen();
+        }
+
+        QPoint pos(global_cursor_pos.x() - w / 2, global_cursor_pos.y() + 22);
+        if (screen != nullptr) {
+            const QRect avail = screen->availableGeometry();
+            if (pos.y() + h > avail.bottom() - 8) {
+                pos.setY(global_cursor_pos.y() - h - 14);
+            }
+            pos.setX(std::clamp(pos.x(),
+                                avail.left() + 8,
+                                std::max(avail.left() + 8, avail.right() - w - 8)));
+            pos.setY(std::clamp(pos.y(),
+                                avail.top() + 8,
+                                std::max(avail.top() + 8, avail.bottom() - h - 8)));
+        }
+
+        move(pos);
+        show();
+        raise();
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent* /*event*/) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+        const ThemeTokens& tokens = ThemeManager::instance().tokens();
+        const QColor bg = tokens.bg_elevated.isValid()
+                              ? tokens.bg_elevated
+                              : (tokens.is_dark ? QColor(32, 34, 42) : QColor(250, 250, 252));
+        const QColor border = tokens.border_strong.isValid()
+                                  ? tokens.border_strong
+                                  : (tokens.is_dark ? QColor(72, 76, 90) : QColor(180, 185, 198));
+        const QColor divider = tokens.border_subtle.isValid() ? tokens.border_subtle : border;
+        const QColor fg = tokens.text_primary.isValid()
+                              ? tokens.text_primary
+                              : (tokens.is_dark ? QColor(235, 238, 245) : QColor(24, 26, 32));
+        const QColor muted = tokens.text_muted.isValid()
+                                 ? tokens.text_muted
+                                 : (tokens.is_dark ? QColor(150, 156, 170) : QColor(110, 115, 128));
+        const QColor accent = tokens.accent.isValid() ? tokens.accent : QColor(99, 102, 241);
+
+        const QRectF card_rect(0.5, 0.5, width() - 1.0, height() - 1.0);
+        constexpr qreal kRadius = 6.0;
+        QPainterPath clip_path;
+        clip_path.addRoundedRect(card_rect, kRadius, kRadius);
+
+        p.save();
+        p.setClipPath(clip_path);
+        p.fillRect(rect(), bg);
+
+        // Header strip
+        QFont title_font = font();
+        title_font.setPixelSize(11);
+        title_font.setWeight(QFont::DemiBold);
+        p.setFont(title_font);
+        p.setPen(fg);
+        p.drawText(QRect(10, 0, width() - 100, kHeaderHeightPx),
+                   Qt::AlignVCenter | Qt::AlignLeft,
+                   QStringLiteral("Page %1").arg(dest_page_ + 1));
+
+        QFont hint_font = font();
+        hint_font.setPixelSize(10);
+        p.setFont(hint_font);
+        p.setPen(muted);
+        p.drawText(QRect(10, 0, width() - 20, kHeaderHeightPx),
+                   Qt::AlignVCenter | Qt::AlignRight,
+                   QStringLiteral("Click to jump"));
+
+        p.setPen(divider);
+        p.drawLine(QPointF(1.0, kHeaderHeightPx - 0.5), QPointF(width() - 1.0, kHeaderHeightPx - 0.5));
+
+        // Cropped destination preview
+        const QRectF img_rect(1.0, kHeaderHeightPx, width() - 2.0, height() - kHeaderHeightPx - 1.0);
+        p.drawPixmap(img_rect.topLeft(), pixmap_);
+
+        // Subtle target indicator when destination point is known
+        if (marker_rel_.y() >= 0.0) {
+            const qreal band_y =
+                std::clamp(img_rect.top() + marker_rel_.y() - 2.0, img_rect.top(), img_rect.bottom() - 14.0);
+            const qreal bar_x = (marker_rel_.x() >= 0.0)
+                                    ? std::clamp(img_rect.left() + marker_rel_.x() - 8.0,
+                                                 img_rect.left() + 3.0,
+                                                 img_rect.right() - 6.0)
+                                    : (img_rect.left() + 4.0);
+            const qreal band_w = (marker_rel_.x() >= 0.0)
+                                     ? std::min(img_rect.right() - bar_x, img_rect.width() * 0.48)
+                                     : img_rect.width();
+            QColor band_col = accent;
+            band_col.setAlpha(20);
+            p.fillRect(QRectF(bar_x, band_y, band_w, 16.0), band_col);
+
+            p.setPen(Qt::NoPen);
+            p.setBrush(accent);
+            p.drawRoundedRect(QRectF(bar_x, band_y + 1.0, 3.0, 14.0), 1.5, 1.5);
+        }
+        p.restore();
+
+        p.setPen(QPen(border, 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(card_rect, kRadius, kRadius);
+    }
+
+    void enterEvent(QEnterEvent* event) override {
+        if (on_enter_) {
+            on_enter_();
+        }
+        QWidget::enterEvent(event);
+    }
+
+    void leaveEvent(QEvent* event) override {
+        if (on_leave_) {
+            on_leave_();
+        }
+        QWidget::leaveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::LeftButton && dest_page_ >= 0) {
+            if (on_clicked_) {
+                const qreal img_x = event->position().x() - 1.0;
+                const qreal img_y = event->position().y() - kHeaderHeightPx;
+                QPointF clicked_pt(-1.0, -1.0);
+                if (img_x >= 0.0 && img_y >= 0.0 && logical_scale_x_ > 0.0 &&
+                    logical_scale_y_ > 0.0) {
+                    clicked_pt = QPointF(crop_origin_pt_.x() + img_x / logical_scale_x_,
+                                         crop_origin_pt_.y() + img_y / logical_scale_y_);
+                }
+                on_clicked_(dest_page_, dest_pt_, clicked_pt);
+            }
+            event->accept();
+            return;
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+private:
+    static constexpr int kHeaderHeightPx = 24;
+
+    QPixmap pixmap_;
+    int dest_page_ = 0;
+    QPointF dest_pt_;
+    QPointF crop_origin_pt_;
+    double logical_scale_x_ = 1.0;
+    double logical_scale_y_ = 1.0;
+    QPointF marker_rel_{-1.0, -1.0};
+    std::function<void(int, QPointF, QPointF)> on_clicked_;
+    std::function<void()> on_enter_;
+    std::function<void()> on_leave_;
+};
+
 MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
     setMouseTracking(true);
     if (viewport() != nullptr) {
@@ -141,6 +356,37 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
     smooth_scroll_timer_->setTimerType(Qt::PreciseTimer);
     smooth_scroll_timer_->setInterval(8);
     connect(smooth_scroll_timer_, &QTimer::timeout, this, &MuPdfView::on_smooth_scroll_tick);
+
+    link_preview_popup_ = new LinkPreviewPopup(this);
+    link_preview_popup_->set_callbacks(
+        [this](int dest_page, QPointF dest_pt, QPointF clicked_pt) {
+            hide_link_preview();
+            if (doc_ && clicked_pt.x() >= 0.0 && clicked_pt.y() >= 0.0) {
+                for (const PdfPageLink& sub : doc_->page_links(dest_page)) {
+                    if (sub.rect_pt.contains(clicked_pt) && !sub.external_uri.isEmpty()) {
+                        QDesktopServices::openUrl(QUrl(sub.external_uri));
+                        return;
+                    }
+                }
+            }
+            jump_to(dest_page, dest_pt, true);
+        },
+        [this]() {
+            if (link_hide_timer_ != nullptr && link_hide_timer_->isActive()) {
+                link_hide_timer_->stop();
+            }
+        },
+        [this]() { schedule_hide_link_preview(); });
+
+    link_hover_timer_ = new QTimer(this);
+    link_hover_timer_->setSingleShot(true);
+    link_hover_timer_->setInterval(kLinkHoverDelayMs);
+    connect(link_hover_timer_, &QTimer::timeout, this, &MuPdfView::show_link_preview_now);
+
+    link_hide_timer_ = new QTimer(this);
+    link_hide_timer_->setSingleShot(true);
+    link_hide_timer_->setInterval(kLinkHideGraceMs);
+    connect(link_hide_timer_, &QTimer::timeout, this, &MuPdfView::hide_link_preview);
 
     if (auto* vbar = verticalScrollBar()) {
         connect(vbar, &QScrollBar::sliderPressed, this, [this]() {
@@ -159,15 +405,18 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
 }
 
 MuPdfView::~MuPdfView() {
+    hide_link_preview();
     stop_smooth_scroll();
     if (cancel_token_) {
         cancel_token_->store(true, std::memory_order_relaxed);
     }
     page_cache_.clear();
     fallback_cache_.clear();
+    preview_page_cache_.clear();
 }
 
 void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
+    hide_link_preview();
     stop_smooth_scroll();
     doc_ = std::move(doc);
     current_page_ = 0;
@@ -179,6 +428,7 @@ void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     last_jump_page_ = -1;
     last_jump_pt_ = QPointF{};
     fallback_cache_.clear();
+    preview_page_cache_.clear();
     invalidate_renders();
     ScopedFlag guard(programmatic_scroll_);
     rebuild_layout();
@@ -291,6 +541,8 @@ void MuPdfView::set_color_mode(PdfColorMode mode) {
         return;
     }
     color_mode_ = mode;
+    preview_page_cache_.clear();
+    hide_link_preview();
     invalidate_renders();
     if (viewport() != nullptr) {
         viewport()->update();
@@ -1033,6 +1285,7 @@ void MuPdfView::resizeEvent(QResizeEvent* event) {
 }
 
 void MuPdfView::scrollContentsBy(int dx, int dy) {
+    hide_link_preview();
     QAbstractScrollArea::scrollContentsBy(dx, dy);
     if (!programmatic_scroll_) {
         last_jump_page_ = -1;
@@ -1054,6 +1307,7 @@ void MuPdfView::scrollContentsBy(int dx, int dy) {
 }
 
 void MuPdfView::wheelEvent(QWheelEvent* event) {
+    hide_link_preview();
     if ((event->modifiers() & Qt::ControlModifier) != 0) {
         const int dy = event->angleDelta().y();
         const int py = event->pixelDelta().y();
@@ -1129,6 +1383,7 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
 }
 
 void MuPdfView::mousePressEvent(QMouseEvent* event) {
+    hide_link_preview();
     if (event->button() == Qt::BackButton) {
         navigate_back();
         event->accept();
@@ -1203,18 +1458,23 @@ void MuPdfView::mouseMoveEvent(QMouseEvent* event) {
             if (const PdfPageLink* link = link_at(hit)) {
                 viewport()->setCursor(Qt::PointingHandCursor);
                 if (!link->external_uri.isEmpty()) {
+                    hide_link_preview();
                     QToolTip::showText(event->globalPosition().toPoint(), link->external_uri,
                                        viewport());
                 } else if (link->dest_page >= 0) {
-                    QToolTip::showText(event->globalPosition().toPoint(),
-                                       QStringLiteral("Page %1").arg(link->dest_page + 1),
-                                       viewport());
+                    QToolTip::hideText();
+                    schedule_link_preview(hit.page, *link, event->globalPosition().toPoint());
+                } else {
+                    schedule_hide_link_preview();
+                    QToolTip::hideText();
                 }
             } else {
+                schedule_hide_link_preview();
                 viewport()->setCursor(Qt::IBeamCursor);
                 QToolTip::hideText();
             }
         } else {
+            schedule_hide_link_preview();
             viewport()->unsetCursor();
             QToolTip::hideText();
         }
@@ -1276,6 +1536,12 @@ void MuPdfView::mouseDoubleClickEvent(QMouseEvent* event) {
     event->accept();
 }
 
+void MuPdfView::leaveEvent(QEvent* event) {
+    schedule_hide_link_preview();
+    QToolTip::hideText();
+    QAbstractScrollArea::leaveEvent(event);
+}
+
 void MuPdfView::keyPressEvent(QKeyEvent* event) {
     if (event->matches(QKeySequence::Copy)) {
         if (has_selection()) {
@@ -1288,6 +1554,7 @@ void MuPdfView::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     } else if (event->key() == Qt::Key_Escape) {
+        hide_link_preview();
         if (has_selection()) {
             clear_selection();
             event->accept();
@@ -1372,6 +1639,200 @@ void MuPdfView::contextMenuEvent(QContextMenuEvent* event) {
     } else if (chosen == back_act) {
         navigate_back();
     }
+}
+
+void MuPdfView::schedule_link_preview(int src_page,
+                                      const PdfPageLink& link,
+                                      const QPoint& global_pos) {
+    if (link_hide_timer_ != nullptr && link_hide_timer_->isActive()) {
+        link_hide_timer_->stop();
+    }
+    const bool same_link = has_hovered_link_ && hovered_link_src_page_ == src_page &&
+                           hovered_link_.dest_page == link.dest_page &&
+                           hovered_link_.rect_pt == link.rect_pt &&
+                           hovered_link_.dest_pt == link.dest_pt;
+    if (same_link) {
+        hovered_link_global_pos_ = global_pos;
+        return;
+    }
+
+    has_hovered_link_ = true;
+    hovered_link_src_page_ = src_page;
+    hovered_link_ = link;
+    hovered_link_global_pos_ = global_pos;
+    ++link_preview_epoch_;
+
+    if (link_hover_timer_ != nullptr) {
+        link_hover_timer_->start();
+    }
+}
+
+void MuPdfView::schedule_hide_link_preview() {
+    if (link_hover_timer_ != nullptr && link_hover_timer_->isActive()) {
+        link_hover_timer_->stop();
+        has_hovered_link_ = false;
+        hovered_link_src_page_ = -1;
+        ++link_preview_epoch_;
+    }
+    if (link_preview_popup_ != nullptr && link_preview_popup_->isVisible()) {
+        if (link_hide_timer_ != nullptr && !link_hide_timer_->isActive()) {
+            link_hide_timer_->start();
+        }
+    } else {
+        hide_link_preview();
+    }
+}
+
+void MuPdfView::hide_link_preview() {
+    if (link_hover_timer_ != nullptr && link_hover_timer_->isActive()) {
+        link_hover_timer_->stop();
+    }
+    if (link_hide_timer_ != nullptr && link_hide_timer_->isActive()) {
+        link_hide_timer_->stop();
+    }
+    has_hovered_link_ = false;
+    hovered_link_src_page_ = -1;
+    hovered_link_ = PdfPageLink{};
+    ++link_preview_epoch_;
+    if (link_preview_popup_ != nullptr && link_preview_popup_->isVisible()) {
+        link_preview_popup_->hide();
+    }
+}
+
+void MuPdfView::show_link_preview_now() {
+    if (!has_hovered_link_ || !doc_) {
+        return;
+    }
+    const int dest_page = hovered_link_.dest_page;
+    if (dest_page < 0 || dest_page >= doc_->page_count()) {
+        return;
+    }
+
+    const QSizeF pt_sz = doc_->page_point_size(dest_page);
+    if (pt_sz.width() <= 0.0 || pt_sz.height() <= 0.0) {
+        return;
+    }
+
+    const qreal dpr = std::max(1.0, devicePixelRatioF());
+    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    const double dpi = scr ? std::max(72.0, scr->logicalDotsPerInch()) : 96.0;
+    const double avail_w = scr ? static_cast<double>(scr->availableGeometry().width()) : 1280.0;
+    const double target_logical_w = std::clamp(avail_w * 0.82, 880.0, 1320.0);
+    const double scale_for_width = target_logical_w / pt_sz.width();
+    const double min_readable_scale = 1.75 * (dpi / 72.0);
+    const double preview_scale = std::clamp(std::max(scale_for_width, min_readable_scale),
+                                            1.75,
+                                            std::min(3.0, (avail_w - 32.0) / pt_sz.width()));
+
+    int pw = std::max(1, static_cast<int>(std::lround(pt_sz.width() * preview_scale * dpr)));
+    int ph = std::max(1, static_cast<int>(std::lround(pt_sz.height() * preview_scale * dpr)));
+    const int max_dim = std::max(pw, ph);
+    if (max_dim > kMaxRenderDimPx) {
+        const double factor = static_cast<double>(kMaxRenderDimPx) / static_cast<double>(max_dim);
+        pw = std::max(1, static_cast<int>(std::lround(pw * factor)));
+        ph = std::max(1, static_cast<int>(std::lround(ph * factor)));
+    }
+    const QSize target_phys(pw, ph);
+
+    for (const PreviewPageCacheEntry& entry : preview_page_cache_) {
+        if (entry.page == dest_page && entry.mode == color_mode_ &&
+            entry.phys_size == target_phys && !entry.image.isNull()) {
+            present_link_preview_image(entry.image, hovered_link_, hovered_link_global_pos_);
+            return;
+        }
+    }
+
+    const uint64_t expected_epoch = link_preview_epoch_;
+    auto* task = new PageRenderTask(
+        this,
+        doc_,
+        cancel_token_,
+        expected_epoch,
+        dest_page,
+        target_phys,
+        dpr,
+        color_mode_,
+        [this](uint64_t epoch,
+               int page,
+               QSize phys_size,
+               qreal /*dpr*/,
+               PdfColorMode mode,
+               QImage img) {
+            if (img.isNull() || mode != color_mode_) {
+                return;
+            }
+            if (preview_page_cache_.size() >= kMaxPreviewPageCache) {
+                preview_page_cache_.erase(preview_page_cache_.begin());
+            }
+            preview_page_cache_.push_back(PreviewPageCacheEntry{page, mode, phys_size, img});
+
+            if (epoch != link_preview_epoch_ || !has_hovered_link_ ||
+                hovered_link_.dest_page != page) {
+                return;
+            }
+            present_link_preview_image(img, hovered_link_, hovered_link_global_pos_);
+        });
+    mupdf_render_pool()->start(task, 2);
+}
+
+void MuPdfView::present_link_preview_image(const QImage& full_page_img,
+                                           const PdfPageLink& link,
+                                           const QPoint& global_pos) {
+    if (link_preview_popup_ == nullptr || !doc_ || full_page_img.isNull() ||
+        link.dest_page < 0 || link.dest_page >= doc_->page_count()) {
+        return;
+    }
+
+    const QSizeF pt_sz = doc_->page_point_size(link.dest_page);
+    if (pt_sz.width() <= 0.0 || pt_sz.height() <= 0.0) {
+        return;
+    }
+
+    const qreal dpr = std::max(1.0, devicePixelRatioF());
+    const double phys_scale_x = static_cast<double>(full_page_img.width()) / pt_sz.width();
+    const double phys_scale_y = static_cast<double>(full_page_img.height()) / pt_sz.height();
+    const double logical_scale_x = phys_scale_x / dpr;
+    const double logical_scale_y = phys_scale_y / dpr;
+
+    const double crop_w_pt = pt_sz.width();
+    const double crop_h_pt = std::min(pt_sz.height(), kPreviewMaxHeightPt);
+
+    const double crop_x_pt = 0.0;
+    const double crop_y_pt =
+        std::clamp(link.dest_pt.y() - 12.0, 0.0, std::max(0.0, pt_sz.height() - crop_h_pt));
+
+    const int src_x =
+        std::clamp(static_cast<int>(std::floor(crop_x_pt * phys_scale_x)), 0, full_page_img.width() - 1);
+    const int src_y =
+        std::clamp(static_cast<int>(std::floor(crop_y_pt * phys_scale_y)), 0, full_page_img.height() - 1);
+    const int src_w = std::clamp(static_cast<int>(std::ceil(crop_w_pt * phys_scale_x)),
+                                 1,
+                                 full_page_img.width() - src_x);
+    const int src_h = std::clamp(static_cast<int>(std::ceil(crop_h_pt * phys_scale_y)),
+                                 1,
+                                 full_page_img.height() - src_y);
+
+    const QImage cropped = full_page_img.copy(src_x, src_y, src_w, src_h);
+    QPixmap pm = QPixmap::fromImage(cropped);
+    pm.setDevicePixelRatio(dpr);
+
+    QPointF marker_rel(-1.0, -1.0);
+    if (link.dest_pt.x() > 0.5 || link.dest_pt.y() > 0.5) {
+        marker_rel.setY((link.dest_pt.y() - crop_y_pt) * logical_scale_y);
+        if (link.dest_pt.x() > 0.5) {
+            marker_rel.setX((link.dest_pt.x() - crop_x_pt) * logical_scale_x);
+        }
+    }
+
+    link_preview_popup_->show_preview(pm,
+                                      link.dest_page,
+                                      link.dest_pt,
+                                      QPointF(crop_x_pt, crop_y_pt),
+                                      logical_scale_x,
+                                      logical_scale_y,
+                                      marker_rel,
+                                      global_pos,
+                                      this);
 }
 
 }  // namespace mouse

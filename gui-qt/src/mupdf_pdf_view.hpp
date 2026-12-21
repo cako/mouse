@@ -22,6 +22,7 @@
 #include <vector>
 
 class QContextMenuEvent;
+class QEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QPaintEvent;
@@ -30,6 +31,8 @@ class QTimer;
 class QWheelEvent;
 
 namespace mouse {
+
+class LinkPreviewPopup;
 
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
 /// High-performance, multi-threaded MuPDF viewport with 200 MB LRU page cache,
@@ -87,6 +90,7 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void leaveEvent(QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void contextMenuEvent(QContextMenuEvent* event) override;
 
@@ -122,6 +126,13 @@ private:
         QPointF page_pt;
     };
 
+    struct PreviewPageCacheEntry {
+        int page = -1;
+        PdfColorMode mode = PdfColorMode::Normal;
+        QSize phys_size;
+        QImage image;
+    };
+
     void rebuild_layout();
     void apply_jump_scroll(int target, const QPointF& page_pt);
     void invalidate_renders();
@@ -145,6 +156,13 @@ private:
                                 PageHit& out) const;
     [[nodiscard]] const PdfPageLink* link_at(const PageHit& hit) const;
     void update_drag_selection(const PageHit& cur);
+    void schedule_link_preview(int src_page, const PdfPageLink& link, const QPoint& global_pos);
+    void schedule_hide_link_preview();
+    void hide_link_preview();
+    void show_link_preview_now();
+    void present_link_preview_image(const QImage& full_page_img,
+                                    const PdfPageLink& link,
+                                    const QPoint& global_pos);
 
     std::shared_ptr<DocumentBackend> doc_;
     PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
@@ -189,6 +207,16 @@ private:
     int last_jump_page_ = -1;
     QPointF last_jump_pt_;
     bool programmatic_scroll_ = false;
+
+    LinkPreviewPopup* link_preview_popup_ = nullptr;
+    QTimer* link_hover_timer_ = nullptr;
+    QTimer* link_hide_timer_ = nullptr;
+    bool has_hovered_link_ = false;
+    int hovered_link_src_page_ = -1;
+    PdfPageLink hovered_link_;
+    QPoint hovered_link_global_pos_;
+    uint64_t link_preview_epoch_ = 1;
+    std::vector<PreviewPageCacheEntry> preview_page_cache_;
 };
 #else
 class MuPdfView final : public QAbstractScrollArea {

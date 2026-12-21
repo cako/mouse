@@ -13,10 +13,13 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QGraphicsEffect>
+#include <QGuiApplication>
 #include <QImage>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QProcess>
+#include <QScreen>
 #include <QScrollBar>
 #include <QStandardPaths>
 #include <cmath>
@@ -609,6 +612,129 @@ int main(int argc, char* argv[]) {
         QCoreApplication::processEvents();
         MOUSE_REQUIRE(djvu_tab->reading_state().page == 1);
         delete djvu_tab;
+        QCoreApplication::processEvents();
+    }
+#endif
+
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+    // Verify Evince-style internal link destination preview popup on hover.
+    {
+        class MockLinkDocument final : public mouse::DocumentBackend {
+        public:
+            int page_count() const noexcept override { return 2; }
+            QSizeF page_point_size(int /*page*/) const override { return QSizeF(612.0, 792.0); }
+            std::vector<mouse::PdfOutlineNode> load_outline() const override { return {}; }
+            std::vector<mouse::PdfPageLink> page_links(int page) const override {
+                if (page != 0) {
+                    return {};
+                }
+                mouse::PdfPageLink link;
+                link.rect_pt = QRectF(72.0, 100.0, 48.0, 20.0);
+                link.dest_page = 1;
+                link.dest_pt = QPointF(72.0, 492.0);
+                return {link};
+            }
+            QImage render_page(int page,
+                               QSize target_px,
+                               mouse::PdfColorMode /*color_mode*/,
+                               std::atomic<bool>* /*abort_flag*/) const override {
+                QImage img(target_px, QImage::Format_ARGB32_Premultiplied);
+                img.fill(page == 1 ? QColor(245, 248, 255) : QColor(255, 255, 255));
+                return img;
+            }
+            mouse::PdfTextSelection select_range(int, QPointF, QPointF) const override { return {}; }
+            mouse::PdfTextSelection select_word_at(int, QPointF) const override { return {}; }
+            mouse::PdfTextSelection select_all_text(int) const override { return {}; }
+            std::vector<mouse::PdfSearchHit> search_page(int, const QString&) const override {
+                return {};
+            }
+        };
+
+        auto* link_view = new mouse::MuPdfView();
+        link_view->resize(800, 600);
+        link_view->set_zoom_factor(1.0);
+        link_view->set_document(std::make_shared<MockLinkDocument>());
+        link_view->show();
+        QCoreApplication::processEvents();
+
+        auto* popup = link_view->findChild<QWidget*>(QStringLiteral("linkPreviewPopup"));
+        MOUSE_REQUIRE(popup != nullptr);
+        MOUSE_REQUIRE(!popup->isVisible());
+
+        // Compute viewport coordinates of point (90, 110) on page 0 using the same DPI scaling.
+        const QScreen* scr = link_view->screen() ? link_view->screen() : QGuiApplication::primaryScreen();
+        const double dpi = scr ? std::max(72.0, scr->logicalDotsPerInch()) : 96.0;
+        const double scale = link_view->effective_zoom_factor() * (dpi / 72.0);
+        const double page_w_px = 612.0 * scale;
+        const double offset_x = std::max(16.0, (link_view->viewport()->width() - page_w_px) * 0.5);
+        const QPointF link_vp_pos(offset_x + 90.0 * scale, 16.0 + 110.0 * scale);
+        const QPointF global_pos = link_view->viewport()->mapToGlobal(link_vp_pos);
+
+        QMouseEvent hover_in(QEvent::MouseMove,
+                             link_vp_pos,
+                             global_pos,
+                             Qt::NoButton,
+                             Qt::NoButton,
+                             Qt::NoModifier);
+        QApplication::sendEvent(link_view->viewport(), &hover_in);
+        MOUSE_REQUIRE(link_view->viewport()->cursor().shape() == Qt::PointingHandCursor);
+
+        QElapsedTimer preview_timer;
+        preview_timer.start();
+        while (preview_timer.elapsed() < 2000 && !popup->isVisible()) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_REQUIRE(popup->isVisible());
+        MOUSE_REQUIRE(popup->width() >= 160);
+        MOUSE_REQUIRE(popup->height() > 24);
+
+        // Moving off the link should keep the popup visible briefly so the user can move onto it.
+        const QPointF off_vp_pos(offset_x + 10.0, 16.0 + 10.0);
+        QMouseEvent hover_out(QEvent::MouseMove,
+                              off_vp_pos,
+                              link_view->viewport()->mapToGlobal(off_vp_pos),
+                              Qt::NoButton,
+                              Qt::NoButton,
+                              Qt::NoModifier);
+        QApplication::sendEvent(link_view->viewport(), &hover_out);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(popup->isVisible());
+
+        // Clicking the preview popup should jump to the destination page and hide the popup.
+        const QPointF popup_center(popup->width() * 0.5, popup->height() * 0.5);
+        QMouseEvent click_popup(QEvent::MouseButtonPress,
+                                popup_center,
+                                popup->mapToGlobal(popup_center.toPoint()),
+                                Qt::LeftButton,
+                                Qt::LeftButton,
+                                Qt::NoModifier);
+        QApplication::sendEvent(popup, &click_popup);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(!popup->isVisible());
+        MOUSE_REQUIRE(link_view->current_page() == 1);
+
+        // Hover back on page 0 and verify it hides after the grace period when moving off.
+        link_view->jump_to(0, QPointF(0.0, 0.0), false);
+        if (auto* hbar = link_view->horizontalScrollBar()) {
+            hbar->setValue(0);
+        }
+        QCoreApplication::processEvents();
+        QApplication::sendEvent(link_view->viewport(), &hover_in);
+        preview_timer.restart();
+        while (preview_timer.elapsed() < 2000 && !popup->isVisible()) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_REQUIRE(popup->isVisible());
+
+        QApplication::sendEvent(link_view->viewport(), &hover_out);
+        QElapsedTimer hide_timer;
+        hide_timer.start();
+        while (hide_timer.elapsed() < 1500 && popup->isVisible()) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_REQUIRE(!popup->isVisible());
+
+        delete link_view;
         QCoreApplication::processEvents();
     }
 #endif
