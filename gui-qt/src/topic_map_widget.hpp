@@ -83,7 +83,7 @@ private:
 
     static constexpr int kGridCols = 32;
     static constexpr int kGridRows = 32;
-    static constexpr int kRegionTexSize = 180;
+    static constexpr int kRegionMaxTexSize = 720;
 
     [[nodiscard]] QPointF world_to_screen(double wx, double wy) const noexcept;
     [[nodiscard]] QPointF screen_to_world(const QPointF& sp) const noexcept;

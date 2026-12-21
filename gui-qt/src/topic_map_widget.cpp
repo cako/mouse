@@ -305,6 +305,91 @@ void TopicMapCanvas::rebuild_search_matches() {
     }
 }
 
+namespace {
+
+float smoothstep(float edge0, float edge1, float x) {
+    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+std::array<int, 3> box_radii_for_gauss(double sigma) {
+    constexpr int kPasses = 3;
+    const double w_ideal = std::sqrt((12.0 * sigma * sigma / kPasses) + 1.0);
+    int wl = static_cast<int>(std::floor(w_ideal));
+    if (wl % 2 == 0) {
+        --wl;
+    }
+    wl = std::max(1, wl);
+    const int wu = wl + 2;
+
+    const double m_ideal =
+        (12.0 * sigma * sigma - kPasses * wl * wl - 4.0 * kPasses * wl - 3.0 * kPasses) /
+        (-4.0 * wl - 4.0);
+    const int m = std::clamp(static_cast<int>(std::lround(m_ideal)), 0, kPasses);
+
+    std::array<int, 3> radii{};
+    for (int i = 0; i < kPasses; ++i) {
+        const int w = (i < m) ? wl : wu;
+        radii[static_cast<std::size_t>(i)] = (w - 1) / 2;
+    }
+    return radii;
+}
+
+void box_blur_h(const std::vector<float>& src, std::vector<float>& dst, int w, int h, int radius) {
+    if (radius <= 0) {
+        dst = src;
+        return;
+    }
+    const double inv_diam = 1.0 / static_cast<double>(2 * radius + 1);
+    for (int y = 0; y < h; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y * w);
+        double acc = 0.0;
+        for (int x = 0; x <= std::min(radius, w - 1); ++x) {
+            acc += static_cast<double>(src[row + static_cast<std::size_t>(x)]);
+        }
+        for (int x = 0; x < w; ++x) {
+            dst[row + static_cast<std::size_t>(x)] = static_cast<float>(acc * inv_diam);
+            const int x_add = x + radius + 1;
+            const int x_sub = x - radius;
+            if (x_add < w) {
+                acc += static_cast<double>(src[row + static_cast<std::size_t>(x_add)]);
+            }
+            if (x_sub >= 0) {
+                acc -= static_cast<double>(src[row + static_cast<std::size_t>(x_sub)]);
+            }
+        }
+    }
+}
+
+void box_blur_v(const std::vector<float>& src, std::vector<float>& dst, int w, int h, int radius) {
+    if (radius <= 0) {
+        dst = src;
+        return;
+    }
+    const double inv_diam = 1.0 / static_cast<double>(2 * radius + 1);
+    const std::size_t ws = static_cast<std::size_t>(w);
+    for (int x = 0; x < w; ++x) {
+        const std::size_t xs = static_cast<std::size_t>(x);
+        double acc = 0.0;
+        for (int y = 0; y <= std::min(radius, h - 1); ++y) {
+            acc += static_cast<double>(src[static_cast<std::size_t>(y) * ws + xs]);
+        }
+        for (int y = 0; y < h; ++y) {
+            dst[static_cast<std::size_t>(y) * ws + xs] = static_cast<float>(acc * inv_diam);
+            const int y_add = y + radius + 1;
+            const int y_sub = y - radius;
+            if (y_add < h) {
+                acc += static_cast<double>(src[static_cast<std::size_t>(y_add) * ws + xs]);
+            }
+            if (y_sub >= 0) {
+                acc -= static_cast<double>(src[static_cast<std::size_t>(y_sub) * ws + xs]);
+            }
+        }
+    }
+}
+
+}  // namespace
+
 void TopicMapCanvas::rebuild_region_layer() {
     region_dirty_ = false;
     if (!show_regions_ || data_.points.empty() || data_.groups.empty()) {
@@ -319,39 +404,48 @@ void TopicMapCanvas::rebuild_region_layer() {
     region_world_rect_ =
         QRectF(data_.min_x - pad_x, data_.min_y - pad_y, span_x + 2.0 * pad_x, span_y + 2.0 * pad_y);
 
+    // Match the texture aspect ratio to the world bounds so texels stay square.
+    const double world_w = region_world_rect_.width();
+    const double world_h = region_world_rect_.height();
+    int tex_w = kRegionMaxTexSize;
+    int tex_h = kRegionMaxTexSize;
+    if (world_w >= world_h) {
+        tex_h = std::max(128, static_cast<int>(std::lround(kRegionMaxTexSize * (world_h / world_w))));
+    } else {
+        tex_w = std::max(128, static_cast<int>(std::lround(kRegionMaxTexSize * (world_w / world_h))));
+    }
+
     const int num_g = static_cast<int>(data_.groups.size());
-    constexpr int W = kRegionTexSize;
-    constexpr int H = kRegionTexSize;
-    const std::size_t px_count = static_cast<std::size_t>(W * H);
+    const std::size_t px_count = static_cast<std::size_t>(tex_w * tex_h);
 
     std::vector<std::vector<float>> density(static_cast<std::size_t>(num_g),
                                             std::vector<float>(px_count, 0.0f));
+    std::vector<bool> group_has_points(static_cast<std::size_t>(num_g), false);
 
-    // Gaussian kernel radius in texture pixels (~9 px sigma)
-    constexpr int kKernelR = 16;
-    constexpr double kInvTwoSigmaSq = 1.0 / (2.0 * 7.5 * 7.5);
-    std::array<float, (kKernelR * 2 + 1) * (kKernelR * 2 + 1)> kernel{};
-    for (int dy = -kKernelR; dy <= kKernelR; ++dy) {
-        for (int dx = -kKernelR; dx <= kKernelR; ++dx) {
-            const double d2 = static_cast<double>(dx * dx + dy * dy);
-            kernel[static_cast<std::size_t>((dy + kKernelR) * (kKernelR * 2 + 1) + (dx + kKernelR))] =
-                static_cast<float>(std::exp(-d2 * kInvTwoSigmaSq));
-        }
-    }
-
-    const double inv_w = 1.0 / region_world_rect_.width();
-    const double inv_h = 1.0 / region_world_rect_.height();
+    // Bilinear splat each point into its group grids (O(1) per point).
+    const double inv_w = 1.0 / world_w;
+    const double inv_h = 1.0 / world_h;
+    const double max_fx = static_cast<double>(tex_w - 1);
+    const double max_fy = static_cast<double>(tex_h - 1);
 
     for (const TopicMapPoint& pt : data_.points) {
-        const int cx = std::clamp(
-            static_cast<int>(((pt.x - region_world_rect_.left()) * inv_w) * (W - 1)), 0, W - 1);
-        const int cy = std::clamp(
-            static_cast<int>(((pt.y - region_world_rect_.top()) * inv_h) * (H - 1)), 0, H - 1);
+        const double fx =
+            std::clamp(((pt.x - region_world_rect_.left()) * inv_w) * max_fx, 0.0, max_fx);
+        const double fy =
+            std::clamp(((pt.y - region_world_rect_.top()) * inv_h) * max_fy, 0.0, max_fy);
+        const int x0 = static_cast<int>(std::floor(fx));
+        const int y0 = static_cast<int>(std::floor(fy));
+        const int x1 = std::min(tex_w - 1, x0 + 1);
+        const int y1 = std::min(tex_h - 1, y0 + 1);
+        const float tx = static_cast<float>(fx - x0);
+        const float ty = static_cast<float>(fy - y0);
+        const float w00 = (1.0f - tx) * (1.0f - ty);
+        const float w10 = tx * (1.0f - ty);
+        const float w01 = (1.0f - tx) * ty;
+        const float w11 = tx * ty;
 
-        const int y0 = std::max(0, cy - kKernelR);
-        const int y1 = std::min(H - 1, cy + kKernelR);
-        const int x0 = std::max(0, cx - kKernelR);
-        const int x1 = std::min(W - 1, cx + kKernelR);
+        const std::size_t r0 = static_cast<std::size_t>(y0 * tex_w);
+        const std::size_t r1 = static_cast<std::size_t>(y1 * tex_w);
 
         for (const auto& [gid, score] : pt.groups) {
             if (gid < 0 || gid >= num_g) {
@@ -361,30 +455,39 @@ void TopicMapCanvas::rebuild_region_layer() {
                 continue;
             }
             const float weight = std::max(0.25f, score);
-            auto& grid = density[static_cast<std::size_t>(gid)];
-            for (int py = y0; py <= y1; ++py) {
-                const int ky = py - cy + kKernelR;
-                const std::size_t row_off = static_cast<std::size_t>(py * W);
-                const std::size_t krow_off = static_cast<std::size_t>(ky * (kKernelR * 2 + 1));
-                for (int px = x0; px <= x1; ++px) {
-                    const int kx = px - cx + kKernelR;
-                    grid[row_off + static_cast<std::size_t>(px)] +=
-                        weight * kernel[krow_off + static_cast<std::size_t>(kx)];
-                }
-            }
+            const std::size_t gs = static_cast<std::size_t>(gid);
+            group_has_points[gs] = true;
+            auto& grid = density[gs];
+            grid[r0 + static_cast<std::size_t>(x0)] += weight * w00;
+            grid[r0 + static_cast<std::size_t>(x1)] += weight * w10;
+            grid[r1 + static_cast<std::size_t>(x0)] += weight * w01;
+            grid[r1 + static_cast<std::size_t>(x1)] += weight * w11;
         }
     }
 
+    // Approximate an isotropic Gaussian KDE via 3 separable sliding-window box blurs (O(W*H)).
+    const double sigma = std::max(2.0, static_cast<double>(kRegionMaxTexSize) * (7.5 / 180.0));
+    const std::array<int, 3> radii = box_radii_for_gauss(sigma);
+    std::vector<float> tmp(px_count, 0.0f);
     std::vector<float> max_d(static_cast<std::size_t>(num_g), 0.0f);
+
     for (int g = 0; g < num_g; ++g) {
-        const auto& grid = density[static_cast<std::size_t>(g)];
+        const std::size_t gs = static_cast<std::size_t>(g);
+        if (!group_has_points[gs]) {
+            continue;
+        }
+        auto& grid = density[gs];
+        for (int r : radii) {
+            box_blur_h(grid, tmp, tex_w, tex_h, r);
+            box_blur_v(tmp, grid, tex_w, tex_h, r);
+        }
         float mx = 0.0f;
         for (float v : grid) {
             if (v > mx) {
                 mx = v;
             }
         }
-        max_d[static_cast<std::size_t>(g)] = mx;
+        max_d[gs] = mx;
     }
 
     const bool dark = ThemeManager::instance().tokens().is_dark;
@@ -393,41 +496,44 @@ void TopicMapCanvas::rebuild_region_layer() {
         colors[static_cast<std::size_t>(g)] = group_color(g, dark);
     }
 
-    QImage img(W, H, QImage::Format_ARGB32_Premultiplied);
+    QImage img(tex_w, tex_h, QImage::Format_ARGB32_Premultiplied);
     img.fill(Qt::transparent);
 
-    for (int py = 0; py < H; ++py) {
+    for (int py = 0; py < tex_h; ++py) {
         QRgb* scan = reinterpret_cast<QRgb*>(img.scanLine(py));
-        const std::size_t row_off = static_cast<std::size_t>(py * W);
-        for (int px = 0; px < W; ++px) {
+        const std::size_t row_off = static_cast<std::size_t>(py * tex_w);
+        for (int px = 0; px < tex_w; ++px) {
             double out_r = 0.0;
             double out_g = 0.0;
             double out_b = 0.0;
             double out_a = 0.0;
 
             for (int g = 0; g < num_g; ++g) {
-                const float mx = max_d[static_cast<std::size_t>(g)];
+                const std::size_t gs = static_cast<std::size_t>(g);
+                const float mx = max_d[gs];
                 if (mx <= 1e-5f) {
                     continue;
                 }
-                const float norm_val =
-                    density[static_cast<std::size_t>(g)][row_off + static_cast<std::size_t>(px)] / mx;
-                if (norm_val < 0.16f) {
+                const float raw_val = density[gs][row_off + static_cast<std::size_t>(px)];
+                const float norm_val = raw_val / mx;
+                if (norm_val <= 0.14f) {
                     continue;
                 }
 
                 const bool is_focused = (active_group_filter_ == g);
-                double alpha = 0.0;
-                if (norm_val >= 0.16f && norm_val < 0.22f) {
-                    // Subtle contour rim
-                    alpha = is_focused ? 0.30 : (dark ? 0.20 : 0.18);
-                } else {
-                    const double inner = std::min(1.0, (static_cast<double>(norm_val) - 0.22) / 0.78);
-                    const double base_a = is_focused ? 0.22 : (dark ? 0.11 : 0.10);
-                    alpha = base_a + inner * (is_focused ? 0.12 : 0.07);
-                }
+                const float base_a = is_focused ? 0.22f : (dark ? 0.11f : 0.10f);
+                const float inner_gain = is_focused ? 0.12f : 0.07f;
+                const float rim_target = is_focused ? 0.30f : (dark ? 0.20f : 0.18f);
+                const float rim_extra = std::max(0.0f, rim_target - base_a);
 
-                const QColor& c = colors[static_cast<std::size_t>(g)];
+                const float enter = smoothstep(0.14f, 0.185f, norm_val);
+                const float rim = smoothstep(0.145f, 0.175f, norm_val) *
+                                  (1.0f - smoothstep(0.205f, 0.245f, norm_val));
+                const float inner = std::clamp((norm_val - 0.18f) / 0.82f, 0.0f, 1.0f);
+                const double alpha =
+                    static_cast<double>(enter * (base_a + inner * inner_gain) + rim * rim_extra);
+
+                const QColor& c = colors[gs];
                 const double src_r = c.redF();
                 const double src_g = c.greenF();
                 const double src_b = c.blueF();
