@@ -69,6 +69,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -167,8 +168,9 @@ signals:
 private:
     void setup_ui();
     void schedule_recluster();
-    void launch_load_and_cluster(bool reload_db);
-    void apply_computed_data(TopicMapData map_data, double elapsed_ms, bool fit_view);
+    void launch_load_and_cluster(bool reload_db, bool auto_groups = false);
+    void apply_computed_data(TopicMapData map_data, double elapsed_ms, bool fit_view,
+                             bool sync_groups_spin = false);
     void populate_groups_list();
     void populate_papers_list();
     void update_action_buttons();
@@ -191,6 +193,7 @@ private:
     QTimer* recluster_timer_ = nullptr;
 
     QSpinBox* groups_spin_ = nullptr;
+    QToolButton* auto_groups_btn_ = nullptr;
     QSlider* overlap_slider_ = nullptr;
     QLabel* overlap_value_label_ = nullptr;
     QToolButton* regions_btn_ = nullptr;

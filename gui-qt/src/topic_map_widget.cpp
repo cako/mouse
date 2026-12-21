@@ -159,6 +159,7 @@ void TopicMapCanvas::set_data(TopicMapData map_data) {
 void TopicMapCanvas::set_loading(bool loading, const QString& message) {
     loading_ = loading;
     loading_message_ = message;
+    setCursor(loading ? Qt::BusyCursor : Qt::ArrowCursor);
     update();
 }
 
@@ -218,7 +219,8 @@ void TopicMapCanvas::set_selected_doc_id(const QString& doc_id) {
 }
 
 void TopicMapCanvas::fit_to_view() {
-    if (data_.points.empty() || width() <= 10 || height() <= 10) {
+    if (data_.points.empty() || width() <= 10 || height() <= 10 || !isVisible()) {
+        has_fitted_ = false;
         return;
     }
 
@@ -814,7 +816,7 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
         }
     }
 
-    if (loading_) {
+    if (loading_ && data_.points.empty()) {
         p.setPen(t.text_secondary);
         p.setFont(ThemeManager::instance().ui_font(11.0, QFont::Medium));
         p.drawText(rect(), Qt::AlignCenter,
@@ -1057,6 +1059,30 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
         const QPointF anchor = world_to_screen(hovered_pt.x, hovered_pt.y);
         draw_tooltip_card(p, hovered_pt, anchor);
     }
+
+    // 6. Floating busy banner when recomputing over an already-rendered map
+    if (loading_) {
+        const QString msg = loading_message_.isEmpty() ? QStringLiteral("Computing topic groups...")
+                                                       : loading_message_;
+        const QFont msg_font = ThemeManager::instance().ui_font(9.5, QFont::DemiBold);
+        const QFontMetrics fm(msg_font);
+        const double pad_x = 16.0;
+        const double badge_h = 30.0;
+        const double badge_w = static_cast<double>(fm.horizontalAdvance(msg)) + 2.0 * pad_x;
+        const QRectF badge_rect((static_cast<double>(width()) - badge_w) * 0.5, 14.0, badge_w,
+                                badge_h);
+
+        p.save();
+        QColor bg = t.bg_elevated;
+        bg.setAlpha(240);
+        p.setBrush(bg);
+        p.setPen(QPen(t.accent, 1.2));
+        p.drawRoundedRect(badge_rect, badge_h * 0.5, badge_h * 0.5);
+        p.setFont(msg_font);
+        p.setPen(t.text_primary);
+        p.drawText(badge_rect, Qt::AlignCenter, msg);
+        p.restore();
+    }
 }
 
 void TopicMapCanvas::draw_tooltip_card(QPainter& p,
@@ -1212,6 +1238,13 @@ void TopicMapCanvas::draw_tooltip_card(QPainter& p,
 
 void TopicMapCanvas::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
+    if (!has_fitted_ && isVisible() && width() > 20 && height() > 20 && !data_.points.empty()) {
+        fit_to_view();
+    }
+}
+
+void TopicMapCanvas::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
     if (!has_fitted_ && width() > 20 && height() > 20 && !data_.points.empty()) {
         fit_to_view();
     }
@@ -1409,6 +1442,12 @@ void TopicMapTab::setup_ui() {
     groups_spin_->setValue(10);
     groups_spin_->setToolTip(QStringLiteral("Number of automatic embedding topic groups"));
 
+    auto_groups_btn_ = new QToolButton(toolbar);
+    auto_groups_btn_->setText(QStringLiteral("Auto"));
+    auto_groups_btn_->setAutoRaise(true);
+    auto_groups_btn_->setToolTip(
+        QStringLiteral("Automatically choose the optimal number of groups via elbow/Kneedle curvature"));
+
     auto* overlap_lbl = new QLabel(QStringLiteral("Overlap:"), toolbar);
     overlap_slider_ = new QSlider(Qt::Horizontal, toolbar);
     overlap_slider_->setRange(0, 100);
@@ -1455,6 +1494,7 @@ void TopicMapTab::setup_ui() {
 
     tb_layout->addWidget(groups_lbl);
     tb_layout->addWidget(groups_spin_);
+    tb_layout->addWidget(auto_groups_btn_);
     tb_layout->addSpacing(4);
     tb_layout->addWidget(overlap_lbl);
     tb_layout->addWidget(overlap_slider_);
@@ -1537,6 +1577,13 @@ void TopicMapTab::setup_ui() {
     // Control connections
     connect(groups_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
             [this](int) { schedule_recluster(); });
+
+    connect(auto_groups_btn_, &QToolButton::clicked, this, [this]() {
+        if (recluster_timer_ != nullptr) {
+            recluster_timer_->stop();
+        }
+        launch_load_and_cluster(!has_loaded_, true);
+    });
 
     connect(overlap_slider_, &QSlider::valueChanged, this, [this](int val) {
         overlap_value_label_->setText(QStringLiteral("%1%").arg(val));
@@ -1664,7 +1711,7 @@ void TopicMapTab::ensure_loaded() {
         return;
     }
     if (!has_loaded_ || dirty_needs_reload_) {
-        launch_load_and_cluster(true);
+        launch_load_and_cluster(true, true);
     }
 }
 
@@ -1688,7 +1735,7 @@ void TopicMapTab::schedule_recluster() {
     }
 }
 
-void TopicMapTab::launch_load_and_cluster(bool reload_db) {
+void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
     if (worker_pool_ == nullptr) {
         return;
     }
@@ -1697,14 +1744,23 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db) {
     is_loading_ = true;
     dirty_needs_reload_ = false;
 
-    if (reload_db) {
-        canvas_->set_loading(true, QStringLiteral("Loading embeddings and computing topic groups..."));
-        status_label_->setText(QStringLiteral("Loading embeddings..."));
-    } else {
-        status_label_->setText(QStringLiteral("Recomputing groups..."));
+    const QString loading_msg =
+        reload_db
+            ? (auto_groups ? QStringLiteral("Loading embeddings and finding optimal groups...")
+                           : QStringLiteral("Loading embeddings and computing topic groups..."))
+            : (auto_groups ? QStringLiteral("Finding optimal group count...")
+                           : QStringLiteral("Recomputing groups..."));
+    canvas_->set_loading(true, loading_msg);
+    status_label_->setText(loading_msg);
+    if (auto_groups_btn_ != nullptr) {
+        auto_groups_btn_->setEnabled(false);
+    }
+    if (refresh_btn_ != nullptr) {
+        refresh_btn_->setEnabled(false);
     }
 
-    const TopicGroupingParams params = current_params();
+    TopicGroupingParams params = current_params();
+    params.auto_num_groups = auto_groups;
     const std::filesystem::path db_path_copy = db_path_;
     std::vector<TopicMapInputDoc> inputs_copy;
     if (!reload_db) {
@@ -1774,11 +1830,12 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db) {
             std::shared_ptr<std::atomic<std::uint64_t>> gptr = gen_;
             const std::uint64_t expected = task_gen_;
             const bool store_inputs = do_reload_;
+            const bool sync_groups = params_.auto_num_groups;
 
             if (!tgt.isNull()) {
                 QMetaObject::invokeMethod(
                     tgt.data(),
-                    [tgt, gptr, expected, store_inputs, in_vec = std::move(inputs),
+                    [tgt, gptr, expected, store_inputs, sync_groups, in_vec = std::move(inputs),
                      out_data = std::move(computed), ms, err]() mutable {
                         if (tgt.isNull() ||
                             (gptr && gptr->load(std::memory_order_relaxed) != expected)) {
@@ -1786,6 +1843,12 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db) {
                         }
                         tgt->is_loading_ = false;
                         tgt->canvas_->set_loading(false);
+                        if (tgt->auto_groups_btn_ != nullptr) {
+                            tgt->auto_groups_btn_->setEnabled(true);
+                        }
+                        if (tgt->refresh_btn_ != nullptr) {
+                            tgt->refresh_btn_->setEnabled(true);
+                        }
                         if (!err.isEmpty()) {
                             tgt->status_label_->setText(err);
                             return;
@@ -1794,7 +1857,8 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db) {
                             tgt->cached_inputs_ = std::move(in_vec);
                             tgt->has_loaded_ = true;
                         }
-                        tgt->apply_computed_data(std::move(out_data), ms, store_inputs);
+                        tgt->apply_computed_data(std::move(out_data), ms, store_inputs,
+                                                 sync_groups);
                     },
                     Qt::QueuedConnection);
             }
@@ -1826,9 +1890,15 @@ void TopicMapTab::set_data_for_test(std::vector<TopicMapInputDoc> inputs) {
     apply_computed_data(std::move(computed), ms, true);
 }
 
-void TopicMapTab::apply_computed_data(TopicMapData map_data, double elapsed_ms, bool fit_view) {
+void TopicMapTab::apply_computed_data(TopicMapData map_data, double elapsed_ms, bool fit_view,
+                                      bool sync_groups_spin) {
     current_data_ = std::move(map_data);
     last_elapsed_ms_ = elapsed_ms;
+
+    if (sync_groups_spin && groups_spin_ != nullptr && current_data_.chosen_num_groups >= 2) {
+        const QSignalBlocker blocker(groups_spin_);
+        groups_spin_->setValue(current_data_.chosen_num_groups);
+    }
 
     if (active_group_filter_ >= static_cast<int>(current_data_.groups.size())) {
         active_group_filter_ = -1;

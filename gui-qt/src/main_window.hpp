@@ -10,6 +10,7 @@
 
 #include <QHash>
 #include <QMainWindow>
+#include <QPointer>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -260,6 +261,7 @@ private:
     QThreadPool* search_pool_ = nullptr;
     QTimer* search_timer_ = nullptr;
     QTimer* layout_save_timer_ = nullptr;
+    QHash<QWidget*, QPointer<QWidget>> pdf_tab_return_target_;
 };
 
 }  // namespace mouse

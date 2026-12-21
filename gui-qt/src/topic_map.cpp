@@ -507,81 +507,183 @@ TopicMapData compute_topic_map(const std::vector<TopicMapInputDoc>& inputs,
     }
 
     // 4. Deterministic spherical k-means++ in full embedding space
-    const int k = std::clamp(params.num_groups, 1, static_cast<int>(std::min<std::size_t>(20, n)));
     const int max_iters = std::max(1, params.max_kmeans_iters);
-
-    std::vector<std::vector<float>> centroids;
-    centroids.reserve(static_cast<std::size_t>(k));
-    centroids.push_back(docs[0].doc_vec);
-
-    if (k > 1) {
-        std::vector<float> max_sim_to_chosen(n, -2.0f);
-        for (int c = 1; c < k; ++c) {
-            const auto& prev_c = centroids.back();
-            std::size_t farthest_idx = 0;
-            float lowest_max_sim = std::numeric_limits<float>::infinity();
-            for (std::size_t i = 0; i < n; ++i) {
-                const float sim = dot_product(docs[i].doc_vec, prev_c);
-                if (sim > max_sim_to_chosen[i]) {
-                    max_sim_to_chosen[i] = sim;
-                }
-                if (max_sim_to_chosen[i] < lowest_max_sim) {
-                    lowest_max_sim = max_sim_to_chosen[i];
-                    farthest_idx = i;
-                }
-            }
-            centroids.push_back(docs[farthest_idx].doc_vec);
-        }
+    std::vector<std::vector<float>> doc_vecs;
+    doc_vecs.reserve(n);
+    for (const EmbeddedDoc& ed : docs) {
+        doc_vecs.push_back(ed.doc_vec);
     }
 
-    std::vector<int> hard_assign(n, 0);
-    for (int iter = 0; iter < max_iters; ++iter) {
-        bool changed = false;
-        for (std::size_t i = 0; i < n; ++i) {
-            float best_sim = -std::numeric_limits<float>::infinity();
-            int best_g = 0;
-            for (int g = 0; g < k; ++g) {
-                const float sim = dot_product(docs[i].doc_vec, centroids[static_cast<std::size_t>(g)]);
-                if (sim > best_sim) {
-                    best_sim = sim;
-                    best_g = g;
+    auto run_spherical_kmeans = [&](int k_val, std::vector<std::vector<float>>& out_centroids,
+                                    std::vector<int>& out_assign,
+                                    std::vector<int>& out_counts) {
+        out_centroids.clear();
+        out_centroids.reserve(static_cast<std::size_t>(k_val));
+        out_centroids.push_back(doc_vecs[0]);
+
+        if (k_val > 1) {
+            std::vector<float> max_sim_to_chosen(n, -2.0f);
+            for (int c = 1; c < k_val; ++c) {
+                const auto& prev_c = out_centroids.back();
+                std::size_t farthest_idx = 0;
+                float lowest_max_sim = std::numeric_limits<float>::infinity();
+                for (std::size_t i = 0; i < n; ++i) {
+                    const float sim = dot_product(doc_vecs[i], prev_c);
+                    if (sim > max_sim_to_chosen[i]) {
+                        max_sim_to_chosen[i] = sim;
+                    }
+                    if (max_sim_to_chosen[i] < lowest_max_sim) {
+                        lowest_max_sim = max_sim_to_chosen[i];
+                        farthest_idx = i;
+                    }
+                }
+                out_centroids.push_back(doc_vecs[farthest_idx]);
+            }
+        }
+
+        out_assign.assign(n, 0);
+        out_counts.assign(static_cast<std::size_t>(k_val), 0);
+        for (int iter = 0; iter < max_iters; ++iter) {
+            bool changed = false;
+            for (std::size_t i = 0; i < n; ++i) {
+                float best_sim = -std::numeric_limits<float>::infinity();
+                int best_g = 0;
+                for (int g = 0; g < k_val; ++g) {
+                    const float sim = dot_product(doc_vecs[i], out_centroids[static_cast<std::size_t>(g)]);
+                    if (sim > best_sim) {
+                        best_sim = sim;
+                        best_g = g;
+                    }
+                }
+                if (out_assign[i] != best_g) {
+                    out_assign[i] = best_g;
+                    changed = true;
                 }
             }
-            if (hard_assign[i] != best_g) {
-                hard_assign[i] = best_g;
-                changed = true;
+            if (!changed && iter > 0) {
+                break;
+            }
+
+            std::vector<std::vector<double>> accum(static_cast<std::size_t>(k_val),
+                                                   std::vector<double>(dims, 0.0));
+            out_counts.assign(static_cast<std::size_t>(k_val), 0);
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::size_t g = static_cast<std::size_t>(out_assign[i]);
+                ++out_counts[g];
+                const float* vp = doc_vecs[i].data();
+                for (std::size_t d = 0; d < dims; ++d) {
+                    accum[g][d] += static_cast<double>(vp[d]);
+                }
+            }
+
+            for (int g = 0; g < k_val; ++g) {
+                const std::size_t gu = static_cast<std::size_t>(g);
+                if (out_counts[gu] == 0) {
+                    continue;
+                }
+                std::vector<float> next_c(dims);
+                for (std::size_t d = 0; d < dims; ++d) {
+                    next_c[d] = static_cast<float>(accum[gu][d]);
+                }
+                if (l2_normalize_inplace(next_c)) {
+                    out_centroids[gu] = std::move(next_c);
+                }
             }
         }
-        if (!changed && iter > 0) {
-            break;
-        }
+    };
 
-        std::vector<std::vector<double>> accum(static_cast<std::size_t>(k),
-                                               std::vector<double>(dims, 0.0));
-        std::vector<int> counts(static_cast<std::size_t>(k), 0);
+    auto spherical_distortion = [&](const std::vector<std::vector<float>>& c_vecs,
+                                    const std::vector<int>& assign) -> double {
+        double total = 0.0;
         for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t g = static_cast<std::size_t>(hard_assign[i]);
-            ++counts[g];
-            const float* vp = docs[i].doc_vec.data();
-            for (std::size_t d = 0; d < dims; ++d) {
-                accum[g][d] += static_cast<double>(vp[d]);
+            const float sim = dot_product(doc_vecs[i], c_vecs[static_cast<std::size_t>(assign[i])]);
+            total += std::max(0.0, 1.0 - static_cast<double>(sim));
+        }
+        return total;
+    };
+
+    int k = std::clamp(params.num_groups, 1, static_cast<int>(std::min<std::size_t>(20, n)));
+    std::vector<std::vector<float>> centroids;
+    std::vector<int> hard_assign;
+    std::vector<int> counts;
+
+    if (params.auto_num_groups && n >= 2) {
+        const int max_k = static_cast<int>(std::min<std::size_t>(20, n));
+        const int k_min = (n >= 40) ? 4 : 2;
+        const int k_max = std::clamp(
+            static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)) * 0.5)) + 6,
+            k_min, max_k);
+        const int min_cluster_size =
+            (n >= 50) ? std::max(2, static_cast<int>(std::floor(0.01 * static_cast<double>(n))))
+                      : ((n >= 12) ? 2 : 1);
+
+        struct Candidate {
+            int k_val = 0;
+            double distortion = 0.0;
+            bool valid_sizes = false;
+            std::vector<std::vector<float>> centroids;
+            std::vector<int> assign;
+            std::vector<int> counts;
+        };
+
+        std::vector<Candidate> candidates;
+        candidates.reserve(static_cast<std::size_t>(k_max - k_min + 1));
+
+        for (int kc = k_min; kc <= k_max; ++kc) {
+            Candidate cand;
+            cand.k_val = kc;
+            run_spherical_kmeans(kc, cand.centroids, cand.assign, cand.counts);
+            cand.valid_sizes = true;
+            for (int c_sz : cand.counts) {
+                if (c_sz < min_cluster_size) {
+                    cand.valid_sizes = false;
+                    break;
+                }
+            }
+            cand.distortion = spherical_distortion(cand.centroids, cand.assign);
+            candidates.push_back(std::move(cand));
+        }
+
+        // Kneedle / elbow selection on the normalized spherical distortion curve:
+        // pick the candidate farthest below the chord joining (k_min, J_min) and (k_max, J_max).
+        const double j_first = candidates.front().distortion;
+        const double j_last = candidates.back().distortion;
+        const double j_span = j_first - j_last;
+        const double k_span = static_cast<double>(std::max(1, k_max - k_min));
+
+        bool has_valid = false;
+        for (const auto& cand : candidates) {
+            if (cand.valid_sizes) {
+                has_valid = true;
+                break;
             }
         }
 
-        for (int g = 0; g < k; ++g) {
-            const std::size_t gu = static_cast<std::size_t>(g);
-            if (counts[gu] == 0) {
+        std::size_t best_idx = 0;
+        double best_knee = -std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (has_valid && !candidates[i].valid_sizes) {
                 continue;
             }
-            std::vector<float> next_c(dims);
-            for (std::size_t d = 0; d < dims; ++d) {
-                next_c[d] = static_cast<float>(accum[gu][d]);
-            }
-            if (l2_normalize_inplace(next_c)) {
-                centroids[gu] = std::move(next_c);
+            const double t = static_cast<double>(candidates[i].k_val - k_min) / k_span;
+            const double norm_j =
+                (j_span > 1e-9) ? ((candidates[i].distortion - j_last) / j_span) : 0.0;
+            const double knee = (1.0 - t) - norm_j;
+            if (knee > best_knee) {
+                best_knee = knee;
+                best_idx = i;
             }
         }
+
+        k = candidates[best_idx].k_val;
+        centroids = std::move(candidates[best_idx].centroids);
+        hard_assign = std::move(candidates[best_idx].assign);
+        counts = std::move(candidates[best_idx].counts);
+    } else {
+        run_spherical_kmeans(k, centroids, hard_assign, counts);
     }
+
+    out.chosen_num_groups = k;
 
     // Reorder groups deterministically by descending primary count (tie-break by mean x, y)
     struct GroupSortKey {

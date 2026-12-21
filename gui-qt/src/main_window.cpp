@@ -802,6 +802,11 @@ void MainWindow::setup_ui() {
         schedule_layout_save();
     });
 
+    // Precompute the topic map in the background as soon as the event loop starts.
+    if (map_tab_ != nullptr) {
+        QTimer::singleShot(0, map_tab_, &TopicMapTab::ensure_loaded);
+    }
+
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
         refresh_theme_icons();
         apply_zoom(false);
@@ -2566,6 +2571,10 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         if (auto* existing = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
             if (existing->doc_id() == doc_id) {
                 if (switch_to_tab) {
+                    QWidget* prev = workspace_tabs_->currentWidget();
+                    if (prev != nullptr && prev != existing) {
+                        pdf_tab_return_target_[existing] = prev;
+                    }
                     workspace_tabs_->setCurrentIndex(i);
                 }
                 return existing;
@@ -2651,6 +2660,10 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
     workspace_tabs_->setTabButton(tab_idx, QTabBar::RightSide, close_btn);
 
     if (switch_to_tab) {
+        QWidget* prev = workspace_tabs_->currentWidget();
+        if (prev != nullptr && prev != tab) {
+            pdf_tab_return_target_[tab] = prev;
+        }
         workspace_tabs_->setCurrentIndex(tab_idx);
     }
     schedule_layout_save();
@@ -2780,12 +2793,24 @@ void MainWindow::close_tab(int index) {
         return;
     }
     QWidget* w = workspace_tabs_->widget(index);
+    const bool was_current = (workspace_tabs_->currentIndex() == index);
+    QPointer<QWidget> return_target;
+    if (auto it = pdf_tab_return_target_.find(w); it != pdf_tab_return_target_.end()) {
+        return_target = it.value();
+        pdf_tab_return_target_.erase(it);
+    }
     if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(w)) {
         settings_.pdf_positions[pdf_tab->doc_id().toUtf8().toStdString()] =
             pdf_tab->reading_state();
         disconnect(pdf_tab, nullptr, this, nullptr);
     }
     workspace_tabs_->removeTab(index);
+    if (was_current && !return_target.isNull() && return_target.data() != w) {
+        const int return_idx = workspace_tabs_->indexOf(return_target.data());
+        if (return_idx >= 0) {
+            workspace_tabs_->setCurrentIndex(return_idx);
+        }
+    }
     if (w != nullptr) {
         w->deleteLater();
     }

@@ -27,6 +27,7 @@ struct TopicMapInputDoc {
 /// Tuning parameters for overlapping semantic grouping and map computation.
 struct TopicGroupingParams {
     int num_groups = 10;
+    bool auto_num_groups = false;
     double overlap_ratio = 0.80;
     int max_groups_per_doc = 3;
     int max_kmeans_iters = 25;
@@ -75,6 +76,7 @@ struct TopicMapPoint {
 struct TopicMapData {
     std::vector<TopicGroup> groups;
     std::vector<TopicMapPoint> points;
+    int chosen_num_groups = 0;
     int multi_group_doc_count = 0;
     int unembedded_count = 0;
     bool used_db_projections = false;

@@ -305,12 +305,38 @@ void test_sqlite_load_topic_map_inputs_roundtrip() {
     assert(map.multi_group_doc_count >= 1);
 }
 
+void test_auto_num_groups_selects_true_clusters() {
+    // Construct 4 well-separated orthogonal clusters (6 docs each -> 24 docs total).
+    std::vector<mouse::TopicMapInputDoc> docs;
+    for (int c = 0; c < 4; ++c) {
+        for (int j = 0; j < 6; ++j) {
+            mouse::TopicMapInputDoc d;
+            d.id = QStringLiteral("auto_%1_%2").arg(c).arg(j);
+            d.title = QStringLiteral("Cluster %1 Paper %2").arg(c).arg(j);
+            std::vector<float> vec(4, 0.0f);
+            vec[static_cast<std::size_t>(c)] = 1.0f;
+            // Small deterministic jitter within each cluster
+            vec[static_cast<std::size_t>((c + 1) % 4)] = 0.03f * static_cast<float>(j);
+            d.chunk_embeddings.push_back(std::move(vec));
+            docs.push_back(std::move(d));
+        }
+    }
+
+    mouse::TopicGroupingParams params;
+    params.auto_num_groups = true;
+    const auto map = mouse::compute_topic_map(docs, params);
+    assert(map.chosen_num_groups == 4);
+    assert(map.groups.size() == 4);
+    assert(map.points.size() == 24);
+}
+
 }  // namespace
 
 int main() {
     test_synthetic_multi_group_and_labels();
     test_overlap_monotonicity_and_pca_fallback();
     test_sqlite_load_topic_map_inputs_roundtrip();
+    test_auto_num_groups_selects_true_clusters();
     std::cout << "All mouse_qt_topic_map_tests passed.\n";
     return 0;
 }
