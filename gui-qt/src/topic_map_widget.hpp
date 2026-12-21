@@ -5,6 +5,7 @@
 #include <QColor>
 #include <QFont>
 #include <QImage>
+#include <QPainterPath>
 #include <QPointF>
 #include <QRectF>
 #include <QString>
@@ -81,9 +82,15 @@ private:
         QRectF rect;
     };
 
+    struct RegionContour {
+        int group_id = -1;
+        QPainterPath outer_path;
+        QPainterPath inner_path;
+    };
+
     static constexpr int kGridCols = 32;
     static constexpr int kGridRows = 32;
-    static constexpr int kRegionMaxTexSize = 720;
+    static constexpr int kRegionMaxTexSize = 256;
 
     [[nodiscard]] QPointF world_to_screen(double wx, double wy) const noexcept;
     [[nodiscard]] QPointF screen_to_world(const QPointF& sp) const noexcept;
@@ -104,7 +111,7 @@ private:
     double grid_min_y_ = -1.0;
     double grid_max_y_ = 1.0;
 
-    QImage region_image_;
+    std::vector<RegionContour> region_contours_;
     QRectF region_world_rect_;
     bool region_dirty_ = true;
 

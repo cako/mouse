@@ -37,7 +37,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace mouse {
@@ -307,11 +310,6 @@ void TopicMapCanvas::rebuild_search_matches() {
 
 namespace {
 
-float smoothstep(float edge0, float edge1, float x) {
-    const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
 std::array<int, 3> box_radii_for_gauss(double sigma) {
     constexpr int kPasses = 3;
     const double w_ideal = std::sqrt((12.0 * sigma * sigma / kPasses) + 1.0);
@@ -388,12 +386,216 @@ void box_blur_v(const std::vector<float>& src, std::vector<float>& dst, int w, i
     }
 }
 
+QPainterPath build_iso_contour_path(const std::vector<float>& grid,
+                                    int w,
+                                    int h,
+                                    float iso,
+                                    const QRectF& world_rect) {
+    QPainterPath path;
+    path.setFillRule(Qt::OddEvenFill);
+    if (w < 3 || h < 3 || iso <= 0.0f) {
+        return path;
+    }
+
+    const double dx = world_rect.width() / static_cast<double>(w - 1);
+    const double dy = world_rect.height() / static_cast<double>(h - 1);
+    const double x0_w = world_rect.left();
+    const double y0_w = world_rect.top();
+
+    auto edge_key = [](bool is_horiz, int ex, int ey) -> std::uint64_t {
+        return (static_cast<std::uint64_t>(is_horiz ? 1 : 0) << 32) |
+               (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ey)) << 16) |
+               static_cast<std::uint64_t>(static_cast<std::uint32_t>(ex));
+    };
+
+    auto interp_t = [iso](float va, float vb) -> double {
+        const float denom = vb - va;
+        if (std::abs(denom) <= 1e-12f) {
+            return 0.5;
+        }
+        return std::clamp(static_cast<double>((iso - va) / denom), 0.001, 0.999);
+    };
+
+    std::unordered_map<std::uint64_t, QPointF> edge_pos;
+    std::unordered_map<std::uint64_t, std::array<std::uint64_t, 2>> adj;
+    std::unordered_map<std::uint64_t, int> adj_count;
+
+    auto add_segment = [&](std::uint64_t a, const QPointF& pa, std::uint64_t b, const QPointF& pb) {
+        edge_pos.emplace(a, pa);
+        edge_pos.emplace(b, pb);
+        int& ca = adj_count[a];
+        if (ca < 2) {
+            adj[a][static_cast<std::size_t>(ca++)] = b;
+        }
+        int& cb = adj_count[b];
+        if (cb < 2) {
+            adj[b][static_cast<std::size_t>(cb++)] = a;
+        }
+    };
+
+    const std::size_t ws = static_cast<std::size_t>(w);
+    for (int y = 0; y < h - 1; ++y) {
+        const std::size_t r0 = static_cast<std::size_t>(y) * ws;
+        const std::size_t r1 = static_cast<std::size_t>(y + 1) * ws;
+        for (int x = 0; x < w - 1; ++x) {
+            const float tl = grid[r0 + static_cast<std::size_t>(x)];
+            const float tr = grid[r0 + static_cast<std::size_t>(x + 1)];
+            const float br = grid[r1 + static_cast<std::size_t>(x + 1)];
+            const float bl = grid[r1 + static_cast<std::size_t>(x)];
+
+            const int mask = (tl >= iso ? 8 : 0) | (tr >= iso ? 4 : 0) | (br >= iso ? 2 : 0) |
+                             (bl >= iso ? 1 : 0);
+            if (mask == 0 || mask == 15) {
+                continue;
+            }
+
+            const std::uint64_t kT = edge_key(true, x, y);
+            const std::uint64_t kB = edge_key(true, x, y + 1);
+            const std::uint64_t kL = edge_key(false, x, y);
+            const std::uint64_t kR = edge_key(false, x + 1, y);
+
+            const QPointF pT(x0_w + (x + interp_t(tl, tr)) * dx, y0_w + y * dy);
+            const QPointF pB(x0_w + (x + interp_t(bl, br)) * dx, y0_w + (y + 1) * dy);
+            const QPointF pL(x0_w + x * dx, y0_w + (y + interp_t(tl, bl)) * dy);
+            const QPointF pR(x0_w + (x + 1) * dx, y0_w + (y + interp_t(tr, br)) * dy);
+
+            auto seg = [&](int e0, int e1) {
+                const std::uint64_t keys[4] = {kT, kR, kB, kL};
+                const QPointF pts[4] = {pT, pR, pB, pL};
+                add_segment(keys[e0], pts[e0], keys[e1], pts[e1]);
+            };
+
+            // Edge indices: 0=T, 1=R, 2=B, 3=L
+            switch (mask) {
+                case 1:
+                    seg(3, 2);
+                    break;
+                case 2:
+                    seg(2, 1);
+                    break;
+                case 3:
+                    seg(3, 1);
+                    break;
+                case 4:
+                    seg(0, 1);
+                    break;
+                case 5: {
+                    const float center = 0.25f * (tl + tr + br + bl);
+                    if (center >= iso) {
+                        seg(3, 0);
+                        seg(2, 1);
+                    } else {
+                        seg(3, 2);
+                        seg(0, 1);
+                    }
+                    break;
+                }
+                case 6:
+                    seg(0, 2);
+                    break;
+                case 7:
+                    seg(3, 0);
+                    break;
+                case 8:
+                    seg(3, 0);
+                    break;
+                case 9:
+                    seg(0, 2);
+                    break;
+                case 10: {
+                    const float center = 0.25f * (tl + tr + br + bl);
+                    if (center >= iso) {
+                        seg(3, 2);
+                        seg(0, 1);
+                    } else {
+                        seg(3, 0);
+                        seg(2, 1);
+                    }
+                    break;
+                }
+                case 11:
+                    seg(0, 1);
+                    break;
+                case 12:
+                    seg(3, 1);
+                    break;
+                case 13:
+                    seg(2, 1);
+                    break;
+                case 14:
+                    seg(3, 2);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    std::unordered_set<std::uint64_t> visited;
+    visited.reserve(edge_pos.size());
+    std::vector<QPointF> loop;
+
+    for (const auto& [start_key, _] : adj) {
+        if (visited.count(start_key) > 0) {
+            continue;
+        }
+        loop.clear();
+        std::uint64_t prev = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t curr = start_key;
+
+        while (true) {
+            auto pos_it = edge_pos.find(curr);
+            if (pos_it == edge_pos.end()) {
+                break;
+            }
+            visited.insert(curr);
+            loop.push_back(pos_it->second);
+
+            auto adj_it = adj.find(curr);
+            if (adj_it == adj.end()) {
+                break;
+            }
+            const int cnt = adj_count[curr];
+            std::uint64_t next = std::numeric_limits<std::uint64_t>::max();
+            for (int i = 0; i < cnt; ++i) {
+                const std::uint64_t cand = adj_it->second[static_cast<std::size_t>(i)];
+                if (cand != prev && visited.count(cand) == 0) {
+                    next = cand;
+                    break;
+                }
+            }
+            if (next == std::numeric_limits<std::uint64_t>::max()) {
+                break;
+            }
+            prev = curr;
+            curr = next;
+        }
+
+        const std::size_t n = loop.size();
+        if (n < 3) {
+            continue;
+        }
+
+        // Quadratic Bezier midpoint smoothing keeps curves silky at any zoom level.
+        const QPointF first_mid = 0.5 * (loop[n - 1] + loop[0]);
+        path.moveTo(first_mid);
+        for (std::size_t i = 0; i < n; ++i) {
+            const QPointF& p_curr = loop[i];
+            const QPointF& p_next = loop[(i + 1) % n];
+            path.quadTo(p_curr, 0.5 * (p_curr + p_next));
+        }
+        path.closeSubpath();
+    }
+
+    return path;
+}
+
 }  // namespace
 
 void TopicMapCanvas::rebuild_region_layer() {
     region_dirty_ = false;
+    region_contours_.clear();
     if (!show_regions_ || data_.points.empty() || data_.groups.empty()) {
-        region_image_ = QImage();
         return;
     }
 
@@ -490,73 +692,33 @@ void TopicMapCanvas::rebuild_region_layer() {
         max_d[gs] = mx;
     }
 
-    const bool dark = ThemeManager::instance().tokens().is_dark;
-    std::vector<QColor> colors(static_cast<std::size_t>(num_g));
+    // Extract smooth vector iso-contours in world space so edges stay crisp at any zoom.
+    region_contours_.reserve(static_cast<std::size_t>(num_g));
     for (int g = 0; g < num_g; ++g) {
-        colors[static_cast<std::size_t>(g)] = group_color(g, dark);
-    }
+        const std::size_t gs = static_cast<std::size_t>(g);
+        const float mx = max_d[gs];
+        if (mx <= 1e-5f) {
+            continue;
+        }
+        auto& grid = density[gs];
+        // Zero out the 1-px border so every contour loop is guaranteed closed.
+        for (int x = 0; x < tex_w; ++x) {
+            grid[static_cast<std::size_t>(x)] = 0.0f;
+            grid[static_cast<std::size_t>((tex_h - 1) * tex_w + x)] = 0.0f;
+        }
+        for (int y = 0; y < tex_h; ++y) {
+            grid[static_cast<std::size_t>(y * tex_w)] = 0.0f;
+            grid[static_cast<std::size_t>(y * tex_w + (tex_w - 1))] = 0.0f;
+        }
 
-    QImage img(tex_w, tex_h, QImage::Format_ARGB32_Premultiplied);
-    img.fill(Qt::transparent);
-
-    for (int py = 0; py < tex_h; ++py) {
-        QRgb* scan = reinterpret_cast<QRgb*>(img.scanLine(py));
-        const std::size_t row_off = static_cast<std::size_t>(py * tex_w);
-        for (int px = 0; px < tex_w; ++px) {
-            double out_r = 0.0;
-            double out_g = 0.0;
-            double out_b = 0.0;
-            double out_a = 0.0;
-
-            for (int g = 0; g < num_g; ++g) {
-                const std::size_t gs = static_cast<std::size_t>(g);
-                const float mx = max_d[gs];
-                if (mx <= 1e-5f) {
-                    continue;
-                }
-                const float raw_val = density[gs][row_off + static_cast<std::size_t>(px)];
-                const float norm_val = raw_val / mx;
-                if (norm_val <= 0.14f) {
-                    continue;
-                }
-
-                const bool is_focused = (active_group_filter_ == g);
-                const float base_a = is_focused ? 0.22f : (dark ? 0.11f : 0.10f);
-                const float inner_gain = is_focused ? 0.12f : 0.07f;
-                const float rim_target = is_focused ? 0.30f : (dark ? 0.20f : 0.18f);
-                const float rim_extra = std::max(0.0f, rim_target - base_a);
-
-                const float enter = smoothstep(0.14f, 0.185f, norm_val);
-                const float rim = smoothstep(0.145f, 0.175f, norm_val) *
-                                  (1.0f - smoothstep(0.205f, 0.245f, norm_val));
-                const float inner = std::clamp((norm_val - 0.18f) / 0.82f, 0.0f, 1.0f);
-                const double alpha =
-                    static_cast<double>(enter * (base_a + inner * inner_gain) + rim * rim_extra);
-
-                const QColor& c = colors[gs];
-                const double src_r = c.redF();
-                const double src_g = c.greenF();
-                const double src_b = c.blueF();
-
-                // Porter-Duff source-over accumulation in premultiplied space
-                const double inv_sa = 1.0 - alpha;
-                out_r = src_r * alpha + out_r * inv_sa;
-                out_g = src_g * alpha + out_g * inv_sa;
-                out_b = src_b * alpha + out_b * inv_sa;
-                out_a = alpha + out_a * inv_sa;
-            }
-
-            if (out_a > 0.002) {
-                const int r_i = std::clamp(static_cast<int>(std::lround(out_r * 255.0)), 0, 255);
-                const int g_i = std::clamp(static_cast<int>(std::lround(out_g * 255.0)), 0, 255);
-                const int b_i = std::clamp(static_cast<int>(std::lround(out_b * 255.0)), 0, 255);
-                const int a_i = std::clamp(static_cast<int>(std::lround(out_a * 255.0)), 0, 255);
-                scan[px] = qRgba(r_i, g_i, b_i, a_i);
-            }
+        RegionContour rc;
+        rc.group_id = g;
+        rc.outer_path = build_iso_contour_path(grid, tex_w, tex_h, mx * 0.16f, region_world_rect_);
+        rc.inner_path = build_iso_contour_path(grid, tex_w, tex_h, mx * 0.48f, region_world_rect_);
+        if (!rc.outer_path.isEmpty()) {
+            region_contours_.push_back(std::move(rc));
         }
     }
-
-    region_image_ = std::move(img);
 }
 
 int TopicMapCanvas::hit_test_point(const QPointF& screen_pos) const {
@@ -674,13 +836,35 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
         rebuild_region_layer();
     }
 
-    // 1. Pre-rendered overlapping topic density contours
-    if (show_regions_ && !region_image_.isNull()) {
-        const QPointF tl = world_to_screen(region_world_rect_.left(), region_world_rect_.top());
-        const QPointF br = world_to_screen(region_world_rect_.right(), region_world_rect_.bottom());
-        const QRectF target_rect(tl, br);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        p.drawImage(target_rect, region_image_);
+    // 1. Overlapping vector topic density contours (razor sharp at any zoom level)
+    if (show_regions_ && !region_contours_.empty()) {
+        p.save();
+        p.translate(pan_);
+        p.scale(zoom_, zoom_);
+        for (const RegionContour& rc : region_contours_) {
+            const bool is_focused = (active_group_filter_ == rc.group_id);
+            const QColor base_col = group_color(rc.group_id, t.is_dark);
+
+            QColor fill = base_col;
+            fill.setAlphaF(is_focused ? 0.20 : (t.is_dark ? 0.10 : 0.085));
+            QColor stroke = base_col;
+            stroke.setAlphaF(is_focused ? 0.45 : (t.is_dark ? 0.30 : 0.25));
+            QPen pen(stroke, is_focused ? 1.8 : 1.3);
+            pen.setCosmetic(true);
+            pen.setJoinStyle(Qt::RoundJoin);
+            p.setBrush(fill);
+            p.setPen(pen);
+            p.drawPath(rc.outer_path);
+
+            if (!rc.inner_path.isEmpty()) {
+                QColor inner_fill = base_col;
+                inner_fill.setAlphaF(is_focused ? 0.10 : (t.is_dark ? 0.06 : 0.05));
+                p.setBrush(inner_fill);
+                p.setPen(Qt::NoPen);
+                p.drawPath(rc.inner_path);
+            }
+        }
+        p.restore();
     }
 
     // 2. Group tethers for selected / hovered multi-group paper
