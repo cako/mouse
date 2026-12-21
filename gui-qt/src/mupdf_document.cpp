@@ -2,6 +2,10 @@
 
 #include <QByteArray>
 #include <QColor>
+#ifdef MOUSE_HAS_QT_PDF_FALLBACK
+#include <QPainter>
+#include <QPdfDocument>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -165,16 +169,42 @@ int try_resolve_link_page(fz_context* ctx,
     return dest_page;
 }
 
+struct RenderWarningState {
+    bool saw_truncated_image = false;
+    fz_warning_cb* prev_cb = nullptr;
+    void* prev_user = nullptr;
+};
+
+void on_render_warning(void* user, const char* message) {
+    auto* state = static_cast<RenderWarningState*>(user);
+    if (state != nullptr) {
+        if (message != nullptr && std::strstr(message, "padding truncated image") != nullptr) {
+            state->saw_truncated_image = true;
+            return;
+        }
+        if (state->prev_cb != nullptr) {
+            state->prev_cb(state->prev_user, message);
+            return;
+        }
+    }
+    fz_default_warning_callback(nullptr, message);
+}
+
 bool try_render_display_list(fz_context* ctx,
                              fz_display_list* list,
                              int w,
                              int h,
                              unsigned char* bits,
-                             fz_matrix ctm) {
+                             fz_matrix ctm,
+                             bool* saw_truncated_image_out = nullptr) {
     fz_pixmap* volatile pix = nullptr;
     fz_device* volatile dev = nullptr;
     fz_cookie cookie = {};
     bool volatile ok = true;
+
+    RenderWarningState warn_state;
+    warn_state.prev_cb = fz_warning_callback(ctx, &warn_state.prev_user);
+    fz_set_warning_callback(ctx, &on_render_warning, &warn_state);
 
     fz_try(ctx) {
         const fz_irect bbox = fz_make_irect(0, 0, w, h);
@@ -193,9 +223,13 @@ bool try_render_display_list(fz_context* ctx,
             fz_drop_pixmap(ctx, pix);
         }
         fz_drop_display_list(ctx, list);
+        fz_set_warning_callback(ctx, warn_state.prev_cb, warn_state.prev_user);
     }
     fz_catch(ctx) {
         ok = false;
+    }
+    if (saw_truncated_image_out != nullptr) {
+        *saw_truncated_image_out = warn_state.saw_truncated_image;
     }
     return ok;
 }
@@ -493,6 +527,7 @@ std::shared_ptr<MuPdfDocument> MuPdfDocument::open(const QString& file_path, QSt
         return nullptr;
     }
 
+    instance->file_path_ = file_path;
     instance->doc_ = opened_doc;
     instance->page_count_ = pages;
     instance->page_bounds_.resize(static_cast<std::size_t>(pages), fz_make_rect(0, 0, 612, 792));
@@ -535,6 +570,11 @@ fz_display_list* MuPdfDocument::retain_display_list(int page) const {
         return fz_keep_display_list(base_ctx_, display_lists_[idx]);
     }
 
+    // Clear cached store entries before building a new display list to work around
+    // a MuPDF 1.27 store-collision bug where a previously cached ICCBased colorspace
+    // causes subsequent Indexed images on later pages to be decoded with 3 components
+    // instead of 1 (producing 3x horizontal tiling and black-padded bottom rows).
+    fz_empty_store(base_ctx_);
     fz_display_list* list = try_create_display_list(base_ctx_, doc_, page);
     if (list == nullptr) {
         return nullptr;
@@ -687,13 +727,42 @@ QImage MuPdfDocument::render_page(int page,
         return {};
     }
 
+    bool saw_truncated_image = false;
     const bool ok = try_render_display_list(
-        ctx, list, target_px.width(), target_px.height(), img.bits(), ctm);
+        ctx, list, target_px.width(), target_px.height(), img.bits(), ctm,
+        &saw_truncated_image);
     fz_drop_context(ctx);
 
     if (!ok || (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed))) {
         return {};
     }
+
+#ifdef MOUSE_HAS_QT_PDF_FALLBACK
+    if (saw_truncated_image) {
+        std::lock_guard<std::mutex> lock(fallback_mutex_);
+        if (!fallback_pdf_failed_ && !fallback_pdf_) {
+            auto pdf = std::make_unique<QPdfDocument>();
+            if (pdf->load(file_path_) == QPdfDocument::Error::None) {
+                fallback_pdf_ = std::move(pdf);
+            } else {
+                fallback_pdf_failed_ = true;
+            }
+        }
+        if (fallback_pdf_ != nullptr) {
+            QImage fallback_img = fallback_pdf_->render(page, target_px);
+            if (!fallback_img.isNull()) {
+                QImage opaque(target_px, QImage::Format_ARGB32);
+                opaque.fill(Qt::white);
+                QPainter painter(&opaque);
+                painter.drawImage(QRect(QPoint(0, 0), target_px), fallback_img);
+                painter.end();
+                img = std::move(opaque);
+            }
+        }
+    }
+#else
+    (void)saw_truncated_image;
+#endif
 
     apply_pdf_color_mode(img, color_mode);
     return img;

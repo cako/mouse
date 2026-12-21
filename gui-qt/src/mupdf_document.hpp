@@ -3,10 +3,15 @@
 #include "document_backend.hpp"
 
 #include <array>
+#include <memory>
 #include <mutex>
 
 #ifdef MOUSE_HAS_MUPDF
 #include <mupdf/fitz.h>
+#endif
+
+#ifdef MOUSE_HAS_QT_PDF_FALLBACK
+class QPdfDocument;
 #endif
 
 namespace mouse {
@@ -56,9 +61,16 @@ private:
     mutable std::mutex doc_mutex_;
     mutable std::mutex stext_mutex_;
 
+    QString file_path_;
     fz_context* base_ctx_ = nullptr;
     fz_document* doc_ = nullptr;
     int page_count_ = 0;
+
+#ifdef MOUSE_HAS_QT_PDF_FALLBACK
+    mutable std::mutex fallback_mutex_;
+    mutable std::unique_ptr<QPdfDocument> fallback_pdf_;
+    mutable bool fallback_pdf_failed_ = false;
+#endif
 
     std::vector<fz_rect> page_bounds_;
     mutable std::vector<fz_display_list*> display_lists_;
