@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            libdbus-1-dev
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace targets (Linux)
+        if: runner.os == 'Linux'
+        run: cargo check --workspace --all-targets
+
+      - name: Check core/cli/mcp targets (Windows)
+        if: runner.os == 'Windows'
+        # mouse-gui-dioxus requires WebKit2GTK / WebView2 system setup; CI verifies core, CLI, and MCP.
+        run: cargo check -p mouse-core -p mouse-cli -p mouse-mcp --all-targets
+
+      - name: Run Rust tests
+        run: cargo test -p mouse-core -p mouse-cli -p mouse-mcp
+
+  qt:
+    name: Qt (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Qt/build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            cmake \
+            pkg-config \
+            libsqlite3-dev \
+            libgl1-mesa-dev \
+            libxkbcommon-dev \
+            libdbus-1-dev \
+            libmupdf-dev \
+            libdjvulibre-dev \
+            poppler-utils
+
+      - name: Install Qt6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          modules: qtpdf
+          cache: true
+
+      - name: Configure mouse-qt (Linux)
+        if: runner.os == 'Linux'
+        run: cmake -S gui-qt -B gui-qt/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+
+      - name: Configure mouse-qt (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -S gui-qt -B gui-qt/build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build mouse-qt
+        run: cmake --build gui-qt/build --config Release --parallel
+
+      - name: Test mouse-qt
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir gui-qt/build -C Release --output-on-failure

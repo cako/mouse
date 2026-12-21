@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            cmake \
+            pkg-config \
+            libsqlite3-dev \
+            libgl1-mesa-dev \
+            libxkbcommon-dev \
+            libdbus-1-dev \
+            libmupdf-dev \
+            libdjvulibre-dev \
+            poppler-utils
+
+      - name: Install Qt6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          modules: qtpdf
+          cache: true
+
+      - name: Build Rust binaries (mouse, mouse-mcp)
+        run: cargo build --release -p mouse-cli -p mouse-mcp
+
+      - name: Build mouse-qt
+        run: |
+          cmake -S gui-qt -B gui-qt/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build gui-qt/build --parallel
+
+      - name: Package tarball
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG="mouse-${VERSION}-linux-x86_64"
+          mkdir -p "dist/${PKG}/bin"
+          cp target/release/mouse "dist/${PKG}/bin/"
+          cp target/release/mouse-mcp "dist/${PKG}/bin/"
+          DESTDIR="$(pwd)/dist/${PKG}" cmake --install gui-qt/build --prefix /usr
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      # Optional AppImage packaging (uncomment and pin hashes/versions before enabling):
+      # - name: Package AppImage
+      #   shell: bash
+      #   run: |
+      #     curl -fsSL -o linuxdeploy-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+      #     curl -fsSL -o linuxdeploy-plugin-qt-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+      #     chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-qt-x86_64.AppImage
+      #     DESTDIR=AppDir cmake --install gui-qt/build --prefix /usr
+      #     cp target/release/mouse target/release/mouse-mcp AppDir/usr/bin/
+      #     QMAKE="$(command -v qmake6 || command -v qmake)" \
+      #       ./linuxdeploy-x86_64.AppImage --appdir AppDir --plugin qt --output appimage
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/mouse-*-linux-x86_64.tar.gz
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Qt6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.*'
+          modules: qtpdf
+          cache: true
+
+      - name: Build Rust binaries (mouse.exe, mouse-mcp.exe)
+        run: cargo build --release -p mouse-cli -p mouse-mcp
+
+      - name: Build mouse-qt.exe
+        run: |
+          cmake -S gui-qt -B gui-qt/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build gui-qt/build --config Release --parallel
+
+      - name: Bundle with windeployqt and zip
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $pkg = "mouse-$version-windows-x86_64"
+          $outDir = "dist\$pkg"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Copy-Item "gui-qt\build\Release\mouse-qt.exe" $outDir
+          Copy-Item "target\release\mouse.exe" $outDir
+          Copy-Item "target\release\mouse-mcp.exe" $outDir
+
+          windeployqt --release --no-translations "$outDir\mouse-qt.exe"
+
+          # Optional Inno Setup installer step can be plugged in here:
+          # iscc /DAppVersion=$version installer\mouse.iss
+
+          Compress-Archive -Path "$outDir\*" -DestinationPath "dist\$pkg.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/mouse-*-windows-x86_64.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum mouse-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mouse-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

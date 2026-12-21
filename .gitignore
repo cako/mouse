@@ -22,6 +22,13 @@
 !/.agents/**/
 !/.agents/**/*.md
 
+# Explicitly allow GitHub Actions workflows
+!/.github/
+/.github/**
+!/.github/**/
+!/.github/**/*.yml
+!/.github/**/*.yaml
+
 # Explicitly allow design artifacts (markdown documentation only)
 !/artifacts/
 /artifacts/**

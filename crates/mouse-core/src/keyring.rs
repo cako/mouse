@@ -1,12 +1,12 @@
-//! OS keyring credential resolution via FreeDesktop Secret Service.
+//! OS keyring credential resolution.
 //!
 //! Reads API key pools stored by `mouse-gui-qt` (or `mouse-cli`)
 //! under service `"mouse"` and usernames `"gemini_api_key"` / `"openrouter_api_key"`.
+//! - Linux: FreeDesktop Secret Service (`application = "mouse"`, `service = "mouse"`, `username = <username>`).
+//! - Windows: Windows Credential Manager generic credential (`target = "mouse/<username>"`, UTF-8 blob).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use secret_service::blocking::SecretService;
-use secret_service::EncryptionType;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -72,12 +72,13 @@ pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Reads the active API key for `username` from the OS keyring (FreeDesktop Secret Service).
+/// Reads the active API key for `username` from the OS keyring.
 ///
-/// Queries the default collection for attributes matching `mouse-gui-qt`'s `SecretStore`:
-/// `application = "mouse"`, `service = "mouse"`, `username = <username>`.
+/// Queries the platform credential store matching `mouse-gui-qt`'s `SecretStore`:
+/// - Linux (FreeDesktop Secret Service): `application = "mouse"`, `service = "mouse"`, `username = <username>`.
+/// - Windows (Credential Manager): generic credential with target `"mouse/<username>"` and UTF-8 blob.
 ///
-/// Returns `None` and logs at `tracing::debug!` on any error (D-Bus unavailable,
+/// Returns `None` and logs at `tracing::debug!` on any error (keyring unavailable,
 /// collection locked, item missing, or invalid payload).
 pub fn read_keyring_key(username: &str) -> Option<String> {
     let uname = username.to_string();
@@ -94,7 +95,13 @@ pub fn read_keyring_openrouter_key() -> Option<String> {
     read_keyring_key("openrouter_api_key")
 }
 
+#[cfg(target_os = "linux")]
 fn read_keyring_key_blocking(username: &str) -> Option<String> {
+    use std::collections::HashMap;
+
+    use secret_service::blocking::SecretService;
+    use secret_service::EncryptionType;
+
     let ss = match SecretService::connect(EncryptionType::Dh) {
         Ok(ss) => ss,
         Err(e) => {
@@ -167,6 +174,63 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
     };
 
     parse_keyring_pool(&raw)
+}
+
+#[cfg(target_os = "windows")]
+fn read_keyring_key_blocking(username: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredFree, CredReadW, CRED_TYPE_GENERIC, PCREDENTIALW,
+    };
+
+    let target: Vec<u16> = OsStr::new(&format!("mouse/{username}"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut cred: PCREDENTIALW = std::ptr::null_mut();
+    let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_NOT_FOUND {
+            tracing::debug!("OS keyring has no entry for mouse/{username}");
+        } else {
+            tracing::debug!("Windows Credential Manager read error: {err}");
+        }
+        return None;
+    }
+
+    let raw = if !cred.is_null() {
+        let bytes = unsafe {
+            let c = &*cred;
+            if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
+                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+        unsafe { CredFree(cred.cast()) };
+        match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("OS keyring secret is not valid UTF-8: {e}");
+                return None;
+            }
+        }
+    } else {
+        return None;
+    };
+
+    parse_keyring_pool(&raw)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_keyring_key_blocking(username: &str) -> Option<String> {
+    tracing::debug!("OS keyring reading is not implemented on this platform for mouse/{username}");
+    None
 }
 
 #[cfg(test)]

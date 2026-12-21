@@ -27,15 +27,19 @@ find_path(DJVU_INCLUDE_DIR NAMES libdjvu/ddjvuapi.h)
 find_library(DJVU_LIBRARY NAMES djvulibre)
 
 function(mouse_configure_warnings target_name)
-    target_compile_options(${target_name} PRIVATE
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Wshadow
-    )
-    if(MOUSE_ENABLE_SANITIZERS)
-        target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4)
+    else()
+        target_compile_options(${target_name} PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wshadow
+        )
+        if(MOUSE_ENABLE_SANITIZERS)
+            target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+        endif()
     endif()
 endfunction()
 
