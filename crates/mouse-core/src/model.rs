@@ -620,6 +620,8 @@ pub struct Document {
     pub processing_status: ProcessingStatus,
     #[serde(default)]
     pub document_type: DocumentType,
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 /// Backward-compatibility alias for Document

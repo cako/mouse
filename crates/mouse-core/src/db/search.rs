@@ -67,6 +67,22 @@ fn append_document_filters(
             bind_params.push(SqlValue::Text(format!("%{}%", trimmed.to_lowercase())));
         }
     }
+
+    if let Some(ref after) = filter.added_after {
+        let trimmed = after.trim();
+        if !trimmed.is_empty() {
+            conditions.push("d.created_at >= ?".to_string());
+            bind_params.push(SqlValue::Text(trimmed.to_string()));
+        }
+    }
+
+    if let Some(ref before) = filter.added_before {
+        let trimmed = before.trim();
+        if !trimmed.is_empty() {
+            conditions.push("d.created_at <= ?".to_string());
+            bind_params.push(SqlValue::Text(trimmed.to_string()));
+        }
+    }
 }
 
 /// Sanitizes an arbitrary search string (containing hyphens, colons, slashes, DOIs, or stray quotes)
@@ -602,6 +618,17 @@ impl Database {
         filter: &SearchFilter,
         limit: usize,
     ) -> Result<Vec<DocumentSummary>, DbError> {
+        self.search_documents_compact_sorted(query, filter, false, limit)
+    }
+
+    /// Searches or lists documents returning compact summaries, optionally sorted by most recently added.
+    pub fn search_documents_compact_sorted(
+        &self,
+        query: Option<&str>,
+        filter: &SearchFilter,
+        sort_by_added: bool,
+        limit: usize,
+    ) -> Result<Vec<DocumentSummary>, DbError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -613,7 +640,7 @@ impl Database {
             let mut conditions = Vec::new();
             let mut bind_params = Vec::new();
 
-            let (from_clause, order_clause) = if let Some(q) = fts_expr {
+            let (from_clause, default_order) = if let Some(q) = fts_expr {
                 conditions.push("documents_fts MATCH ?".to_string());
                 bind_params.push(SqlValue::Text(q.to_string()));
                 (
@@ -625,6 +652,11 @@ impl Database {
                     "FROM documents d",
                     "ORDER BY (d.year IS NULL) ASC, d.year DESC, d.title ASC",
                 )
+            };
+            let order_clause = if sort_by_added {
+                "ORDER BY (d.created_at IS NULL) ASC, d.created_at DESC, d.rowid DESC"
+            } else {
+                default_order
             };
 
             append_document_filters(filter, &mut conditions, &mut bind_params, false);
@@ -640,7 +672,8 @@ impl Database {
                 "SELECT d.id, d.title, d.year, d.venue, d.venue_short, d.doi, d.arxiv_id, d.isbn,
                         d.document_type, d.tags, d.abstract_text, d.fulltext_format,
                         (COALESCE(d.tex_content, d.decompiled_content, d.pdftotext_content, d.fulltext_content) IS NOT NULL) AS has_ft,
-                        (SELECT COUNT(*) FROM references_graph rg WHERE rg.source_document_id = d.id) AS ref_count
+                        (SELECT COUNT(*) FROM references_graph rg WHERE rg.source_document_id = d.id) AS ref_count,
+                        d.created_at
                  {from_clause}
                  {where_sql}
                  {order_clause}
@@ -690,6 +723,7 @@ impl Database {
                     has_fulltext: has_ft,
                     fulltext_format: format!("{fulltext_format:?}"),
                     reference_count: ref_count,
+                    added_at: row.get(14)?,
                 })
             })?;
 

@@ -53,6 +53,10 @@ pub struct SearchFilter {
     pub venue: Option<String>,
     pub tag: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub added_after: Option<String>,
+    #[serde(default)]
+    pub added_before: Option<String>,
 }
 
 /// Compact document summary for search listings without loading fulltext payloads.
@@ -73,6 +77,8 @@ pub struct DocumentSummary {
     pub has_fulltext: bool,
     pub fulltext_format: String,
     pub reference_count: usize,
+    #[serde(default)]
+    pub added_at: Option<String>,
 }
 
 /// Aggregate library statistics for status reporting and agent orientation.

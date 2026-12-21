@@ -59,6 +59,7 @@ mod tests {
             simhash: None,
             processing_status: ProcessingStatus::Unprocessed,
             document_type: DocumentType::JournalArticle,
+            created_at: None,
         };
 
         let bib = generate_bibtex(&doc);
@@ -149,6 +150,7 @@ mod tests {
             simhash: None,
             processing_status: ProcessingStatus::Unprocessed,
             document_type: DocumentType::Document,
+            created_at: None,
         };
 
         let apa = generate_formatted_citation(&doc, CitationStyle::Apa);

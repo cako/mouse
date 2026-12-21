@@ -76,5 +76,6 @@ pub fn mock_document(id: impl Into<String>, title: impl Into<String>) -> Documen
         simhash: None,
         processing_status: ProcessingStatus::Unprocessed,
         document_type: DocumentType::Document,
+        created_at: None,
     }
 }

@@ -27,6 +27,12 @@ pub struct SearchPapersParams {
     pub venue: Option<String>,
     /// Case-insensitive substring filter on document tags.
     pub tag: Option<String>,
+    /// Minimum library addition timestamp (inclusive, ISO/SQLite format e.g. "2026-12-01" or "2026-12-01 00:00:00").
+    pub added_after: Option<String>,
+    /// Maximum library addition timestamp (inclusive, ISO/SQLite format e.g. "2026-12-31 23:59:59").
+    pub added_before: Option<String>,
+    /// Sort order: "default" (BM25 relevance or publication year desc) or "added" (most recently added to library first).
+    pub sort: Option<String>,
     /// Maximum number of results (default 20, max 100).
     pub limit: Option<usize>,
 }
@@ -167,6 +173,15 @@ impl MouseMcpServer {
 
     pub async fn search_papers_impl(&self, params: SearchPapersParams) -> Result<Value, ErrorData> {
         let limit = params.limit.unwrap_or(20).clamp(1, 100);
+        let sort_by_added = matches!(
+            params
+                .sort
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("added" | "recent" | "added_at")
+        );
         let filter = SearchFilter {
             author: params.author,
             year_min: params.year_min,
@@ -174,10 +189,14 @@ impl MouseMcpServer {
             venue: params.venue,
             tag: params.tag,
             model: None,
+            added_after: params.added_after,
+            added_before: params.added_before,
         };
         let query = params.query;
         let results = self
-            .run_db(move |db| db.search_documents_compact(query.as_deref(), &filter, limit))
+            .run_db(move |db| {
+                db.search_documents_compact_sorted(query.as_deref(), &filter, sort_by_added, limit)
+            })
             .await?;
 
         Ok(json!({
@@ -226,6 +245,7 @@ impl MouseMcpServer {
             venue: params.venue,
             tag: params.tag,
             model: None,
+            ..Default::default()
         };
 
         if mode == "chunks" {
@@ -308,6 +328,7 @@ impl MouseMcpServer {
                     "venue": lex.venue_short.or(lex.venue),
                     "doi": lex.doi,
                     "arxiv_id": lex.arxiv_id,
+                    "added_at": lex.added_at,
                     "abstract_snippet": lex.abstract_snippet,
                 }));
             }
@@ -421,6 +442,7 @@ impl MouseMcpServer {
             "duplicate_paths": doc.duplicate_paths,
             "reference_count": doc.references.len(),
             "embedded_chunk_count": chunk_count,
+            "added_at": doc.created_at,
             "fulltext": {
                 "active_format": format!("{:?}", doc.fulltext_format),
                 "has_tex": doc.tex_content.is_some(),

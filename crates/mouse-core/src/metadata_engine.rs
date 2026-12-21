@@ -1063,6 +1063,7 @@ impl MetadataEngine {
             simhash,
             processing_status,
             document_type: DocumentType::Document,
+            created_at: None,
         };
 
         // Save into SQLite
@@ -4214,6 +4215,7 @@ pub fn smart_extract_local(path: &Path) -> Document {
         simhash,
         processing_status,
         document_type: DocumentType::Document,
+        created_at: None,
     };
     doc.document_type = doc.infer_document_type();
     doc

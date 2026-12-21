@@ -673,7 +673,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn, created_at
              FROM documents
              ORDER BY title ASC",
         )?;
@@ -743,6 +743,7 @@ impl Database {
                 simhash: simhash_raw.map(|h| h as u64),
                 processing_status,
                 document_type,
+                created_at: row.get(28)?,
             })
         })?;
 
@@ -769,7 +770,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn, created_at
              FROM documents WHERE id = ?1",
         )?;
 
@@ -839,6 +840,7 @@ impl Database {
                     simhash: simhash_raw.map(|h| h as u64),
                     processing_status,
                     document_type,
+                    created_at: row.get(28)?,
                 })
             })
             .optional()?;
@@ -1080,6 +1082,7 @@ impl Database {
             simhash: simhash_raw.map(|h| h as u64),
             processing_status,
             document_type,
+            created_at: row.get(28)?,
         })
     }
 
@@ -1094,7 +1097,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn, created_at
              FROM documents
              WHERE doi IS NOT NULL AND (
                 LOWER(doi) = LOWER(?1) OR
@@ -1127,7 +1130,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn, created_at
              FROM documents
              WHERE arxiv_id IS NOT NULL AND (
                 LOWER(arxiv_id) = LOWER(?1) OR
@@ -1158,7 +1161,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn, created_at
              FROM documents
              WHERE isbn IS NOT NULL AND (
                 isbn = ?1 OR REPLACE(REPLACE(isbn, '-', ''), ' ', '') = ?1
@@ -1189,7 +1192,7 @@ impl Database {
             "SELECT id, file_path, file_name, title, has_et_al, publication_date, year, venue, venue_short, publisher,
                     doi, arxiv_id, journal, volume, pages, abstract_text, fulltext_content,
                     fulltext_format, tags, file_size_bytes, duplicate_paths, simhash, processing_status,
-                    pdftotext_content, tex_content, decompiled_content, document_type, isbn
+                    pdftotext_content, tex_content, decompiled_content, document_type, isbn, created_at
              FROM documents
              WHERE year BETWEEN ?1 AND ?2",
         )?;
@@ -2556,7 +2559,7 @@ impl Database {
                     d.venue, d.venue_short, d.publisher, d.doi, d.arxiv_id, d.journal, d.volume, d.pages,
                     d.abstract_text, d.fulltext_content, d.fulltext_format, d.tags, d.file_size_bytes,
                     d.duplicate_paths, d.simhash, d.processing_status,
-                    d.pdftotext_content, d.tex_content, d.decompiled_content, d.document_type, d.isbn
+                    d.pdftotext_content, d.tex_content, d.decompiled_content, d.document_type, d.isbn, d.created_at
              FROM documents_fts fts
              JOIN documents d ON fts.id = d.id
              WHERE documents_fts MATCH ?1
@@ -2629,6 +2632,7 @@ impl Database {
                 simhash: simhash_raw.map(|h| h as u64),
                 processing_status,
                 document_type,
+                created_at: row.get(28)?,
             })
         })?;
 

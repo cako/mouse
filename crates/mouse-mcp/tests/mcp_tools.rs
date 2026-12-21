@@ -114,6 +114,41 @@ async fn test_mcp_tool_registry_and_read_only_tools() {
         .unwrap();
     assert_eq!(search["total"], 1);
     assert_eq!(search["results"][0]["id"], "paper-1");
+    assert!(search["results"][0]["added_at"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    // 3b. search_papers sorted by addition time (paper-2 was inserted after paper-1)
+    let recent = server
+        .search_papers_impl(SearchPapersParams {
+            sort: Some("added".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(recent["total"], 2);
+    assert_eq!(recent["results"][0]["id"], "paper-2");
+    assert_eq!(recent["results"][1]["id"], "paper-1");
+
+    // 3c. search_papers with added_after / added_before bounds
+    let future_only = server
+        .search_papers_impl(SearchPapersParams {
+            added_after: Some("2999-01-01".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(future_only["total"], 0);
+
+    let past_all = server
+        .search_papers_impl(SearchPapersParams {
+            added_after: Some("2000-01-01".to_string()),
+            added_before: Some("2999-01-01".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(past_all["total"], 2);
 
     // 4. find_similar_papers (MaxSim offline without ONNX)
     let sim = server
@@ -229,4 +264,14 @@ async fn test_mcp_tool_registry_and_read_only_tools() {
         landmarks["results"][0]["title"],
         "Attention Is All You Need"
     );
+
+    // 10. get_paper includes added_at timestamp
+    let paper = server
+        .get_paper_impl(GetPaperParams {
+            id: Some("paper-1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(paper["added_at"].as_str().is_some_and(|s| !s.is_empty()));
 }
