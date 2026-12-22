@@ -1,0 +1,390 @@
+#include "settings_dialog.hpp"
+
+#include "api_keys_dialog.hpp"
+#include "theme.hpp"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QVBoxLayout>
+
+namespace mouse {
+
+namespace {
+
+constexpr auto kDefaultLibraryDir = "~/Mouseion";
+constexpr auto kDefaultInboxDir = "~/Mouseion/Inbox";
+constexpr auto kDefaultTemplate = "{author} - {year} - {title}";
+
+QString expand_tilde_qstring(const QString& raw) {
+    if (raw == QLatin1String("~")) {
+        return QDir::homePath();
+    }
+    if (raw.startsWith(QLatin1String("~/"))) {
+        return QDir::homePath() + raw.mid(1);
+    }
+    return raw;
+}
+
+}  // namespace
+
+SettingsDialog::SettingsDialog(const AppSettings& current_settings, QWidget* parent)
+    : QDialog(parent), config_path_(default_config_path()) {
+    setWindowTitle(QStringLiteral("Settings"));
+    setMinimumSize(760, 500);
+    setup_ui(current_settings);
+    load_library_config();
+    update_filename_preview();
+}
+
+std::filesystem::path SettingsDialog::default_config_path() {
+    const QString home = QDir::homePath();
+    return std::filesystem::path(home.toStdString()) / ".mouse" / "config.json";
+}
+
+void SettingsDialog::setup_ui(const AppSettings& current_settings) {
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(12, 12, 12, 12);
+    root->setSpacing(12);
+
+    auto* body = new QHBoxLayout();
+    body->setSpacing(16);
+
+    sidebar_ = new QListWidget(this);
+    sidebar_->setFixedWidth(170);
+    sidebar_->addItem(QStringLiteral("Library & Inbox"));
+    sidebar_->addItem(QStringLiteral("Appearance"));
+    sidebar_->addItem(QStringLiteral("Reading"));
+    sidebar_->addItem(QStringLiteral("API Keys"));
+    sidebar_->setCurrentRow(0);
+
+    pages_ = new QStackedWidget(this);
+    pages_->addWidget(build_library_page());
+    pages_->addWidget(build_appearance_page(current_settings));
+    pages_->addWidget(build_reading_page(current_settings));
+    pages_->addWidget(build_api_keys_page());
+
+    connect(sidebar_, &QListWidget::currentRowChanged, pages_, &QStackedWidget::setCurrentIndex);
+
+    body->addWidget(sidebar_);
+    body->addWidget(pages_, 1);
+    root->addLayout(body, 1);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close, this);
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        if (save_library_config() &&
+            (api_keys_widget_ == nullptr || api_keys_widget_->save_pending_keys())) {
+            accept();
+        }
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    root->addWidget(buttons);
+}
+
+QWidget* SettingsDialog::build_library_page() {
+    auto* page = new QWidget(this);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(0, 0, 0, 0);
+    vbox->setSpacing(12);
+
+    auto* title = new QLabel(QStringLiteral("Library & Inbox"), page);
+    QFont tf = title->font();
+    tf.setPointSizeF(tf.pointSizeF() + 2.0);
+    tf.setBold(true);
+    title->setFont(tf);
+    vbox->addWidget(title);
+
+    auto* desc = new QLabel(
+        QStringLiteral("Shared with <code>mouse</code> CLI via <code>~/.mouse/config.json</code>. "
+                       "Explicit imports copy into the library folder; files dropped into "
+                       "the Inbox are moved and renamed automatically."),
+        page);
+    desc->setWordWrap(true);
+    desc->setTextFormat(Qt::RichText);
+    vbox->addWidget(desc);
+
+    auto* form = new QFormLayout();
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(10);
+
+    auto* lib_row = new QHBoxLayout();
+    library_dir_edit_ = new QLineEdit(page);
+    auto* lib_browse = new QPushButton(QStringLiteral("Browse..."), page);
+    connect(lib_browse, &QPushButton::clicked, this, [this]() {
+        browse_dir(library_dir_edit_, QStringLiteral("Choose Library Folder"));
+    });
+    lib_row->addWidget(library_dir_edit_, 1);
+    lib_row->addWidget(lib_browse);
+    form->addRow(QStringLiteral("Library Folder:"), lib_row);
+
+    auto* inbox_row = new QHBoxLayout();
+    inbox_dir_edit_ = new QLineEdit(page);
+    auto* inbox_browse = new QPushButton(QStringLiteral("Browse..."), page);
+    connect(inbox_browse, &QPushButton::clicked, this, [this]() {
+        browse_dir(inbox_dir_edit_, QStringLiteral("Choose Inbox Folder"));
+    });
+    inbox_row->addWidget(inbox_dir_edit_, 1);
+    inbox_row->addWidget(inbox_browse);
+    form->addRow(QStringLiteral("Inbox Folder:"), inbox_row);
+
+    template_edit_ = new QLineEdit(page);
+    template_edit_->setPlaceholderText(QString::fromLatin1(kDefaultTemplate));
+    connect(template_edit_, &QLineEdit::textChanged, this,
+            &SettingsDialog::update_filename_preview);
+    form->addRow(QStringLiteral("Filename Template:"), template_edit_);
+
+    preview_label_ = new QLabel(page);
+    preview_label_->setWordWrap(true);
+    form->addRow(QStringLiteral("Preview:"), preview_label_);
+
+    auto_enrich_check_ = new QCheckBox(
+        QStringLiteral("Automatically enrich metadata and generate embeddings on import / watch"),
+        page);
+    form->addRow(QString(), auto_enrich_check_);
+
+    vbox->addLayout(form);
+    vbox->addStretch(1);
+    return page;
+}
+
+QWidget* SettingsDialog::build_appearance_page(const AppSettings& current_settings) {
+    auto* page = new QWidget(this);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(0, 0, 0, 0);
+    vbox->setSpacing(12);
+
+    auto* title = new QLabel(QStringLiteral("Appearance"), page);
+    QFont tf = title->font();
+    tf.setPointSizeF(tf.pointSizeF() + 2.0);
+    tf.setBold(true);
+    title->setFont(tf);
+    vbox->addWidget(title);
+
+    auto* form = new QFormLayout();
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(10);
+
+    theme_combo_ = new QComboBox(page);
+    theme_combo_->addItem(QStringLiteral("Auto (Follow System)"), QStringLiteral("auto"));
+    theme_combo_->addItem(QStringLiteral("Native OS"), QStringLiteral("native"));
+    for (const ThemeDescriptor& desc : ThemeManager::instance().available_themes()) {
+        theme_combo_->addItem(desc.name, desc.id);
+    }
+    const QString active_id =
+        current_settings.theme_id.isEmpty() ? QStringLiteral("auto") : current_settings.theme_id;
+    const int theme_idx = theme_combo_->findData(active_id);
+    theme_combo_->setCurrentIndex(theme_idx >= 0 ? theme_idx : 0);
+    connect(theme_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx >= 0) {
+            emit theme_id_selected(theme_combo_->itemData(idx).toString());
+        }
+    });
+
+    auto* theme_row = new QHBoxLayout();
+    auto* reload_btn = new QPushButton(QStringLiteral("Reload Theme Files"), page);
+    connect(reload_btn, &QPushButton::clicked, this, &SettingsDialog::reload_themes_requested);
+    theme_row->addWidget(theme_combo_, 1);
+    theme_row->addWidget(reload_btn);
+    form->addRow(QStringLiteral("Theme:"), theme_row);
+
+    zoom_spin_ = new QSpinBox(page);
+    zoom_spin_->setRange(AppSettings::kMinZoomLevel, AppSettings::kMaxZoomLevel);
+    zoom_spin_->setValue(current_settings.zoom_level);
+    zoom_spin_->setToolTip(QStringLiteral("0 = factory normal; +3 = 3 steps larger"));
+    connect(zoom_spin_, &QSpinBox::valueChanged, this, &SettingsDialog::zoom_level_changed);
+
+    auto* zoom_row = new QHBoxLayout();
+    auto* reset_zoom_btn = new QPushButton(QStringLiteral("Reset"), page);
+    connect(reset_zoom_btn, &QPushButton::clicked, this,
+            [this]() { zoom_spin_->setValue(AppSettings::kFactoryZoomLevel); });
+    zoom_row->addWidget(zoom_spin_);
+    zoom_row->addWidget(reset_zoom_btn);
+    zoom_row->addStretch(1);
+    form->addRow(QStringLiteral("UI Zoom Level:"), zoom_row);
+
+    vbox->addLayout(form);
+    vbox->addStretch(1);
+    return page;
+}
+
+QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings) {
+    auto* page = new QWidget(this);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(0, 0, 0, 0);
+    vbox->setSpacing(12);
+
+    auto* title = new QLabel(QStringLiteral("Reading"), page);
+    QFont tf = title->font();
+    tf.setPointSizeF(tf.pointSizeF() + 2.0);
+    tf.setBold(true);
+    title->setFont(tf);
+    vbox->addWidget(title);
+
+    auto* form = new QFormLayout();
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(10);
+
+    open_mode_combo_ = new QComboBox(page);
+    open_mode_combo_->addItem(QStringLiteral("Open in New Tab (In-App)"),
+                              static_cast<int>(PdfOpenMode::InApp));
+    open_mode_combo_->addItem(QStringLiteral("Open in External Viewer"),
+                              static_cast<int>(PdfOpenMode::External));
+    open_mode_combo_->setCurrentIndex(current_settings.pdf_open_mode == PdfOpenMode::InApp ? 0 : 1);
+    connect(open_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx >= 0) {
+            emit pdf_open_mode_changed(
+                static_cast<PdfOpenMode>(open_mode_combo_->itemData(idx).toInt()));
+        }
+    });
+    form->addRow(QStringLiteral("Default PDF Open:"), open_mode_combo_);
+
+    color_mode_combo_ = new QComboBox(page);
+    color_mode_combo_->addItem(QStringLiteral("Normal"), static_cast<int>(PdfColorMode::Normal));
+    color_mode_combo_->addItem(QStringLiteral("Warm Sepia"), static_cast<int>(PdfColorMode::Sepia));
+    color_mode_combo_->addItem(QStringLiteral("Dark Reading"),
+                               static_cast<int>(PdfColorMode::Dark));
+    const int color_idx =
+        color_mode_combo_->findData(static_cast<int>(current_settings.pdf_color_mode));
+    color_mode_combo_->setCurrentIndex(color_idx >= 0 ? color_idx : 0);
+    connect(color_mode_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx >= 0) {
+            emit pdf_color_mode_changed(
+                static_cast<PdfColorMode>(color_mode_combo_->itemData(idx).toInt()));
+        }
+    });
+    form->addRow(QStringLiteral("PDF Reading Tone:"), color_mode_combo_);
+
+    vbox->addLayout(form);
+    vbox->addStretch(1);
+    return page;
+}
+
+QWidget* SettingsDialog::build_api_keys_page() {
+    auto* page = new QWidget(this);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(0, 0, 0, 0);
+    vbox->setSpacing(10);
+
+    auto* title = new QLabel(QStringLiteral("API Keys"), page);
+    QFont tf = title->font();
+    tf.setPointSizeF(tf.pointSizeF() + 2.0);
+    tf.setBold(true);
+    title->setFont(tf);
+    vbox->addWidget(title);
+
+    api_keys_widget_ = new ApiKeysDialog(page, /*allow_keyring=*/true, /*embedded=*/true);
+    vbox->addWidget(api_keys_widget_, 1);
+    return page;
+}
+
+void SettingsDialog::browse_dir(QLineEdit* target, const QString& title) {
+    const QString initial = expand_tilde_qstring(target->text().trimmed());
+    const QString chosen = QFileDialog::getExistingDirectory(this, title, initial);
+    if (!chosen.isEmpty()) {
+        target->setText(chosen);
+    }
+}
+
+void SettingsDialog::load_library_config() {
+    QString library_dir = QString::fromLatin1(kDefaultLibraryDir);
+    QString inbox_dir = QString::fromLatin1(kDefaultInboxDir);
+    QString tpl = QString::fromLatin1(kDefaultTemplate);
+    bool auto_enrich = true;
+
+    QFile f(QString::fromStdString(config_path_.string()));
+    if (f.open(QIODevice::ReadOnly)) {
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isObject()) {
+            const QJsonObject obj = doc.object();
+            if (obj.contains(QStringLiteral("library_dir"))) {
+                library_dir = obj.value(QStringLiteral("library_dir")).toString(library_dir);
+            }
+            if (obj.contains(QStringLiteral("inbox_dir"))) {
+                inbox_dir = obj.value(QStringLiteral("inbox_dir")).toString(inbox_dir);
+            }
+            if (obj.contains(QStringLiteral("filename_template"))) {
+                tpl = obj.value(QStringLiteral("filename_template")).toString(tpl);
+            }
+            if (obj.contains(QStringLiteral("auto_enrich"))) {
+                auto_enrich = obj.value(QStringLiteral("auto_enrich")).toBool(auto_enrich);
+            }
+        }
+    }
+
+    library_dir_edit_->setText(library_dir);
+    inbox_dir_edit_->setText(inbox_dir);
+    template_edit_->setText(tpl);
+    auto_enrich_check_->setChecked(auto_enrich);
+}
+
+bool SettingsDialog::save_library_config() {
+    const QString lib_dir = library_dir_edit_->text().trimmed();
+    const QString inbox_dir = inbox_dir_edit_->text().trimmed();
+    const QString tpl = template_edit_->text().trimmed();
+
+    if (lib_dir.isEmpty() || inbox_dir.isEmpty() || tpl.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("Invalid Settings"),
+                             QStringLiteral("Library folder, Inbox folder, and filename template "
+                                            "cannot be empty."));
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(config_path_.parent_path(), ec);
+    if (ec) {
+        QMessageBox::critical(this, QStringLiteral("Save Failed"),
+                              QStringLiteral("Could not create config directory: %1")
+                                  .arg(QString::fromStdString(ec.message())));
+        return false;
+    }
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("library_dir"), lib_dir);
+    obj.insert(QStringLiteral("inbox_dir"), inbox_dir);
+    obj.insert(QStringLiteral("filename_template"), tpl);
+    obj.insert(QStringLiteral("auto_enrich"), auto_enrich_check_->isChecked());
+
+    QFile f(QString::fromStdString(config_path_.string()));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QMessageBox::critical(this, QStringLiteral("Save Failed"),
+                              QStringLiteral("Could not write %1: %2")
+                                  .arg(QString::fromStdString(config_path_.string()),
+                                       f.errorString()));
+        return false;
+    }
+    f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+    f.write("\n");
+    f.close();
+
+    QDir().mkpath(expand_tilde_qstring(lib_dir));
+    QDir().mkpath(expand_tilde_qstring(inbox_dir));
+    return true;
+}
+
+void SettingsDialog::update_filename_preview() {
+    QString tpl = template_edit_->text().trimmed();
+    if (tpl.isEmpty()) {
+        tpl = QString::fromLatin1(kDefaultTemplate);
+    }
+    tpl.replace(QLatin1String("{author}"), QStringLiteral("Vaswani et al."));
+    tpl.replace(QLatin1String("{year}"), QStringLiteral("2017"));
+    tpl.replace(QLatin1String("{title}"), QStringLiteral("Attention Is All You Need"));
+    preview_label_->setText(tpl + QStringLiteral(".pdf"));
+}
+
+}  // namespace mouse

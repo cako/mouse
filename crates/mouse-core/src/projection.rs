@@ -42,6 +42,9 @@ pub struct DocumentChunkEmbedding {
     pub chunk_idx: usize,
     pub is_anchor: bool,
     pub vector: Vec<f32>,
+    /// Character length of the chunk text, used to weight body chunks proportionally.
+    /// When all body chunks have `char_len == 0`, falls back to equal weighting.
+    pub char_len: usize,
 }
 
 /// The result of multi-chunk projection: document 2D centroid, semantic cluster, and chunk coordinates.
@@ -128,12 +131,50 @@ pub fn fit_sne_2d(
     Ok(points)
 }
 
+/// Computes the weighted 2D centroid for a document's projected chunks.
+///
+/// Gives 35% weight to the overview anchor chunk(s) and distributes the remaining
+/// 65% across body chunks proportionally to `char_len` (falling back to equal
+/// weighting when `char_len` values sum to 0).
+fn weighted_centroid(entries: &[(bool, usize, f64, f64, usize)]) -> (f64, f64) {
+    if entries.len() == 1 {
+        return (entries[0].2, entries[0].3);
+    }
+    let anchor_count = entries.iter().filter(|e| e.0).count();
+    let body_count = entries.len() - anchor_count;
+    let body_len_sum: usize = entries.iter().filter(|e| !e.0).map(|e| e.4).sum();
+
+    let (anchor_pool, body_pool) = if anchor_count > 0 && body_count > 0 {
+        (0.35f64, 0.65f64)
+    } else if anchor_count > 0 {
+        (1.0f64, 0.0f64)
+    } else {
+        (0.0f64, 1.0f64)
+    };
+
+    let mut final_x = 0.0f64;
+    let mut final_y = 0.0f64;
+    for &(is_anchor, _, x, y, char_len) in entries {
+        let w = if is_anchor {
+            anchor_pool / anchor_count.max(1) as f64
+        } else if body_len_sum > 0 {
+            body_pool * (char_len as f64 / body_len_sum as f64)
+        } else {
+            body_pool / body_count.max(1) as f64
+        };
+        final_x += w * x;
+        final_y += w * y;
+    }
+    (final_x, final_y)
+}
+
 /// Computes multi-chunk 2D projections via FIt-SNE and calculates 2D document centroids.
 ///
 /// Each chunk is individually embedded into the 2D topic manifold.
 /// For documents with multiple chunks, the final document position is the weighted centroid:
-/// 35% weight is given to the canonical overview anchor, and 65% is split evenly
-/// across the body chunks.
+/// 35% weight is given to the canonical overview anchor, and 65% is distributed across
+/// body chunks proportionally to their character length (falling back to equal weighting
+/// when chunk lengths are unavailable).
 pub fn project_multichunk_centroids(
     chunks: &[DocumentChunkEmbedding],
     options: Option<ProjectionOptions>,
@@ -149,7 +190,7 @@ pub fn project_multichunk_centroids(
     // Map each projected coordinate back to its document
     // Group by document_id preserving order of documents encountered
     let mut doc_order: Vec<String> = Vec::new();
-    let mut doc_map: std::collections::HashMap<String, Vec<(bool, usize, f64, f64)>> =
+    let mut doc_map: std::collections::HashMap<String, Vec<(bool, usize, f64, f64, usize)>> =
         std::collections::HashMap::new();
 
     for (idx, c) in chunks.iter().enumerate() {
@@ -162,6 +203,7 @@ pub fn project_multichunk_centroids(
             c.chunk_idx,
             x as f64,
             y as f64,
+            c.char_len,
         ));
     }
 
@@ -172,7 +214,7 @@ pub fn project_multichunk_centroids(
         let entries = doc_map.get(doc_id).unwrap();
         let chunk_projs: Vec<DocumentChunkProjection> = entries
             .iter()
-            .map(|&(_, chunk_idx, x, y)| DocumentChunkProjection {
+            .map(|&(_, chunk_idx, x, y, _)| DocumentChunkProjection {
                 document_id: doc_id.clone(),
                 chunk_idx,
                 x,
@@ -180,25 +222,7 @@ pub fn project_multichunk_centroids(
             })
             .collect();
 
-        if entries.len() == 1 {
-            centroids.push((entries[0].2, entries[0].3));
-        } else {
-            let anchor_weight = 0.35f64;
-            let body_weight = 0.65f64 / (entries.len() - 1) as f64;
-
-            let mut final_x = 0.0f64;
-            let mut final_y = 0.0f64;
-            for &(is_anchor, _, x, y) in entries {
-                let w = if is_anchor {
-                    anchor_weight
-                } else {
-                    body_weight
-                };
-                final_x += w * x;
-                final_y += w * y;
-            }
-            centroids.push((final_x, final_y));
-        }
+        centroids.push(weighted_centroid(entries));
         doc_chunks.push(chunk_projs);
     }
 
@@ -329,30 +353,35 @@ mod tests {
             chunk_idx: 0,
             is_anchor: true,
             vector: (0..d).map(|i| (i as f32 * 0.1).cos()).collect(),
+            char_len: 500,
         });
         chunks.push(DocumentChunkEmbedding {
             document_id: "doc1".into(),
             chunk_idx: 1,
             is_anchor: false,
             vector: (0..d).map(|i| (i as f32 * 0.1).sin()).collect(),
+            char_len: 18_000,
         });
         chunks.push(DocumentChunkEmbedding {
             document_id: "doc2".into(),
             chunk_idx: 0,
             is_anchor: true,
             vector: (0..d).map(|i| -(i as f32 * 0.1).cos()).collect(),
+            char_len: 500,
         });
         chunks.push(DocumentChunkEmbedding {
             document_id: "doc2".into(),
             chunk_idx: 1,
             is_anchor: false,
             vector: (0..d).map(|i| -(i as f32 * 0.1).sin()).collect(),
+            char_len: 18_000,
         });
         chunks.push(DocumentChunkEmbedding {
             document_id: "doc3".into(),
             chunk_idx: 0,
             is_anchor: true,
             vector: (0..d).map(|i| (i as f32 * 0.5).sin()).collect(),
+            char_len: 1_200,
         });
 
         let opts = ProjectionOptions {
@@ -369,5 +398,33 @@ mod tests {
         assert_eq!(res[1].chunks.len(), 2);
         assert_eq!(res[2].document_id, "doc3");
         assert_eq!(res[2].chunks.len(), 1);
+    }
+
+    #[test]
+    fn test_weighted_centroid_proportional_body_chunks() {
+        // Anchor at (0, 0), full body chunk at (10, 0) (18_000 chars),
+        // tiny 1-word trailing chunk at (100, 0) (5 chars).
+        let entries = vec![
+            (true, 0, 0.0, 0.0, 500),
+            (false, 1, 10.0, 0.0, 18_000),
+            (false, 2, 100.0, 0.0, 5),
+        ];
+        let (x, y) = weighted_centroid(&entries);
+        let expected = 0.65 * (18_000.0 * 10.0 + 5.0 * 100.0) / 18_005.0;
+        assert!((x - expected).abs() < 1e-9, "got {x}, expected {expected}");
+        assert!(y.abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_weighted_centroid_zero_len_fallback() {
+        let entries = vec![
+            (true, 0, 0.0, 0.0, 0),
+            (false, 1, 10.0, 0.0, 0),
+            (false, 2, 20.0, 0.0, 0),
+        ];
+        let (x, y) = weighted_centroid(&entries);
+        let expected = 0.35 * 0.0 + 0.325 * 10.0 + 0.325 * 20.0;
+        assert!((x - expected).abs() < 1e-9, "got {x}, expected {expected}");
+        assert!(y.abs() < 1e-9);
     }
 }

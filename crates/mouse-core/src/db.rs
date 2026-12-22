@@ -2003,7 +2003,7 @@ impl Database {
         let chunk_embeddings = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
-                "SELECT document_id, chunk_idx, embedding
+                "SELECT document_id, chunk_idx, embedding, length(chunk_text)
                  FROM document_chunks
                  WHERE model = ?1
                  ORDER BY document_id, chunk_idx",
@@ -2012,11 +2012,12 @@ impl Database {
                 let id: String = row.get(0)?;
                 let chunk_idx: usize = row.get::<_, i64>(1)? as usize;
                 let blob: Vec<u8> = row.get(2)?;
-                Ok((id, chunk_idx, blob))
+                let char_len: usize = row.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as usize;
+                Ok((id, chunk_idx, blob, char_len))
             })?;
             let mut list = Vec::new();
             for row in rows {
-                let (id, chunk_idx, blob) = row?;
+                let (id, chunk_idx, blob, char_len) = row?;
                 let vec = decode_f32_le(&blob);
                 if !vec.is_empty() {
                     list.push(DocumentChunkEmbedding {
@@ -2024,6 +2025,7 @@ impl Database {
                         chunk_idx,
                         is_anchor: chunk_idx == 0,
                         vector: vec,
+                        char_len,
                     });
                 }
             }

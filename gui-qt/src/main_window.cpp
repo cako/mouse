@@ -2,7 +2,9 @@
 
 #include "api_keys_dialog.hpp"
 #include "icons.hpp"
+#include "import_activity_widget.hpp"
 #include "merge_papers_dialog.hpp"
+#include "settings_dialog.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
 #include "paper_table_model.hpp"
@@ -20,8 +22,12 @@
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QMimeData>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -790,6 +796,23 @@ void MainWindow::setup_ui() {
     layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
 
+    setAcceptDrops(true);
+    import_reload_timer_ = new QTimer(this);
+    import_reload_timer_->setSingleShot(true);
+    import_reload_timer_->setInterval(350);
+    connect(import_reload_timer_, &QTimer::timeout, this, &MainWindow::reload_database);
+
+    import_activity_ = new ImportActivityWidget(db_path_, library_page_);
+    layout->addWidget(import_activity_);
+    statusBar()->addPermanentWidget(import_activity_->status_pill());
+    connect(import_activity_, &ImportActivityWidget::library_changed, this, [this]() {
+        if (import_reload_timer_ != nullptr) {
+            import_reload_timer_->start();
+        }
+    });
+    connect(import_activity_, &ImportActivityWidget::status_message, this,
+            [this](const QString& msg) { statusBar()->showMessage(msg, 5000); });
+
     workspace_tabs_->set_library_page(library_page_, QStringLiteral("Library"));
     map_tab_ = new TopicMapTab(db_path_, workspace_tabs_);
     workspace_tabs_->set_map_page(map_tab_, QStringLiteral("Map"));
@@ -1003,6 +1026,20 @@ void MainWindow::setup_ui() {
 void MainWindow::setup_menu_bar() {
     file_menu_ = menuBar()->addMenu(QStringLiteral("&File"));
 
+    QAction* import_pdfs_act = file_menu_->addAction(QStringLiteral("Import PDFs..."));
+    import_pdfs_act->setToolTip(QStringLiteral("Copy selected PDF/DjVu files into your library"));
+    connect(import_pdfs_act, &QAction::triggered, this, &MainWindow::import_pdfs_dialog);
+
+    QAction* import_folder_act = file_menu_->addAction(QStringLiteral("Import Folder..."));
+    import_folder_act->setToolTip(QStringLiteral("Copy PDF/DjVu files from a folder into your library"));
+    connect(import_folder_act, &QAction::triggered, this, &MainWindow::import_folder_dialog);
+
+    QAction* sync_inbox_act = file_menu_->addAction(QStringLiteral("Sync Inbox Now"));
+    sync_inbox_act->setToolTip(QStringLiteral("Move and rename new papers waiting in your Inbox folder"));
+    connect(sync_inbox_act, &QAction::triggered, this, &MainWindow::sync_inbox);
+
+    file_menu_->addSeparator();
+
     QAction* open_act = file_menu_->addAction(QStringLiteral("Open Selected PDF"));
     connect(open_act, &QAction::triggered, this, &MainWindow::open_selected_paper);
 
@@ -1048,151 +1085,30 @@ void MainWindow::setup_menu_bar() {
 
     settings_menu_ = menuBar()->addMenu(QStringLiteral("&Settings"));
 
-    theme_menu_ = settings_menu_->addMenu(QStringLiteral("Theme"));
-    auto* theme_group = new QActionGroup(theme_menu_);
-    theme_group->setExclusive(true);
+    QAction* prefs_act = settings_menu_->addAction(QStringLiteral("Preferences..."));
+    prefs_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
+    connect(prefs_act, &QAction::triggered, this, &MainWindow::open_settings_dialog);
+}
 
-    theme_auto_action_ = theme_menu_->addAction(QStringLiteral("Auto (Follow System)"));
-    theme_auto_action_->setCheckable(true);
-    theme_group->addAction(theme_auto_action_);
-    connect(theme_auto_action_, &QAction::triggered, this,
-            [this]() { set_theme_id(QStringLiteral("auto")); });
-
-    theme_native_action_ = theme_menu_->addAction(QStringLiteral("Native OS"));
-    theme_native_action_->setCheckable(true);
-    theme_group->addAction(theme_native_action_);
-    connect(theme_native_action_, &QAction::triggered, this,
-            [this]() { set_theme_id(QStringLiteral("native")); });
-
-    theme_menu_->addSeparator();
-
-    theme_id_actions_.clear();
-    for (const ThemeDescriptor& desc : ThemeManager::instance().available_themes()) {
-        QAction* act = theme_menu_->addAction(desc.name);
-        act->setCheckable(true);
-        theme_group->addAction(act);
-        theme_id_actions_.emplace_back(desc.id, act);
-
-        const QString id_copy = desc.id;
-        connect(act, &QAction::triggered, this, [this, id_copy]() { set_theme_id(id_copy); });
-    }
-    sync_theme_menu_checks();
-
-    theme_menu_->addSeparator();
-    QAction* reload_theme_act = theme_menu_->addAction(QStringLiteral("Reload Theme Files"));
-    reload_theme_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
-    connect(reload_theme_act, &QAction::triggered, this, [this]() {
+void MainWindow::setup_shortcuts() {
+    auto* zoom_in = new QShortcut(QKeySequence::ZoomIn, this);
+    connect(zoom_in, &QShortcut::activated, this, [this]() { adjust_zoom(1); });
+    auto* zoom_in_eq = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Equal), this);
+    connect(zoom_in_eq, &QShortcut::activated, this, [this]() { adjust_zoom(1); });
+    auto* zoom_out = new QShortcut(QKeySequence::ZoomOut, this);
+    connect(zoom_out, &QShortcut::activated, this, [this]() { adjust_zoom(-1); });
+    auto* zoom_reset = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), this);
+    connect(zoom_reset, &QShortcut::activated, this, &MainWindow::reset_zoom);
+    auto* reload_theme = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")), this);
+    connect(reload_theme, &QShortcut::activated, this, [this]() {
         if (qApp != nullptr) {
             ThemeManager::instance().reload(*qApp);
             statusBar()->showMessage(
-                QStringLiteral("Reloaded theme: %1")
-                    .arg(ThemeManager::instance().tokens().name),
+                QStringLiteral("Reloaded theme: %1").arg(ThemeManager::instance().tokens().name),
                 2000);
         }
     });
 
-    settings_menu_->addSeparator();
-
-    QAction* api_keys_act = settings_menu_->addAction(QStringLiteral("API Keys..."));
-    connect(api_keys_act, &QAction::triggered, this, &MainWindow::open_api_keys_dialog);
-
-    settings_menu_->addSeparator();
-
-    QAction* open_mode_hdr = settings_menu_->addAction(QStringLiteral("PDF Open Default"));
-    open_mode_hdr->setEnabled(false);
-
-    auto* open_mode_group = new QActionGroup(settings_menu_);
-    open_mode_group->setExclusive(true);
-
-    struct OpenModeDef {
-        PdfOpenMode mode;
-        const char* label;
-    };
-    constexpr std::array<OpenModeDef, 2> kOpenModes{{
-        {PdfOpenMode::InApp, "Open in New Tab (In-App)"},
-        {PdfOpenMode::External, "Open in External Viewer"},
-    }};
-
-    for (std::size_t i = 0; i < kOpenModes.size(); ++i) {
-        QAction* act = settings_menu_->addAction(QString::fromLatin1(kOpenModes[i].label));
-        act->setCheckable(true);
-        act->setChecked(settings_.pdf_open_mode == kOpenModes[i].mode);
-        open_mode_group->addAction(act);
-        pdf_open_actions_[i] = act;
-
-        const PdfOpenMode mode = kOpenModes[i].mode;
-        connect(act, &QAction::triggered, this, [this, mode]() { set_pdf_open_mode(mode); });
-    }
-
-    settings_menu_->addSeparator();
-
-    QAction* color_hdr = settings_menu_->addAction(QStringLiteral("PDF Reading Tone"));
-    color_hdr->setEnabled(false);
-
-    auto* color_group = new QActionGroup(settings_menu_);
-    color_group->setExclusive(true);
-
-    struct ColorDef {
-        PdfColorMode mode;
-        const char* label;
-    };
-    constexpr std::array<ColorDef, 3> kColorModes{{
-        {PdfColorMode::Normal, "PDF Tone: Normal"},
-        {PdfColorMode::Sepia, "PDF Tone: Warm Sepia"},
-        {PdfColorMode::Dark, "PDF Tone: Dark Reading"},
-    }};
-
-    for (std::size_t i = 0; i < kColorModes.size(); ++i) {
-        QAction* act = settings_menu_->addAction(QString::fromLatin1(kColorModes[i].label));
-        act->setCheckable(true);
-        act->setChecked(settings_.pdf_color_mode == kColorModes[i].mode);
-        color_group->addAction(act);
-        pdf_color_actions_[i] = act;
-
-        const PdfColorMode mode = kColorModes[i].mode;
-        connect(act, &QAction::triggered, this, [this, mode]() { set_pdf_color_mode(mode, true); });
-    }
-
-    settings_menu_->addSeparator();
-
-    auto* zoom_row = new QWidget(settings_menu_);
-    zoom_row->setObjectName(QStringLiteral("settingsZoomRow"));
-    auto* zoom_layout = new QHBoxLayout(zoom_row);
-    zoom_layout->setContentsMargins(12, 4, 12, 4);
-    zoom_layout->setSpacing(8);
-
-    zoom_menu_label_ = new QLabel(QStringLiteral("Zoom level:"), zoom_row);
-    zoom_spin_ = new QSpinBox(zoom_row);
-    zoom_spin_->setRange(AppSettings::kMinZoomLevel, AppSettings::kMaxZoomLevel);
-    zoom_spin_->setValue(settings_.zoom_level);
-    zoom_spin_->setToolTip(QStringLiteral("0 = factory normal; +3 = 3 steps larger"));
-
-    zoom_layout->addWidget(zoom_menu_label_);
-    zoom_layout->addWidget(zoom_spin_);
-
-    auto* zoom_action = new QWidgetAction(settings_menu_);
-    zoom_action->setDefaultWidget(zoom_row);
-    settings_menu_->addAction(zoom_action);
-
-    connect(zoom_spin_, &QSpinBox::valueChanged, this, [this](int val) {
-        set_zoom_level(val, true);
-    });
-
-    QAction* zoom_in_act = settings_menu_->addAction(QStringLiteral("Zoom In"));
-    zoom_in_act->setShortcuts(
-        {QKeySequence::ZoomIn, QKeySequence(Qt::CTRL | Qt::Key_Equal)});
-    connect(zoom_in_act, &QAction::triggered, this, [this]() { adjust_zoom(1); });
-
-    QAction* zoom_out_act = settings_menu_->addAction(QStringLiteral("Zoom Out"));
-    zoom_out_act->setShortcut(QKeySequence::ZoomOut);
-    connect(zoom_out_act, &QAction::triggered, this, [this]() { adjust_zoom(-1); });
-
-    QAction* reset_act = settings_menu_->addAction(QStringLiteral("Reset Zoom to Normal"));
-    reset_act->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_0));
-    connect(reset_act, &QAction::triggered, this, &MainWindow::reset_zoom);
-}
-
-void MainWindow::setup_shortcuts() {
     auto* focus_search = new QShortcut(QKeySequence(QStringLiteral("Ctrl+F")), this);
     connect(focus_search, &QShortcut::activated, this, [this]() {
         if (workspace_tabs_->currentIndex() > 0) {
@@ -1641,6 +1557,71 @@ void MainWindow::capture_layout_into_settings() {
             }
         }
         settings_.active_tab_index = workspace_tabs_->currentIndex();
+    }
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
+    if (event->mimeData() != nullptr && event->mimeData()->hasUrls()) {
+        for (const QUrl& url : event->mimeData()->urls()) {
+            if (!url.isLocalFile()) {
+                continue;
+            }
+            const QFileInfo fi(url.toLocalFile());
+            const QString ext = fi.suffix().toLower();
+            if (fi.isDir() || ext == QLatin1String("pdf") || ext == QLatin1String("djvu") ||
+                ext == QLatin1String("djv")) {
+                event->acceptProposedAction();
+                return;
+            }
+        }
+    }
+    QMainWindow::dragEnterEvent(event);
+}
+
+void MainWindow::dropEvent(QDropEvent* event) {
+    QStringList paths;
+    if (event->mimeData() != nullptr && event->mimeData()->hasUrls()) {
+        for (const QUrl& url : event->mimeData()->urls()) {
+            if (!url.isLocalFile()) {
+                continue;
+            }
+            const QString local = url.toLocalFile();
+            const QFileInfo fi(local);
+            const QString ext = fi.suffix().toLower();
+            if (fi.isDir() || ext == QLatin1String("pdf") || ext == QLatin1String("djvu") ||
+                ext == QLatin1String("djv")) {
+                paths.push_back(local);
+            }
+        }
+    }
+    if (!paths.isEmpty() && import_activity_ != nullptr) {
+        import_activity_->import_paths(paths, /*move_files=*/false);
+        event->acceptProposedAction();
+        return;
+    }
+    QMainWindow::dropEvent(event);
+}
+
+void MainWindow::import_pdfs_dialog() {
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this, QStringLiteral("Import PDFs / DjVu (Copy to Library)"), QString(),
+        QStringLiteral("Papers (*.pdf *.djvu *.djv);;All Files (*)"));
+    if (!files.isEmpty() && import_activity_ != nullptr) {
+        import_activity_->import_paths(files, /*move_files=*/false);
+    }
+}
+
+void MainWindow::import_folder_dialog() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("Import Folder (Copy to Library)"));
+    if (!dir.isEmpty() && import_activity_ != nullptr) {
+        import_activity_->import_paths({dir}, /*move_files=*/false);
+    }
+}
+
+void MainWindow::sync_inbox() {
+    if (import_activity_ != nullptr) {
+        import_activity_->sync_inbox();
     }
 }
 
@@ -3612,6 +3593,27 @@ void MainWindow::toggle_filter_popover() {
     add_filter_btn_->setChecked(true);
     filter_popover_->open_for_query(
         add_filter_btn_, search_edit_->text().toUtf8().toStdString());
+}
+
+void MainWindow::open_settings_dialog() {
+    SettingsDialog dialog(settings_, this);
+    connect(&dialog, &SettingsDialog::theme_id_selected, this, &MainWindow::set_theme_id);
+    connect(&dialog, &SettingsDialog::reload_themes_requested, this, [this]() {
+        if (qApp != nullptr) {
+            ThemeManager::instance().reload(*qApp);
+            statusBar()->showMessage(
+                QStringLiteral("Reloaded theme: %1").arg(ThemeManager::instance().tokens().name),
+                2000);
+        }
+    });
+    connect(&dialog, &SettingsDialog::zoom_level_changed, this,
+            [this](int val) { set_zoom_level(val, true); });
+    connect(&dialog, &SettingsDialog::pdf_open_mode_changed, this, &MainWindow::set_pdf_open_mode);
+    connect(&dialog, &SettingsDialog::pdf_color_mode_changed, this,
+            [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });
+    if (dialog.exec() == QDialog::Accepted) {
+        statusBar()->showMessage(QStringLiteral("Saved settings."), 3000);
+    }
 }
 
 void MainWindow::open_api_keys_dialog() {

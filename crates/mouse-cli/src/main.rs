@@ -1,4 +1,6 @@
-use clap::{Parser, Subcommand};
+mod import_pipeline;
+
+use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use mouse_core::{
@@ -237,6 +239,81 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Import one or more PDF/DjVu files or folders into the managed library (copies by default)
+    Import {
+        /// One or more files or folders to import (supports ~ expansion)
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+
+        /// Transfer mode: copy (default for explicit imports) or move
+        #[arg(long, value_enum, default_value_t = CliImportMode::Copy)]
+        mode: CliImportMode,
+
+        /// Rename imported files using the configured filename template
+        #[arg(long, default_value_t = true)]
+        rename: bool,
+
+        /// Skip automatic online enrichment and embeddings
+        #[arg(long)]
+        no_enrich: bool,
+
+        /// Emit JSON-lines progress events (queued, added, enriched, embedded, duplicate, needs_review)
+        #[arg(long)]
+        progress_json: bool,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Watch the configured Inbox folder and move/rename incoming papers into the library
+    Watch {
+        /// Run a single sweep of the Inbox folder and exit
+        #[arg(long)]
+        once: bool,
+
+        /// Polling interval in seconds (default: 2)
+        #[arg(long, default_value_t = 2)]
+        interval_secs: u64,
+
+        /// Emit JSON-lines progress events
+        #[arg(long)]
+        progress_json: bool,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// View or update ~/.mouse/config.json (library folder, Inbox folder, naming template)
+    Config {
+        /// Create ~/.mouse/config.json with defaults and ensure folders exist
+        #[arg(long)]
+        init: bool,
+
+        /// Set library directory (e.g. ~/Mouseion)
+        #[arg(long)]
+        library_dir: Option<String>,
+
+        /// Set watched Inbox directory (e.g. ~/Mouseion/Inbox)
+        #[arg(long)]
+        inbox_dir: Option<String>,
+
+        /// Set filename template (supports {author}, {year}, {title})
+        #[arg(long)]
+        template: Option<String>,
+
+        /// Enable or disable automatic enrichment on import/watch
+        #[arg(long)]
+        auto_enrich: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliImportMode {
+    Copy,
+    Move,
 }
 
 fn open_db(custom_path: Option<&Path>) -> Result<Database, Box<dyn std::error::Error>> {
@@ -859,6 +936,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+
+        Commands::Import {
+            paths,
+            mode,
+            rename,
+            no_enrich,
+            progress_json,
+            db,
+        } => {
+            let cfg = mouse_core::load_config();
+            cfg.ensure_dirs()?;
+            let database = open_db(db.as_deref())?;
+            let engine = Arc::new(MetadataEngine::new(database.clone()));
+            let files = import_pipeline::discover_document_files(&paths, false);
+            let import_mode = match mode {
+                CliImportMode::Copy => mouse_core::ImportMode::Copy,
+                CliImportMode::Move => mouse_core::ImportMode::Move,
+            };
+            let opts = import_pipeline::ImportOptions {
+                mode: import_mode,
+                rename,
+                enrich: !no_enrich && cfg.auto_enrich,
+                json_mode: progress_json,
+                from_inbox: false,
+            };
+            let summary =
+                import_pipeline::import_files(&files, &cfg, &database, &engine, &opts).await?;
+            if !progress_json {
+                println!(
+                    "\n{} Import complete: {} added, {} enriched, {} embedded, {} duplicate, {} needs review.",
+                    "✓".green().bold(),
+                    summary.added,
+                    summary.enriched,
+                    summary.embedded,
+                    summary.duplicates,
+                    summary.needs_review
+                );
+            }
+        }
+
+        Commands::Watch {
+            once,
+            interval_secs,
+            progress_json,
+            db,
+        } => {
+            let cfg = mouse_core::load_config();
+            let database = open_db(db.as_deref())?;
+            let engine = Arc::new(MetadataEngine::new(database.clone()));
+            if !progress_json {
+                println!(
+                    "{} Watching Inbox: {} → {}",
+                    "🐭 Mouse:".cyan().bold(),
+                    cfg.resolved_inbox_dir().display(),
+                    cfg.resolved_library_dir().display()
+                );
+            }
+            import_pipeline::watch_inbox(
+                &cfg,
+                &database,
+                &engine,
+                once,
+                interval_secs,
+                progress_json,
+            )
+            .await?;
+        }
+
+        Commands::Config {
+            init,
+            library_dir,
+            inbox_dir,
+            template,
+            auto_enrich,
+        } => {
+            let mut cfg = mouse_core::load_config();
+            let mut dirty = init;
+            if let Some(dir) = library_dir {
+                cfg.library_dir = dir;
+                dirty = true;
+            }
+            if let Some(dir) = inbox_dir {
+                cfg.inbox_dir = dir;
+                dirty = true;
+            }
+            if let Some(tpl) = template {
+                cfg.filename_template = tpl;
+                dirty = true;
+            }
+            if let Some(flag) = auto_enrich {
+                cfg.auto_enrich = flag;
+                dirty = true;
+            }
+            if dirty {
+                mouse_core::save_config(&cfg)?;
+                cfg.ensure_dirs()?;
+            }
+            println!(
+                "# {}\n{}",
+                mouse_core::default_config_path().display(),
+                serde_json::to_string_pretty(&cfg)?
+            );
         }
     }
 

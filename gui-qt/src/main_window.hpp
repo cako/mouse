@@ -23,6 +23,8 @@
 
 class QAction;
 class QCloseEvent;
+class QDragEnterEvent;
+class QDropEvent;
 class QFrame;
 class QLabel;
 class QLineEdit;
@@ -40,6 +42,7 @@ class QToolButton;
 
 namespace mouse {
 
+class ImportActivityWidget;
 class PaperDetailsWidget;
 class PaperReferencesWidget;
 class PaperTableModel;
@@ -63,12 +66,17 @@ public:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void moveEvent(QMoveEvent* event) override;
 
 private slots:
     void run_query(bool immediate_sync = false);
+    void import_pdfs_dialog();
+    void import_folder_dialog();
+    void sync_inbox();
     void reload_database();
     void open_selected_paper();
     void close_current_tab();
@@ -156,6 +164,7 @@ private:
     void filter_by_keyword(const QString& keyword);
     void filter_by_title(const QString& title);
     void open_api_keys_dialog();
+    void open_settings_dialog();
     void update_chip_bar();
     void trigger_autocomplete(bool manual_trigger);
     void toggle_filter_popover();
@@ -263,6 +272,8 @@ private:
     QThreadPool* search_pool_ = nullptr;
     QTimer* search_timer_ = nullptr;
     QTimer* layout_save_timer_ = nullptr;
+    QTimer* import_reload_timer_ = nullptr;
+    ImportActivityWidget* import_activity_ = nullptr;
     QHash<QWidget*, QPointer<QWidget>> pdf_tab_return_target_;
 };
 

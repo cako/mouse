@@ -2286,6 +2286,7 @@ pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
     const SINGLE_CHUNK_MAX_CHARS: usize = 20_000;
     const MULTI_CHUNK_SIZE: usize = 18_000;
     const MULTI_CHUNK_OVERLAP: usize = 1_500;
+    const MIN_TRAILING_CHUNK_CHARS: usize = 3_000;
     const MAX_BODY_CHUNKS: usize = 64;
 
     let mut overview = format!("Title: {}\nAuthors: {}\n", doc.title, doc.display_authors());
@@ -2342,7 +2343,12 @@ pub fn prepare_document_chunks(doc: &Document) -> Vec<String> {
     let mut start = 0usize;
     let mut body_idx = 1usize;
     while start < body_chars.len() && body_idx <= MAX_BODY_CHUNKS {
-        let end = (start + MULTI_CHUNK_SIZE).min(body_chars.len());
+        let mut end = (start + MULTI_CHUNK_SIZE).min(body_chars.len());
+        // Avoid emitting a tiny trailing stub chunk: if what remains after `end` is small,
+        // fold it into this chunk instead of creating a separate mostly-overlap chunk.
+        if end < body_chars.len() && body_chars.len() - end < MIN_TRAILING_CHUNK_CHARS {
+            end = body_chars.len();
+        }
         let slice: String = body_chars[start..end].iter().collect();
         let clean_slice = slice.trim();
         if !clean_slice.is_empty() {

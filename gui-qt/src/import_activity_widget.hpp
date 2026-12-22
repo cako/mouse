@@ -1,0 +1,84 @@
+#pragma once
+
+#include <QHash>
+#include <QString>
+#include <QStringList>
+#include <QWidget>
+#include <filesystem>
+
+class QLabel;
+class QProcess;
+class QPushButton;
+class QTableWidget;
+class QToolButton;
+
+namespace mouse {
+
+/// Compact status-bar pill + expandable drawer that runs `mouse import` / `mouse watch --once`
+/// via QProcess and streams `--progress-json` events into the 4-stage model:
+/// Queued -> Added -> Enriched -> Embedded (plus Duplicate / Needs Review).
+class ImportActivityWidget final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit ImportActivityWidget(std::filesystem::path db_path, QWidget* parent = nullptr);
+    ~ImportActivityWidget() override;
+
+    /// Returns the pill button suitable for adding as a permanent statusBar widget.
+    [[nodiscard]] QToolButton* status_pill() const noexcept { return status_pill_; }
+
+    /// Import explicit files or folders (copy by default).
+    void import_paths(const QStringList& paths, bool move_files = false);
+
+    /// Sweep the configured Inbox folder once (move + rename).
+    void sync_inbox();
+
+signals:
+    /// Emitted when papers have been added, enriched, embedded, or the map updated.
+    void library_changed();
+    /// Emitted with short human-readable status updates.
+    void status_message(const QString& message);
+
+private:
+    enum class Stage {
+        Queued,
+        Added,
+        Enriched,
+        Embedded,
+        Duplicate,
+        NeedsReview,
+    };
+
+    struct RowState {
+        int row = -1;
+        Stage stage = Stage::Queued;
+        QString label;
+        QString detail;
+    };
+
+    void setup_ui();
+    void start_cli(const QStringList& args, const QString& start_msg);
+    void handle_stdout_chunk();
+    void handle_json_line(const QByteArray& line);
+    void upsert_row(const QString& key, Stage stage, const QString& label, const QString& detail);
+    void update_summary_pill();
+    void toggle_drawer();
+    void clear_finished();
+    [[nodiscard]] static QString resolve_mouse_cli();
+    [[nodiscard]] static QString stage_label(Stage stage);
+    [[nodiscard]] static Stage parse_stage(const QString& raw);
+
+    std::filesystem::path db_path_;
+    QToolButton* status_pill_ = nullptr;
+    QLabel* header_label_ = nullptr;
+    QPushButton* clear_btn_ = nullptr;
+    QPushButton* close_btn_ = nullptr;
+    QTableWidget* table_ = nullptr;
+    QProcess* process_ = nullptr;
+    QByteArray stdout_buffer_;
+    QHash<QString, RowState> rows_;
+    bool running_ = false;
+    bool map_updated_ = false;
+};
+
+}  // namespace mouse

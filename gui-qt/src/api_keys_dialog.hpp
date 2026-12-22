@@ -24,8 +24,13 @@ class ApiKeysDialog final : public QDialog {
     Q_OBJECT
 
 public:
-    explicit ApiKeysDialog(QWidget* parent = nullptr, bool allow_keyring = true);
+    explicit ApiKeysDialog(QWidget* parent = nullptr,
+                           bool allow_keyring = true,
+                           bool embedded = false);
     ~ApiKeysDialog() override;
+
+    /// Persists any non-empty key typed into the input fields. Returns false on error.
+    bool save_pending_keys();
 
 private:
     struct ServiceTabUi {
@@ -66,6 +71,7 @@ private:
     void on_save_clicked();
 
     bool allow_keyring_ = true;
+    bool embedded_ = false;
     GeminiClient* client_ = nullptr;
     QLabel* backend_label_ = nullptr;
     QTabWidget* tabs_ = nullptr;

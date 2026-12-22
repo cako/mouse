@@ -4613,6 +4613,7 @@ dependencies = [
  "indicatif",
  "mouse-core",
  "mouse-mcp",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

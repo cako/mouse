@@ -93,8 +93,12 @@ add_executable(mouse-qt
     src/api_keys_dialog.cpp
     src/doi_crossref_dialog.hpp
     src/doi_crossref_dialog.cpp
+    src/import_activity_widget.hpp
+    src/import_activity_widget.cpp
     src/main_window.hpp
     src/main_window.cpp
+    src/settings_dialog.hpp
+    src/settings_dialog.cpp
     src/merge_papers_dialog.hpp
     src/merge_papers_dialog.cpp
     src/djvu_document.hpp

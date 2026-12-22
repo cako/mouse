@@ -15,10 +15,11 @@ mouse-core = { path = "../mouse-core", features = ["keyring"] }
 mouse-mcp = { path = "../mouse-mcp" }
 clap = { version = "4.5", features = ["derive"] }
 indicatif = { version = "0.17", features = ["rayon"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
 walkdir = "2.5"
 colored = "2.1"
+serde.workspace = true
 serde_json.workspace = true

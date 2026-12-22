@@ -1,6 +1,7 @@
 pub mod arxiv;
 pub mod bibtex;
 pub mod citation_parser;
+pub mod config;
 pub mod crossref;
 pub mod db;
 pub mod duplicates;
@@ -35,6 +36,11 @@ pub use text_utils::{
 };
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};
+pub use config::{
+    copy_or_move_file, default_config_path, format_canonical_filename, is_ready_for_inbox_ingest,
+    load_config, load_config_from, resolve_collision_safe_path, sanitize_filename_segment,
+    save_config, save_config_to, ImportMode, MouseConfig,
+};
 pub use db::Database;
 pub use duplicates::{
     find_duplicate_candidates, DuplicateCandidate, DuplicateKind, DuplicateStatus,

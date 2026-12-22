@@ -35,10 +35,18 @@ namespace {
 
 }  // namespace
 
-ApiKeysDialog::ApiKeysDialog(QWidget* parent, bool allow_keyring)
-    : QDialog(parent), allow_keyring_(allow_keyring), client_(new GeminiClient(this)) {
+ApiKeysDialog::ApiKeysDialog(QWidget* parent, bool allow_keyring, bool embedded)
+    : QDialog(parent),
+      allow_keyring_(allow_keyring),
+      embedded_(embedded),
+      client_(new GeminiClient(this)) {
     setWindowTitle(QStringLiteral("API Keys"));
-    setModal(true);
+    if (embedded_) {
+        setWindowFlags(Qt::Widget);
+        setModal(false);
+    } else {
+        setModal(true);
+    }
     setup_ui();
     refresh_all_tabs();
 }
@@ -51,7 +59,11 @@ ApiKeysDialog::~ApiKeysDialog() {
 
 void ApiKeysDialog::setup_ui() {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(16, 16, 16, 16);
+    if (embedded_) {
+        root->setContentsMargins(0, 0, 0, 0);
+    } else {
+        root->setContentsMargins(16, 16, 16, 16);
+    }
     root->setSpacing(10);
 
     auto* intro = new QLabel(
@@ -158,12 +170,19 @@ void ApiKeysDialog::setup_ui() {
     btn_row->addWidget(test_btn_);
     btn_row->addWidget(clear_btn_);
     btn_row->addStretch(1);
-    btn_row->addWidget(cancel_btn_);
-    btn_row->addWidget(save_btn_);
+    if (embedded_) {
+        cancel_btn_->hide();
+        save_btn_->hide();
+    } else {
+        btn_row->addWidget(cancel_btn_);
+        btn_row->addWidget(save_btn_);
+    }
     root->addLayout(btn_row);
 
-    resize(660, 480);
-    setMinimumWidth(520);
+    if (!embedded_) {
+        resize(660, 480);
+        setMinimumWidth(520);
+    }
 }
 
 QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
@@ -523,7 +542,7 @@ void ApiKeysDialog::on_clear_all_clicked() {
     refresh_all_tabs();
 }
 
-void ApiKeysDialog::on_save_clicked() {
+bool ApiKeysDialog::save_pending_keys() {
     for (ServiceTabUi& tab : service_tabs_) {
         const QString val = tab.key_edit->text().trimmed();
         if (val.isEmpty()) {
@@ -539,10 +558,19 @@ void ApiKeysDialog::on_save_clicked() {
                 QStringLiteral("Failed to save %1 key: %2")
                     .arg(SecretStore::service_display_name(tab.service), res.error()));
             feedback_label_->show();
-            return;
+            return false;
         }
+        tab.key_edit->clear();
+        tab.label_edit->clear();
     }
-    accept();
+    refresh_all_tabs();
+    return true;
+}
+
+void ApiKeysDialog::on_save_clicked() {
+    if (save_pending_keys()) {
+        accept();
+    }
 }
 
 }  // namespace mouse
