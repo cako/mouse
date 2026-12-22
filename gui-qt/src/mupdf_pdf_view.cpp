@@ -1720,9 +1720,10 @@ void MuPdfView::show_link_preview_now() {
     const double target_logical_w = std::clamp(avail_w * 0.82, 880.0, 1320.0);
     const double scale_for_width = target_logical_w / pt_sz.width();
     const double min_readable_scale = 1.75 * (dpi / 72.0);
-    const double preview_scale = std::clamp(std::max(scale_for_width, min_readable_scale),
-                                            1.75,
-                                            std::min(3.0, (avail_w - 32.0) / pt_sz.width()));
+    const double max_scale = std::max(0.25, std::min(3.0, (avail_w - 32.0) / pt_sz.width()));
+    const double min_scale = std::min(1.75, max_scale);
+    const double preview_scale =
+        std::clamp(std::max(scale_for_width, min_readable_scale), min_scale, max_scale);
 
     int pw = std::max(1, static_cast<int>(std::lround(pt_sz.width() * preview_scale * dpr)));
     int ph = std::max(1, static_cast<int>(std::lround(pt_sz.height() * preview_scale * dpr)));

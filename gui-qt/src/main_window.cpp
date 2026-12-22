@@ -20,6 +20,7 @@
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QFontMetrics>
 #include <QFrame>
@@ -66,11 +67,12 @@ namespace mouse {
 
 namespace {
 
-constexpr std::array<int, 4> kPersistentColumns{{
+constexpr std::array<int, 5> kPersistentColumns{{
     PaperTableModel::ColYear,
     PaperTableModel::ColAuthors,
     PaperTableModel::ColTitle,
     PaperTableModel::ColVenue,
+    PaperTableModel::ColAdded,
 }};
 
 constexpr SearchField kDefaultLibrarySearchFields =
@@ -723,6 +725,7 @@ void MainWindow::setup_ui() {
     header->setSectionResizeMode(PaperTableModel::ColAuthors, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColTitle, QHeaderView::Interactive);
     header->setSectionResizeMode(PaperTableModel::ColVenue, QHeaderView::Interactive);
+    header->setSectionResizeMode(PaperTableModel::ColAdded, QHeaderView::Interactive);
     header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     header->setStretchLastSection(true);
     table_view_->setColumnWidth(PaperTableModel::ColSimilarity, 108);
@@ -733,6 +736,7 @@ void MainWindow::setup_ui() {
     table_view_->setColumnWidth(PaperTableModel::ColAuthors, 180);
     table_view_->setColumnWidth(PaperTableModel::ColTitle, 440);
     table_view_->setColumnWidth(PaperTableModel::ColVenue, 140);
+    table_view_->setColumnWidth(PaperTableModel::ColAdded, 136);
     header->setSortIndicatorShown(false);
 
     right_splitter_ = new QSplitter(Qt::Vertical, main_splitter_);
@@ -969,6 +973,10 @@ void MainWindow::setup_ui() {
                 reload_database();
                 select_paper_by_id(doc_id);
                 statusBar()->showMessage(QStringLiteral("Saved metadata changes"), 3000);
+            });
+    connect(details_widget_, &PaperDetailsWidget::mark_resolved_requested, this,
+            [this](const QString& doc_id) {
+                mark_documents_resolved({doc_id.toUtf8().toStdString()}, doc_id);
             });
     connect(details_widget_, &PaperDetailsWidget::status_message, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 2500); });
@@ -1510,6 +1518,11 @@ void MainWindow::apply_zoom(bool show_status) {
     if (table_view_->columnWidth(PaperTableModel::ColYear) < min_year_w) {
         table_view_->setColumnWidth(PaperTableModel::ColYear, min_year_w);
     }
+    const int min_added_w =
+        std::max(120, fm.horizontalAdvance(QStringLiteral("2026-12-31 23:59")) + 24);
+    if (table_view_->columnWidth(PaperTableModel::ColAdded) < min_added_w) {
+        table_view_->setColumnWidth(PaperTableModel::ColAdded, min_added_w);
+    }
 
     if (show_status) {
         statusBar()->showMessage(
@@ -1534,6 +1547,15 @@ void MainWindow::restore_layout() {
         for (std::size_t i = 0; i < kPersistentColumns.size(); ++i) {
             table_view_->setColumnWidth(kPersistentColumns[i],
                                         std::max(32, settings_.column_widths[i]));
+        }
+    } else if (settings_.column_widths.size() == 4) {
+        for (std::size_t i = 0; i < 4; ++i) {
+            int col_w = std::max(32, settings_.column_widths[i]);
+            // Previously Venue was the stretched last column, so reclaim space for Added.
+            if (kPersistentColumns[i] == PaperTableModel::ColVenue) {
+                col_w = std::min(col_w, 160);
+            }
+            table_view_->setColumnWidth(kPersistentColumns[i], col_w);
         }
     }
 
@@ -2446,15 +2468,39 @@ void MainWindow::delete_selected_papers() {
     const int first_row = rows.front();
     std::vector<std::string> doc_ids;
     std::vector<QString> titles;
+    std::vector<QString> file_paths;
+    std::unordered_set<std::string> seen_paths;
     doc_ids.reserve(rows.size());
     titles.reserve(rows.size());
+    auto add_existing_path = [&](const QString& raw_path) {
+        const QString resolved = expand_home_path(raw_path.trimmed());
+        if (resolved.isEmpty()) {
+            return;
+        }
+        const std::string key = resolved.toUtf8().toStdString();
+        if (!seen_paths.insert(key).second) {
+            return;
+        }
+        if (QFileInfo::exists(resolved)) {
+            file_paths.push_back(resolved);
+        }
+    };
     for (int row : rows) {
         const Paper* paper = model_->paper_at(row);
         if (paper == nullptr || paper->id.isEmpty()) {
             continue;
         }
-        doc_ids.push_back(paper->id.toUtf8().toStdString());
+        const std::string id_utf8 = paper->id.toUtf8().toStdString();
+        doc_ids.push_back(id_utf8);
         titles.push_back(paper->title.trimmed().isEmpty() ? paper->id : paper->title.trimmed());
+        const std::vector<PaperFile> attached = db_->get_paper_files(id_utf8);
+        if (!attached.empty()) {
+            for (const PaperFile& pf : attached) {
+                add_existing_path(pf.path);
+            }
+        } else {
+            add_existing_path(paper->file_path);
+        }
     }
     if (doc_ids.empty()) {
         return;
@@ -2467,7 +2513,7 @@ void MainWindow::delete_selected_papers() {
         msg.setText(QStringLiteral("Remove \"%1\" from the Mouse database?").arg(titles.front()));
         msg.setInformativeText(QStringLiteral(
             "This removes its metadata, references, embeddings, and search index entry from the "
-            "database.\n\nNo files on disk will be deleted."));
+            "database.\n\nBy default, files on disk are kept."));
     } else {
         msg.setText(
             QStringLiteral("Remove %1 selected papers from the Mouse database?").arg(doc_ids.size()));
@@ -2482,17 +2528,27 @@ void MainWindow::delete_selected_papers() {
         msg.setInformativeText(
             preview.join(QLatin1Char('\n')) +
             QStringLiteral("\n\nThis removes their metadata, references, embeddings, and search "
-                           "index entries from the database.\nNo files on disk will be deleted."));
+                           "index entries from the database.\nBy default, files on disk are kept."));
     }
     QPushButton* remove_btn =
         msg.addButton(QStringLiteral("Remove from Database"), QMessageBox::DestructiveRole);
+    QPushButton* delete_file_btn = nullptr;
+    if (!file_paths.empty()) {
+        const QString del_label =
+            (file_paths.size() == 1)
+                ? QStringLiteral("Remove && Delete File")
+                : QStringLiteral("Remove && Delete %1 Files").arg(file_paths.size());
+        delete_file_btn = msg.addButton(del_label, QMessageBox::DestructiveRole);
+    }
     QPushButton* cancel_btn = msg.addButton(QMessageBox::Cancel);
     msg.setDefaultButton(cancel_btn);
     msg.setEscapeButton(cancel_btn);
     msg.exec();
-    if (msg.clickedButton() != remove_btn) {
+    QAbstractButton* clicked = msg.clickedButton();
+    if (clicked != remove_btn && (delete_file_btn == nullptr || clicked != delete_file_btn)) {
         return;
     }
+    const bool trash_files = (delete_file_btn != nullptr && clicked == delete_file_btn);
 
     const auto del_res = Database::delete_documents(db_path_, doc_ids);
     if (!del_res) {
@@ -2515,6 +2571,28 @@ void MainWindow::delete_selected_papers() {
         }
     }
 
+    int trashed_count = 0;
+    QStringList trash_errors;
+    if (trash_files) {
+        for (const QString& path : file_paths) {
+            if (!QFileInfo::exists(path)) {
+                continue;
+            }
+            if (QFile::moveToTrash(path)) {
+                ++trashed_count;
+            } else {
+                trash_errors.append(path);
+            }
+        }
+        if (!trash_errors.isEmpty()) {
+            QMessageBox::warning(
+                this, QStringLiteral("Some Files Could Not Be Deleted"),
+                QStringLiteral("The paper was removed from the database, but the following "
+                               "file(s) could not be moved to Trash:\n\n%1")
+                    .arg(trash_errors.join(QLatin1Char('\n'))));
+        }
+    }
+
     std::erase_if(settings_.pdf_positions, [&del_set](const auto& entry) {
         const std::string& key = entry.first;
         const std::size_t sep = key.find("::");
@@ -2533,13 +2611,31 @@ void MainWindow::delete_selected_papers() {
         update_merge_action_state();
     }
 
-    if (doc_ids.size() == 1) {
-        statusBar()->showMessage(
-            QStringLiteral("Removed \"%1\" from database").arg(titles.front()), 5000);
+    const int deleted_rows = *del_res;
+    QString status;
+    if (deleted_rows == 0) {
+        status = (doc_ids.size() == 1)
+                     ? QStringLiteral("\"%1\" was already removed from database (refreshed list)")
+                           .arg(titles.front())
+                     : QStringLiteral("Selected papers were already removed from database (refreshed list)");
+    } else if (deleted_rows == 1 && doc_ids.size() == 1) {
+        status = QStringLiteral("Removed \"%1\" from database").arg(titles.front());
     } else {
-        statusBar()->showMessage(
-            QStringLiteral("Removed %1 papers from database").arg(doc_ids.size()), 5000);
+        status = QStringLiteral("Removed %1 of %2 papers from database")
+                     .arg(deleted_rows)
+                     .arg(doc_ids.size());
     }
+    if (trash_files) {
+        if (trashed_count > 0) {
+            status.append(
+                trashed_count == 1
+                    ? QStringLiteral(" and moved 1 file to Trash")
+                    : QStringLiteral(" and moved %1 files to Trash").arg(trashed_count));
+        } else if (trash_errors.isEmpty()) {
+            status.append(QStringLiteral(" (no files moved — already missing)"));
+        }
+    }
+    statusBar()->showMessage(status, 5000);
 }
 
 void MainWindow::open_selected_paper() {
@@ -3540,11 +3636,23 @@ void MainWindow::show_context_menu(const QPoint& pos) {
 
     const std::vector<int> rows = selected_rows();
     if (rows.size() >= 2) {
+        std::vector<std::string> unresolved_ids;
+        for (int r : rows) {
+            if (const Paper* p = model_->paper_at(r);
+                p != nullptr && p->enrichment_status != EnrichmentStatus::Enriched) {
+                unresolved_ids.push_back(p->id.toUtf8().toStdString());
+            }
+        }
         QMenu multi_menu(this);
         QAction* multi_sim_act = multi_menu.addAction(
             QStringLiteral("Find Similar to Selected (%1 papers)").arg(rows.size()));
         QAction* multi_merge_act = multi_menu.addAction(
             QStringLiteral("Merge Selected Papers (%1)...").arg(rows.size()));
+        QAction* multi_resolve_act = nullptr;
+        if (!unresolved_ids.empty()) {
+            multi_resolve_act = multi_menu.addAction(
+                QStringLiteral("Mark Selected as Resolved (%1)").arg(unresolved_ids.size()));
+        }
         multi_menu.addSeparator();
         QAction* multi_del_act = multi_menu.addAction(
             QStringLiteral("Remove Selected from Database (%1)...").arg(rows.size()));
@@ -3553,6 +3661,8 @@ void MainWindow::show_context_menu(const QPoint& pos) {
             show_similar_for_rows(rows);
         } else if (chosen == multi_merge_act) {
             merge_selected_papers();
+        } else if (multi_resolve_act != nullptr && chosen == multi_resolve_act) {
+            mark_documents_resolved(unresolved_ids);
         } else if (chosen == multi_del_act) {
             delete_selected_papers();
         }
@@ -3606,6 +3716,11 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     QAction* cited_by_action =
         menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
+    QAction* mark_resolved_action = nullptr;
+    if (paper->enrichment_status != EnrichmentStatus::Enriched) {
+        menu.addSeparator();
+        mark_resolved_action = menu.addAction(QStringLiteral("Mark as Resolved"));
+    }
     menu.addSeparator();
     QAction* delete_action = menu.addAction(QStringLiteral("Remove from Database..."));
 
@@ -3636,9 +3751,36 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         show_references_for_row(row);
     } else if (chosen == cited_by_action) {
         show_cited_by_for_row(row);
+    } else if (mark_resolved_action != nullptr && chosen == mark_resolved_action) {
+        mark_documents_resolved({paper->id.toUtf8().toStdString()}, paper->id);
     } else if (chosen == delete_action) {
         delete_selected_papers();
     }
+}
+
+void MainWindow::mark_documents_resolved(const std::vector<std::string>& doc_ids,
+                                         const QString& focus_doc_id) {
+    if (doc_ids.empty()) {
+        return;
+    }
+    const auto res = Database::mark_documents_resolved(db_path_, doc_ids);
+    if (!res) {
+        statusBar()->showMessage(
+            QStringLiteral("Failed to mark as resolved: %1")
+                .arg(QString::fromStdString(res.error())),
+            5000);
+        return;
+    }
+    last_inspected_key_.clear();
+    reload_database();
+    if (!focus_doc_id.isEmpty()) {
+        select_paper_by_id(focus_doc_id);
+    }
+    const int count = *res;
+    statusBar()->showMessage(
+        count == 1 ? QStringLiteral("Marked paper as resolved")
+                   : QStringLiteral("Marked %1 papers as resolved").arg(count),
+        3000);
 }
 
 void MainWindow::edit_doi_for_row(int row, const QString& candidate_doi, bool auto_fetch) {

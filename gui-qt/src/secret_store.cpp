@@ -646,10 +646,15 @@ std::optional<QString> SecretStore::parse_env_file_for_named_key(
         const QString name = line.left(eq).trimmed();
         QString value = line.mid(eq + 1).trimmed();
 
-        if (value.size() >= 2 &&
-            ((value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"'))) ||
-             (value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\''))))) {
-            value = value.mid(1, value.size() - 2);
+        if (value.startsWith(QLatin1Char('"')) || value.startsWith(QLatin1Char('\''))) {
+            const QChar quote = value.at(0);
+            const qsizetype close_pos = value.indexOf(quote, 1);
+            if (close_pos > 0) {
+                const QString tail = value.mid(close_pos + 1).trimmed();
+                if (tail.isEmpty() || tail.startsWith(QLatin1Char('#'))) {
+                    value = value.mid(1, close_pos - 1);
+                }
+            }
         } else {
             if (const qsizetype hash_pos = value.indexOf(QStringLiteral(" #")); hash_pos >= 0) {
                 value = value.left(hash_pos).trimmed();
@@ -1088,10 +1093,15 @@ std::vector<QString> SecretStore::parse_env_file_for_named_keys(const QString& c
         const QString name = line.left(eq).trimmed();
         QString value = line.mid(eq + 1).trimmed();
 
-        if (value.size() >= 2 &&
-            ((value.startsWith(QLatin1Char('"')) && value.endsWith(QLatin1Char('"'))) ||
-             (value.startsWith(QLatin1Char('\'')) && value.endsWith(QLatin1Char('\''))))) {
-            value = value.mid(1, value.size() - 2);
+        if (value.startsWith(QLatin1Char('"')) || value.startsWith(QLatin1Char('\''))) {
+            const QChar quote = value.at(0);
+            const qsizetype close_pos = value.indexOf(quote, 1);
+            if (close_pos > 0) {
+                const QString tail = value.mid(close_pos + 1).trimmed();
+                if (tail.isEmpty() || tail.startsWith(QLatin1Char('#'))) {
+                    value = value.mid(1, close_pos - 1);
+                }
+            }
         } else {
             if (const qsizetype hash_pos = value.indexOf(QStringLiteral(" #")); hash_pos >= 0) {
                 value = value.left(hash_pos).trimmed();

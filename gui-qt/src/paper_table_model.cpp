@@ -3,18 +3,95 @@
 #include "theme.hpp"
 
 #include <QColor>
+#include <QDateTime>
 #include <QFont>
 #include <QIcon>
 #include <QPainter>
 #include <QStyle>
 #include <QStyleOptionViewItem>
 #include <QTableView>
+#include <QTimeZone>
 #include <algorithm>
 #include <cmath>
 
 namespace mouse {
 
 namespace {
+
+[[nodiscard]] QDateTime parse_created_at_utc(const QString& raw) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    QDateTime dt = QDateTime::fromString(trimmed, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    if (dt.isValid()) {
+        dt.setTimeZone(QTimeZone::UTC);
+        return dt;
+    }
+    dt = QDateTime::fromString(trimmed, Qt::ISODateWithMs);
+    if (!dt.isValid()) {
+        dt = QDateTime::fromString(trimmed, Qt::ISODate);
+    }
+    if (!dt.isValid()) {
+        return {};
+    }
+    if (dt.timeSpec() == Qt::LocalTime) {
+        dt.setTimeZone(QTimeZone::UTC);
+    }
+    return dt.toUTC();
+}
+
+[[nodiscard]] QString format_added_time(const QString& raw) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) {
+        return QStringLiteral("-");
+    }
+    const QDateTime dt = parse_created_at_utc(trimmed);
+    if (!dt.isValid()) {
+        return trimmed;
+    }
+    const QDateTime local = dt.toLocalTime();
+    const QDateTime now = QDateTime::currentDateTime();
+    const qint64 days_ago = local.date().daysTo(now.date());
+    if (days_ago == 0) {
+        const qint64 secs_ago = local.secsTo(now);
+        if (secs_ago >= 0 && secs_ago < 60) {
+            return QStringLiteral("Just now");
+        }
+        if (secs_ago >= 0 && secs_ago < 3600) {
+            return QStringLiteral("%1m ago").arg(secs_ago / 60);
+        }
+        return QStringLiteral("Today %1").arg(local.time().toString(QStringLiteral("HH:mm")));
+    }
+    if (days_ago == 1) {
+        return QStringLiteral("Yesterday");
+    }
+    if (days_ago >= 2 && days_ago <= 6) {
+        return QStringLiteral("Last %1").arg(local.date().toString(QStringLiteral("dddd")));
+    }
+    if (days_ago >= 7 && days_ago <= 13) {
+        return QStringLiteral("Last week");
+    }
+    if (days_ago >= 14 && days_ago <= 29) {
+        return QStringLiteral("%1 weeks ago").arg(days_ago / 7);
+    }
+    if (local.date().year() == now.date().year()) {
+        return local.date().toString(QStringLiteral("MMM d"));
+    }
+    return local.date().toString(QStringLiteral("MMM d, yyyy"));
+}
+
+[[nodiscard]] QString format_added_tooltip(const QString& raw) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    const QDateTime dt = parse_created_at_utc(trimmed);
+    if (!dt.isValid()) {
+        return trimmed;
+    }
+    return dt.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
 
 [[nodiscard]] bool is_first_visible_col(const QWidget* widget, int column) {
     if (column == PaperTableModel::ColSimilarity) {
@@ -108,9 +185,16 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
                 return paper->authors;
             case ColVenue:
                 return paper->venue;
+            case ColAdded:
+                return format_added_time(paper->created_at);
             default:
                 return {};
         }
+    }
+
+    if (role == Qt::ToolTipRole && index.column() == ColAdded) {
+        const QString tip = format_added_tooltip(paper->created_at);
+        return tip.isEmpty() ? QVariant{} : QVariant(tip);
     }
 
     if (role == RoleSimilarityScore && index.column() == ColSimilarity) {
@@ -140,6 +224,7 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
         switch (index.column()) {
             case ColYear:
             case ColVenue:
+            case ColAdded:
                 return t.text_muted;
             case ColAuthors:
                 return t.text_secondary;
@@ -160,7 +245,7 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
         if (index.column() == ColSimilarity) {
             return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
         }
-        if (index.column() == ColYear) {
+        if (index.column() == ColYear || index.column() == ColAdded) {
             return static_cast<int>(Qt::AlignCenter);
         }
     }
@@ -173,7 +258,7 @@ QVariant PaperTableModel::headerData(int section, Qt::Orientation orientation, i
         return {};
     }
     if (role == Qt::TextAlignmentRole) {
-        if (section == ColYear || section == ColSimilarity) {
+        if (section == ColYear || section == ColSimilarity || section == ColAdded) {
             return static_cast<int>(Qt::AlignCenter);
         }
         return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
@@ -192,6 +277,8 @@ QVariant PaperTableModel::headerData(int section, Qt::Orientation orientation, i
             return QStringLiteral("Authors");
         case ColVenue:
             return QStringLiteral("Venue");
+        case ColAdded:
+            return QStringLiteral("Added");
         default:
             return {};
     }
@@ -204,6 +291,42 @@ void PaperTableModel::sort(int column, Qt::SortOrder order) {
 
     layoutAboutToBeChanged();
     const bool asc = (order == Qt::AscendingOrder);
+
+    if (column == ColAdded) {
+        struct AddedKey {
+            std::size_t idx = 0;
+            bool valid = false;
+            qint64 epoch_ms = 0;
+        };
+        const std::size_t n = papers_.size();
+        std::vector<AddedKey> keys;
+        keys.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const QDateTime dt = parse_created_at_utc(papers_[i].created_at);
+            keys.push_back(AddedKey{i, dt.isValid(), dt.isValid() ? dt.toMSecsSinceEpoch() : 0});
+        }
+        std::ranges::stable_sort(keys, [this, asc](const AddedKey& a, const AddedKey& b) {
+            int cmp = 0;
+            if (a.valid && b.valid) {
+                cmp = (a.epoch_ms < b.epoch_ms) ? -1 : ((a.epoch_ms > b.epoch_ms) ? 1 : 0);
+            } else if (a.valid != b.valid) {
+                cmp = a.valid ? 1 : -1;
+            } else {
+                cmp = QString::compare(papers_[a.idx].created_at, papers_[b.idx].created_at,
+                                       Qt::CaseInsensitive);
+            }
+            return asc ? (cmp < 0) : (cmp > 0);
+        });
+        std::vector<Paper> sorted;
+        sorted.reserve(n);
+        for (const AddedKey& k : keys) {
+            sorted.push_back(std::move(papers_[k.idx]));
+        }
+        papers_ = std::move(sorted);
+        ++generation_;
+        layoutChanged();
+        return;
+    }
 
     std::ranges::stable_sort(papers_, [column, asc](const Paper& a, const Paper& b) {
         if (column == ColSimilarity) {
@@ -279,7 +402,8 @@ void PaperItemDelegate::initStyleOption(QStyleOptionViewItem* option,
     ensure_font_cache(pt);
 
     if (index.column() == PaperTableModel::ColYear ||
-        index.column() == PaperTableModel::ColSimilarity) {
+        index.column() == PaperTableModel::ColSimilarity ||
+        index.column() == PaperTableModel::ColAdded) {
         option->font = cached_mono_font_;
         option->fontMetrics = cached_mono_fm_;
     } else if (index.column() == PaperTableModel::ColTitle) {
@@ -352,7 +476,8 @@ void PaperItemDelegate::paint(QPainter* painter,
 
     const QFont* cell_font = &cached_base_font_;
     const QFontMetrics* cell_fm = &cached_base_fm_;
-    if (col == PaperTableModel::ColYear || col == PaperTableModel::ColSimilarity) {
+    if (col == PaperTableModel::ColYear || col == PaperTableModel::ColSimilarity ||
+        col == PaperTableModel::ColAdded) {
         cell_font = &cached_mono_font_;
         cell_fm = &cached_mono_fm_;
     } else if (col == PaperTableModel::ColTitle) {
@@ -372,6 +497,7 @@ void PaperItemDelegate::paint(QPainter* painter,
         switch (col) {
             case PaperTableModel::ColYear:
             case PaperTableModel::ColVenue:
+            case PaperTableModel::ColAdded:
                 fg = t.text_muted;
                 break;
             case PaperTableModel::ColAuthors:
@@ -411,6 +537,10 @@ void PaperItemDelegate::paint(QPainter* painter,
             break;
         case PaperTableModel::ColVenue:
             text = paper->venue;
+            break;
+        case PaperTableModel::ColAdded:
+            text = format_added_time(paper->created_at);
+            align = Qt::AlignCenter;
             break;
         default:
             break;

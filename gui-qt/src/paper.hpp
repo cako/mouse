@@ -36,6 +36,7 @@ struct Paper {
     QString authors;
     QString venue;
     QString file_path;
+    QString created_at;
     std::optional<int> year;
     std::optional<double> similarity;
     std::optional<double> raw_similarity;

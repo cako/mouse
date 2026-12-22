@@ -195,6 +195,8 @@ private:
     void update_merge_action_state();
     void merge_selected_papers();
     void delete_selected_papers();
+    void mark_documents_resolved(const std::vector<std::string>& doc_ids,
+                                 const QString& focus_doc_id = {});
 
     std::filesystem::path db_path_;
     std::filesystem::path settings_path_;

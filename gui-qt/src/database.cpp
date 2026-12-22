@@ -27,7 +27,7 @@ namespace {
 
 constexpr std::size_t kMaxTokens = 16;
 
-constexpr std::string_view kListAllSql = R"sql(
+constexpr std::string_view kListAllSqlWithCreatedAt = R"sql(
 SELECT d.id,
        d.title,
        d.year,
@@ -35,25 +35,29 @@ SELECT d.id,
        d.file_path,
        d.has_et_al,
        COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                 FROM document_authors a WHERE a.document_id = d.id), '')
+                 FROM document_authors a WHERE a.document_id = d.id), ''),
+       COALESCE(d.created_at, '')
 FROM documents d
 ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
 )sql";
 
-constexpr std::string_view kSearchFtsBaseSql = R"sql(
+constexpr std::string_view kListAllSqlNoCreatedAt = R"sql(
 SELECT d.id,
        d.title,
        d.year,
        COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
        d.file_path,
        d.has_et_al,
-       COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                        FROM document_authors a WHERE a.document_id = d.id), ''),
-                fts.authors, '')
-FROM documents_fts fts
-JOIN documents d ON fts.id = d.id
-WHERE documents_fts MATCH ?
+       COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                 FROM document_authors a WHERE a.document_id = d.id), ''),
+       ''
+FROM documents d
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
 )sql";
+
+[[nodiscard]] const char* created_at_sql_expr(const Database::SchemaCaps& caps) noexcept {
+    return caps.has_created_at_col ? "COALESCE(d.created_at, '')" : "''";
+}
 
 constexpr std::string_view kGetPaperDetailsBasicSql = R"sql(
 SELECT d.id,
@@ -77,36 +81,6 @@ SELECT d.id,
                  FROM document_keywords k WHERE k.document_id = d.id), '')
 FROM documents d
 WHERE d.id = ?1
-)sql";
-
-constexpr std::string_view kFindReferencesSql = R"sql(
-SELECT DISTINCT d.id,
-                d.title,
-                d.year,
-                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
-                d.file_path,
-                d.has_et_al,
-                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                          FROM document_authors a WHERE a.document_id = d.id), '')
-FROM documents d
-JOIN references_graph r ON r.resolved_document_id = d.id
-WHERE r.source_document_id = ?1 AND d.id != ?1
-ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
-)sql";
-
-constexpr std::string_view kFindCitedBySql = R"sql(
-SELECT DISTINCT d.id,
-                d.title,
-                d.year,
-                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
-                d.file_path,
-                d.has_et_al,
-                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                          FROM document_authors a WHERE a.document_id = d.id), '')
-FROM documents d
-JOIN references_graph r ON r.source_document_id = d.id
-WHERE r.resolved_document_id = ?1 AND d.id != ?1
-ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
 )sql";
 
 [[nodiscard]] bool is_ascii_space(char ch) noexcept {
@@ -295,6 +269,7 @@ void sqlite_enrichment_status(sqlite3_context* ctx, int argc, sqlite3_value** ar
     if (has_et_al && !paper.authors.isEmpty() && !paper.authors.endsWith(QStringLiteral("et al."))) {
         paper.authors.append(QStringLiteral(" et al."));
     }
+    paper.created_at = column_qstring(stmt, 7);
     return paper;
 }
 
@@ -651,6 +626,7 @@ void sqlite_enrichment_status(sqlite3_context* ctx, int argc, sqlite3_value** ar
         doc_cols.contains("journal") && doc_cols.contains("volume") && doc_cols.contains("pages");
     caps.has_arxiv_id_col = doc_cols.contains("arxiv_id");
     caps.has_isbn_col = doc_cols.contains("isbn");
+    caps.has_created_at_col = doc_cols.contains("created_at");
     caps.has_updated_at_col = doc_cols.contains("updated_at");
     caps.has_tex_content_col = doc_cols.contains("tex_content");
     caps.has_decompiled_content_col = doc_cols.contains("decompiled_content");
@@ -1019,7 +995,9 @@ std::string Database::build_fts_query(std::string_view raw_input, SearchField fi
 }
 
 std::expected<std::vector<Paper>, std::string> Database::list_all() const {
-    auto stmt_res = prepare_stmt(db_.get(), kListAllSql);
+    const std::string_view sql =
+        caps_.has_created_at_col ? kListAllSqlWithCreatedAt : kListAllSqlNoCreatedAt;
+    auto stmt_res = prepare_stmt(db_.get(), sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
@@ -1741,7 +1719,18 @@ std::expected<std::vector<Paper>, std::string> Database::search(std::string_view
         }
 
         if (!combined_fts.empty()) {
-            std::string sql(kSearchFtsBaseSql);
+            std::string sql =
+                "SELECT d.id, d.title, d.year, "
+                "COALESCE(NULLIF(d.venue_short, ''), d.venue, ''), "
+                "d.file_path, d.has_et_al, "
+                "COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position) "
+                "                 FROM document_authors a WHERE a.document_id = d.id), ''), "
+                "         fts.authors, ''), ";
+            sql.append(created_at_sql_expr(caps_));
+            sql.append(
+                "\nFROM documents_fts fts\n"
+                "JOIN documents d ON fts.id = d.id\n"
+                "WHERE documents_fts MATCH ?\n");
             std::vector<SqlBind> all_binds;
             all_binds.emplace_back(std::move(combined_fts));
             all_binds.insert(all_binds.end(), fts_binds.begin(), fts_binds.end());
@@ -1784,7 +1773,9 @@ std::expected<std::vector<Paper>, std::string> Database::search(std::string_view
         } else {
             sql.append("'' ");
         }
-        sql.append("FROM documents d WHERE ");
+        sql.append(", ");
+        sql.append(created_at_sql_expr(caps_));
+        sql.append(" FROM documents d WHERE ");
 
         std::vector<SqlBind> binds;
         compile_node_sql(*parsed.root, effective, caps_, allow_fts, sql, binds);
@@ -2405,7 +2396,38 @@ std::expected<std::vector<Paper>, std::string> Database::find_references_in_libr
     if (!caps_.has_references_graph) {
         return std::vector<Paper>{};
     }
-    auto stmt_res = prepare_stmt(db_.get(), kFindReferencesSql);
+    const std::string_view sql = caps_.has_created_at_col
+        ? std::string_view(R"sql(
+SELECT DISTINCT d.id,
+                d.title,
+                d.year,
+                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+                d.file_path,
+                d.has_et_al,
+                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                          FROM document_authors a WHERE a.document_id = d.id), ''),
+                COALESCE(d.created_at, '')
+FROM documents d
+JOIN references_graph r ON r.resolved_document_id = d.id
+WHERE r.source_document_id = ?1 AND d.id != ?1
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
+)sql")
+        : std::string_view(R"sql(
+SELECT DISTINCT d.id,
+                d.title,
+                d.year,
+                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+                d.file_path,
+                d.has_et_al,
+                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                          FROM document_authors a WHERE a.document_id = d.id), ''),
+                ''
+FROM documents d
+JOIN references_graph r ON r.resolved_document_id = d.id
+WHERE r.source_document_id = ?1 AND d.id != ?1
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
+)sql");
+    auto stmt_res = prepare_stmt(db_.get(), sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
@@ -2424,7 +2446,38 @@ std::expected<std::vector<Paper>, std::string> Database::find_cited_by_in_librar
     if (!caps_.has_references_graph) {
         return std::vector<Paper>{};
     }
-    auto stmt_res = prepare_stmt(db_.get(), kFindCitedBySql);
+    const std::string_view sql = caps_.has_created_at_col
+        ? std::string_view(R"sql(
+SELECT DISTINCT d.id,
+                d.title,
+                d.year,
+                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+                d.file_path,
+                d.has_et_al,
+                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                          FROM document_authors a WHERE a.document_id = d.id), ''),
+                COALESCE(d.created_at, '')
+FROM documents d
+JOIN references_graph r ON r.source_document_id = d.id
+WHERE r.resolved_document_id = ?1 AND d.id != ?1
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
+)sql")
+        : std::string_view(R"sql(
+SELECT DISTINCT d.id,
+                d.title,
+                d.year,
+                COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
+                d.file_path,
+                d.has_et_al,
+                COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
+                          FROM document_authors a WHERE a.document_id = d.id), ''),
+                ''
+FROM documents d
+JOIN references_graph r ON r.source_document_id = d.id
+WHERE r.resolved_document_id = ?1 AND d.id != ?1
+ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
+)sql");
+    auto stmt_res = prepare_stmt(db_.get(), sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
@@ -2484,6 +2537,7 @@ SELECT d.id,
        d.has_et_al,
        COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
                  FROM document_authors a WHERE a.document_id = d.id), ''),
+       '',
        s.shared_count
 FROM shared s
 JOIN documents d ON d.id = s.doc_id
@@ -2514,6 +2568,7 @@ SELECT d.id,
        d.has_et_al,
        COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
                  FROM document_authors a WHERE a.document_id = d.id), ''),
+       '',
        s.shared_count
 FROM shared s
 JOIN documents d ON d.id = s.doc_id
@@ -2535,7 +2590,7 @@ LIMIT ?2
         const int rc = sqlite3_step(stmt);
         if (rc == SQLITE_ROW) {
             Paper p = read_paper_row(stmt);
-            p.shared_count = sqlite3_column_int(stmt, 7);
+            p.shared_count = sqlite3_column_int(stmt, 8);
             papers.push_back(std::move(p));
         } else if (rc == SQLITE_DONE) {
             break;
@@ -2578,6 +2633,7 @@ SELECT d.id,
        d.has_et_al,
        COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
                  FROM document_authors a WHERE a.document_id = d.id), ''),
+       '',
        c.shared_count
 FROM cocited c
 JOIN documents d ON d.id = c.doc_id
@@ -2599,7 +2655,7 @@ LIMIT ?2
         const int rc = sqlite3_step(stmt);
         if (rc == SQLITE_ROW) {
             Paper p = read_paper_row(stmt);
-            p.shared_count = sqlite3_column_int(stmt, 7);
+            p.shared_count = sqlite3_column_int(stmt, 8);
             papers.push_back(std::move(p));
         } else if (rc == SQLITE_DONE) {
             break;
@@ -3209,6 +3265,7 @@ SELECT d.id,
        COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
                         FROM document_authors a WHERE a.document_id = d.id), ''),
                 fts.authors, ''),
+       '',
        bm25(documents_fts)
 FROM documents_fts fts
 JOIN documents d ON fts.id = d.id
@@ -3240,7 +3297,7 @@ LIMIT 500
             if (seed_set.contains(pid)) {
                 continue;
             }
-            const double neg_bm25 = std::max(0.0, -sqlite3_column_double(stmt, 7));
+            const double neg_bm25 = std::max(0.0, -sqlite3_column_double(stmt, 8));
             max_bm25 = std::max(max_bm25, neg_bm25);
             lex_hits.push_back(LexHit{std::move(p), neg_bm25});
         } else if (rc == SQLITE_DONE) {
@@ -4124,7 +4181,9 @@ std::expected<AiHybridSearchResult, std::string> Database::search_hybrid_ai(
     } else {
         paper_sql.append("'' ");
     }
-    paper_sql.append("FROM documents d WHERE d.id = ?1 LIMIT 1");
+    paper_sql.append(", ");
+    paper_sql.append(created_at_sql_expr(caps_));
+    paper_sql.append(" FROM documents d WHERE d.id = ?1 LIMIT 1");
 
     auto paper_stmt_res = prepare_stmt(db_.get(), paper_sql);
     if (!paper_stmt_res) {
@@ -4435,6 +4494,84 @@ std::expected<void, std::string> Database::update_document_isbn(
     std::string_view doc_id,
     std::string_view normalized_isbn) {
     return update_single_document_column(db_path, doc_id, "isbn", normalized_isbn);
+}
+
+std::expected<int, std::string> Database::mark_documents_resolved(
+    const std::filesystem::path& db_path,
+    const std::vector<std::string>& doc_ids) {
+    if (doc_ids.empty()) {
+        return 0;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::exists(db_path, ec)) {
+        return std::unexpected("Database not found: " + db_path.string());
+    }
+
+    sqlite3* raw = nullptr;
+    const std::string path_str = db_path.string();
+    const int rc = sqlite3_open_v2(path_str.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+    SqlitePtr db(raw);
+    if (rc != SQLITE_OK) {
+        const std::string err = db ? sqlite3_errmsg(db.get()) : sqlite3_errstr(rc);
+        return std::unexpected("Failed to open SQLite database for write: " + err);
+    }
+    sqlite3_busy_timeout(db.get(), 5000);
+
+    if (!column_exists(db.get(), "documents", "processing_status")) {
+        return std::unexpected("Database schema is missing documents.processing_status column");
+    }
+    const bool has_updated_at = column_exists(db.get(), "documents", "updated_at");
+
+    char* exec_err = nullptr;
+    if (sqlite3_exec(db.get(), "BEGIN IMMEDIATE", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to begin transaction: " + msg);
+    }
+
+    bool committed = false;
+    struct RollbackGuard {
+        sqlite3* handle;
+        bool& done;
+        ~RollbackGuard() {
+            if (!done && handle != nullptr) {
+                sqlite3_exec(handle, "ROLLBACK", nullptr, nullptr, nullptr);
+            }
+        }
+    } guard{db.get(), committed};
+
+    const std::string sql = has_updated_at
+        ? "UPDATE documents SET processing_status = 'Enriched', updated_at = CURRENT_TIMESTAMP WHERE id = ?1"
+        : "UPDATE documents SET processing_status = 'Enriched' WHERE id = ?1";
+
+    auto stmt_res = prepare_stmt(db.get(), sql);
+    if (!stmt_res) {
+        return std::unexpected(stmt_res.error());
+    }
+    sqlite3_stmt* stmt = stmt_res->get();
+
+    int updated = 0;
+    for (const std::string& id : doc_ids) {
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        if (!bind_utf8(stmt, 1, id)) {
+            return std::unexpected(std::string("SQLite bind error: ") + sqlite3_errmsg(db.get()));
+        }
+        const int step_rc = sqlite3_step(stmt);
+        if (step_rc != SQLITE_DONE) {
+            return std::unexpected(std::string("SQLite update error: ") + sqlite3_errmsg(db.get()));
+        }
+        updated += sqlite3_changes(db.get());
+    }
+
+    if (sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to commit transaction: " + msg);
+    }
+    committed = true;
+    return updated;
 }
 
 std::expected<int, std::string> Database::update_references_by_doi(

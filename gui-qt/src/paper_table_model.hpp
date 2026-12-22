@@ -29,6 +29,7 @@ public:
         ColAuthors,
         ColTitle,
         ColVenue,
+        ColAdded,
         ColCount
     };
 

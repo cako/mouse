@@ -144,7 +144,8 @@ void test_table_delegate_preserves_zoomed_font(QApplication& app) {
     for (int col : {mouse::PaperTableModel::ColYear,
                     mouse::PaperTableModel::ColAuthors,
                     mouse::PaperTableModel::ColTitle,
-                    mouse::PaperTableModel::ColVenue}) {
+                    mouse::PaperTableModel::ColVenue,
+                    mouse::PaperTableModel::ColAdded}) {
         QStyleOptionViewItem opt;
         opt.font = view.font();
         opt.widget = &view;
@@ -338,10 +339,13 @@ void test_paper_details_global_edit_lock(QApplication& app) {
     auto* abs_edit = details_widget.findChild<QPlainTextEdit*>(QStringLiteral("detailsTextEdit"));
     auto* save_btn = details_widget.findChild<QPushButton*>(QStringLiteral("saveEditButton"));
     MOUSE_CHECK(combo != nullptr && combo->isVisible());
+    MOUSE_CHECK(!combo->isEditable());
     MOUSE_CHECK(abs_edit != nullptr && abs_edit->isVisible());
     MOUSE_CHECK(save_btn != nullptr && save_btn->isVisible());
 
-    combo->setCurrentText(QStringLiteral("journal_article"));
+    const int type_idx = combo->findData(QStringLiteral("journal_article"));
+    MOUSE_CHECK(type_idx >= 0);
+    combo->setCurrentIndex(type_idx);
     abs_edit->setPlainText(QStringLiteral("Edited abstract body."));
 
     for (QLineEdit* ed : details_widget.findChildren<QLineEdit*>()) {
@@ -413,6 +417,31 @@ void test_table_model_no_tooltips(QApplication& /*app*/) {
     for (int col = 0; col < mouse::PaperTableModel::ColCount; ++col) {
         MOUSE_CHECK(!model.data(model.index(0, col), Qt::ToolTipRole).isValid());
     }
+    MOUSE_CHECK(model.headerData(mouse::PaperTableModel::ColAdded, Qt::Horizontal, Qt::DisplayRole)
+                    .toString() == QStringLiteral("Added"));
+    MOUSE_CHECK(model.data(model.index(0, mouse::PaperTableModel::ColAdded), Qt::DisplayRole)
+                    .toString() == QStringLiteral("-"));
+
+    mouse::Paper p_old;
+    p_old.id = QStringLiteral("p_old");
+    p_old.title = QStringLiteral("Older");
+    p_old.created_at = QStringLiteral("2026-10-13 06:14:39");
+    mouse::Paper p_new;
+    p_new.id = QStringLiteral("p_new");
+    p_new.title = QStringLiteral("Newer");
+    p_new.created_at = QStringLiteral("2026-12-22 01:30:01");
+    mouse::Paper p_empty;
+    p_empty.id = QStringLiteral("p_empty");
+    p_empty.title = QStringLiteral("Missing");
+    model.set_papers({p_old, p_empty, p_new});
+    model.sort(mouse::PaperTableModel::ColAdded, Qt::DescendingOrder);
+    MOUSE_CHECK(model.paper_at(0)->id == QStringLiteral("p_new"));
+    MOUSE_CHECK(model.paper_at(1)->id == QStringLiteral("p_old"));
+    MOUSE_CHECK(model.paper_at(2)->id == QStringLiteral("p_empty"));
+    model.sort(mouse::PaperTableModel::ColAdded, Qt::AscendingOrder);
+    MOUSE_CHECK(model.paper_at(0)->id == QStringLiteral("p_empty"));
+    MOUSE_CHECK(model.paper_at(1)->id == QStringLiteral("p_old"));
+    MOUSE_CHECK(model.paper_at(2)->id == QStringLiteral("p_new"));
 }
 
 void test_paper_details_arxiv_fetching_state(QApplication& app) {

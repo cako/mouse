@@ -65,6 +65,7 @@ signals:
     void arxiv_search_requested(const QString& candidate_arxiv_id);
     void isbn_search_requested(const QString& candidate_isbn);
     void metadata_save_requested(const QString& doc_id, const EditablePaperMetadata& metadata);
+    void mark_resolved_requested(const QString& doc_id);
     void status_message(const QString& msg);
 
 protected:
@@ -108,6 +109,7 @@ private:
     QLabel* type_label_ = nullptr;
     QComboBox* doc_type_combo_ = nullptr;
     QLabel* status_badge_label_ = nullptr;
+    QPushButton* mark_resolved_btn_ = nullptr;
     QToolButton* edit_lock_btn_ = nullptr;
     QLabel* title_label_ = nullptr;
     QLineEdit* title_edit_ = nullptr;

@@ -153,6 +153,7 @@ public:
         bool has_ref_full_cols = false;
         bool has_arxiv_id_col = false;
         bool has_isbn_col = false;
+        bool has_created_at_col = false;
         bool has_updated_at_col = false;
         bool has_ref_ext_cols = false;
         bool has_tex_content_col = false;
@@ -311,6 +312,12 @@ public:
         const std::filesystem::path& db_path,
         std::string_view doc_id,
         const EditablePaperMetadata& meta);
+
+    /// Atomically marks documents as resolved (`processing_status = 'Enriched'`) on a short-lived
+    /// read-write connection. Returns the number of rows updated.
+    [[nodiscard]] static std::expected<int, std::string> mark_documents_resolved(
+        const std::filesystem::path& db_path,
+        const std::vector<std::string>& doc_ids);
 
     /// Atomically applies fetched CrossRef metadata (and optional references/abstract) to `doc_id`.
     [[nodiscard]] static std::expected<void, std::string> apply_crossref_metadata(

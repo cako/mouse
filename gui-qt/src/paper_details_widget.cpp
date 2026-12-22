@@ -34,6 +34,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 
 namespace mouse {
@@ -410,22 +411,41 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
 
     doc_type_combo_ = new QComboBox(details_body_);
     doc_type_combo_->setObjectName(QStringLiteral("detailsCombo"));
-    doc_type_combo_->setEditable(true);
-    doc_type_combo_->addItems({
-        QStringLiteral("journal_article"),
-        QStringLiteral("conference_paper"),
-        QStringLiteral("preprint"),
-        QStringLiteral("book"),
-        QStringLiteral("book_chapter"),
-        QStringLiteral("thesis"),
-        QStringLiteral("report"),
-        QStringLiteral("document"),
-    });
+    doc_type_combo_->setEditable(false);
+    const std::array<const char*, 11> kDocTypes{{
+        "journal_article",
+        "conference_proceedings",
+        "conference_paper",
+        "preprint",
+        "book",
+        "book_chapter",
+        "thesis",
+        "report",
+        "presentation",
+        "class_notes",
+        "document",
+    }};
+    for (const char* raw_type : kDocTypes) {
+        const QString key = QString::fromLatin1(raw_type);
+        doc_type_combo_->addItem(format_doc_type(key), key);
+    }
     doc_type_combo_->hide();
 
     status_badge_label_ = new QLabel(details_body_);
     status_badge_label_->setObjectName(QStringLiteral("detailsPendingBadge"));
     status_badge_label_->hide();
+
+    mark_resolved_btn_ = new QPushButton(QStringLiteral("Mark Resolved"), details_body_);
+    mark_resolved_btn_->setObjectName(QStringLiteral("detailsActionButton"));
+    mark_resolved_btn_->setFocusPolicy(Qt::NoFocus);
+    mark_resolved_btn_->setToolTip(
+        QStringLiteral("Mark this paper's metadata as resolved (Enriched)"));
+    mark_resolved_btn_->hide();
+    connect(mark_resolved_btn_, &QPushButton::clicked, this, [this]() {
+        if (current_details_.has_value()) {
+            emit mark_resolved_requested(current_details_->id);
+        }
+    });
 
     edit_lock_btn_ = new QToolButton(details_body_);
     edit_lock_btn_->setObjectName(QStringLiteral("iconButton"));
@@ -460,6 +480,7 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     header_row->addWidget(type_label_, 0, Qt::AlignVCenter);
     header_row->addWidget(doc_type_combo_, 0, Qt::AlignVCenter);
     header_row->addWidget(status_badge_label_, 0, Qt::AlignVCenter);
+    header_row->addWidget(mark_resolved_btn_, 0, Qt::AlignVCenter);
     header_row->addStretch(1);
     header_row->addWidget(edit_lock_btn_, 0, Qt::AlignVCenter);
     header_row->addWidget(cite_btn_, 0, Qt::AlignVCenter);
@@ -841,6 +862,7 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
         status_badge_label_->style()->unpolish(status_badge_label_);
         status_badge_label_->style()->polish(status_badge_label_);
         status_badge_label_->show();
+        mark_resolved_btn_->show();
     } else if (details.enrichment_status == EnrichmentStatus::Pending) {
         status_badge_label_->setObjectName(QStringLiteral("detailsPendingBadge"));
         status_badge_label_->setText(QStringLiteral("Unenriched"));
@@ -849,8 +871,10 @@ void PaperDetailsWidget::set_details(const PaperDetails& details) {
         status_badge_label_->style()->unpolish(status_badge_label_);
         status_badge_label_->style()->polish(status_badge_label_);
         status_badge_label_->show();
+        mark_resolved_btn_->show();
     } else {
         status_badge_label_->hide();
+        mark_resolved_btn_->hide();
     }
     title_label_->setText(details.title.isEmpty() ? QStringLiteral("(Untitled)") : details.title);
 
@@ -992,8 +1016,12 @@ void PaperDetailsWidget::populate_edit_fields() {
         const QSignalBlocker blocker(doc_type_combo_);
         const QString dt = details.document_type.trimmed().isEmpty()
                                ? QStringLiteral("document")
-                               : details.document_type.trimmed();
-        doc_type_combo_->setCurrentText(dt);
+                               : details.document_type.trimmed().toLower();
+        int idx = doc_type_combo_->findData(dt);
+        if (idx < 0) {
+            idx = doc_type_combo_->findData(QStringLiteral("document"));
+        }
+        doc_type_combo_->setCurrentIndex(idx >= 0 ? idx : 0);
     }
     title_edit_->setText(details.title);
     authors_edit_->setText(join_authors_for_edit(details));
@@ -1103,10 +1131,8 @@ void PaperDetailsWidget::emit_save_metadata() {
 
     EditablePaperMetadata meta;
     meta.title = title_clean;
-    meta.document_type = doc_type_combo_->currentText().trimmed().toLower();
-    if (meta.document_type.isEmpty()) {
-        meta.document_type = QStringLiteral("document");
-    }
+    const QString selected_type = doc_type_combo_->currentData().toString().trimmed().toLower();
+    meta.document_type = selected_type.isEmpty() ? QStringLiteral("document") : selected_type;
     meta.authors = parse_authors_text(authors_edit_->text(), meta.has_et_al);
     meta.venue = venue_edit_->text().trimmed();
     meta.venue_short = venue_short_edit_->text().trimmed();
@@ -1233,6 +1259,7 @@ void PaperDetailsWidget::clear() {
     update_similar_button();
     clear_snippets();
     status_badge_label_->hide();
+    mark_resolved_btn_->hide();
     details_body_->hide();
     empty_label_->show();
     content_dirty_ = true;
@@ -1310,6 +1337,7 @@ void PaperDetailsWidget::apply_font(const QFont& base_font) {
     badge_font.setWeight(QFont::DemiBold);
     type_label_->setFont(badge_font);
     status_badge_label_->setFont(badge_font);
+    mark_resolved_btn_->setFont(badge_font);
 
     content_dirty_ = true;
     sync_content_geometry(true);
