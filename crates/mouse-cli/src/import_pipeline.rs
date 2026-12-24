@@ -310,6 +310,9 @@ pub async fn import_files(
     }
 
     if opts.enrich && !newly_added_ids.is_empty() {
+        let mut batch_enriched_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
         // Fast batch pre-pass: resolve metadata for all newly added arXiv papers in one
         // comma-separated id_list call (50 IDs per request) before the per-paper loop.
         let batch_arxiv_ids: Vec<String> = newly_added_ids
@@ -360,6 +363,50 @@ pub async fn import_files(
                                         doc.author_keywords.push(kw.clone());
                                     }
                                 }
+                                let current = doc.file_path.clone();
+                                if opts.rename && current.exists() {
+                                    let ext = current
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("pdf");
+                                    let desired = format_canonical_filename(
+                                        &doc,
+                                        &cfg.filename_template,
+                                        ext,
+                                    );
+                                    let refined = resolve_collision_safe_path(
+                                        &library_dir,
+                                        &desired,
+                                        Some(&current),
+                                    );
+                                    if refined != current
+                                        && copy_or_move_file(&current, &refined, ImportMode::Move)
+                                            .is_ok()
+                                    {
+                                        for f in &mut doc.files {
+                                            if f.path == current {
+                                                f.path = refined.clone();
+                                            }
+                                        }
+                                        doc.file_path = refined;
+                                    }
+                                }
+                                if doc.doi.is_none() {
+                                    doc.processing_status = mouse_core::ProcessingStatus::Enriched;
+                                    batch_enriched_ids.insert(doc_id.clone());
+                                    summary.enriched += 1;
+                                    emit_event(
+                                        opts.json_mode,
+                                        &ProgressEvent {
+                                            stage: "enriched".into(),
+                                            file: Some(current.display().to_string()),
+                                            dest: Some(doc.file_path.display().to_string()),
+                                            doc_id: Some(doc_id.clone()),
+                                            title: Some(doc.title.clone()),
+                                            message: Some("Batch-resolved via arXiv".into()),
+                                        },
+                                    );
+                                }
                                 let _ = database.upsert_document(&doc);
                             }
                         }
@@ -369,6 +416,9 @@ pub async fn import_files(
         }
 
         for doc_id in &newly_added_ids {
+            if batch_enriched_ids.contains(doc_id) {
+                continue;
+            }
             let _ =
                 crate::run_enrich_step(database, engine, true, false, Some(1), Some(doc_id)).await;
 
