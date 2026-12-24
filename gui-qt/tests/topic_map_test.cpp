@@ -203,7 +203,7 @@ void test_sqlite_load_topic_map_inputs_roundtrip() {
     const std::filesystem::path db_path = tmp.path / "topic_map.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
 
     exec_sql(raw, R"sql(
         CREATE TABLE documents (

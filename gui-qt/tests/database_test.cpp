@@ -196,7 +196,7 @@ void test_list_and_search_wal_db() {
     const auto db_path = dir.path / "test_mouse.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -542,7 +542,7 @@ void test_mean_centered_anisotropic_similarity() {
     const auto db_path = dir.path / "anisotropic.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -628,7 +628,7 @@ void test_doi_and_crossref_writes() {
     const auto db_path = dir.path / "write_test.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -774,7 +774,7 @@ void test_manual_metadata_edit() {
     TempDir dir;
     const auto db_path = dir.path / "manual_edit.db";
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
     exec_sql(db.get(), R"sql(
         PRAGMA journal_mode = WAL;
@@ -906,7 +906,7 @@ void test_snippets_phrase_and_close_occurrences() {
     TempDir dir;
     const auto db_path = dir.path / "snippets_phrase.db";
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -999,7 +999,7 @@ void test_reference_coalescing_and_batch_doi_update() {
     TempDir dir;
     const auto db_path = dir.path / "ref_coalesce.db";
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -1136,7 +1136,7 @@ void test_arxiv_id_update_preserves_doi() {
     TempDir dir;
     const auto db_path = dir.path / "arxiv_preserve_doi.db";
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -1281,7 +1281,7 @@ void test_document_chunks_embeddings() {
     const auto db_path = tmp.path / "chunks.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -1395,7 +1395,7 @@ void test_get_paper_files_roles_and_dedupe() {
     }
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -1472,7 +1472,7 @@ void test_merge_documents() {
     }
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -1618,7 +1618,7 @@ void test_merge_documents() {
 
     // Verify secondary removed from FTS and duplicate_paths cleaned of jrn_str
     sqlite3* ro = nullptr;
-    assert(sqlite3_open_v2(db_path.c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    assert(sqlite3_open_v2(db_path.string().c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
     mouse::SqlitePtr ro_guard(ro);
     sqlite3_stmt* st = nullptr;
     assert(sqlite3_prepare_v2(ro, "SELECT COUNT(*) FROM documents_fts WHERE id = 'pre'", -1, &st,
@@ -1647,7 +1647,7 @@ void test_delete_documents() {
     }
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -1835,7 +1835,7 @@ void test_delete_documents() {
 
     // Verify all auxiliary tables and FTS are clean for d1/d2 and intact for keeper
     sqlite3* ro = nullptr;
-    assert(sqlite3_open_v2(db_path.c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    assert(sqlite3_open_v2(db_path.string().c_str(), &ro, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
     mouse::SqlitePtr ro_guard(ro);
     auto count_sql = [&](const char* sql) -> int {
         sqlite3_stmt* st = nullptr;
@@ -1878,7 +1878,7 @@ void test_delete_documents() {
     // Also verify minimal schema without ON DELETE CASCADE or optional tables
     const auto min_db_path = tmp.path / "minimal_delete.db";
     sqlite3* min_raw = nullptr;
-    assert(sqlite3_open(min_db_path.c_str(), &min_raw) == SQLITE_OK);
+    assert(sqlite3_open(min_db_path.string().c_str(), &min_raw) == SQLITE_OK);
     mouse::SqlitePtr min_db(min_raw);
     exec_sql(min_db.get(), R"sql(
         CREATE TABLE documents (
@@ -1914,7 +1914,7 @@ void test_delete_documents() {
     assert(min_res.has_value() && *min_res == 1);
 
     sqlite3* min_ro = nullptr;
-    assert(sqlite3_open_v2(min_db_path.c_str(), &min_ro, SQLITE_OPEN_READONLY, nullptr) ==
+    assert(sqlite3_open_v2(min_db_path.string().c_str(), &min_ro, SQLITE_OPEN_READONLY, nullptr) ==
            SQLITE_OK);
     mouse::SqlitePtr min_ro_guard(min_ro);
     auto min_count = [&](const char* sql) -> int {
@@ -2074,7 +2074,7 @@ void test_complex_sql_search_and_facets() {
     const auto db_path = dir.path / "complex_search.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
@@ -2301,7 +2301,7 @@ void test_ai_hybrid_search_and_snippets() {
     const auto db_path = tmp.path / "ai_hybrid.db";
 
     sqlite3* raw = nullptr;
-    assert(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    assert(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
     mouse::SqlitePtr db(raw);
 
     exec_sql(db.get(), R"sql(
