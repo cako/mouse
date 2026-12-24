@@ -1,58 +1,126 @@
-# 🐭 Mouse (Alexandria Mouseion)
+# Mouse (Mouseion)
 
-**Mouse** is an AI-first research paper manager, exploration engine, and knowledge graph designed to supersede traditional tools like Mendeley.
-
----
-
-## Key Features
-
-- **Blazing Fast Scanning**: Crawls and indexes thousands of academic PDFs in ~100 ms.
-- **Arbitrary PDF Ingestion**: Load entire library folders or import single arbitrary PDF files on the fly.
-- **One-Click Citations**: Instant copying of standard BibTeX (`@article{...}`) and formatted APA citations to your clipboard.
-- **Native System PDF Viewer**: Directly launches your favorite desktop reader (`xdg-open` / Evince / Zathura / Okular). No embedded PDF viewer bloat.
-- **AI & Massive Context (In Progress)**: Orchestration engine for Gemini 2.0 / 1.5 to pack complete papers into 1M+ token context windows.
-- **Math & Figure Decompilation (In Progress)**: LaTeX source extraction from arXiv plus multimodal math and graph decompilation (axes, colorbars, data trends) via Mathpix and Gemini Vision.
-- **Knowledge Graph (In Progress)**: Interactive citation and idea network to traverse connections across papers.
+**Mouse** is a local-first research paper manager, PDF/DjVu reader, and citation graph built in Rust and Qt6.
 
 ---
 
-## Architecture Specifications
+## Components
 
-Detailed technical specifications are registered under [`artifacts/`](./artifacts/):
-- [`00_roadmap.md`](./artifacts/00_roadmap.md) — Phased development roadmap.
-- [`01_system_architecture.md`](./artifacts/01_system_architecture.md) — System design & storage layout.
-- [`02_components_mapping.md`](./artifacts/02_components_mapping.md) — Detailed crate & module responsibilities.
-- [`03_ai_and_decompilation_pipeline.md`](./artifacts/03_ai_and_decompilation_pipeline.md) — Math & figure decompilation specs.
-- [`04_citation_and_graph_engine.md`](./artifacts/04_citation_and_graph_engine.md) — Citation resolvers & reference graph.
-- [`05_database_and_vector_storage.md`](./artifacts/05_database_and_vector_storage.md) — SQLite + `sqlite-vec` & LanceDB evaluation.
-- [`06_gui_framework_evaluation.md`](./artifacts/06_gui_framework_evaluation.md) — GUI framework comparison.
-- [`07_api_tos_and_agent_guidelines.md`](./artifacts/07_api_tos_and_agent_guidelines.md) — API ToS & crawler etiquette.
-- [`08_langchain_langgraph_analysis.md`](./artifacts/08_langchain_langgraph_analysis.md) — Architectural analysis on agent graphs.
+| Component | Description |
+| --- | --- |
+| **`mouse-qt`** | Desktop GUI built with Qt6: searchable library, built-in PDF/DjVu reader, interactive topic map, citation/reference explorer, unified Preferences dialog, and live Import Activity drawer. |
+| **`mouse` (`mouse-cli`)** | Command-line engine for importing files/folders, watching your Inbox, batch arXiv/CrossRef/OpenAlex/Semantic Scholar enrichment, reference extraction, LaTeX `.tex` fulltext retrieval, embeddings, and 2D projections. |
+| **`mouse-mcp`** | Read-only stdio [Model Context Protocol](https://modelcontextprotocol.io) server so AI agents can search your library, read paper text, and traverse citations. |
+| **`mouse-core`** | Shared Rust library containing data models, SQLite + FTS5 storage, duplicate detection, resolvers, embeddings, and projection logic. |
 
 ---
 
-## Getting Started
+## Features
 
-### Prerequisites
-- Rust 1.80+ (tested on Rust 1.96).
+- **Fast Import & Inbox Workflow**: Drop files or folders onto the app, use **File → Import File(s)… / Import Folder…** (copies into your managed library), or save papers into `~/Mouseion/Inbox` (automatically watched while Mouse is open — moves and renames files cleanly as `{author} - {year} - {title}.pdf`).
+- **Add by DOI, arXiv, or ISBN**: **File → Add by DOI / arXiv / ISBN…** fetches metadata-only entries for DOIs/ISBNs (attach a PDF later) or pulls the PDF and LaTeX `.tex` source directly from arXiv.
+- **Batch Scholarly Enrichment**: Resolves CrossRef, OpenAlex, Semantic Scholar, and batched arXiv `id_list` metadata (50 IDs per request) with optional LLM fallback.
+- **Optional Embeddings & Topic Map**: `auto_enrich` is enabled by default; `auto_embed` is **off** by default so paid embedding calls only run when you opt in.
+- **Duplicate Detection & Safe Cleanup**: Exact/content duplicates left in Inbox can be sent to the OS Trash with one click (**Clean Duplicates**).
+- **One-Click Citations**: Copy BibTeX, APA, or IEEE citations from any paper.
+- **Built-in Reader**: In-app PDF/DjVu viewing (with Normal, Sepia, and Dark reading tones) or launch in your system viewer.
 
-### Configuration
-Copy the template and add your API keys:
+---
+
+## Installation
+
+### Pre-built Releases
+Download the latest release for your platform from the GitHub **Releases** page:
+- **Linux (`x86_64`)**: Extract the `.tar.gz` archive (includes `mouse-qt`, `mouse`, and `mouse-mcp`) and run `mouse-qt`.
+- **Windows (`x86_64`)**: Run `mouse-<version>-windows-x86_64-setup.exe` (installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration).
+
+### Build from Source
+
+#### Prerequisites
+- **Rust** 1.80+ (stable)
+- **Qt 6.8+** (with `Qt6::Pdf` / `Qt6::Network` / `Qt6::Widgets`)
+- **CMake** 3.24+ and **Ninja**
+- **SQLite3** development headers
+- *(Optional on Linux)* `libmupdf-dev`, `libdjvulibre-dev`, `libdbus-1-dev`, `poppler-utils`
+
+#### Build & Install CLI / MCP
 ```bash
-cp .env.example .env
+cargo build --release -p mouse-cli -p mouse-mcp
+cargo install --path crates/mouse-cli --locked
 ```
-Supported keys:
-- `GEMINI_API_KEY`: Google Gemini API key.
-- `MATHPIX_API_KEY`: Mathpix OCR API key.
 
-### Run the Desktop GUI
+#### Build Desktop GUI (`mouse-qt`)
 ```bash
-cargo run --bin mouse-gui
+cmake -S gui-qt -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build --parallel
+./build/mouse-qt
 ```
 
-### Run Tests
+---
+
+## Configuration
+
+Both `mouse-qt` and `mouse` share `~/.mouse/config.json` (editable via **Settings → Preferences…** (`Ctrl+,`) or `mouse config`):
+
+```json
+{
+  "library_dir": "~/Mouseion",
+  "inbox_dir": "~/Mouseion/Inbox",
+  "filename_template": "{author} - {year} - {title}",
+  "auto_enrich": true,
+  "auto_embed": false,
+  "watch_inbox": true
+}
+```
+
+The SQLite database lives at `~/.mouse/mouse.db` (keep it local rather than inside cloud-synced folders).
+
+### API Keys (Optional)
+Configure credentials in **Settings → Preferences → API Keys** (stored in your OS keyring) or via `.env` (see `.env.example`):
+- `GEMINI_API_KEY` / `OPENROUTER_API_KEY` — optional LLM fallback, AI search, and embeddings.
+- `OPENALEX_API_KEY` / `SEMANTIC_SCHOLAR_API_KEY` — higher rate limits for scholarly metadata.
+
+---
+
+## Common CLI Commands
+
 ```bash
+# Initialize config and folders
+mouse config --init
+
+# Copy/import files or folders into ~/Mouseion
+mouse import ~/Downloads/paper.pdf ~/Downloads/papers/
+
+# Watch ~/Mouseion/Inbox (moves & renames incoming files)
+mouse watch
+
+# Look up (or add with --add) a DOI, arXiv ID/URL, or ISBN
+mouse lookup 1706.03762 --add
+mouse lookup 10.1117/12.2611779 --add
+
+# Run enrichment / references / embeddings explicitly
+mouse enrich --references
+mouse embed
+mouse project
+
+# Show library stats
+mouse status
+
+# Start the read-only MCP server over stdio
+mouse mcp
+```
+
+---
+
+## Testing
+
+```bash
+# Rust workspace
+cargo fmt --all -- --check
 cargo test --workspace
+
+# Qt GUI
+ctest --test-dir build --output-on-failure
 ```
 
 ---

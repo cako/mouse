@@ -4,14 +4,11 @@ members = [
     "crates/mouse-core",
     "crates/mouse-cli",
     "crates/mouse-mcp",
-    "crates/mouse-gui-eframe",
-    "crates/mouse-gui-dioxus",
 ]
 default-members = [
     "crates/mouse-core",
     "crates/mouse-cli",
     "crates/mouse-mcp",
-    "crates/mouse-gui-dioxus",
 ]
 
 [workspace.package]
