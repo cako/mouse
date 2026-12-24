@@ -1,6 +1,30 @@
-# Mouse (Mouseion)
+<p align="center">
+  <img src="./gui-qt/resources/icons/mouse-icon-dark.svg" alt="Mouse icon" width="88" height="88" />
+</p>
 
-**Mouse** is a local-first research paper manager, PDF/DjVu reader, and citation graph built in Rust and Qt6.
+<h1 align="center">Mouse</h1>
+
+<p align="center">
+  <strong>Local-first research paper manager, PDF/DjVu reader, and citation graph built in Rust and Qt6. From the <a href="https://en.wikipedia.org/wiki/Mouseion"><i>Mouseion of Alexandria</i></a>.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/cdacosta/mouse/actions/workflows/ci.yml"><img src="https://github.com/cdacosta/mouse/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/cdacosta/mouse/releases/latest"><img src="https://img.shields.io/github/v/release/cdacosta/mouse?include_prereleases&amp;label=release" alt="Release" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/rust-1.80%2B-orange?logo=rust" alt="Rust 1.80+" />
+  <img src="https://img.shields.io/badge/Qt-6.8%2B-41CD52?logo=qt&amp;logoColor=white" alt="Qt 6.8+" />
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey" alt="Platforms: Linux | Windows" />
+  <img src="https://img.shields.io/badge/MCP-ready-6f42c1" alt="MCP ready" />
+</p>
+
+---
+
+## Screenshots
+
+| Library | Topic Map | PDF Reader |
+| :---: | :---: | :---: |
+| <img src="./docs/screenshots/library.png" alt="Mouse Library View" width="100%" /> | <img src="./docs/screenshots/map.png" alt="Mouse Topic Map View" width="100%" /> | <img src="./docs/screenshots/reader.png" alt="Mouse PDF Reader View" width="100%" /> |
 
 ---
 
@@ -19,7 +43,7 @@
 
 - **Fast Import & Inbox Workflow**: Drop files or folders onto the app, use **File → Import File(s)… / Import Folder…** (copies into your managed library), or save papers into `~/Mouseion/Inbox` (automatically watched while Mouse is open — moves and renames files cleanly as `{author} - {year} - {title}.pdf`).
 - **Add by DOI, arXiv, or ISBN**: **File → Add by DOI / arXiv / ISBN…** fetches metadata-only entries for DOIs/ISBNs (attach a PDF later) or pulls the PDF and LaTeX `.tex` source directly from arXiv.
-- **Batch Scholarly Enrichment**: Resolves CrossRef, OpenAlex, Semantic Scholar, and batched arXiv `id_list` metadata (50 IDs per request) with optional LLM fallback.
+- **Full Rate-Limit Compliance**: Strictly follows upstream API etiquette and ToS — arXiv 3-second sequential spacing with batched `id_list` metadata lookups (50 IDs/request) and permanent local source caching, CrossRef Polite Pool headers with concurrency caps, and respectful backoff for OpenAlex and Semantic Scholar.
 - **Optional Embeddings & Topic Map**: `auto_enrich` is enabled by default; `auto_embed` is **off** by default so paid embedding calls only run when you opt in.
 - **Duplicate Detection & Safe Cleanup**: Exact/content duplicates left in Inbox can be sent to the OS Trash with one click (**Clean Duplicates**).
 - **One-Click Citations**: Copy BibTeX, APA, or IEEE citations from any paper.
@@ -29,10 +53,14 @@
 
 ## Installation
 
-### Pre-built Releases
-Download the latest release for your platform from the GitHub **Releases** page:
-- **Linux (`x86_64`)**: Extract the `.tar.gz` archive (includes `mouse-qt`, `mouse`, and `mouse-mcp`) and run `mouse-qt`.
-- **Windows (`x86_64`)**: Run `mouse-<version>-windows-x86_64-setup.exe` (installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration).
+### Linux (`x86_64`)
+```bash
+curl -fsSL https://raw.githubusercontent.com/cdacosta/mouse/main/install.sh | sh
+```
+Installs `mouse-qt`, `mouse`, `mouse-mcp`, icon, and `.desktop` launcher into `~/.local/` (verifies SHA-256 checksums, no `sudo` required).
+
+### Windows (`x86_64`)
+Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cdacosta/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration.
 
 ### Build from Source
 
