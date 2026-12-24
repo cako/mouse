@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QString>
 #include <QStringList>
@@ -9,6 +10,7 @@
 class QFileSystemWatcher;
 class QLabel;
 class QProcess;
+class QProgressBar;
 class QPushButton;
 class QTableWidget;
 class QTimer;
@@ -86,6 +88,10 @@ private:
     std::filesystem::path db_path_;
     QToolButton* status_pill_ = nullptr;
     QLabel* header_label_ = nullptr;
+    QLabel* stats_label_ = nullptr;
+    QProgressBar* added_bar_ = nullptr;
+    QProgressBar* enriched_bar_ = nullptr;
+    QProgressBar* embedded_bar_ = nullptr;
     QPushButton* enrich_btn_ = nullptr;
     QPushButton* embed_btn_ = nullptr;
     QPushButton* clear_btn_ = nullptr;
@@ -94,9 +100,12 @@ private:
     QProcess* process_ = nullptr;
     QFileSystemWatcher* inbox_watcher_ = nullptr;
     QTimer* inbox_debounce_timer_ = nullptr;
+    QTimer* stats_tick_timer_ = nullptr;
+    QElapsedTimer run_timer_;
     QString watched_inbox_dir_;
     QByteArray stdout_buffer_;
     QHash<QString, RowState> rows_;
+    QHash<QString, QString> doc_id_to_key_;
     bool running_ = false;
     bool quiet_run_ = false;
     bool map_updated_ = false;

@@ -12,6 +12,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QStandardPaths>
 #include <QTableWidget>
@@ -39,6 +40,9 @@ ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidge
         }
     });
     reload_inbox_watcher();
+    stats_tick_timer_ = new QTimer(this);
+    stats_tick_timer_->setInterval(1000);
+    connect(stats_tick_timer_, &QTimer::timeout, this, &ImportActivityWidget::update_summary_pill);
     setVisible(false);
 }
 
@@ -98,7 +102,33 @@ void ImportActivityWidget::setup_ui() {
     table_->setMaximumHeight(180);
 
     root->addLayout(header);
+
+    auto* bars_row = new QHBoxLayout();
+    bars_row->setSpacing(10);
+    auto make_mini_bar = [this](const QString& label_text, QProgressBar*& bar_out) {
+        auto* lbl = new QLabel(label_text, this);
+        bar_out = new QProgressBar(this);
+        bar_out->setTextVisible(true);
+        bar_out->setMaximumHeight(14);
+        bar_out->setRange(0, 1);
+        bar_out->setValue(0);
+        bar_out->setFormat(QStringLiteral("0/0"));
+        auto* box = new QHBoxLayout();
+        box->setSpacing(6);
+        box->addWidget(lbl);
+        box->addWidget(bar_out, 1);
+        return box;
+    };
+    bars_row->addLayout(make_mini_bar(QStringLiteral("Added"), added_bar_), 1);
+    bars_row->addLayout(make_mini_bar(QStringLiteral("Enriched"), enriched_bar_), 1);
+    bars_row->addLayout(make_mini_bar(QStringLiteral("Embedded"), embedded_bar_), 1);
+    root->addLayout(bars_row);
+
     root->addWidget(table_);
+
+    stats_label_ = new QLabel(QStringLiteral(""), this);
+    stats_label_->setObjectName(QStringLiteral("importStatsLabel"));
+    root->addWidget(stats_label_);
 
     status_pill_ = new QToolButton();
     status_pill_->setAutoRaise(true);
@@ -302,6 +332,8 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
     map_updated_ = false;
     running_ = true;
     quiet_run_ = quiet;
+    run_timer_.start();
+    if (stats_tick_timer_ != nullptr) stats_tick_timer_->start();
     if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(false);
     if (embed_btn_ != nullptr) embed_btn_->setEnabled(false);
 
@@ -320,6 +352,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                 const bool was_quiet = quiet_run_;
                 running_ = false;
                 quiet_run_ = false;
+                if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
                 if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(true);
                 if (embed_btn_ != nullptr) embed_btn_->setEnabled(true);
                 update_summary_pill();
@@ -341,6 +374,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
         const bool was_quiet = quiet_run_;
         running_ = false;
         quiet_run_ = false;
+        if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
         if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(true);
         if (embed_btn_ != nullptr) embed_btn_->setEnabled(true);
         update_summary_pill();
@@ -398,9 +432,22 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
     const QString title = obj.value(QStringLiteral("title")).toString();
     const QString message = obj.value(QStringLiteral("message")).toString();
 
-    const QString key = !doc_id.isEmpty() ? doc_id : (!dest.isEmpty() ? dest : file);
+    const QString raw_key = !file.isEmpty() ? file : (!dest.isEmpty() ? dest : doc_id);
+    QString key;
+    if (!file.isEmpty() && rows_.contains(file)) {
+        key = file;
+    } else if (!doc_id.isEmpty() && doc_id_to_key_.contains(doc_id)) {
+        key = doc_id_to_key_.value(doc_id);
+    } else if (!doc_id.isEmpty() && rows_.contains(doc_id)) {
+        key = doc_id;
+    } else {
+        key = raw_key;
+    }
     if (key.isEmpty()) {
         return;
+    }
+    if (!doc_id.isEmpty()) {
+        doc_id_to_key_.insert(doc_id, key);
     }
     const QString label = !title.isEmpty()
                               ? title
@@ -492,6 +539,68 @@ void ImportActivityWidget::update_summary_pill() {
     if (review > 0) parts << QStringLiteral("%1 review").arg(review);
     if (map_updated_) parts << QStringLiteral("map updated");
 
+    const int total = queued + added + enriched + embedded + dups + review;
+    const int done = enriched + embedded + dups + review;
+    const int active_total = queued + added + enriched + embedded;
+    const int added_done = added + enriched + embedded;
+    const int enriched_done = enriched + embedded;
+    const int embedded_done = embedded;
+
+    auto set_bar = [this](QProgressBar* bar, int val, int max_val) {
+        if (bar == nullptr) {
+            return;
+        }
+        if (max_val <= 0) {
+            bar->setRange(0, 1);
+            bar->setValue(0);
+            bar->setFormat(QStringLiteral("0/0"));
+        } else {
+            bar->setRange(0, max_val);
+            bar->setValue(std::min(val, max_val));
+            bar->setFormat(QStringLiteral("%1/%2").arg(val).arg(max_val));
+        }
+    };
+    set_bar(added_bar_, added_done, active_total);
+    set_bar(enriched_bar_, enriched_done, active_total);
+    set_bar(embedded_bar_, embedded_done, active_total);
+
+    const int progressed = added + done;
+
+    if (stats_label_ != nullptr) {
+        QStringList stats;
+        stats << QStringLiteral("Queued: %1").arg(queued)
+              << QStringLiteral("Added: %1").arg(added)
+              << QStringLiteral("Enriched: %1").arg(enriched)
+              << QStringLiteral("Embedded: %1").arg(embedded);
+        if (dups > 0) stats << QStringLiteral("Dup: %1").arg(dups);
+        if (review > 0) stats << QStringLiteral("Review: %1").arg(review);
+
+        if (run_timer_.isValid()) {
+            const qint64 elapsed_ms = run_timer_.elapsed();
+            const double elapsed_s = elapsed_ms / 1000.0;
+            const int mm = static_cast<int>(elapsed_s) / 60;
+            const int ss = static_cast<int>(elapsed_s) % 60;
+            stats << QStringLiteral("Elapsed: %1:%2")
+                         .arg(mm, 2, 10, QLatin1Char('0'))
+                         .arg(ss, 2, 10, QLatin1Char('0'));
+            const int completed_for_rate = done > 0 ? done : progressed;
+            if (elapsed_s > 1.0 && completed_for_rate > 0) {
+                const double per_min = (completed_for_rate / elapsed_s) * 60.0;
+                stats << QStringLiteral("%1 /min").arg(per_min, 0, 'f', 1);
+                const int remaining = std::max(0, total - done);
+                if (running_ && remaining > 0 && done > 0) {
+                    const double eta_s = remaining * (elapsed_s / done);
+                    const int em = static_cast<int>(eta_s) / 60;
+                    const int es = static_cast<int>(eta_s) % 60;
+                    stats << QStringLiteral("ETA: %1:%2")
+                                 .arg(em, 2, 10, QLatin1Char('0'))
+                                 .arg(es, 2, 10, QLatin1Char('0'));
+                }
+            }
+        }
+        stats_label_->setText(stats.join(QStringLiteral("  ·  ")));
+    }
+
     if (parts.isEmpty()) {
         status_pill_->setVisible(running_);
         status_pill_->setText(running_ ? QStringLiteral("Working…") : QString{});
@@ -514,6 +623,7 @@ void ImportActivityWidget::clear_finished() {
         return;
     }
     rows_.clear();
+    doc_id_to_key_.clear();
     map_updated_ = false;
     table_->setRowCount(0);
     update_summary_pill();

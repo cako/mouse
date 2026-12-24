@@ -310,6 +310,64 @@ pub async fn import_files(
     }
 
     if opts.enrich && !newly_added_ids.is_empty() {
+        // Fast batch pre-pass: resolve metadata for all newly added arXiv papers in one
+        // comma-separated id_list call (50 IDs per request) before the per-paper loop.
+        let batch_arxiv_ids: Vec<String> = newly_added_ids
+            .iter()
+            .filter_map(|id| database.get_document(id).ok().flatten())
+            .filter_map(|d| d.arxiv_id)
+            .filter(|aid| !aid.trim().is_empty())
+            .collect();
+        if batch_arxiv_ids.len() >= 2 {
+            let batch_res = tokio::task::spawn_blocking(move || {
+                mouse_core::arxiv::ArxivClient::new().fetch_metadata_batch(&batch_arxiv_ids)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if let Some(meta_map) = batch_res {
+                for doc_id in &newly_added_ids {
+                    if let Ok(Some(mut doc)) = database.get_document(doc_id) {
+                        if let Some(ref aid) = doc.arxiv_id {
+                            let key =
+                                mouse_core::arxiv::strip_arxiv_version(aid).to_ascii_lowercase();
+                            if let Some(meta) = meta_map.get(&key) {
+                                if !meta.title.trim().is_empty() {
+                                    doc.title = meta.title.clone();
+                                }
+                                if !meta.authors.is_empty() {
+                                    doc.authors = meta.authors.clone();
+                                }
+                                doc.year = meta.year.or(doc.year);
+                                doc.publication_date = meta
+                                    .publication_date
+                                    .clone()
+                                    .or_else(|| doc.publication_date.clone());
+                                if doc.abstract_text.is_none() {
+                                    doc.abstract_text = meta.abstract_text.clone();
+                                }
+                                if doc.doi.is_none() {
+                                    doc.doi = meta.doi.clone();
+                                }
+                                if doc.venue.is_none() {
+                                    doc.venue = meta.venue.clone();
+                                }
+                                if doc.publisher.is_none() {
+                                    doc.publisher = meta.publisher.clone();
+                                }
+                                for kw in &meta.author_keywords {
+                                    if !doc.author_keywords.contains(kw) {
+                                        doc.author_keywords.push(kw.clone());
+                                    }
+                                }
+                                let _ = database.upsert_document(&doc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for doc_id in &newly_added_ids {
             let _ =
                 crate::run_enrich_step(database, engine, true, false, Some(1), Some(doc_id)).await;
