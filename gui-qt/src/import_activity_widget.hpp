@@ -42,6 +42,12 @@ public:
     /// Add a metadata-only entry (no PDF required) by resolving a DOI or ISBN via `mouse lookup --add`.
     void add_by_identifier(const QString& query);
 
+    /// Run `mouse enrich --references` in the background for pending documents.
+    void enrich_pending();
+
+    /// Run `mouse embed` in the background for unembedded documents.
+    void embed_pending();
+
 signals:
     /// Emitted when papers have been added, enriched, embedded, or the map updated.
     void library_changed();
@@ -80,6 +86,8 @@ private:
     std::filesystem::path db_path_;
     QToolButton* status_pill_ = nullptr;
     QLabel* header_label_ = nullptr;
+    QPushButton* enrich_btn_ = nullptr;
+    QPushButton* embed_btn_ = nullptr;
     QPushButton* clear_btn_ = nullptr;
     QPushButton* close_btn_ = nullptr;
     QTableWidget* table_ = nullptr;

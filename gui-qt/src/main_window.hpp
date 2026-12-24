@@ -219,6 +219,8 @@ private:
     QString relation_anchor_id_;
     QString relation_anchor_title_;
     QString last_inspected_key_;
+    QString preserve_selection_id_;
+    int preserve_scroll_value_ = -1;
     bool focus_table_on_search_done_ = false;
     double base_font_pt_ = 10.0;
     bool restoring_layout_ = true;

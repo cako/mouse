@@ -56,6 +56,7 @@ impl Default for ArxivClient {
     }
 }
 
+static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<id>(.*?)</id>").unwrap());
 static TITLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
 static AUTHOR_RE: LazyLock<Regex> =
@@ -82,6 +83,120 @@ fn wait_for_arxiv_rate_limit() {
         }
     }
     *last = Some(std::time::Instant::now());
+}
+
+/// Strips a trailing version suffix (e.g. `1706.03762v7` -> `1706.03762`).
+pub fn strip_arxiv_version(arxiv_id: &str) -> String {
+    let trimmed = arxiv_id
+        .trim()
+        .trim_start_matches("arXiv:")
+        .trim_start_matches("arxiv:");
+    if let Some((base, ver)) = trimmed.rsplit_once('v') {
+        if !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) {
+            return base.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_atom_entry(entry: &str, fallback_id: &str) -> ArxivMetadata {
+    let parsed_id = ID_RE
+        .captures(entry)
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            let raw = m.as_str().trim();
+            if let Some(idx) = raw.find("/abs/") {
+                raw[idx + "/abs/".len()..].to_string()
+            } else {
+                raw.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_id.to_string());
+
+    let raw_title = TITLE_RE
+        .captures(entry)
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            let unescaped = crate::text_utils::unescape_html(m.as_str());
+            let cleaned = unescaped
+                .replace('\n', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::text_utils::clean_title_html(&cleaned)
+        })
+        .unwrap_or_else(|| format!("arXiv:{parsed_id}"));
+
+    let mut authors = Vec::new();
+    for cap in AUTHOR_RE.captures_iter(entry) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str().trim();
+            if !name.is_empty() {
+                authors.push(Author::parse(name));
+            }
+        }
+    }
+
+    let mut publication_date = None;
+    let mut year = None;
+    if let Some(cap) = PUBLISHED_RE.captures(entry) {
+        year = cap[1].parse::<i32>().ok();
+        publication_date = Some(format!("{}-{}-{}", &cap[1], &cap[2], &cap[3]));
+    }
+
+    let mut author_keywords = Vec::new();
+    for cap in CATEGORY_RE.captures_iter(entry) {
+        if let Some(m) = cap.get(1) {
+            let cat = m.as_str().trim();
+            if !cat.is_empty() && !author_keywords.contains(&cat.to_string()) {
+                author_keywords.push(cat.to_string());
+            }
+        }
+    }
+
+    let abstract_text = SUMMARY_RE.captures(entry).and_then(|c| c.get(1)).map(|m| {
+        let unescaped = crate::text_utils::unescape_html(m.as_str());
+        unescaped
+            .replace('\n', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+
+    let doi = DOI_RE
+        .captures(entry)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().trim().to_string());
+    let venue = JOURNAL_RE
+        .captures(entry)
+        .and_then(|c| c.get(1))
+        .map(|m| crate::text_utils::unescape_html(m.as_str().trim()))
+        .or_else(|| author_keywords.first().map(|k| format!("arXiv [{k}]")))
+        .or_else(|| Some("arXiv".to_string()));
+
+    ArxivMetadata {
+        title: raw_title,
+        authors,
+        publication_date,
+        year,
+        venue,
+        author_keywords,
+        publisher: Some("arXiv".to_string()),
+        doi,
+        arxiv_id: parsed_id,
+        abstract_text,
+        tex_source: None,
+        references: Vec::new(),
+    }
+}
+
+fn parse_atom_feed(xml: &str, fallback_id: &str) -> Vec<ArxivMetadata> {
+    xml.split("<entry>")
+        .skip(1)
+        .filter(|entry| !entry.contains("arxiv.org/api/errors#"))
+        .map(|entry| parse_atom_entry(entry, fallback_id))
+        .collect()
 }
 
 impl ArxivClient {
@@ -137,27 +252,15 @@ impl ArxivClient {
         Ok(bytes.len() as u64)
     }
 
-    /// Fetches arXiv metadata and attempts to download the LaTeX source (.tex)
-    pub fn fetch(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
+    /// Fetches metadata only for a single arXiv ID (does NOT download the `.tex` tarball).
+    pub fn fetch_metadata(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
         let clean_id = arxiv_id.trim().to_string();
-        // Query base id without version suffix for API query (e.g. 1706.03762v7 -> 1706.03762)
-        let base_id = if let Some((base, ver)) = clean_id.split_once('v') {
-            if ver.chars().all(|c| c.is_ascii_digit()) {
-                base.to_string()
-            } else {
-                clean_id.clone()
-            }
-        } else {
-            clean_id.clone()
-        };
-
-        let (tex_source, references) = self.download_latex_source(&clean_id);
+        let base_id = strip_arxiv_version(&clean_id);
         let client = self.client.clone();
 
         crate::run_blocking_safe(move || {
             wait_for_arxiv_rate_limit();
             let api_url = format!("https://export.arxiv.org/api/query?id_list={base_id}");
-
             let resp = client.get(&api_url).send()?;
             if !resp.status().is_success() {
                 return Err(ArxivError::Status(
@@ -165,89 +268,74 @@ impl ArxivClient {
                     resp.text().unwrap_or_default(),
                 ));
             }
-
             let xml = resp.text().map_err(|e| ArxivError::Parse(e.to_string()))?;
-
-            // Extract <entry> section
-            let entry = xml.split("<entry>").nth(1).unwrap_or(&xml);
-
-            let raw_title = TITLE_RE
-                .captures(entry)
-                .and_then(|c| c.get(1))
-                .map(|m| {
-                    let unescaped = crate::text_utils::unescape_html(m.as_str());
-                    let cleaned = unescaped
-                        .replace('\n', " ")
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    crate::text_utils::clean_title_html(&cleaned)
-                })
-                .unwrap_or_else(|| format!("arXiv:{clean_id}"));
-
-            let mut authors = Vec::new();
-            for cap in AUTHOR_RE.captures_iter(entry) {
-                if let Some(m) = cap.get(1) {
-                    let name = m.as_str().trim();
-                    if !name.is_empty() {
-                        authors.push(Author::parse(name));
-                    }
-                }
-            }
-
-            let mut publication_date = None;
-            let mut year = None;
-            if let Some(cap) = PUBLISHED_RE.captures(entry) {
-                let y = cap[1].parse::<i32>().ok();
-                year = y;
-                publication_date = Some(format!("{}-{}-{}", &cap[1], &cap[2], &cap[3]));
-            }
-
-            let mut author_keywords = Vec::new();
-            for cap in CATEGORY_RE.captures_iter(entry) {
-                if let Some(m) = cap.get(1) {
-                    let cat = m.as_str().trim();
-                    if !cat.is_empty() && !author_keywords.contains(&cat.to_string()) {
-                        author_keywords.push(cat.to_string());
-                    }
-                }
-            }
-
-            let abstract_text = SUMMARY_RE.captures(entry).and_then(|c| c.get(1)).map(|m| {
-                let unescaped = crate::text_utils::unescape_html(m.as_str());
-                unescaped
-                    .replace('\n', " ")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
-
-            let doi = DOI_RE
-                .captures(entry)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().trim().to_string());
-            let venue = JOURNAL_RE
-                .captures(entry)
-                .and_then(|c| c.get(1))
-                .map(|m| crate::text_utils::unescape_html(m.as_str().trim()))
-                .or_else(|| author_keywords.first().map(|k| format!("arXiv [{k}]")))
-                .or_else(|| Some("arXiv".to_string()));
-
-            Ok(ArxivMetadata {
-                title: raw_title,
-                authors,
-                publication_date,
-                year,
-                venue,
-                author_keywords,
-                publisher: Some("arXiv".to_string()),
-                doi,
-                arxiv_id: clean_id,
-                abstract_text,
-                tex_source,
-                references,
-            })
+            let mut entries = parse_atom_feed(&xml, &clean_id);
+            let mut meta = entries
+                .pop()
+                .ok_or_else(|| ArxivError::Parse(format!("No arXiv entry for {clean_id}")))?;
+            meta.arxiv_id = clean_id;
+            Ok(meta)
         })
+    }
+
+    /// Fetches metadata for many arXiv IDs in batched Atom API calls (50 IDs per request,
+    /// one 3-second rate-limit delay per batch instead of per paper).
+    /// Returns a map keyed by lowercase base arXiv ID (without version suffix).
+    pub fn fetch_metadata_batch(
+        &self,
+        arxiv_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, ArxivMetadata>, ArxivError> {
+        const BATCH_SIZE: usize = 50;
+        let mut unique: Vec<String> = arxiv_ids
+            .iter()
+            .map(|id| strip_arxiv_version(id))
+            .filter(|id| !id.is_empty())
+            .collect();
+        unique.sort();
+        unique.dedup();
+
+        let mut map = std::collections::HashMap::new();
+        if unique.is_empty() {
+            return Ok(map);
+        }
+
+        for chunk in unique.chunks(BATCH_SIZE) {
+            let id_list = chunk.join(",");
+            let max_results = chunk.len();
+            let client = self.client.clone();
+            let xml = crate::run_blocking_safe(move || {
+                wait_for_arxiv_rate_limit();
+                let api_url = format!(
+                    "https://export.arxiv.org/api/query?id_list={id_list}&max_results={max_results}"
+                );
+                let resp = client.get(&api_url).send()?;
+                if !resp.status().is_success() {
+                    return Err(ArxivError::Status(
+                        resp.status().as_u16(),
+                        resp.text().unwrap_or_default(),
+                    ));
+                }
+                resp.text().map_err(|e| ArxivError::Parse(e.to_string()))
+            })?;
+
+            for meta in parse_atom_feed(&xml, "") {
+                let key = strip_arxiv_version(&meta.arxiv_id).to_ascii_lowercase();
+                if !key.is_empty() {
+                    map.insert(key, meta);
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    /// Fetches arXiv metadata and attempts to download the LaTeX source (.tex)
+    pub fn fetch(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
+        let clean_id = arxiv_id.trim().to_string();
+        let (tex_source, references) = self.download_latex_source(&clean_id);
+        let mut meta = self.fetch_metadata(&clean_id)?;
+        meta.tex_source = tex_source;
+        meta.references = references;
+        Ok(meta)
     }
 
     /// Downloads and decompresses the arXiv LaTeX source archive, extracting the main .tex content and .bbl references
@@ -811,6 +899,45 @@ fn parse_bibtex_fields(fields_str: &str) -> std::collections::HashMap<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_atom_feed_batch_and_strip_version() {
+        assert_eq!(strip_arxiv_version("1706.03762v7"), "1706.03762");
+        assert_eq!(strip_arxiv_version("arXiv:2404.03592v3"), "2404.03592");
+        assert_eq!(strip_arxiv_version("hep-th/9901001v2"), "hep-th/9901001");
+
+        let xml = r#"
+<feed>
+  <entry>
+    <id>http://arxiv.org/abs/1706.03762v7</id>
+    <published>2017-06-12T17:57:34Z</published>
+    <title>Attention Is All You Need</title>
+    <summary>The dominant sequence transduction models.</summary>
+    <author><name>Ashish Vaswani</name></author>
+    <category term="cs.CL"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2404.03592v3</id>
+    <published>2024-04-04T10:00:00Z</published>
+    <title>ReFT: Representation Finetuning</title>
+    <summary>Representation finetuning for language models.</summary>
+    <author><name>Zhengxuan Wu</name></author>
+    <category term="cs.LG"/>
+  </entry>
+  <entry>
+    <id>https://arxiv.org/api/errors#incorrect_id_format_for_bad</id>
+    <title>Error</title>
+  </entry>
+</feed>"#;
+        let entries = parse_atom_feed(xml, "");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].arxiv_id, "1706.03762v7");
+        assert_eq!(entries[0].title, "Attention Is All You Need");
+        assert_eq!(entries[0].year, Some(2017));
+        assert_eq!(entries[1].arxiv_id, "2404.03592v3");
+        assert_eq!(entries[1].title, "ReFT: Representation Finetuning");
+        assert_eq!(entries[1].year, Some(2024));
+    }
 
     #[test]
     fn test_decode_tex_bytes_utf8_and_latin1() {

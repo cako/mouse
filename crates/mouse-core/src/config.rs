@@ -29,7 +29,7 @@ impl Default for MouseConfig {
             inbox_dir: "~/Mouseion/Inbox".to_string(),
             filename_template: "{author} - {year} - {title}".to_string(),
             auto_enrich: true,
-            auto_embed: true,
+            auto_embed: false,
             watch_inbox: true,
         }
     }
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(cfg.inbox_dir, "~/Mouseion/Inbox");
         assert_eq!(cfg.filename_template, "{author} - {year} - {title}");
         assert!(cfg.auto_enrich);
-        assert!(cfg.auto_embed);
+        assert!(!cfg.auto_embed);
         assert!(cfg.watch_inbox);
     }
 
@@ -347,7 +347,7 @@ mod tests {
             inbox_dir: "/tmp/lib/Inbox".into(),
             filename_template: "{year} - {title}".into(),
             auto_enrich: false,
-            auto_embed: false,
+            auto_embed: true,
             watch_inbox: false,
         };
         save_config_to(&path, &cfg).unwrap();

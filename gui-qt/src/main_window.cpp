@@ -50,6 +50,7 @@
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QRunnable>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -582,7 +583,7 @@ void MainWindow::setup_ui() {
     import_btn_->setFocusPolicy(Qt::NoFocus);
     import_btn_->setToolTip(QStringLiteral("Add PDFs, folders, or papers by DOI / arXiv / ISBN"));
     auto* import_menu = new QMenu(import_btn_);
-    connect(import_menu->addAction(QStringLiteral("Import PDFs...")), &QAction::triggered, this,
+    connect(import_menu->addAction(QStringLiteral("Import File(s)...")), &QAction::triggered, this,
             &MainWindow::import_pdfs_dialog);
     connect(import_menu->addAction(QStringLiteral("Import Folder...")), &QAction::triggered, this,
             &MainWindow::import_folder_dialog);
@@ -591,6 +592,14 @@ void MainWindow::setup_ui() {
     import_menu->addSeparator();
     connect(import_menu->addAction(QStringLiteral("Sync Inbox Now")), &QAction::triggered, this,
             &MainWindow::sync_inbox);
+    connect(import_menu->addAction(QStringLiteral("Enrich Pending")), &QAction::triggered, this,
+            [this]() {
+                if (import_activity_ != nullptr) import_activity_->enrich_pending();
+            });
+    connect(import_menu->addAction(QStringLiteral("Embed Pending")), &QAction::triggered, this,
+            [this]() {
+                if (import_activity_ != nullptr) import_activity_->embed_pending();
+            });
     import_btn_->setMenu(import_menu);
     search_row->addWidget(import_btn_);
 
@@ -1057,7 +1066,7 @@ void MainWindow::setup_ui() {
 void MainWindow::setup_menu_bar() {
     file_menu_ = menuBar()->addMenu(QStringLiteral("&File"));
 
-    QAction* import_pdfs_act = file_menu_->addAction(QStringLiteral("Import PDFs..."));
+    QAction* import_pdfs_act = file_menu_->addAction(QStringLiteral("Import File(s)..."));
     import_pdfs_act->setToolTip(QStringLiteral("Copy selected PDF/DjVu files into your library"));
     connect(import_pdfs_act, &QAction::triggered, this, &MainWindow::import_pdfs_dialog);
 
@@ -1065,14 +1074,14 @@ void MainWindow::setup_menu_bar() {
     import_folder_act->setToolTip(QStringLiteral("Copy PDF/DjVu files from a folder into your library"));
     connect(import_folder_act, &QAction::triggered, this, &MainWindow::import_folder_dialog);
 
-    QAction* sync_inbox_act = file_menu_->addAction(QStringLiteral("Sync Inbox Now"));
-    sync_inbox_act->setToolTip(QStringLiteral("Move and rename new papers waiting in your Inbox folder"));
-    connect(sync_inbox_act, &QAction::triggered, this, &MainWindow::sync_inbox);
-
     QAction* add_id_act = file_menu_->addAction(QStringLiteral("Add by DOI / arXiv / ISBN..."));
     add_id_act->setToolTip(
         QStringLiteral("Add by DOI/ISBN (metadata-only) or arXiv ID/URL (downloads PDF + .tex)"));
     connect(add_id_act, &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
+
+    QAction* sync_inbox_act = file_menu_->addAction(QStringLiteral("Sync Inbox Now"));
+    sync_inbox_act->setToolTip(QStringLiteral("Move and rename new papers waiting in your Inbox folder"));
+    connect(sync_inbox_act, &QAction::triggered, this, &MainWindow::sync_inbox);
 
     file_menu_->addSeparator();
 
@@ -1643,8 +1652,8 @@ void MainWindow::dropEvent(QDropEvent* event) {
 
 void MainWindow::import_pdfs_dialog() {
     const QStringList files = QFileDialog::getOpenFileNames(
-        this, QStringLiteral("Import PDFs / DjVu (Copy to Library)"), QString(),
-        QStringLiteral("Papers (*.pdf *.djvu *.djv);;All Files (*)"));
+        this, QStringLiteral("Import File(s) (Copy to Library)"), QString(),
+        QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
     if (!files.isEmpty() && import_activity_ != nullptr) {
         import_activity_->import_paths(files, /*move_files=*/false);
     }
@@ -2285,6 +2294,16 @@ void MainWindow::reload_database() {
         search_gen_->fetch_add(1, std::memory_order_relaxed);
     }
     focus_table_on_search_done_ = false;
+    preserve_selection_id_.clear();
+    preserve_scroll_value_ = -1;
+    if (const int cur = selected_row(); cur >= 0) {
+        if (const Paper* p = model_->paper_at(cur); p != nullptr) {
+            preserve_selection_id_ = p->id;
+        }
+    }
+    if (table_view_ != nullptr && table_view_->verticalScrollBar() != nullptr) {
+        preserve_scroll_value_ = table_view_->verticalScrollBar()->value();
+    }
     last_inspected_key_.clear();
     if (references_widget_ != nullptr) {
         references_widget_->set_database_path(db_path_);
@@ -2417,12 +2436,27 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     model_->set_papers(std::move(*res));
     if (count > 0) {
-        table_view_->selectRow(0);
-        update_inspector_for_row(0);
-        if (should_focus_table) {
+        int target_row = 0;
+        const bool restoring = !preserve_selection_id_.isEmpty();
+        if (restoring) {
+            const int found = model_->row_for_id(preserve_selection_id_);
+            if (found >= 0) {
+                target_row = found;
+            }
+            preserve_selection_id_.clear();
+        }
+        table_view_->selectRow(target_row);
+        update_inspector_for_row(target_row);
+        if (restoring && preserve_scroll_value_ >= 0 && table_view_->verticalScrollBar() != nullptr) {
+            table_view_->verticalScrollBar()->setValue(preserve_scroll_value_);
+            preserve_scroll_value_ = -1;
+        }
+        if (should_focus_table && !restoring) {
             table_view_->setFocus();
         }
     } else {
+        preserve_selection_id_.clear();
+        preserve_scroll_value_ = -1;
         clear_inspector();
     }
     update_merge_action_state();

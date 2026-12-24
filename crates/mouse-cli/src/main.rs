@@ -392,13 +392,28 @@ fn extract_arxiv_query(raw: &str) -> Option<String> {
         .unwrap_or(candidate)
         .trim()
         .trim_end_matches(".pdf");
+    // Never treat DOIs (10.xxxx/...) or doi: strings as legacy arXiv IDs.
+    let clean_low = clean.to_ascii_lowercase();
+    if clean_low.starts_with("10.")
+        || clean_low.starts_with("doi:")
+        || clean_low.contains("doi.org/")
+    {
+        return None;
+    }
     // Only treat as arXiv if it matches modern (YYMM.NNNNN[vN]) or legacy (cat/YYMMNNN[vN]) format.
     let bytes = clean.as_bytes();
     let is_modern = bytes.len() >= 9
         && bytes[..4].iter().all(|b| b.is_ascii_digit())
         && bytes[4] == b'.'
         && bytes[5..9].iter().all(|b| b.is_ascii_digit());
-    let is_legacy = clean.contains('/') && clean.chars().any(|c| c.is_ascii_digit());
+    let is_legacy = clean.split_once('/').is_some_and(|(cat, num)| {
+        !cat.is_empty()
+            && cat
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '.')
+            && num.len() >= 7
+            && num.chars().take(7).all(|c| c.is_ascii_digit())
+    });
     if (is_modern || is_legacy) && !mouse_core::normalize_arxiv_id(clean).is_empty() {
         Some(clean.to_string())
     } else {
@@ -1606,6 +1621,78 @@ async fn run_enrich_step(
         return Ok(());
     }
 
+    // Fast batch pre-pass: resolve metadata for all pending arXiv IDs in batches of 50
+    // (one 3-second arXiv API call per batch instead of 3s+ tarball download per paper).
+    let arxiv_ids: Vec<String> = targets
+        .iter()
+        .filter(|d| !is_doc_enriched(d))
+        .filter_map(|d| d.arxiv_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    if arxiv_ids.len() >= 2 {
+        let batch_ids = arxiv_ids.clone();
+        let batch_res = tokio::task::spawn_blocking(move || {
+            mouse_core::arxiv::ArxivClient::new().fetch_metadata_batch(&batch_ids)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        if let Some(meta_map) = batch_res {
+            let mut applied = 0usize;
+            for doc in &mut targets {
+                let Some(ref aid) = doc.arxiv_id else {
+                    continue;
+                };
+                let key = mouse_core::arxiv::strip_arxiv_version(aid).to_ascii_lowercase();
+                let Some(meta) = meta_map.get(&key) else {
+                    continue;
+                };
+                if !meta.title.trim().is_empty() {
+                    doc.title = meta.title.clone();
+                }
+                if !meta.authors.is_empty() {
+                    doc.authors = meta.authors.clone();
+                }
+                doc.year = meta.year.or(doc.year);
+                doc.publication_date = meta
+                    .publication_date
+                    .clone()
+                    .or_else(|| doc.publication_date.clone());
+                if doc.abstract_text.is_none() {
+                    doc.abstract_text = meta.abstract_text.clone();
+                }
+                if doc.doi.is_none() {
+                    doc.doi = meta.doi.clone();
+                }
+                if doc.venue.is_none() {
+                    doc.venue = meta.venue.clone();
+                }
+                if doc.publisher.is_none() {
+                    doc.publisher = meta.publisher.clone();
+                }
+                for kw in &meta.author_keywords {
+                    if !doc.author_keywords.contains(kw) {
+                        doc.author_keywords.push(kw.clone());
+                    }
+                }
+                if doc.doi.is_none() {
+                    doc.processing_status = mouse_core::ProcessingStatus::Enriched;
+                }
+                if database.upsert_document(doc).is_ok() {
+                    applied += 1;
+                }
+            }
+            if applied > 0 {
+                println!(
+                    "{} Batch-resolved metadata for {} arXiv papers via id_list",
+                    "✓".green().bold(),
+                    applied.to_string().cyan().bold()
+                );
+            }
+        }
+    }
+
     let start = Instant::now();
     let pb = ProgressBar::new(total as u64);
     pb.set_style(progress_bar_style());
@@ -2651,6 +2738,28 @@ fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use mouse_core::test_utils::{mock_author, mock_document, mock_reference};
+
+    #[test]
+    fn test_extract_arxiv_query_rejects_dois() {
+        assert_eq!(extract_arxiv_query("10.1117/12.2611779"), None);
+        assert_eq!(
+            extract_arxiv_query("https://doi.org/10.1117/12.2611779"),
+            None
+        );
+        assert_eq!(extract_arxiv_query("doi:10.1038/nature12373"), None);
+        assert_eq!(
+            extract_arxiv_query("1706.03762"),
+            Some("1706.03762".to_string())
+        );
+        assert_eq!(
+            extract_arxiv_query("https://arxiv.org/abs/1706.03762v7"),
+            Some("1706.03762v7".to_string())
+        );
+        assert_eq!(
+            extract_arxiv_query("hep-th/9901001"),
+            Some("hep-th/9901001".to_string())
+        );
+    }
 
     #[test]
     fn test_format_document_changes_reports_enriched_fields() {

@@ -311,7 +311,7 @@ void SettingsDialog::load_library_config() {
     QString inbox_dir = QString::fromLatin1(kDefaultInboxDir);
     QString tpl = QString::fromLatin1(kDefaultTemplate);
     bool auto_enrich = true;
-    bool auto_embed = true;
+    bool auto_embed = false;
     bool watch_inbox = true;
 
     QFile f(QString::fromStdString(config_path_.string()));

@@ -65,6 +65,14 @@ void ImportActivityWidget::setup_ui() {
     hf.setBold(true);
     header_label_->setFont(hf);
 
+    enrich_btn_ = new QPushButton(QStringLiteral("Enrich Pending"), this);
+    enrich_btn_->setToolTip(QStringLiteral("Run online metadata + reference enrichment on pending papers"));
+    connect(enrich_btn_, &QPushButton::clicked, this, &ImportActivityWidget::enrich_pending);
+
+    embed_btn_ = new QPushButton(QStringLiteral("Embed Pending"), this);
+    embed_btn_->setToolTip(QStringLiteral("Generate embeddings for unembedded papers (uses paid API)"));
+    connect(embed_btn_, &QPushButton::clicked, this, &ImportActivityWidget::embed_pending);
+
     clear_btn_ = new QPushButton(QStringLiteral("Clear"), this);
     close_btn_ = new QPushButton(QStringLiteral("Hide"), this);
     connect(clear_btn_, &QPushButton::clicked, this, &ImportActivityWidget::clear_finished);
@@ -72,6 +80,8 @@ void ImportActivityWidget::setup_ui() {
 
     header->addWidget(header_label_);
     header->addStretch(1);
+    header->addWidget(enrich_btn_);
+    header->addWidget(embed_btn_);
     header->addWidget(clear_btn_);
     header->addWidget(close_btn_);
 
@@ -205,6 +215,27 @@ void ImportActivityWidget::add_by_identifier(const QString& query) {
     start_cli(args, QStringLiteral("Looking up %1…").arg(trimmed), /*quiet=*/false);
 }
 
+void ImportActivityWidget::enrich_pending() {
+    QStringList args = {
+        QStringLiteral("enrich"),
+        QStringLiteral("--references"),
+    };
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    start_cli(args, QStringLiteral("Enriching pending papers…"), /*quiet=*/false);
+}
+
+void ImportActivityWidget::embed_pending() {
+    QStringList args = {
+        QStringLiteral("embed"),
+    };
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    start_cli(args, QStringLiteral("Embedding pending papers…"), /*quiet=*/false);
+}
+
 void ImportActivityWidget::reload_inbox_watcher() {
     if (inbox_watcher_ == nullptr) {
         return;
@@ -271,6 +302,8 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
     map_updated_ = false;
     running_ = true;
     quiet_run_ = quiet;
+    if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(false);
+    if (embed_btn_ != nullptr) embed_btn_->setEnabled(false);
 
     const QString exe = resolve_mouse_cli();
     process_ = new QProcess(this);
@@ -287,6 +320,8 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                 const bool was_quiet = quiet_run_;
                 running_ = false;
                 quiet_run_ = false;
+                if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(true);
+                if (embed_btn_ != nullptr) embed_btn_->setEnabled(true);
                 update_summary_pill();
                 if (exit_status == QProcess::NormalExit && exit_code == 0) {
                     if (!was_quiet) {
@@ -306,6 +341,8 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
         const bool was_quiet = quiet_run_;
         running_ = false;
         quiet_run_ = false;
+        if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(true);
+        if (embed_btn_ != nullptr) embed_btn_->setEnabled(true);
         update_summary_pill();
         if (!was_quiet) {
             emit status_message(
@@ -398,7 +435,6 @@ void ImportActivityWidget::upsert_row(const QString& key,
         table_->setItem(r, 1, new QTableWidgetItem(stage_label(stage)));
         table_->setItem(r, 2, new QTableWidgetItem(detail));
         rows_.insert(key, RowState{r, stage, label, detail});
-        table_->scrollToBottom();
         return;
     }
 
