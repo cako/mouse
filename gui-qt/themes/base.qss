@@ -314,19 +314,30 @@ QToolButton#unresolvedButton:checked {
     font-weight: 600;
 }
 
-QToolButton#addFilterButton {
+QToolButton#addFilterButton,
+QToolButton#importButton {
     background-color: @bg_surface@;
     color: @text_secondary@;
     border: 1px solid @border@;
     border-radius: @radius_md@px;
     padding: 5px 10px;
 }
-QToolButton#addFilterButton:hover {
+QToolButton#importButton {
+    padding-right: 18px;
+}
+QToolButton#importButton::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: right center;
+    right: 6px;
+}
+QToolButton#addFilterButton:hover,
+QToolButton#importButton:hover {
     background-color: @bg_hover@;
     color: @text_primary@;
     border-color: @border_strong@;
 }
-QToolButton#addFilterButton:pressed {
+QToolButton#addFilterButton:pressed,
+QToolButton#importButton:pressed {
     background-color: @bg_active@;
 }
 QToolButton#addFilterButton:checked {

@@ -573,36 +573,6 @@ void MainWindow::setup_ui() {
     connect(add_filter_btn_, &QToolButton::clicked, this, &MainWindow::toggle_filter_popover);
     search_row->addWidget(add_filter_btn_);
 
-    import_btn_ = new QToolButton(library_page_);
-    import_btn_->setObjectName(QStringLiteral("importButton"));
-    import_btn_->setText(QStringLiteral("Import"));
-    import_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    import_btn_->setIconSize(QSize(13, 13));
-    import_btn_->setPopupMode(QToolButton::InstantPopup);
-    import_btn_->setAutoRaise(false);
-    import_btn_->setFocusPolicy(Qt::NoFocus);
-    import_btn_->setToolTip(QStringLiteral("Add PDFs, folders, or papers by DOI / arXiv / ISBN"));
-    auto* import_menu = new QMenu(import_btn_);
-    connect(import_menu->addAction(QStringLiteral("Import File(s)...")), &QAction::triggered, this,
-            &MainWindow::import_pdfs_dialog);
-    connect(import_menu->addAction(QStringLiteral("Import Folder...")), &QAction::triggered, this,
-            &MainWindow::import_folder_dialog);
-    connect(import_menu->addAction(QStringLiteral("Add by DOI / arXiv / ISBN...")),
-            &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
-    import_menu->addSeparator();
-    connect(import_menu->addAction(QStringLiteral("Sync Inbox Now")), &QAction::triggered, this,
-            &MainWindow::sync_inbox);
-    connect(import_menu->addAction(QStringLiteral("Enrich Pending")), &QAction::triggered, this,
-            [this]() {
-                if (import_activity_ != nullptr) import_activity_->enrich_pending();
-            });
-    connect(import_menu->addAction(QStringLiteral("Embed Pending")), &QAction::triggered, this,
-            [this]() {
-                if (import_activity_ != nullptr) import_activity_->embed_pending();
-            });
-    import_btn_->setMenu(import_menu);
-    search_row->addWidget(import_btn_);
-
     chip_bar_ = new SearchChipBar(library_page_);
     connect(chip_bar_, &SearchChipBar::remove_chip_requested, this,
             &MainWindow::on_remove_chip_requested);
@@ -655,6 +625,36 @@ void MainWindow::setup_ui() {
         refresh_active_search();
     });
     search_row->addWidget(unresolved_btn_);
+
+    import_btn_ = new QToolButton(library_page_);
+    import_btn_->setObjectName(QStringLiteral("importButton"));
+    import_btn_->setText(QStringLiteral("Import"));
+    import_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    import_btn_->setIconSize(QSize(13, 13));
+    import_btn_->setPopupMode(QToolButton::InstantPopup);
+    import_btn_->setAutoRaise(false);
+    import_btn_->setFocusPolicy(Qt::NoFocus);
+    import_btn_->setToolTip(QStringLiteral("Add files, folders, or papers by DOI / arXiv / ISBN"));
+    auto* import_menu = new QMenu(import_btn_);
+    connect(import_menu->addAction(QStringLiteral("Import File(s)...")), &QAction::triggered, this,
+            &MainWindow::import_pdfs_dialog);
+    connect(import_menu->addAction(QStringLiteral("Import Folder...")), &QAction::triggered, this,
+            &MainWindow::import_folder_dialog);
+    connect(import_menu->addAction(QStringLiteral("Add by DOI / arXiv / ISBN...")),
+            &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
+    import_menu->addSeparator();
+    connect(import_menu->addAction(QStringLiteral("Sync Inbox Now")), &QAction::triggered, this,
+            &MainWindow::sync_inbox);
+    connect(import_menu->addAction(QStringLiteral("Enrich Pending")), &QAction::triggered, this,
+            [this]() {
+                if (import_activity_ != nullptr) import_activity_->enrich_pending();
+            });
+    connect(import_menu->addAction(QStringLiteral("Embed Pending")), &QAction::triggered, this,
+            [this]() {
+                if (import_activity_ != nullptr) import_activity_->embed_pending();
+            });
+    import_btn_->setMenu(import_menu);
+    search_row->addWidget(import_btn_);
 
     merge_btn_ = new QToolButton(library_page_);
     merge_btn_->setObjectName(QStringLiteral("mergeButton"));
