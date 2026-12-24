@@ -91,7 +91,7 @@ jobs:
       - name: Install SQLite3 via vcpkg
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3[core,fts5]:x64-windows"
 
       - name: Install Qt6
         uses: jurplel/install-qt-action@v4

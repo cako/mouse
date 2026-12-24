@@ -183,7 +183,7 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
 
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{
-        CredFree, CredReadW, CRED_TYPE_GENERIC, PCREDENTIALW,
+        CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
     };
 
     let target: Vec<u16> = OsStr::new(&format!("mouse/{username}"))
@@ -191,7 +191,7 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         .chain(std::iter::once(0))
         .collect();
 
-    let mut cred: PCREDENTIALW = std::ptr::null_mut();
+    let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
     let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
