@@ -5,6 +5,9 @@
 #include "database.hpp"
 #include "search_query.hpp"
 
+#include <QJsonArray>
+#include <QJsonDocument>
+
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -1554,7 +1557,11 @@ void test_merge_documents() {
 
     const std::string jrn_str = jrn_path.string();
     const std::string pre_str = pre_path.string();
-    const std::string pre_dup_json = "[\"" + jrn_str + "\", \"/tmp/extra_dup.pdf\"]";
+    QJsonArray pre_dup_paths;
+    pre_dup_paths.append(QString::fromStdString(jrn_str));
+    pre_dup_paths.append(QStringLiteral("/tmp/extra_dup.pdf"));
+    const std::string pre_dup_json =
+        QJsonDocument(pre_dup_paths).toJson(QJsonDocument::Compact).toStdString();
 
     auto exec_bind2 = [&](const char* sql, const std::string& a, const std::string& b) {
         sqlite3_stmt* st = nullptr;
