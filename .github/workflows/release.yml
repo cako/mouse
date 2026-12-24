@@ -119,6 +119,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
           Copy-Item "gui-qt\build\Release\mouse-qt.exe" $stageDir
+          Get-ChildItem "gui-qt\build\Release\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
+          $vcpkgSqlite = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\sqlite3.dll"
+          if ((Test-Path $vcpkgSqlite) -and -not (Test-Path "$stageDir\sqlite3.dll")) {
+            Copy-Item $vcpkgSqlite $stageDir -Force
+          }
           Copy-Item "target\release\mouse.exe" $stageDir
           Copy-Item "target\release\mouse-mcp.exe" $stageDir
 

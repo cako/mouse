@@ -7,7 +7,7 @@
 #endif
 
 [Setup]
-AppId={{8F9E7D6C-5B4A-4321-9876-MOUSE0000001}
+AppId={{8F9E7D6C-5B4A-4321-9876-A005E0000001}
 AppName=Mouse
 AppVersion={#AppVersion}
 AppPublisher=Mouse Contributors

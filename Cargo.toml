@@ -15,7 +15,7 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 authors = ["Mouse Contributors"]
-license = "MIT"
+license = "AGPL-3.0-or-later"
 description = "Mouse: AI-first research paper manager and knowledge graph"
 
 [workspace.dependencies]

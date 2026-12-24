@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/cako/mouse/actions/workflows/ci.yml"><img src="https://github.com/cako/mouse/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/cako/mouse/releases/latest"><img src="https://img.shields.io/github/v/release/cako/mouse?include_prereleases&amp;label=release" alt="Release" /></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/rust-1.80%2B-orange?logo=rust" alt="Rust 1.80+" />
   <img src="https://img.shields.io/badge/Qt-6.8%2B-41CD52?logo=qt&amp;logoColor=white" alt="Qt 6.8+" />
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey" alt="Platforms: Linux | Windows" />
@@ -47,7 +47,7 @@
 - **Opt-in Embeddings**: `auto_enrich` is on by default; `auto_embed` is off by default to avoid unexpected API spend.
 - **Safe Duplicate Cleanup**: Move flagged Inbox duplicates to OS Trash with one click (**Clean Duplicates**).
 - **One-Click Citations**: Copy BibTeX, APA, or IEEE citations from any paper.
-- **Built-in Reader**: View PDFs and DjVu files in-app (Normal, Sepia, Dark) or in your system viewer.
+- **Built-in Reader**: View PDFs in-app on Linux and Windows (Normal, Sepia, Dark) or in your system viewer. DjVu support is currently Linux-only.
 
 ---
 
@@ -61,6 +61,8 @@ Installs `mouse-qt`, `mouse`, `mouse-mcp`, icon, and `.desktop` launcher into `~
 
 ### Windows (`x86_64`)
 Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cako/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration.
+
+> **Note:** The Windows release is **PDF-only** (DjVu viewing and `djvutxt` extraction are Linux-only for now).
 
 ### Build from Source
 
@@ -143,4 +145,4 @@ ctest --test-dir build --output-on-failure
 
 ## License
 
-[MIT License](./LICENSE)
+[GNU AGPL v3.0 or later](./LICENSE) (selected for compatibility with MuPDF; DjVuLibre is GPL-2.0-or-later and Qt6 is LGPL-3.0 dynamically linked).
