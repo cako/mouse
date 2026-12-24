@@ -58,6 +58,8 @@ private:
     QLineEdit* template_edit_ = nullptr;
     QLabel* preview_label_ = nullptr;
     QCheckBox* auto_enrich_check_ = nullptr;
+    QCheckBox* auto_embed_check_ = nullptr;
+    QCheckBox* watch_inbox_check_ = nullptr;
 
     QComboBox* theme_combo_ = nullptr;
     QSpinBox* zoom_spin_ = nullptr;

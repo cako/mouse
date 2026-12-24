@@ -2,7 +2,10 @@
 
 #include <QAbstractItemView>
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonDocument>
@@ -12,6 +15,7 @@
 #include <QPushButton>
 #include <QStandardPaths>
 #include <QTableWidget>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -20,6 +24,21 @@ namespace mouse {
 ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidget* parent)
     : QWidget(parent), db_path_(std::move(db_path)) {
     setup_ui();
+    inbox_watcher_ = new QFileSystemWatcher(this);
+    inbox_debounce_timer_ = new QTimer(this);
+    inbox_debounce_timer_->setSingleShot(true);
+    inbox_debounce_timer_->setInterval(2000);
+    connect(inbox_watcher_, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
+        if (!running_) {
+            inbox_debounce_timer_->start();
+        }
+    });
+    connect(inbox_debounce_timer_, &QTimer::timeout, this, [this]() {
+        if (!running_) {
+            sync_inbox(/*quiet=*/true);
+        }
+    });
+    reload_inbox_watcher();
     setVisible(false);
 }
 
@@ -157,7 +176,7 @@ void ImportActivityWidget::import_paths(const QStringList& paths, bool move_file
                   : QStringLiteral("Importing %1 items…").arg(paths.size()));
 }
 
-void ImportActivityWidget::sync_inbox() {
+void ImportActivityWidget::sync_inbox(bool quiet) {
     QStringList args = {
         QStringLiteral("watch"),
         QStringLiteral("--once"),
@@ -166,12 +185,81 @@ void ImportActivityWidget::sync_inbox() {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_cli(args, QStringLiteral("Scanning Inbox…"));
+    start_cli(args, QStringLiteral("Scanning Inbox…"), quiet);
 }
 
-void ImportActivityWidget::start_cli(const QStringList& args, const QString& start_msg) {
+void ImportActivityWidget::add_by_identifier(const QString& query) {
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QStringList args = {
+        QStringLiteral("lookup"),
+        QStringLiteral("--add"),
+        QStringLiteral("--progress-json"),
+    };
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    args << trimmed;
+    start_cli(args, QStringLiteral("Looking up %1…").arg(trimmed), /*quiet=*/false);
+}
+
+void ImportActivityWidget::reload_inbox_watcher() {
+    if (inbox_watcher_ == nullptr) {
+        return;
+    }
+    QString inbox_dir = QDir::homePath() + QStringLiteral("/Mouseion/Inbox");
+    bool watch_enabled = true;
+    QFile cfg_file(QDir::homePath() + QStringLiteral("/.mouse/config.json"));
+    if (cfg_file.open(QIODevice::ReadOnly)) {
+        const QJsonDocument doc = QJsonDocument::fromJson(cfg_file.readAll());
+        if (doc.isObject()) {
+            const QJsonObject obj = doc.object();
+            QString raw = obj.value(QStringLiteral("inbox_dir")).toString();
+            if (!raw.isEmpty()) {
+                if (raw == QLatin1String("~")) {
+                    raw = QDir::homePath();
+                } else if (raw.startsWith(QLatin1String("~/"))) {
+                    raw = QDir::homePath() + raw.mid(1);
+                }
+                inbox_dir = raw;
+            }
+            if (obj.contains(QStringLiteral("watch_inbox"))) {
+                watch_enabled = obj.value(QStringLiteral("watch_inbox")).toBool(true);
+            }
+        }
+    }
+
+    if (!watch_enabled) {
+        const QStringList existing = inbox_watcher_->directories();
+        if (!existing.isEmpty()) {
+            inbox_watcher_->removePaths(existing);
+        }
+        watched_inbox_dir_.clear();
+        return;
+    }
+
+    if (inbox_dir == watched_inbox_dir_ && inbox_watcher_->directories().contains(inbox_dir)) {
+        return;
+    }
+    const QStringList existing = inbox_watcher_->directories();
+    if (!existing.isEmpty()) {
+        inbox_watcher_->removePaths(existing);
+    }
+    QDir().mkpath(inbox_dir);
+    if (QFileInfo::exists(inbox_dir)) {
+        inbox_watcher_->addPath(inbox_dir);
+        watched_inbox_dir_ = inbox_dir;
+    }
+}
+
+void ImportActivityWidget::start_cli(const QStringList& args, const QString& start_msg, bool quiet) {
     if (running_) {
-        emit status_message(QStringLiteral("An import is already running — wait for it to finish."));
+        if (!quiet) {
+            emit status_message(
+                QStringLiteral("An import is already running — wait for it to finish."));
+        }
         return;
     }
     if (process_ != nullptr) {
@@ -182,6 +270,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
     stdout_buffer_.clear();
     map_updated_ = false;
     running_ = true;
+    quiet_run_ = quiet;
 
     const QString exe = resolve_mouse_cli();
     process_ = new QProcess(this);
@@ -195,29 +284,41 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                     handle_json_line(stdout_buffer_);
                     stdout_buffer_.clear();
                 }
+                const bool was_quiet = quiet_run_;
                 running_ = false;
+                quiet_run_ = false;
                 update_summary_pill();
                 if (exit_status == QProcess::NormalExit && exit_code == 0) {
-                    emit status_message(QStringLiteral("Import finished."));
-                } else {
+                    if (!was_quiet) {
+                        emit status_message(QStringLiteral("Import finished."));
+                    }
+                } else if (!was_quiet) {
                     const QString err = QString::fromUtf8(process_->readAllStandardError()).trimmed();
                     emit status_message(err.isEmpty()
                                             ? QStringLiteral("Import exited with code %1.").arg(exit_code)
                                             : QStringLiteral("Import failed: %1").arg(err));
                 }
-                emit library_changed();
+                if (!was_quiet) {
+                    emit library_changed();
+                }
             });
     connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        const bool was_quiet = quiet_run_;
         running_ = false;
+        quiet_run_ = false;
         update_summary_pill();
-        emit status_message(
-            QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
+        if (!was_quiet) {
+            emit status_message(
+                QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
+        }
     });
 
-    status_pill_->setVisible(true);
-    status_pill_->setText(start_msg);
-    setVisible(true);
-    emit status_message(start_msg);
+    if (!quiet) {
+        status_pill_->setVisible(true);
+        status_pill_->setText(start_msg);
+        setVisible(true);
+        emit status_message(start_msg);
+    }
     process_->start(exe, args);
 }
 
@@ -272,6 +373,11 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
                                : (!dest.isEmpty() ? QFileInfo(dest).fileName() : QString{});
 
     const Stage stage = parse_stage(stage_str);
+    if (quiet_run_) {
+        quiet_run_ = false;
+        status_pill_->setVisible(true);
+        setVisible(true);
+    }
     upsert_row(key, stage, label, detail);
     update_summary_pill();
 

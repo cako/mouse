@@ -174,6 +174,7 @@ pub struct ImportOptions {
     pub mode: ImportMode,
     pub rename: bool,
     pub enrich: bool,
+    pub embed: bool,
     pub json_mode: bool,
     pub from_inbox: bool,
 }
@@ -366,8 +367,8 @@ pub async fn import_files(
             }
         }
 
-        // Run embeddings for newly added docs (only when an embedding provider is configured).
-        if engine.embedding_provider_name().is_some() {
+        // Run embeddings for newly added docs (only when enabled and an embedding provider is configured).
+        if opts.embed && engine.embedding_provider_name().is_some() {
             let embedded_any = crate::run_embed_step(
                 database,
                 engine,
@@ -433,6 +434,7 @@ pub async fn watch_inbox(
         mode: ImportMode::Move,
         rename: true,
         enrich: cfg.auto_enrich,
+        embed: cfg.auto_embed,
         json_mode,
         from_inbox: true,
     };

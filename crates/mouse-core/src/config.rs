@@ -14,8 +14,12 @@ pub struct MouseConfig {
     pub inbox_dir: String,
     /// Naming template applied when filing papers (supports `{author}`, `{year}`, `{title}`).
     pub filename_template: String,
-    /// Automatically run online enrichment & embeddings after adding papers.
+    /// Automatically run online enrichment after adding papers.
     pub auto_enrich: bool,
+    /// Automatically generate embeddings and update the topic map (uses paid API).
+    pub auto_embed: bool,
+    /// Automatically watch `inbox_dir` while the desktop app is open.
+    pub watch_inbox: bool,
 }
 
 impl Default for MouseConfig {
@@ -25,6 +29,8 @@ impl Default for MouseConfig {
             inbox_dir: "~/Mouseion/Inbox".to_string(),
             filename_template: "{author} - {year} - {title}".to_string(),
             auto_enrich: true,
+            auto_embed: true,
+            watch_inbox: true,
         }
     }
 }
@@ -328,6 +334,8 @@ mod tests {
         assert_eq!(cfg.inbox_dir, "~/Mouseion/Inbox");
         assert_eq!(cfg.filename_template, "{author} - {year} - {title}");
         assert!(cfg.auto_enrich);
+        assert!(cfg.auto_embed);
+        assert!(cfg.watch_inbox);
     }
 
     #[test]
@@ -339,6 +347,8 @@ mod tests {
             inbox_dir: "/tmp/lib/Inbox".into(),
             filename_template: "{year} - {title}".into(),
             auto_enrich: false,
+            auto_embed: false,
+            watch_inbox: false,
         };
         save_config_to(&path, &cfg).unwrap();
         assert_eq!(load_config_from(&path), cfg);

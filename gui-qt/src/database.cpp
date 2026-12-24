@@ -6486,4 +6486,110 @@ std::expected<std::vector<TopicMapInputDoc>, std::string> Database::load_topic_m
     return docs;
 }
 
+std::expected<void, std::string> Database::update_document_file_path(
+    const std::filesystem::path& db_path,
+    const std::string& doc_id,
+    const std::string& new_file_path,
+    const std::string& old_file_path) {
+    if (doc_id.empty() || new_file_path.empty()) {
+        return std::unexpected("Document ID and file path must not be empty.");
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(db_path, ec)) {
+        return std::unexpected("Database not found: " + db_path.string());
+    }
+
+    const std::filesystem::path p(new_file_path);
+    const std::string file_name = p.filename().string();
+    std::uint64_t file_size = 0;
+    if (std::filesystem::exists(p, ec)) {
+        file_size = std::filesystem::file_size(p, ec);
+        if (ec) {
+            file_size = 0;
+        }
+    }
+
+    sqlite3* raw = nullptr;
+    const std::string path_str = db_path.string();
+    const int rc = sqlite3_open_v2(path_str.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+    SqlitePtr db(raw);
+    if (rc != SQLITE_OK) {
+        const std::string err = db ? sqlite3_errmsg(db.get()) : sqlite3_errstr(rc);
+        return std::unexpected("Failed to open SQLite database for write: " + err);
+    }
+    sqlite3_busy_timeout(db.get(), 5000);
+
+    char* exec_err = nullptr;
+    if (sqlite3_exec(db.get(), "BEGIN IMMEDIATE", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to begin transaction: " + msg);
+    }
+
+    bool committed = false;
+    struct RollbackGuard {
+        sqlite3* handle;
+        bool& done;
+        ~RollbackGuard() {
+            if (!done && handle != nullptr) {
+                sqlite3_exec(handle, "ROLLBACK", nullptr, nullptr, nullptr);
+            }
+        }
+    } guard{db.get(), committed};
+
+    {
+        auto stmt_res = prepare_stmt(
+            db.get(),
+            "UPDATE documents SET file_path = ?1, file_name = ?2, file_size_bytes = ?3 "
+            "WHERE id = ?4");
+        if (!stmt_res) {
+            return std::unexpected(stmt_res.error());
+        }
+        sqlite3_stmt* stmt = stmt_res->get();
+        sqlite3_bind_text(stmt, 1, new_file_path.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, file_name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(file_size));
+        sqlite3_bind_text(stmt, 4, doc_id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            return std::unexpected(sqlite3_errmsg(db.get()));
+        }
+    }
+
+    if (table_exists(db.get(), "document_files")) {
+        if (!old_file_path.empty()) {
+            if (auto stmt_res = prepare_stmt(
+                    db.get(),
+                    "UPDATE document_files SET file_path = ?1, file_size_bytes = ?2 "
+                    "WHERE document_id = ?3 AND file_path = ?4")) {
+                sqlite3_stmt* stmt = stmt_res->get();
+                sqlite3_bind_text(stmt, 1, new_file_path.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(file_size));
+                sqlite3_bind_text(stmt, 3, doc_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 4, old_file_path.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(stmt);
+            }
+        } else {
+            if (auto stmt_res = prepare_stmt(
+                    db.get(),
+                    "INSERT OR REPLACE INTO document_files "
+                    "(document_id, file_path, role, file_size_bytes) "
+                    "VALUES (?1, ?2, 'canonical', ?3)")) {
+                sqlite3_stmt* stmt = stmt_res->get();
+                sqlite3_bind_text(stmt, 1, doc_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(stmt, 2, new_file_path.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(file_size));
+                sqlite3_step(stmt);
+            }
+        }
+    }
+
+    if (sqlite3_exec(db.get(), "COMMIT", nullptr, nullptr, &exec_err) != SQLITE_OK) {
+        const std::string msg = exec_err ? exec_err : sqlite3_errmsg(db.get());
+        sqlite3_free(exec_err);
+        return std::unexpected("Failed to commit transaction: " + msg);
+    }
+    committed = true;
+    return {};
+}
+
 }  // namespace mouse

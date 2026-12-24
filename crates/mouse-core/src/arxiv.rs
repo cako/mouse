@@ -93,6 +93,50 @@ impl ArxivClient {
         Self { client }
     }
 
+    /// Downloads the paper PDF from `https://arxiv.org/pdf/{id}.pdf` to `dest_path`.
+    /// Respects arXiv's 3-second rate limit and validates the `%PDF` header.
+    pub fn download_pdf(
+        &self,
+        arxiv_id: &str,
+        dest_path: &std::path::Path,
+    ) -> Result<u64, ArxivError> {
+        let clean_id = arxiv_id
+            .trim()
+            .trim_start_matches("arXiv:")
+            .trim_start_matches("arxiv:")
+            .trim_end_matches(".pdf")
+            .to_string();
+        if clean_id.is_empty() {
+            return Err(ArxivError::Parse("Empty arXiv ID".into()));
+        }
+
+        wait_for_arxiv_rate_limit();
+        let url = format!("https://arxiv.org/pdf/{clean_id}.pdf");
+        let resp = self.client.get(&url).send()?;
+        if !resp.status().is_success() {
+            return Err(ArxivError::Status(
+                resp.status().as_u16(),
+                format!("Failed to download arXiv PDF from {url}"),
+            ));
+        }
+
+        let bytes = resp.bytes()?;
+        if bytes.len() < 5 || !bytes.starts_with(b"%PDF") {
+            return Err(ArxivError::Parse(format!(
+                "Response from {url} is not a valid PDF ({} bytes)",
+                bytes.len()
+            )));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ArxivError::Network(format!("Could not create directory: {e}")))?;
+        }
+        std::fs::write(dest_path, &bytes)
+            .map_err(|e| ArxivError::Network(format!("Could not write PDF: {e}")))?;
+        Ok(bytes.len() as u64)
+    }
+
     /// Fetches arXiv metadata and attempts to download the LaTeX source (.tex)
     pub fn fetch(&self, arxiv_id: &str) -> Result<ArxivMetadata, ArxivError> {
         let clean_id = arxiv_id.trim().to_string();

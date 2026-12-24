@@ -152,9 +152,16 @@ QWidget* SettingsDialog::build_library_page() {
     form->addRow(QStringLiteral("Preview:"), preview_label_);
 
     auto_enrich_check_ = new QCheckBox(
-        QStringLiteral("Automatically enrich metadata and generate embeddings on import / watch"),
-        page);
+        QStringLiteral("Automatically enrich metadata on import / watch"), page);
     form->addRow(QString(), auto_enrich_check_);
+
+    auto_embed_check_ = new QCheckBox(
+        QStringLiteral("Generate embeddings and update topic map (uses paid API)"), page);
+    form->addRow(QString(), auto_embed_check_);
+
+    watch_inbox_check_ = new QCheckBox(
+        QStringLiteral("Watch Inbox folder automatically while Mouse is open"), page);
+    form->addRow(QString(), watch_inbox_check_);
 
     vbox->addLayout(form);
     vbox->addStretch(1);
@@ -304,6 +311,8 @@ void SettingsDialog::load_library_config() {
     QString inbox_dir = QString::fromLatin1(kDefaultInboxDir);
     QString tpl = QString::fromLatin1(kDefaultTemplate);
     bool auto_enrich = true;
+    bool auto_embed = true;
+    bool watch_inbox = true;
 
     QFile f(QString::fromStdString(config_path_.string()));
     if (f.open(QIODevice::ReadOnly)) {
@@ -323,6 +332,12 @@ void SettingsDialog::load_library_config() {
             if (obj.contains(QStringLiteral("auto_enrich"))) {
                 auto_enrich = obj.value(QStringLiteral("auto_enrich")).toBool(auto_enrich);
             }
+            if (obj.contains(QStringLiteral("auto_embed"))) {
+                auto_embed = obj.value(QStringLiteral("auto_embed")).toBool(auto_embed);
+            }
+            if (obj.contains(QStringLiteral("watch_inbox"))) {
+                watch_inbox = obj.value(QStringLiteral("watch_inbox")).toBool(watch_inbox);
+            }
         }
     }
 
@@ -330,6 +345,8 @@ void SettingsDialog::load_library_config() {
     inbox_dir_edit_->setText(inbox_dir);
     template_edit_->setText(tpl);
     auto_enrich_check_->setChecked(auto_enrich);
+    auto_embed_check_->setChecked(auto_embed);
+    watch_inbox_check_->setChecked(watch_inbox);
 }
 
 bool SettingsDialog::save_library_config() {
@@ -358,6 +375,8 @@ bool SettingsDialog::save_library_config() {
     obj.insert(QStringLiteral("inbox_dir"), inbox_dir);
     obj.insert(QStringLiteral("filename_template"), tpl);
     obj.insert(QStringLiteral("auto_enrich"), auto_enrich_check_->isChecked());
+    obj.insert(QStringLiteral("auto_embed"), auto_embed_check_->isChecked());
+    obj.insert(QStringLiteral("watch_inbox"), watch_inbox_check_->isChecked());
 
     QFile f(QString::fromStdString(config_path_.string()));
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

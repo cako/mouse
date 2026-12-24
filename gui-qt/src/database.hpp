@@ -341,6 +341,14 @@ public:
         const std::filesystem::path& db_path,
         const std::vector<std::string>& doc_ids);
 
+    /// Updates a document's primary `file_path`, `file_name`, and `file_size_bytes` in place
+    /// (used for Attach PDF, Relocate File, and Rename from Metadata).
+    [[nodiscard]] static std::expected<void, std::string> update_document_file_path(
+        const std::filesystem::path& db_path,
+        const std::string& doc_id,
+        const std::string& new_file_path,
+        const std::string& old_file_path = {});
+
 private:
     explicit Database(
         SqlitePtr db,

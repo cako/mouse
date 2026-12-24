@@ -628,6 +628,51 @@ pub struct Document {
 pub type Article = Document;
 
 impl Document {
+    /// Creates a metadata-only document with no attached local file yet.
+    pub fn new_metadata_only(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            file_path: PathBuf::new(),
+            file_name: String::new(),
+            title: title.into(),
+            authors: Vec::new(),
+            has_et_al: false,
+            publication_date: None,
+            year: None,
+            venue: None,
+            venue_short: None,
+            author_keywords: Vec::new(),
+            publisher: None,
+            doi: None,
+            arxiv_id: None,
+            isbn: None,
+            journal: None,
+            volume: None,
+            pages: None,
+            abstract_text: None,
+            text_content: None,
+            fulltext_content: None,
+            fulltext_format: FulltextFormat::default(),
+            pdftotext_content: None,
+            tex_content: None,
+            decompiled_content: None,
+            references: Vec::new(),
+            files: Vec::new(),
+            tags: Vec::new(),
+            file_size_bytes: 0,
+            duplicate_paths: Vec::new(),
+            simhash: None,
+            processing_status: ProcessingStatus::Enriched,
+            document_type: DocumentType::default(),
+            created_at: None,
+        }
+    }
+
+    /// Returns true if this document has no local file path attached (intentional metadata-only record).
+    pub fn is_metadata_only(&self) -> bool {
+        self.file_path.as_os_str().is_empty() && self.files.is_empty()
+    }
+
     /// Returns a concise display string for the authors, e.g. "Vaswani et al." or "Author 1 & Author 2".
     pub fn display_authors(&self) -> String {
         if self.authors.is_empty() {

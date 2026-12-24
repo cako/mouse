@@ -32,6 +32,9 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QItemSelectionModel>
 #include <QKeyEvent>
 #include <QLabel>
@@ -569,6 +572,28 @@ void MainWindow::setup_ui() {
     connect(add_filter_btn_, &QToolButton::clicked, this, &MainWindow::toggle_filter_popover);
     search_row->addWidget(add_filter_btn_);
 
+    import_btn_ = new QToolButton(library_page_);
+    import_btn_->setObjectName(QStringLiteral("importButton"));
+    import_btn_->setText(QStringLiteral("Import"));
+    import_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    import_btn_->setIconSize(QSize(13, 13));
+    import_btn_->setPopupMode(QToolButton::InstantPopup);
+    import_btn_->setAutoRaise(false);
+    import_btn_->setFocusPolicy(Qt::NoFocus);
+    import_btn_->setToolTip(QStringLiteral("Add PDFs, folders, or papers by DOI / arXiv / ISBN"));
+    auto* import_menu = new QMenu(import_btn_);
+    connect(import_menu->addAction(QStringLiteral("Import PDFs...")), &QAction::triggered, this,
+            &MainWindow::import_pdfs_dialog);
+    connect(import_menu->addAction(QStringLiteral("Import Folder...")), &QAction::triggered, this,
+            &MainWindow::import_folder_dialog);
+    connect(import_menu->addAction(QStringLiteral("Add by DOI / arXiv / ISBN...")),
+            &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
+    import_menu->addSeparator();
+    connect(import_menu->addAction(QStringLiteral("Sync Inbox Now")), &QAction::triggered, this,
+            &MainWindow::sync_inbox);
+    import_btn_->setMenu(import_menu);
+    search_row->addWidget(import_btn_);
+
     chip_bar_ = new SearchChipBar(library_page_);
     connect(chip_bar_, &SearchChipBar::remove_chip_requested, this,
             &MainWindow::on_remove_chip_requested);
@@ -812,6 +837,12 @@ void MainWindow::setup_ui() {
     });
     connect(import_activity_, &ImportActivityWidget::status_message, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 5000); });
+    // Quietly sweep Inbox shortly after launch so files dropped while closed are picked up.
+    QTimer::singleShot(1500, this, [this]() {
+        if (import_activity_ != nullptr) {
+            import_activity_->sync_inbox(/*quiet=*/true);
+        }
+    });
 
     workspace_tabs_->set_library_page(library_page_, QStringLiteral("Library"));
     map_tab_ = new TopicMapTab(db_path_, workspace_tabs_);
@@ -1038,6 +1069,11 @@ void MainWindow::setup_menu_bar() {
     sync_inbox_act->setToolTip(QStringLiteral("Move and rename new papers waiting in your Inbox folder"));
     connect(sync_inbox_act, &QAction::triggered, this, &MainWindow::sync_inbox);
 
+    QAction* add_id_act = file_menu_->addAction(QStringLiteral("Add by DOI / arXiv / ISBN..."));
+    add_id_act->setToolTip(
+        QStringLiteral("Add by DOI/ISBN (metadata-only) or arXiv ID/URL (downloads PDF + .tex)"));
+    connect(add_id_act, &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
+
     file_menu_->addSeparator();
 
     QAction* open_act = file_menu_->addAction(QStringLiteral("Open Selected PDF"));
@@ -1236,6 +1272,9 @@ void MainWindow::refresh_theme_icons() {
     }
     if (add_filter_btn_ != nullptr) {
         add_filter_btn_->setIcon(icon(IconId::Plus, t.text_secondary, 13));
+    }
+    if (import_btn_ != nullptr) {
+        import_btn_->setIcon(icon(IconId::Plus, t.text_secondary, 13));
     }
     if (chip_bar_ != nullptr) {
         chip_bar_->refresh_theme_icons();
@@ -1619,10 +1658,137 @@ void MainWindow::import_folder_dialog() {
     }
 }
 
+void MainWindow::add_by_identifier_dialog() {
+    bool ok = false;
+    const QString query = QInputDialog::getText(
+        this, QStringLiteral("Add Paper by DOI, arXiv, or ISBN"),
+        QStringLiteral("Enter a DOI (10.1038/...), arXiv ID/URL (1706.03762), or ISBN:"),
+        QLineEdit::Normal, QString(), &ok);
+    if (ok && !query.trimmed().isEmpty() && import_activity_ != nullptr) {
+        import_activity_->add_by_identifier(query.trimmed());
+    }
+}
+
 void MainWindow::sync_inbox() {
     if (import_activity_ != nullptr) {
         import_activity_->sync_inbox();
     }
+}
+
+void MainWindow::attach_or_relocate_file_for_row(int row, bool relocate_mode) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr) {
+        return;
+    }
+    const QString title = relocate_mode ? QStringLiteral("Relocate Missing File")
+                                        : QStringLiteral("Attach PDF / DjVu");
+    const QString chosen = QFileDialog::getOpenFileName(
+        this, title, QString(), QStringLiteral("Papers (*.pdf *.djvu *.djv);;All Files (*)"));
+    if (chosen.isEmpty()) {
+        return;
+    }
+    const QString old_path = paper->file_path;
+    const auto res = Database::update_document_file_path(
+        db_path_, paper->id.toUtf8().toStdString(), chosen.toStdString(), old_path.toStdString());
+    if (!res) {
+        QMessageBox::warning(this, title, QString::fromStdString(res.error()));
+        return;
+    }
+    reload_database();
+    statusBar()->showMessage(
+        relocate_mode ? QStringLiteral("Relinked file for \"%1\"").arg(paper->title)
+                      : QStringLiteral("Attached file to \"%1\"").arg(paper->title),
+        3500);
+}
+
+void MainWindow::rename_file_from_metadata_for_row(int row) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr) {
+        return;
+    }
+    const QString current = expand_home_path(paper->file_path);
+    if (current.isEmpty() || !QFileInfo::exists(current)) {
+        statusBar()->showMessage(QStringLiteral("No local file found to rename."), 3500);
+        return;
+    }
+
+    QString tpl = QStringLiteral("{author} - {year} - {title}");
+    QFile cfg_file(QDir::homePath() + QStringLiteral("/.mouse/config.json"));
+    if (cfg_file.open(QIODevice::ReadOnly)) {
+        const QJsonDocument doc = QJsonDocument::fromJson(cfg_file.readAll());
+        if (doc.isObject()) {
+            const QString raw_tpl =
+                doc.object().value(QStringLiteral("filename_template")).toString().trimmed();
+            if (!raw_tpl.isEmpty()) {
+                tpl = raw_tpl;
+            }
+        }
+    }
+
+    auto sanitize = [](QString s) {
+        static const QRegularExpression bad(QStringLiteral(R"([\\/:*?"<>|\x00-\x1f])"));
+        s.replace(bad, QStringLiteral(" "));
+        return s.simplified();
+    };
+
+    const QString year_str = paper->year ? QString::number(*paper->year) : QString();
+    QString rendered = tpl;
+    rendered.replace(QLatin1String("{author}"), sanitize(paper->authors));
+    rendered.replace(QLatin1String("{year}"), year_str);
+    rendered.replace(QLatin1String("{title}"), sanitize(paper->title));
+
+    QStringList parts;
+    for (const QString& part : rendered.split(QStringLiteral(" - "))) {
+        const QString clean = sanitize(part);
+        if (!clean.isEmpty()) {
+            parts.push_back(clean);
+        }
+    }
+    QString stem = parts.isEmpty() ? sanitize(paper->title) : parts.join(QStringLiteral(" - "));
+    if (stem.size() > 180) {
+        stem.truncate(180);
+    }
+    while (stem.endsWith(QLatin1Char('.')) || stem.endsWith(QLatin1Char(' '))) {
+        stem.chop(1);
+    }
+    if (stem.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("Metadata is too sparse to build a filename."),
+                                 3500);
+        return;
+    }
+
+    const QFileInfo fi(current);
+    const QString ext = fi.suffix().toLower();
+    const QString dir = fi.absolutePath();
+    QString dest = QDir(dir).filePath(ext.isEmpty() ? stem : QStringLiteral("%1.%2").arg(stem, ext));
+    if (dest == current) {
+        statusBar()->showMessage(QStringLiteral("Filename already matches metadata."), 2500);
+        return;
+    }
+    for (int n = 2; QFileInfo::exists(dest) && n < 1000; ++n) {
+        dest = QDir(dir).filePath(ext.isEmpty()
+                                      ? QStringLiteral("%1 (%2)").arg(stem).arg(n)
+                                      : QStringLiteral("%1 (%2).%3").arg(stem).arg(n).arg(ext));
+    }
+
+    if (!QFile::rename(current, dest)) {
+        QMessageBox::warning(this, QStringLiteral("Rename Failed"),
+                             QStringLiteral("Could not rename\n%1\nto\n%2").arg(current, dest));
+        return;
+    }
+
+    const auto res = Database::update_document_file_path(
+        db_path_, paper->id.toUtf8().toStdString(), dest.toStdString(),
+        paper->file_path.toStdString());
+    if (!res) {
+        QFile::rename(dest, current);  // rollback
+        QMessageBox::warning(this, QStringLiteral("Database Update Failed"),
+                             QString::fromStdString(res.error()));
+        return;
+    }
+    reload_database();
+    statusBar()->showMessage(
+        QStringLiteral("Renamed to %1").arg(QFileInfo(dest).fileName()), 3500);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -2846,7 +3012,11 @@ void MainWindow::open_paper_external(int row) {
 
 void MainWindow::open_path_external(const QString& raw_path) {
     const QString resolved = expand_home_path(raw_path);
-    if (resolved.isEmpty() || !QFileInfo::exists(resolved)) {
+    if (resolved.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("No PDF attached to this entry yet."), 4000);
+        return;
+    }
+    if (!QFileInfo::exists(resolved)) {
         statusBar()->showMessage(QStringLiteral("File not found: %1").arg(resolved), 5000);
         return;
     }
@@ -3612,6 +3782,9 @@ void MainWindow::open_settings_dialog() {
     connect(&dialog, &SettingsDialog::pdf_color_mode_changed, this,
             [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });
     if (dialog.exec() == QDialog::Accepted) {
+        if (import_activity_ != nullptr) {
+            import_activity_->reload_inbox_watcher();
+        }
         statusBar()->showMessage(QStringLiteral("Saved settings."), 3000);
     }
 }
@@ -3691,9 +3864,25 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         }
     }
 
+    const QString resolved_path = expand_home_path(paper->file_path).trimmed();
+    const bool has_path = !resolved_path.isEmpty();
+    const bool file_exists = has_path && QFileInfo::exists(resolved_path);
+
     QMenu menu(this);
     QAction* open_tab_action = menu.addAction(QStringLiteral("Open in New Tab"));
+    open_tab_action->setEnabled(file_exists);
     QAction* open_ext_action = menu.addAction(QStringLiteral("Open in External Viewer"));
+    open_ext_action->setEnabled(file_exists);
+    QAction* attach_action = nullptr;
+    QAction* relocate_action = nullptr;
+    QAction* rename_action = nullptr;
+    if (!has_path) {
+        attach_action = menu.addAction(QStringLiteral("Attach PDF..."));
+    } else if (!file_exists) {
+        relocate_action = menu.addAction(QStringLiteral("Relocate File..."));
+    } else {
+        rename_action = menu.addAction(QStringLiteral("Rename from Metadata"));
+    }
 
     QMenu* cite_menu = menu.addMenu(QStringLiteral("Copy Citation"));
     QAction* cite_bib_action = cite_menu->addAction(QStringLiteral("BibTeX (Ctrl+Shift+C)"));
@@ -3731,6 +3920,12 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         open_paper_in_tab(row);
     } else if (chosen == open_ext_action) {
         open_paper_external(row);
+    } else if (attach_action != nullptr && chosen == attach_action) {
+        attach_or_relocate_file_for_row(row, false);
+    } else if (relocate_action != nullptr && chosen == relocate_action) {
+        attach_or_relocate_file_for_row(row, true);
+    } else if (rename_action != nullptr && chosen == rename_action) {
+        rename_file_from_metadata_for_row(row);
     } else if (chosen == cite_bib_action) {
         copy_citation_for_row(row, CitationFormat::BibTeX);
     } else if (chosen == cite_apa_action) {

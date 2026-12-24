@@ -76,7 +76,10 @@ private slots:
     void run_query(bool immediate_sync = false);
     void import_pdfs_dialog();
     void import_folder_dialog();
+    void add_by_identifier_dialog();
     void sync_inbox();
+    void attach_or_relocate_file_for_row(int row, bool relocate_mode);
+    void rename_file_from_metadata_for_row(int row);
     void reload_database();
     void open_selected_paper();
     void close_current_tab();
@@ -235,6 +238,7 @@ private:
     TopicMapTab* map_tab_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
     QToolButton* ai_search_btn_ = nullptr;
+    QToolButton* import_btn_ = nullptr;
     QToolButton* add_filter_btn_ = nullptr;
     SearchChipBar* chip_bar_ = nullptr;
     SearchCompleterPopup* completer_popup_ = nullptr;

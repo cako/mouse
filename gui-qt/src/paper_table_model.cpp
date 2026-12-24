@@ -4,6 +4,8 @@
 
 #include <QColor>
 #include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
 #include <QFont>
 #include <QIcon>
 #include <QPainter>
@@ -192,6 +194,18 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
         }
     }
 
+    if (role == Qt::ToolTipRole && index.column() == ColTitle) {
+        QString resolved = paper->file_path.trimmed();
+        if (resolved.startsWith(QLatin1String("~/"))) {
+            resolved = QDir::homePath() + resolved.mid(1);
+        }
+        if (!resolved.isEmpty() && !QFileInfo::exists(resolved)) {
+            return QStringLiteral("File missing on disk: %1\nRight-click to Relocate…")
+                .arg(resolved);
+        }
+        return {};
+    }
+
     if (role == Qt::ToolTipRole && index.column() == ColAdded) {
         const QString tip = format_added_tooltip(paper->created_at);
         return tip.isEmpty() ? QVariant{} : QVariant(tip);
@@ -211,8 +225,18 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
     const ThemeTokens& t = ThemeManager::instance().tokens();
 
     if (role == Qt::DecorationRole && index.column() == ColTitle) {
+        QString resolved = paper->file_path.trimmed();
+        if (resolved.startsWith(QLatin1String("~/"))) {
+            resolved = QDir::homePath() + resolved.mid(1);
+        }
+        if (!resolved.isEmpty() && !QFileInfo::exists(resolved)) {
+            return icon(IconId::AlertTriangle, t.status_warning, 14);
+        }
         if (paper->enrichment_status == EnrichmentStatus::Unresolved) {
             return icon(IconId::AlertTriangle, t.status_warning, 14);
+        }
+        if (resolved.isEmpty()) {
+            return icon(IconId::FileText, t.text_muted, 14);
         }
         if (paper->enrichment_status == EnrichmentStatus::Pending) {
             return icon(IconId::CircleDot, t.status_neutral, 14);

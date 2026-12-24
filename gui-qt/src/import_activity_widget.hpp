@@ -6,10 +6,12 @@
 #include <QWidget>
 #include <filesystem>
 
+class QFileSystemWatcher;
 class QLabel;
 class QProcess;
 class QPushButton;
 class QTableWidget;
+class QTimer;
 class QToolButton;
 
 namespace mouse {
@@ -31,7 +33,14 @@ public:
     void import_paths(const QStringList& paths, bool move_files = false);
 
     /// Sweep the configured Inbox folder once (move + rename).
-    void sync_inbox();
+    /// When `quiet` is true, stays hidden unless an event is actually emitted.
+    void sync_inbox(bool quiet = false);
+
+    /// Start/restart the built-in QFileSystemWatcher on the configured `inbox_dir`.
+    void reload_inbox_watcher();
+
+    /// Add a metadata-only entry (no PDF required) by resolving a DOI or ISBN via `mouse lookup --add`.
+    void add_by_identifier(const QString& query);
 
 signals:
     /// Emitted when papers have been added, enriched, embedded, or the map updated.
@@ -57,7 +66,7 @@ private:
     };
 
     void setup_ui();
-    void start_cli(const QStringList& args, const QString& start_msg);
+    void start_cli(const QStringList& args, const QString& start_msg, bool quiet = false);
     void handle_stdout_chunk();
     void handle_json_line(const QByteArray& line);
     void upsert_row(const QString& key, Stage stage, const QString& label, const QString& detail);
@@ -75,9 +84,13 @@ private:
     QPushButton* close_btn_ = nullptr;
     QTableWidget* table_ = nullptr;
     QProcess* process_ = nullptr;
+    QFileSystemWatcher* inbox_watcher_ = nullptr;
+    QTimer* inbox_debounce_timer_ = nullptr;
+    QString watched_inbox_dir_;
     QByteArray stdout_buffer_;
     QHash<QString, RowState> rows_;
     bool running_ = false;
+    bool quiet_run_ = false;
     bool map_updated_ = false;
 };
 

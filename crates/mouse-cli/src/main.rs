@@ -238,6 +238,18 @@ enum Commands {
         /// Output resolved metadata as JSON
         #[arg(long)]
         json: bool,
+
+        /// Save the resolved record into the database as a metadata-only entry (no PDF required)
+        #[arg(long)]
+        add: bool,
+
+        /// Emit JSON-lines progress events (used by the desktop Activity drawer)
+        #[arg(long)]
+        progress_json: bool,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
 
     /// Import one or more PDF/DjVu files or folders into the managed library (copies by default)
@@ -254,9 +266,13 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         rename: bool,
 
-        /// Skip automatic online enrichment and embeddings
+        /// Skip automatic online enrichment
         #[arg(long)]
         no_enrich: bool,
+
+        /// Skip automatic embedding generation and topic map projection
+        #[arg(long)]
+        no_embed: bool,
 
         /// Emit JSON-lines progress events (queued, added, enriched, embedded, duplicate, needs_review)
         #[arg(long)]
@@ -307,6 +323,14 @@ enum Commands {
         /// Enable or disable automatic enrichment on import/watch
         #[arg(long)]
         auto_enrich: Option<bool>,
+
+        /// Enable or disable automatic embeddings and topic map projection on import/watch
+        #[arg(long)]
+        auto_embed: Option<bool>,
+
+        /// Enable or disable automatic Inbox watching while the desktop app is open
+        #[arg(long)]
+        watch_inbox: Option<bool>,
     },
 }
 
@@ -341,6 +365,44 @@ fn truncate_msg(s: &str, max_len: usize) -> String {
     } else {
         let truncated: String = s.chars().take(max_len.saturating_sub(1)).collect();
         format!("{truncated}…")
+    }
+}
+
+fn extract_arxiv_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let candidate = if let Some(idx) = lowered.find("arxiv.org/abs/") {
+        &trimmed[idx + "arxiv.org/abs/".len()..]
+    } else if let Some(idx) = lowered.find("arxiv.org/pdf/") {
+        &trimmed[idx + "arxiv.org/pdf/".len()..]
+    } else if let Some(rest) = lowered
+        .strip_prefix("arxiv:")
+        .map(|_| &trimmed["arxiv:".len()..])
+    {
+        rest
+    } else {
+        trimmed
+    };
+    let clean = candidate
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(candidate)
+        .trim()
+        .trim_end_matches(".pdf");
+    // Only treat as arXiv if it matches modern (YYMM.NNNNN[vN]) or legacy (cat/YYMMNNN[vN]) format.
+    let bytes = clean.as_bytes();
+    let is_modern = bytes.len() >= 9
+        && bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'.'
+        && bytes[5..9].iter().all(|b| b.is_ascii_digit());
+    let is_legacy = clean.contains('/') && clean.chars().any(|c| c.is_ascii_digit());
+    if (is_modern || is_legacy) && !mouse_core::normalize_arxiv_id(clean).is_empty() {
+        Some(clean.to_string())
+    } else {
+        None
     }
 }
 
@@ -821,12 +883,224 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             isbn,
             gemini,
             json,
+            add,
+            progress_json,
+            db: db_path,
         } => {
+            if progress_json {
+                import_pipeline::emit_event(
+                    true,
+                    &import_pipeline::ProgressEvent {
+                        stage: "queued".into(),
+                        file: Some(query.clone()),
+                        dest: None,
+                        doc_id: None,
+                        title: Some(query.clone()),
+                        message: Some("Resolving identifier…".into()),
+                    },
+                );
+            }
             let db = Database::open_in_memory()?;
             let engine = MetadataEngine::new(db);
             let is_isbn = isbn || mouse_core::normalize_isbn(&query).is_some();
+            let arxiv_query = if !is_isbn {
+                extract_arxiv_query(&query)
+            } else {
+                None
+            };
 
-            if is_isbn {
+            if let Some(arxiv_id) = arxiv_query {
+                let res = tokio::task::spawn_blocking(move || {
+                    let client = mouse_core::arxiv::ArxivClient::new();
+                    let meta = client.fetch(&arxiv_id)?;
+                    Ok::<_, mouse_core::arxiv::ArxivError>((arxiv_id, meta))
+                })
+                .await
+                .unwrap_or_else(|e| Err(mouse_core::arxiv::ArxivError::Network(e.to_string())));
+
+                match res {
+                    Ok((raw_id, meta)) => {
+                        let cfg = mouse_core::load_config();
+                        let mut doc = Document::new_metadata_only(
+                            format!(
+                                "{:016x}",
+                                mouse_core::compute_path_hash(Path::new(&format!(
+                                    "arxiv:{}",
+                                    meta.arxiv_id.to_ascii_lowercase()
+                                )))
+                            ),
+                            meta.title.clone(),
+                        );
+                        doc.authors = meta.authors.clone();
+                        doc.year = meta.year;
+                        doc.publication_date = meta.publication_date.clone();
+                        doc.venue = meta.venue.clone();
+                        doc.publisher = meta.publisher.clone();
+                        doc.doi = meta.doi.clone();
+                        doc.arxiv_id = Some(meta.arxiv_id.clone());
+                        doc.abstract_text = meta.abstract_text.clone();
+                        doc.author_keywords = meta.author_keywords.clone();
+                        doc.references = meta.references.clone();
+                        if let Some(ref tex) = meta.tex_source {
+                            doc.tex_content = Some(tex.clone());
+                            doc.fulltext_content = Some(tex.clone());
+                            doc.fulltext_format = FulltextFormat::Tex;
+                        }
+
+                        if add {
+                            cfg.ensure_dirs()?;
+                            let desired = mouse_core::format_canonical_filename(
+                                &doc,
+                                &cfg.filename_template,
+                                "pdf",
+                            );
+                            let dest = mouse_core::resolve_collision_safe_path(
+                                &cfg.resolved_library_dir(),
+                                &desired,
+                                None,
+                            );
+                            let dl_id = raw_id.clone();
+                            let dl_dest = dest.clone();
+                            let dl_res = tokio::task::spawn_blocking(move || {
+                                let client = mouse_core::arxiv::ArxivClient::new();
+                                client.download_pdf(&dl_id, &dl_dest)
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(mouse_core::arxiv::ArxivError::Network(e.to_string()))
+                            });
+
+                            if let Ok(bytes_written) = dl_res {
+                                doc.file_path = dest.clone();
+                                doc.file_name = dest
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                doc.file_size_bytes = bytes_written;
+                                doc.id = format!(
+                                    "{:016x}",
+                                    mouse_core::compute_path_hash(
+                                        &std::fs::canonicalize(&dest).unwrap_or(dest.clone())
+                                    )
+                                );
+                            }
+
+                            let target_db = open_db(db_path.as_deref())?;
+                            target_db.upsert_document(&doc)?;
+                            if progress_json {
+                                import_pipeline::emit_event(
+                                    true,
+                                    &import_pipeline::ProgressEvent {
+                                        stage: "enriched".into(),
+                                        file: Some(query.clone()),
+                                        dest: if doc.is_metadata_only() {
+                                            None
+                                        } else {
+                                            Some(doc.file_path.display().to_string())
+                                        },
+                                        doc_id: Some(doc.id.clone()),
+                                        title: Some(doc.title.clone()),
+                                        message: Some(if doc.is_metadata_only() {
+                                            "arXiv metadata + .tex added (PDF download failed)"
+                                                .into()
+                                        } else if doc.tex_content.is_some() {
+                                            "Downloaded arXiv PDF + .tex".into()
+                                        } else {
+                                            "Downloaded arXiv PDF".into()
+                                        }),
+                                    },
+                                );
+                            } else if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "id": doc.id,
+                                        "title": doc.title,
+                                        "arxiv_id": doc.arxiv_id,
+                                        "file_path": doc.file_path,
+                                        "has_tex": doc.tex_content.is_some(),
+                                        "refs": doc.references.len(),
+                                    }))?
+                                );
+                            } else {
+                                let pdf_status = if doc.is_metadata_only() {
+                                    "metadata + .tex only (PDF download failed)".to_string()
+                                } else {
+                                    doc.file_path.display().to_string()
+                                };
+                                println!(
+                                    "{} Added arXiv {} → {}",
+                                    "✓".green().bold(),
+                                    meta.arxiv_id.cyan().bold(),
+                                    pdf_status
+                                );
+                                println!("  Title:     {}", doc.title.bold());
+                                println!(
+                                    "  .tex:      {}",
+                                    if doc.tex_content.is_some() {
+                                        "yes"
+                                    } else {
+                                        "no"
+                                    }
+                                );
+                                println!("  Refs:      {}", doc.references.len());
+                            }
+                        } else if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "title": meta.title,
+                                    "arxiv_id": meta.arxiv_id,
+                                    "year": meta.year,
+                                    "doi": meta.doi,
+                                    "has_tex": meta.tex_source.is_some(),
+                                    "refs": meta.references.len(),
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "{} Resolved arXiv {}",
+                                "✓".green().bold(),
+                                meta.arxiv_id.cyan().bold()
+                            );
+                            println!("  Title:     {}", meta.title.bold());
+                            if let Some(y) = meta.year {
+                                println!("  Year:      {y}");
+                            }
+                            if let Some(ref doi) = meta.doi {
+                                println!("  DOI:       {doi}");
+                            }
+                            println!(
+                                "  .tex:      {}",
+                                if meta.tex_source.is_some() {
+                                    "available"
+                                } else {
+                                    "none"
+                                }
+                            );
+                            println!("  Refs:      {}", meta.references.len());
+                        }
+                    }
+                    Err(e) => {
+                        if progress_json {
+                            import_pipeline::emit_event(
+                                true,
+                                &import_pipeline::ProgressEvent {
+                                    stage: "needs_review".into(),
+                                    file: Some(query.clone()),
+                                    dest: None,
+                                    doc_id: None,
+                                    title: Some(query.clone()),
+                                    message: Some(e.to_string()),
+                                },
+                            );
+                        } else {
+                            eprintln!("{} {e}", "Error:".red().bold());
+                        }
+                        std::process::exit(1);
+                    }
+                }
+            } else if is_isbn {
                 let isbn_query = query.clone();
                 let res = tokio::task::spawn_blocking(move || engine.resolve_isbn(&isbn_query))
                     .await
@@ -834,9 +1108,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 match res {
                     Ok(meta) => {
-                        if json {
+                        if add {
+                            let target_db = open_db(db_path.as_deref())?;
+                            let id = format!(
+                                "{:016x}",
+                                mouse_core::compute_path_hash(Path::new(&format!(
+                                    "isbn:{}",
+                                    meta.isbn
+                                )))
+                            );
+                            let mut doc = Document::new_metadata_only(id, meta.title.clone());
+                            doc.authors = meta.authors.clone();
+                            doc.year = meta.year;
+                            doc.publication_date = meta.publication_date.clone();
+                            doc.publisher = meta.publisher.clone();
+                            doc.isbn = Some(meta.isbn.clone());
+                            doc.doi = meta.doi.clone();
+                            doc.abstract_text = meta.abstract_text.clone();
+                            doc.author_keywords = meta.subjects.clone();
+                            doc.document_type = DocumentType::Book;
+                            target_db.upsert_document(&doc)?;
+                            if progress_json {
+                                import_pipeline::emit_event(
+                                    true,
+                                    &import_pipeline::ProgressEvent {
+                                        stage: "enriched".into(),
+                                        file: Some(query.clone()),
+                                        dest: None,
+                                        doc_id: Some(doc.id.clone()),
+                                        title: Some(doc.title.clone()),
+                                        message: Some("Added metadata-only book (no PDF)".into()),
+                                    },
+                                );
+                            } else if !json {
+                                println!(
+                                    "{} Added metadata-only book (no PDF) to library: {} [id: {}]",
+                                    "✓".green().bold(),
+                                    doc.title.bold(),
+                                    doc.id
+                                );
+                            }
+                        }
+                        if !progress_json && json {
                             println!("{}", serde_json::to_string_pretty(&meta)?);
-                        } else {
+                        } else if !add {
                             println!(
                                 "{} Resolved ISBN {} via {}",
                                 "✓".green().bold(),
@@ -886,9 +1201,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 match res {
                     Ok(meta) => {
-                        if json {
+                        if add {
+                            let target_db = open_db(db_path.as_deref())?;
+                            let id = format!(
+                                "{:016x}",
+                                mouse_core::compute_path_hash(Path::new(&format!(
+                                    "doi:{}",
+                                    meta.doi.to_ascii_lowercase()
+                                )))
+                            );
+                            let mut doc = Document::new_metadata_only(id, meta.title.clone());
+                            doc.authors = meta.authors.clone();
+                            doc.year = meta.year;
+                            doc.publication_date = meta.publication_date.clone();
+                            doc.venue = meta.venue.clone();
+                            doc.publisher = meta.publisher.clone();
+                            doc.doi = Some(meta.doi.clone());
+                            doc.arxiv_id = meta.arxiv_id.clone();
+                            doc.abstract_text = meta.abstract_text.clone();
+                            doc.references = meta.references.clone();
+                            target_db.upsert_document(&doc)?;
+                            if progress_json {
+                                import_pipeline::emit_event(
+                                    true,
+                                    &import_pipeline::ProgressEvent {
+                                        stage: "enriched".into(),
+                                        file: Some(query.clone()),
+                                        dest: None,
+                                        doc_id: Some(doc.id.clone()),
+                                        title: Some(doc.title.clone()),
+                                        message: Some("Added metadata-only paper (no PDF)".into()),
+                                    },
+                                );
+                            } else if !json {
+                                println!(
+                                    "{} Added metadata-only paper (no PDF) to library: {} [id: {}]",
+                                    "✓".green().bold(),
+                                    doc.title.bold(),
+                                    doc.id
+                                );
+                            }
+                        }
+                        if !progress_json && json {
                             println!("{}", serde_json::to_string_pretty(&meta)?);
-                        } else {
+                        } else if !add {
                             println!(
                                 "{} Resolved DOI {} via {}",
                                 "✓".green().bold(),
@@ -943,6 +1299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mode,
             rename,
             no_enrich,
+            no_embed,
             progress_json,
             db,
         } => {
@@ -959,6 +1316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mode: import_mode,
                 rename,
                 enrich: !no_enrich && cfg.auto_enrich,
+                embed: !no_embed && cfg.auto_embed,
                 json_mode: progress_json,
                 from_inbox: false,
             };
@@ -1011,6 +1369,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             inbox_dir,
             template,
             auto_enrich,
+            auto_embed,
+            watch_inbox,
         } => {
             let mut cfg = mouse_core::load_config();
             let mut dirty = init;
@@ -1028,6 +1388,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(flag) = auto_enrich {
                 cfg.auto_enrich = flag;
+                dirty = true;
+            }
+            if let Some(flag) = auto_embed {
+                cfg.auto_embed = flag;
+                dirty = true;
+            }
+            if let Some(flag) = watch_inbox {
+                cfg.watch_inbox = flag;
                 dirty = true;
             }
             if dirty {
