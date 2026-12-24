@@ -62,8 +62,6 @@ Installs `mouse-qt`, `mouse`, `mouse-mcp`, icon, and `.desktop` launcher into `~
 ### Windows (`x86_64`)
 Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cako/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration.
 
-> **Note:** The Windows release is **PDF-only** (DjVu viewing and `djvutxt` extraction are Linux-only for now).
-
 ### Build from Source
 
 #### Prerequisites
