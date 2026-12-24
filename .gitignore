@@ -35,6 +35,11 @@
 !/artifacts/**/
 !/artifacts/**/*.md
 
+# Explicitly allow Windows installer scripts
+!/installer/
+/installer/**
+!/installer/**/*.iss
+
 # Explicitly allow Rust source trees and assets (specific filetypes only)
 !/crates/
 /crates/**
