@@ -20,7 +20,7 @@
 
 ---
 
-## Screenshots
+## Gallery
 
 | Library | Topic Map | PDF Reader |
 | :---: | :---: | :---: |
@@ -41,13 +41,13 @@
 
 ## Features
 
-- **Fast Import & Inbox Workflow**: Drop files or folders onto the app, use **File → Import File(s)… / Import Folder…** (copies into your managed library), or save papers into `~/Mouseion/Inbox` (automatically watched while Mouse is open — moves and renames files cleanly as `{author} - {year} - {title}.pdf`).
-- **Add by DOI, arXiv, or ISBN**: **File → Add by DOI / arXiv / ISBN…** fetches metadata-only entries for DOIs/ISBNs (attach a PDF later) or pulls the PDF and LaTeX `.tex` source directly from arXiv.
-- **Full Rate-Limit Compliance**: Strictly follows upstream API etiquette and ToS — arXiv 3-second sequential spacing with batched `id_list` metadata lookups (50 IDs/request) and permanent local source caching, CrossRef Polite Pool headers with concurrency caps, and respectful backoff for OpenAlex and Semantic Scholar.
-- **Optional Embeddings & Topic Map**: `auto_enrich` is enabled by default; `auto_embed` is **off** by default so paid embedding calls only run when you opt in.
-- **Duplicate Detection & Safe Cleanup**: Exact/content duplicates left in Inbox can be sent to the OS Trash with one click (**Clean Duplicates**).
+- **Fast Import & Inbox**: Drag-and-drop or copy files/folders into your library; drop into `~/Mouseion/Inbox` to auto-move and rename as `{author} - {year} - {title}.pdf`.
+- **Add by Identifier**: Add DOIs/ISBNs as metadata-only entries (attach PDFs later), or pull PDFs + `.tex` straight from arXiv.
+- **Rate-Limit Compliant**: Strictly respects API limits — arXiv 3s spacing with batched `id_list` calls (50/req) and local source caching, CrossRef Polite Pool, and backoff for OpenAlex/Semantic Scholar.
+- **Opt-in Embeddings**: `auto_enrich` is on by default; `auto_embed` is off by default to avoid unexpected API spend.
+- **Safe Duplicate Cleanup**: Move flagged Inbox duplicates to OS Trash with one click (**Clean Duplicates**).
 - **One-Click Citations**: Copy BibTeX, APA, or IEEE citations from any paper.
-- **Built-in Reader**: In-app PDF/DjVu viewing (with Normal, Sepia, and Dark reading tones) or launch in your system viewer.
+- **Built-in Reader**: View PDFs and DjVu files in-app (Normal, Sepia, Dark) or in your system viewer.
 
 ---
 
@@ -112,31 +112,19 @@ Configure credentials in **Settings → Preferences → API Keys** (stored in yo
 
 ## Common CLI Commands
 
-```bash
-# Initialize config and folders
-mouse config --init
+Most everyday workflows are also available directly in `mouse-qt`:
 
-# Copy/import files or folders into ~/Mouseion
-mouse import ~/Downloads/paper.pdf ~/Downloads/papers/
-
-# Watch ~/Mouseion/Inbox (moves & renames incoming files)
-mouse watch
-
-# Look up (or add with --add) a DOI, arXiv ID/URL, or ISBN
-mouse lookup 1706.03762 --add
-mouse lookup 10.1117/12.2611779 --add
-
-# Run enrichment / references / embeddings explicitly
-mouse enrich --references
-mouse embed
-mouse project
-
-# Show library stats
-mouse status
-
-# Start the read-only MCP server over stdio
-mouse mcp
-```
+| Task | CLI | GUI (`mouse-qt`) |
+| --- | --- | --- |
+| Init config & folders | `mouse config --init` | **Settings → Preferences → Library & Inbox** |
+| Import files / folders | `mouse import <paths...>` | **File → Import File(s)… / Import Folder…** or drag & drop |
+| Watch / sync Inbox | `mouse watch` | Automatic while open, or **File → Sync Inbox Now** |
+| Add DOI / arXiv / ISBN | `mouse lookup <id> --add` | **File → Add by DOI / arXiv / ISBN…** |
+| Enrich pending | `mouse enrich --references` | **Import Activity → Enrich Pending** |
+| Embed pending | `mouse embed` | **Import Activity → Embed Pending** |
+| Recompute 2D map | `mouse project` | CLI only *(Map tab auto-groups on load)* |
+| Library stats | `mouse status` | Status bar count *(CLI for full breakdown)* |
+| Start MCP server | `mouse mcp` | CLI only (stdio) |
 
 ---
 
