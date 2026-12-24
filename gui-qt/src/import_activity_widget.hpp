@@ -71,14 +71,20 @@ private:
         Stage stage = Stage::Queued;
         QString label;
         QString detail;
+        QString source_file;
     };
 
     void setup_ui();
     void start_cli(const QStringList& args, const QString& start_msg, bool quiet = false);
     void handle_stdout_chunk();
     void handle_json_line(const QByteArray& line);
-    void upsert_row(const QString& key, Stage stage, const QString& label, const QString& detail);
+    void upsert_row(const QString& key,
+                    Stage stage,
+                    const QString& label,
+                    const QString& detail,
+                    const QString& source_file = {});
     void update_summary_pill();
+    void clean_inbox_duplicates();
     void toggle_drawer();
     void clear_finished();
     [[nodiscard]] static QString resolve_mouse_cli();
@@ -94,6 +100,7 @@ private:
     QProgressBar* embedded_bar_ = nullptr;
     QPushButton* enrich_btn_ = nullptr;
     QPushButton* embed_btn_ = nullptr;
+    QPushButton* clean_dups_btn_ = nullptr;
     QPushButton* clear_btn_ = nullptr;
     QPushButton* close_btn_ = nullptr;
     QTableWidget* table_ = nullptr;

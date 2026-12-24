@@ -77,6 +77,13 @@ void ImportActivityWidget::setup_ui() {
     embed_btn_->setToolTip(QStringLiteral("Generate embeddings for unembedded papers (uses paid API)"));
     connect(embed_btn_, &QPushButton::clicked, this, &ImportActivityWidget::embed_pending);
 
+    clean_dups_btn_ = new QPushButton(QStringLiteral("Clean Duplicates"), this);
+    clean_dups_btn_->setToolTip(
+        QStringLiteral("Move duplicate files left in Inbox to the system Trash"));
+    clean_dups_btn_->setEnabled(false);
+    connect(clean_dups_btn_, &QPushButton::clicked, this,
+            &ImportActivityWidget::clean_inbox_duplicates);
+
     clear_btn_ = new QPushButton(QStringLiteral("Clear"), this);
     close_btn_ = new QPushButton(QStringLiteral("Hide"), this);
     connect(clear_btn_, &QPushButton::clicked, this, &ImportActivityWidget::clear_finished);
@@ -84,6 +91,7 @@ void ImportActivityWidget::setup_ui() {
 
     header->addWidget(header_label_);
     header->addStretch(1);
+    header->addWidget(clean_dups_btn_);
     header->addWidget(enrich_btn_);
     header->addWidget(embed_btn_);
     header->addWidget(clear_btn_);
@@ -462,7 +470,7 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
         status_pill_->setVisible(true);
         setVisible(true);
     }
-    upsert_row(key, stage, label, detail);
+    upsert_row(key, stage, label, detail, file);
     update_summary_pill();
 
     if (stage == Stage::Added || stage == Stage::Enriched || stage == Stage::Embedded) {
@@ -473,7 +481,8 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
 void ImportActivityWidget::upsert_row(const QString& key,
                                       Stage stage,
                                       const QString& label,
-                                      const QString& detail) {
+                                      const QString& detail,
+                                      const QString& source_file) {
     auto it = rows_.find(key);
     if (it == rows_.end()) {
         const int r = table_->rowCount();
@@ -481,13 +490,16 @@ void ImportActivityWidget::upsert_row(const QString& key,
         table_->setItem(r, 0, new QTableWidgetItem(label));
         table_->setItem(r, 1, new QTableWidgetItem(stage_label(stage)));
         table_->setItem(r, 2, new QTableWidgetItem(detail));
-        rows_.insert(key, RowState{r, stage, label, detail});
+        rows_.insert(key, RowState{r, stage, label, detail, source_file});
         return;
     }
 
     it->stage = stage;
     it->label = label;
     it->detail = detail;
+    if (!source_file.isEmpty()) {
+        it->source_file = source_file;
+    }
     if (auto* item0 = table_->item(it->row, 0)) {
         item0->setText(label);
     }
@@ -601,6 +613,29 @@ void ImportActivityWidget::update_summary_pill() {
         stats_label_->setText(stats.join(QStringLiteral("  ·  ")));
     }
 
+    if (clean_dups_btn_ != nullptr) {
+        int inbox_dup_count = 0;
+        const QString inbox_prefix =
+            watched_inbox_dir_.isEmpty()
+                ? QString()
+                : QDir::cleanPath(watched_inbox_dir_) + QLatin1Char('/');
+        if (!inbox_prefix.isEmpty()) {
+            for (auto it = rows_.cbegin(); it != rows_.cend(); ++it) {
+                if (it->stage != Stage::Duplicate || it->source_file.isEmpty()) {
+                    continue;
+                }
+                const QString cleaned = QDir::cleanPath(it->source_file);
+                if (cleaned.startsWith(inbox_prefix) && QFileInfo::exists(cleaned)) {
+                    ++inbox_dup_count;
+                }
+            }
+        }
+        clean_dups_btn_->setEnabled(!running_ && inbox_dup_count > 0);
+        clean_dups_btn_->setText(inbox_dup_count > 0
+                                     ? QStringLiteral("Clean Duplicates (%1)").arg(inbox_dup_count)
+                                     : QStringLiteral("Clean Duplicates"));
+    }
+
     if (parts.isEmpty()) {
         status_pill_->setVisible(running_);
         status_pill_->setText(running_ ? QStringLiteral("Working…") : QString{});
@@ -612,6 +647,43 @@ void ImportActivityWidget::update_summary_pill() {
     status_pill_->setVisible(true);
     status_pill_->setText(running_ ? QStringLiteral("Importing: %1").arg(summary) : summary);
     header_label_->setText(QStringLiteral("Import Activity — %1").arg(summary));
+}
+
+void ImportActivityWidget::clean_inbox_duplicates() {
+    if (running_ || watched_inbox_dir_.isEmpty()) {
+        return;
+    }
+    const QString inbox_prefix = QDir::cleanPath(watched_inbox_dir_) + QLatin1Char('/');
+    int trashed = 0;
+    int failed = 0;
+
+    for (auto it = rows_.begin(); it != rows_.end(); ++it) {
+        if (it->stage != Stage::Duplicate || it->source_file.isEmpty()) {
+            continue;
+        }
+        const QString cleaned = QDir::cleanPath(it->source_file);
+        if (!cleaned.startsWith(inbox_prefix) || !QFileInfo::exists(cleaned)) {
+            continue;
+        }
+        if (QFile::moveToTrash(cleaned)) {
+            ++trashed;
+            it->detail = QStringLiteral("Moved to Trash");
+            if (auto* item2 = table_->item(it->row, 2)) {
+                item2->setText(it->detail);
+            }
+        } else {
+            ++failed;
+        }
+    }
+
+    update_summary_pill();
+    if (failed > 0) {
+        emit status_message(
+            QStringLiteral("Moved %1 duplicate(s) to Trash (%2 failed).").arg(trashed).arg(failed));
+    } else if (trashed > 0) {
+        emit status_message(
+            QStringLiteral("Moved %1 duplicate(s) from Inbox to Trash.").arg(trashed));
+    }
 }
 
 void ImportActivityWidget::toggle_drawer() {
