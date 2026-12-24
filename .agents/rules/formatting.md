@@ -18,11 +18,11 @@ This rule establishes code formatting requirements and CLI-to-IDE alignment acro
      ```
    - No task should leave formatting differences that trigger dirty git states upon editor save.
 
-2. **Dioxus RSX Macro Formatting & Safety**:
-   - In `crates/mouse-gui-dioxus`, avoid placing complex logic, closures, or strings with nested quotes directly inside `rsx!` element bodies or interpolated strings (e.g. `"{doc.field.map(|x| format!(...))}"`).
-   - Pre-compute string representations and formatting outside `rsx!` into local variables (e.g., `let simhash_str = ...;`), then interpolate the simple identifier `"{simhash_str}"`.
-   - Wrap raw Rust expressions and function calls inside `{ ... }` blocks within elements.
-   - Keep RSX trees modular by breaking large subtrees into dedicated helper functions (e.g. `render_metadata_inspector`, `render_context_menu`). This prevents macro expansion diagnostic spans from covering hundreds of lines in `rust-analyzer`.
+2. **Qt6 (`gui-qt`) & Windows MSVC Portability**:
+   - Build and test Qt changes with `cmake --build build -j && ctest --test-dir build --output-on-failure`.
+   - Pass `path.string().c_str()` (not `path.c_str()`, which is `wchar_t*` on Windows) to C APIs like `sqlite3_open*`.
+   - Use `qputenv`/`qunsetenv` instead of POSIX `setenv`/`unsetenv` in tests.
+   - Ensure Windows CI/Release uses `vcpkg` feature `sqlite3[core,fts5]:x64-windows` so FTS5 search works.
 
 ---
 
@@ -33,7 +33,7 @@ A common disconnect occurs when CLI checks report success but `rust-analyzer` in
 | Dimension | CLI Agent Command | Why It Matters |
 | :--- | :--- | :--- |
 | **Target Scope** | `cargo check --workspace --all-targets` | Plain `cargo check` ignores `tests/`, `benches/`, and `#[cfg(test)]` modules. `rust-analyzer` checks all targets by default. |
-| **Workspace Members** | Always pass `--workspace` | `Cargo.toml` sets `default-members = ["crates/mouse-core", "crates/mouse-gui-dioxus"]`. Omitting `--workspace` skips `mouse-gui-eframe`. |
+| **Workspace Members** | Always pass `--workspace` | `Cargo.toml` includes `mouse-core`, `mouse-cli`, and `mouse-mcp` (legacy GUIs are archived on separate branches). |
 | **Code Formatting** | `cargo fmt --all -- --check` | `rust-analyzer` and IDE format-on-save reformat files on save; unformatted commits create format thrashing and syntax confusion. |
 | **Lints** | `cargo clippy --workspace --all-targets` | Matches the IDE language server diagnostics when check-on-save uses clippy. |
 

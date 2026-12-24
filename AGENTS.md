@@ -1,26 +1,26 @@
 # Agent Guidelines & Repository Manual: Mouse
 
-Welcome to **Mouse** (named after the ancient *Mouseion* of Alexandria), an AI-first research paper manager, exploration engine, and citation knowledge graph.
+Welcome to **Mouse** (Mouseion), a local-first research paper manager, PDF/DjVu reader, and citation graph licensed under **AGPL-3.0-or-later**.
 
-This document serves as the primary guidance file for AI agents (Antigravity, Gemini Code Assist, etc.) working on this repository.
+This document serves as the primary guidance file for AI agents working on this repository.
 
 ---
 
-## 1. Project Overview & Crate Architecture
-
-Mouse is organized as a Cargo workspace with dedicated crates:
+## 1. Project Overview & Architecture
 
 - **`mouse-core`** (`crates/mouse-core`):
-  - Data models (`Document`, `Author`, `ReferenceNode`, `Venue`, `ProcessingStatus`).
+  - Data models (`Document`, `Author`, `ReferenceNode`, `Venue`, `ProcessingStatus`, metadata-only support).
+  - Shared config (`~/.mouse/config.json`: `library_dir`, `inbox_dir`, `filename_template`, `auto_enrich`, `auto_embed`, `watch_inbox`), canonical filename formatting, and safe copy/move helpers.
   - Storage engine (`Database` using SQLite with FTS5 lexical search).
-  - High-performance `LibraryScanner` for indexing 1,400+ papers in `~/Articles`.
-  - BibTeX and citation formatter (APA, IEEE, Chicago, etc.).
-  - Resolvers for arXiv (`ArxivClient`) and CrossRef (`CrossrefClient`).
-  - SimHash and vector DB integrations.
-- **`mouse-gui-dioxus`** (`crates/mouse-gui-dioxus`):
-  - Modern desktop UI built with Dioxus 0.6 Desktop / WebKit.
-- **`mouse-gui-eframe`** (`crates/mouse-gui-eframe`):
-  - Native desktop UI built with `eframe`/egui.
+  - Resolvers for arXiv (`ArxivClient` with batched `id_list` metadata and `download_pdf`), CrossRef, OpenAlex, Semantic Scholar, and ISBN.
+  - Duplicate detection, SimHash, embeddings (`gemini-embedding-2`, 768-d), and 2D FIt-SNE projection (body chunks weighted proportionally by `char_len`).
+- **`mouse-cli`** (`crates/mouse-cli`, binary: **`mouse`**):
+  - `import`, `watch` (`--once`, `--progress-json`), `ingest`, `enrich`, `references`, `fulltext`, `embed`, `project`, `lookup` (`--add` for DOI/arXiv/ISBN), `config`, `status`, `mcp`.
+- **`mouse-mcp`** (`crates/mouse-mcp`):
+  - Read-only stdio MCP server for AI agents.
+- **`mouse-qt`** (`gui-qt/`):
+  - Desktop GUI built with Qt6 (C++23, CMake/Ninja, CTest): Library, built-in PDF/DjVu viewer (`Qt6::Pdf` on Windows, MuPDF/DjVuLibre on Linux), Topic Map, Import Activity drawer (with built-in `QFileSystemWatcher` Inbox watcher and **Clean Duplicates**), and unified sidebar Preferences dialog (`Ctrl+,`).
+- *Archived*: `mouse-gui-dioxus` and `mouse-gui-eframe` live on branches `archive/gui-dioxus` and `archive/gui-eframe` (no longer on `main`).
 
 ---
 
@@ -33,29 +33,31 @@ Specialized rules are defined in `.agents/rules/`:
    - **Large Unit Tests**: When a module's tests exceed ~100 lines or require heavy fixtures, extract them into `src/<module>/tests.rs` with `#[cfg(test)] mod tests;` in the parent module. Do not inflate source files past ~400 lines with test code.
    - **Consolidated Integration Tests**: Every `.rs` file in `tests/` creates a separate binary. Keep integration tests grouped into 1–2 test runners to prevent slow link times.
    - **Centralized Test Fixtures**: Always use `crates/mouse-core/src/test_utils.rs` (`mock_document`, `mock_author`, `mock_file`, `mock_reference`) instead of manually populating 25 struct fields.
-   - Always run `cargo test -p <crate>`, `cargo fmt --all`, and `cargo check --workspace --all-targets` before concluding changes.
+   - Always run `cargo test -p <crate>`, `cargo fmt --all`, `cargo check --workspace --all-targets`, and (when touching `gui-qt/`) `cmake --build build -j && ctest --test-dir build --output-on-failure`.
+   - Integration tests depending on local `sample_articles/` PDFs must skip gracefully when the folder is absent (never commit copyrighted PDFs).
 
 2. **[Formatting & IDE Parity](file:///.agents/rules/formatting.md)** (`.agents/rules/formatting.md`):
-   - **Automated Formatting**: Always format code using `cargo fmt --all` (verify clean with `cargo fmt --all -- --check`).
-   - **IDE (rust-analyzer) Parity**: Always use `cargo check --workspace --all-targets` to verify all crates, test targets, and benches so CLI verification matches IDE language server diagnostics.
-   - **Dioxus RSX Safety**: Avoid complex expressions or nested double quotes inside `rsx!` string interpolation; pre-compute strings into variables and wrap helper components in `{ ... }`.
+   - **Automated Formatting**: Always format Rust code using `cargo fmt --all` (verify clean with `cargo fmt --all -- --check`).
+   - **IDE (rust-analyzer) Parity**: Always use `cargo check --workspace --all-targets`.
+   - **Windows MSVC Portability**: In `gui-qt/tests/`, pass `path.string().c_str()` to `sqlite3_open*` (not `path.c_str()`, which is `wchar_t*` on Windows), use `qputenv`/`qunsetenv` instead of POSIX `setenv`/`unsetenv`, and build `sqlite3[core,fts5]:x64-windows` via `vcpkg`.
 
 3. **[API Etiquette & ToS](file:///.agents/rules/api-guidelines.md)** (`.agents/rules/api-guidelines.md`):
-   - **arXiv**: Maximum 1 request every 3 seconds. Required custom User-Agent. Sequential downloads only. Cache permanently in `~/.mouse/cache/arxiv_sources/`.
+   - **arXiv**: Maximum 1 request every 3 seconds. Required custom User-Agent. Batch metadata with `id_list` (50 IDs/request) and download `.tex`/PDFs sequentially. Cache permanently in `~/.mouse/cache/arxiv_sources/`.
    - **CrossRef**: Use the Polite Pool with contact email in User-Agent (`Mouse/0.1 (mailto:...)`). Maximum 5 concurrent requests.
    - **Mathpix**: Check arXiv for free `.tex` sources before using paid OCR. Scale images to 200–300 DPI JPEG.
    - **LLM Context**: Strip TeX comments before packing into Gemini/Claude context windows. Respect user privacy.
-   - **Copyright**: Treat `~/Articles` as read-only. Store all caches in `~/.mouse/`. Never redistribute copyrighted papers.
+   - **Copyright**: Never redistribute copyrighted papers. Keep user libraries and `~/.mouse/` local; never commit `sample_articles/`.
 
 4. **[Architecture & Runtime Safety](file:///.agents/rules/architecture.md)** (`.agents/rules/architecture.md`):
    - **Async/Blocking Runtime Safety**: Never drop a Tokio runtime or block inside an async context. Use `crate::http_client::run_blocking_safe` or `std::thread::spawn` with channel notifications.
-   - **User Library Integrity**: `~/Articles` is never modified or moved by default.
+   - **Managed Library Layout**: Explicit imports **copy** into `library_dir` (`~/Mouseion` default); Inbox watching **moves** and renames files; existing files in `~/Articles` are never modified by default.
+   - **CLI Installation**: Remember to reinstall `/home/cdacosta/.cargo/bin/mouse` (`cargo install --path crates/mouse-cli --force --locked`) when testing `mouse-cli` changes from `mouse-qt`.
 
 ---
 
-## 3. Reference Artifacts
+## 3. Historical Design Artifacts
 
-Comprehensive design and research documents are available in `artifacts/`:
+Early design documents live in `artifacts/` (historical reference; current architecture is documented above and in [README.md](./README.md)):
 - `00_roadmap.md`: Implementation milestones and phases.
 - `01_system_architecture.md`: High-level system architecture and data flows.
 - `02_components_mapping.md`: Submodules, trait designs, and data structures.

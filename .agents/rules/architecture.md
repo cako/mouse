@@ -34,4 +34,4 @@ Extracted from repo architecture specifications in `artifacts/`.
   ```
 - **Pattern**:
   - In library functions: Use `crate::http_client::run_blocking_safe` or pass blocking calls through dedicated thread pools.
-  - In GUI components (Dioxus/eframe): Offload CPU-heavy or blocking tasks to `std::thread::spawn` with `futures_channel::oneshot::channel()` or async spawn, never blocking the main UI event loop.
+  - In GUI components (`mouse-qt`): Offload CPU-heavy or blocking tasks to worker threads / `QProcess` (`mouse` CLI) and never block the main UI event loop.
