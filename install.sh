@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # Mouse (Mouseion) Linux installer
-# Usage: curl -fsSL https://raw.githubusercontent.com/cdacosta/mouse/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/cako/mouse/main/install.sh | sh
 set -eu
 
-REPO="${MOUSE_REPO:-cdacosta/mouse}"
+REPO="${MOUSE_REPO:-cako/mouse}"
 INSTALL_DIR="${MOUSE_INSTALL_DIR:-$HOME/.local}"
 BIN_DIR="$INSTALL_DIR/bin"
 APP_DIR="$HOME/.local/share/applications"

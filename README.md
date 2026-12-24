@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cdacosta/mouse/actions/workflows/ci.yml"><img src="https://github.com/cdacosta/mouse/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/cdacosta/mouse/releases/latest"><img src="https://img.shields.io/github/v/release/cdacosta/mouse?include_prereleases&amp;label=release" alt="Release" /></a>
+  <a href="https://github.com/cako/mouse/actions/workflows/ci.yml"><img src="https://github.com/cako/mouse/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/cako/mouse/releases/latest"><img src="https://img.shields.io/github/v/release/cako/mouse?include_prereleases&amp;label=release" alt="Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/rust-1.80%2B-orange?logo=rust" alt="Rust 1.80+" />
   <img src="https://img.shields.io/badge/Qt-6.8%2B-41CD52?logo=qt&amp;logoColor=white" alt="Qt 6.8+" />
@@ -55,12 +55,12 @@
 
 ### Linux (`x86_64`)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cdacosta/mouse/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/cako/mouse/main/install.sh | sh
 ```
 Installs `mouse-qt`, `mouse`, `mouse-mcp`, icon, and `.desktop` launcher into `~/.local/` (verifies SHA-256 checksums, no `sudo` required).
 
 ### Windows (`x86_64`)
-Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cdacosta/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration.
+Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cako/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration.
 
 ### Build from Source
 
@@ -110,7 +110,7 @@ Configure credentials in **Settings → Preferences → API Keys** (stored in yo
 
 ---
 
-## Common CLI Commands
+## Common Commands
 
 Most everyday workflows are also available directly in `mouse-qt`:
 
