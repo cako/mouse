@@ -626,19 +626,6 @@ void MainWindow::setup_ui() {
     });
     search_row->addWidget(unresolved_btn_);
 
-    delete_btn_ = new QToolButton(library_page_);
-    delete_btn_->setObjectName(QStringLiteral("deleteButton"));
-    delete_btn_->setText(QStringLiteral("Delete"));
-    delete_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    delete_btn_->setIconSize(QSize(14, 14));
-    delete_btn_->setAutoRaise(false);
-    delete_btn_->setFocusPolicy(Qt::NoFocus);
-    delete_btn_->setEnabled(false);
-    delete_btn_->setToolTip(
-        QStringLiteral("Select one or more papers to remove from the database"));
-    connect(delete_btn_, &QToolButton::clicked, this, &MainWindow::delete_selected_papers);
-    search_row->addWidget(delete_btn_);
-
     relation_banner_ = new QFrame(library_page_);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
     auto* banner_vbox = new QVBoxLayout(relation_banner_);
@@ -1248,9 +1235,6 @@ void MainWindow::refresh_theme_icons() {
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setIcon(icon(IconId::AlertTriangle, t.status_warning, 14));
     }
-    if (delete_btn_ != nullptr) {
-        delete_btn_->setIcon(icon(IconId::Trash, t.status_danger, 14));
-    }
     if (relation_clear_btn_ != nullptr) {
         relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
     }
@@ -1377,6 +1361,9 @@ void MainWindow::apply_zoom(bool show_status) {
         }
     }
     search_edit_->setFont(zoomed);
+    if (ai_search_btn_ != nullptr) {
+        ai_search_btn_->setFont(zoomed);
+    }
     if (add_filter_btn_ != nullptr) {
         add_filter_btn_->setFont(zoomed);
     }
@@ -1416,6 +1403,9 @@ void MainWindow::apply_zoom(bool show_status) {
     const QFontMetrics fm(zoomed);
     const int ctrl_h = std::max(30, fm.height() + 14);
     search_edit_->setFixedHeight(ctrl_h);
+    if (ai_search_btn_ != nullptr) {
+        ai_search_btn_->setFixedHeight(ctrl_h);
+    }
     if (add_filter_btn_ != nullptr) {
         add_filter_btn_->setFixedHeight(ctrl_h);
     }
@@ -2473,23 +2463,6 @@ void MainWindow::update_merge_action_state() {
     const bool delete_enabled = has_db && (n >= 1);
     if (merge_menu_act_ != nullptr) {
         merge_menu_act_->setEnabled(merge_enabled);
-    }
-    if (delete_btn_ != nullptr) {
-        delete_btn_->setEnabled(delete_enabled);
-        delete_btn_->setText(n >= 2 ? QStringLiteral("Delete (%1)").arg(n)
-                                    : QStringLiteral("Delete"));
-        if (!delete_enabled) {
-            delete_btn_->setToolTip(
-                QStringLiteral("Select one or more papers to remove from the database"));
-        } else if (n == 1) {
-            delete_btn_->setToolTip(QStringLiteral(
-                "Remove selected paper from the database (files on disk are not deleted)"));
-        } else {
-            delete_btn_->setToolTip(
-                QStringLiteral("Remove %1 selected papers from the database (files on disk are "
-                               "not deleted)")
-                    .arg(n));
-        }
     }
     if (delete_menu_act_ != nullptr) {
         delete_menu_act_->setEnabled(delete_enabled);

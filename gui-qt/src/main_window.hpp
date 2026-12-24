@@ -247,7 +247,6 @@ private:
     CompletionContext active_completion_ctx_;
     QToolButton* unresolved_btn_ = nullptr;
     QAction* merge_menu_act_ = nullptr;
-    QToolButton* delete_btn_ = nullptr;
     QAction* delete_menu_act_ = nullptr;
     QFrame* relation_banner_ = nullptr;
     QLabel* relation_mode_badge_ = nullptr;
