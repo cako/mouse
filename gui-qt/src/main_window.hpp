@@ -240,14 +240,12 @@ private:
     TopicMapTab* map_tab_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
     QToolButton* ai_search_btn_ = nullptr;
-    QToolButton* import_btn_ = nullptr;
     QToolButton* add_filter_btn_ = nullptr;
     SearchChipBar* chip_bar_ = nullptr;
     SearchCompleterPopup* completer_popup_ = nullptr;
     SearchFilterPopover* filter_popover_ = nullptr;
     CompletionContext active_completion_ctx_;
     QToolButton* unresolved_btn_ = nullptr;
-    QToolButton* merge_btn_ = nullptr;
     QAction* merge_menu_act_ = nullptr;
     QToolButton* delete_btn_ = nullptr;
     QAction* delete_menu_act_ = nullptr;

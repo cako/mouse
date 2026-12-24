@@ -626,49 +626,6 @@ void MainWindow::setup_ui() {
     });
     search_row->addWidget(unresolved_btn_);
 
-    import_btn_ = new QToolButton(library_page_);
-    import_btn_->setObjectName(QStringLiteral("importButton"));
-    import_btn_->setText(QStringLiteral("Import"));
-    import_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    import_btn_->setIconSize(QSize(13, 13));
-    import_btn_->setPopupMode(QToolButton::InstantPopup);
-    import_btn_->setAutoRaise(false);
-    import_btn_->setFocusPolicy(Qt::NoFocus);
-    import_btn_->setToolTip(QStringLiteral("Add files, folders, or papers by DOI / arXiv / ISBN"));
-    auto* import_menu = new QMenu(import_btn_);
-    connect(import_menu->addAction(QStringLiteral("Import File(s)...")), &QAction::triggered, this,
-            &MainWindow::import_pdfs_dialog);
-    connect(import_menu->addAction(QStringLiteral("Import Folder...")), &QAction::triggered, this,
-            &MainWindow::import_folder_dialog);
-    connect(import_menu->addAction(QStringLiteral("Add by DOI / arXiv / ISBN...")),
-            &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
-    import_menu->addSeparator();
-    connect(import_menu->addAction(QStringLiteral("Sync Inbox Now")), &QAction::triggered, this,
-            &MainWindow::sync_inbox);
-    connect(import_menu->addAction(QStringLiteral("Enrich Pending")), &QAction::triggered, this,
-            [this]() {
-                if (import_activity_ != nullptr) import_activity_->enrich_pending();
-            });
-    connect(import_menu->addAction(QStringLiteral("Embed Pending")), &QAction::triggered, this,
-            [this]() {
-                if (import_activity_ != nullptr) import_activity_->embed_pending();
-            });
-    import_btn_->setMenu(import_menu);
-    search_row->addWidget(import_btn_);
-
-    merge_btn_ = new QToolButton(library_page_);
-    merge_btn_->setObjectName(QStringLiteral("mergeButton"));
-    merge_btn_->setText(QStringLiteral("Merge"));
-    merge_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    merge_btn_->setIconSize(QSize(14, 14));
-    merge_btn_->setAutoRaise(false);
-    merge_btn_->setFocusPolicy(Qt::NoFocus);
-    merge_btn_->setEnabled(false);
-    merge_btn_->setToolTip(
-        QStringLiteral("Select 2 or more papers (Ctrl+Click) to merge into one work"));
-    connect(merge_btn_, &QToolButton::clicked, this, &MainWindow::merge_selected_papers);
-    search_row->addWidget(merge_btn_);
-
     delete_btn_ = new QToolButton(library_page_);
     delete_btn_->setObjectName(QStringLiteral("deleteButton"));
     delete_btn_->setText(QStringLiteral("Delete"));
@@ -1282,9 +1239,6 @@ void MainWindow::refresh_theme_icons() {
     if (add_filter_btn_ != nullptr) {
         add_filter_btn_->setIcon(icon(IconId::Plus, t.text_secondary, 13));
     }
-    if (import_btn_ != nullptr) {
-        import_btn_->setIcon(icon(IconId::Plus, t.text_secondary, 13));
-    }
     if (chip_bar_ != nullptr) {
         chip_bar_->refresh_theme_icons();
     }
@@ -1293,9 +1247,6 @@ void MainWindow::refresh_theme_icons() {
     }
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setIcon(icon(IconId::AlertTriangle, t.status_warning, 14));
-    }
-    if (merge_btn_ != nullptr) {
-        merge_btn_->setIcon(icon(IconId::SharedRefs, t.text_secondary, 14));
     }
     if (delete_btn_ != nullptr) {
         delete_btn_->setIcon(icon(IconId::Trash, t.status_danger, 14));
@@ -2520,15 +2471,6 @@ void MainWindow::update_merge_action_state() {
     const bool has_db = db_.has_value();
     const bool merge_enabled = has_db && (n >= 2);
     const bool delete_enabled = has_db && (n >= 1);
-    if (merge_btn_ != nullptr) {
-        merge_btn_->setEnabled(merge_enabled);
-        merge_btn_->setText(merge_enabled ? QStringLiteral("Merge (%1)").arg(n)
-                                          : QStringLiteral("Merge"));
-        merge_btn_->setToolTip(
-            merge_enabled
-                ? QStringLiteral("Merge selected records into one work with multiple PDF versions")
-                : QStringLiteral("Select 2 or more papers (Ctrl+Click) to merge into one work"));
-    }
     if (merge_menu_act_ != nullptr) {
         merge_menu_act_->setEnabled(merge_enabled);
     }
