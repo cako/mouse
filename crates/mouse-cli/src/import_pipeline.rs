@@ -199,13 +199,14 @@ pub async fn import_files(
 
     let mut newly_added_ids: Vec<String> = Vec::new();
 
+    // Emit all `queued` events upfront so the UI knows the full batch total immediately
+    // instead of watching the denominator grow one file at a time.
     for src in files {
-        let src_str = src.display().to_string();
         emit_event(
             opts.json_mode,
             &ProgressEvent {
                 stage: "queued".into(),
-                file: Some(src_str.clone()),
+                file: Some(src.display().to_string()),
                 dest: None,
                 doc_id: None,
                 title: src
@@ -215,6 +216,10 @@ pub async fn import_files(
                 message: None,
             },
         );
+    }
+
+    for src in files {
+        let src_str = src.display().to_string();
 
         let parsed = smart_extract_local(src);
         if parsed.is_corrupted() {
