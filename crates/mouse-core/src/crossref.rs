@@ -719,6 +719,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "hits live CrossRef API"]
     fn test_search_bibliographic_valenciano() {
         let client = CrossRefClient::new();
         let res = client
@@ -742,6 +743,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "hits live CrossRef API"]
     fn test_search_bibliographic_chang() {
         let client = CrossRefClient::new();
         let res = client
@@ -756,6 +758,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "hits live CrossRef API"]
     fn test_search_bibliographic_alkhalifah() {
         let client = CrossRefClient::new();
         let res = client
@@ -777,6 +780,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "hits live CrossRef API"]
     fn test_search_bibliographic_rejects_spurious_real_numbers_overlap() {
         let client = CrossRefClient::new();
         let res = client

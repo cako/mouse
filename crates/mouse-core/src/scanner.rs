@@ -226,16 +226,16 @@ pub fn strip_document_extension(file_name: &str) -> &str {
     file_name
 }
 
-/// Expands leading `~` to the user's home directory.
+/// Expands leading `~` to the user's home directory (`HOME` or Windows `USERPROFILE`).
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let path_str = path.to_string_lossy();
-    if path_str == "~" || path_str.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+    if path_str == "~" || path_str.starts_with("~/") || path_str.starts_with("~\\") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             let home_buf = PathBuf::from(home);
             if path_str == "~" {
                 return home_buf;
             }
-            return home_buf.join(path_str.trim_start_matches("~/"));
+            return home_buf.join(path_str.trim_start_matches("~/").trim_start_matches("~\\"));
         }
     }
     path.to_path_buf()
