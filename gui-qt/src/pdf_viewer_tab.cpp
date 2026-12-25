@@ -279,6 +279,28 @@ private:
 };
 #endif
 
+namespace {
+
+[[nodiscard]] PdfColorMode resolve_pdf_color_mode(PdfColorMode mode) noexcept {
+    if (mode != PdfColorMode::Auto) {
+        return mode;
+    }
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    if (t.is_dark) {
+        return PdfColorMode::Dark;
+    }
+    const QString id_lower = t.id.toLower();
+    if (id_lower.contains(QStringLiteral("sepia")) ||
+        id_lower.contains(QStringLiteral("paper")) ||
+        id_lower.contains(QStringLiteral("warm")) ||
+        (t.bg_canvas.isValid() && t.bg_canvas.red() - t.bg_canvas.blue() >= 18)) {
+        return PdfColorMode::Sepia;
+    }
+    return PdfColorMode::Normal;
+}
+
+}  // namespace
+
 PdfViewerTab::PdfViewerTab(QString doc_id,
                            QString title,
                            QString file_path,
@@ -331,7 +353,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     search_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
 
     mupdf_view_ = new MuPdfView(this);
-    mupdf_view_->set_color_mode(color_mode_);
+    mupdf_view_->set_color_mode(resolve_pdf_color_mode(color_mode_));
 
     connect(mupdf_view_, &MuPdfView::status_message, this,
             &PdfViewerTab::status_message);
@@ -461,7 +483,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
 
     tone_effect_ = new PdfToneEffect(pdf_view_->viewport());
     pdf_view_->viewport()->setGraphicsEffect(tone_effect_);
-    tone_effect_->set_mode(color_mode_);
+    tone_effect_->set_mode(resolve_pdf_color_mode(color_mode_));
 
     bookmark_model_ = new QPdfBookmarkModel(this);
     bookmark_model_->setDocument(pdf_doc_);
@@ -621,7 +643,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     page_label_->setText(QStringLiteral("Rendering page 1..."));
     tone_effect_ = new PdfToneEffect(page_label_);
     page_label_->setGraphicsEffect(tone_effect_);
-    tone_effect_->set_mode(color_mode_);
+    tone_effect_->set_mode(resolve_pdf_color_mode(color_mode_));
     scroll_area_->setWidget(page_label_);
     layout->addWidget(scroll_area_, 1);
 
@@ -638,8 +660,12 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     update_nav_state();
     update_zoom_label();
     update_tone_button();
-    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
-            &PdfViewerTab::refresh_icons);
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
+        refresh_icons();
+        if (color_mode_ == PdfColorMode::Auto) {
+            set_color_mode(PdfColorMode::Auto);
+        }
+    });
     refresh_icons();
 }
 
@@ -934,13 +960,15 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     connect(fit_width_btn_, &QToolButton::clicked, this, &PdfViewerTab::fit_to_width);
     connect(fit_content_btn_, &QToolButton::clicked, this, &PdfViewerTab::fit_to_content);
     connect(tone_btn_, &QToolButton::clicked, this, [this]() {
-        PdfColorMode next = PdfColorMode::Normal;
-        if (color_mode_ == PdfColorMode::Normal) {
+        PdfColorMode next = PdfColorMode::Auto;
+        if (color_mode_ == PdfColorMode::Auto) {
+            next = PdfColorMode::Normal;
+        } else if (color_mode_ == PdfColorMode::Normal) {
             next = PdfColorMode::Sepia;
         } else if (color_mode_ == PdfColorMode::Sepia) {
             next = PdfColorMode::Dark;
         } else {
-            next = PdfColorMode::Normal;
+            next = PdfColorMode::Auto;
         }
         set_color_mode(next);
         emit color_mode_changed(next);
@@ -1191,13 +1219,14 @@ void PdfViewerTab::find_and_jump(const QString& term,
 
 void PdfViewerTab::set_color_mode(PdfColorMode mode) {
     color_mode_ = mode;
+    const PdfColorMode effective = resolve_pdf_color_mode(mode);
 #ifdef MOUSE_HAS_MUPDF
     if (mupdf_view_ != nullptr) {
-        mupdf_view_->set_color_mode(mode);
+        mupdf_view_->set_color_mode(effective);
     }
 #else
     if (tone_effect_ != nullptr) {
-        tone_effect_->set_mode(mode);
+        tone_effect_->set_mode(effective);
     }
 #endif
     update_tone_button();
@@ -2386,12 +2415,24 @@ void PdfViewerTab::update_tone_button() {
         return;
     }
     QString label = QStringLiteral("Normal");
-    if (color_mode_ == PdfColorMode::Sepia) {
+    QString tip = QStringLiteral("Cycle PDF reading tone (Auto / Normal / Sepia / Dark)");
+    if (color_mode_ == PdfColorMode::Auto) {
+        const PdfColorMode resolved = resolve_pdf_color_mode(PdfColorMode::Auto);
+        const QString resolved_name = (resolved == PdfColorMode::Dark)
+                                          ? QStringLiteral("Dark")
+                                          : (resolved == PdfColorMode::Sepia
+                                                 ? QStringLiteral("Sepia")
+                                                 : QStringLiteral("Normal"));
+        label = QStringLiteral("Auto");
+        tip = QStringLiteral("PDF tone follows theme (currently %1). Click to cycle.")
+                  .arg(resolved_name);
+    } else if (color_mode_ == PdfColorMode::Sepia) {
         label = QStringLiteral("Sepia");
     } else if (color_mode_ == PdfColorMode::Dark) {
         label = QStringLiteral("Dark");
     }
     tone_btn_->setText(label);
+    tone_btn_->setToolTip(tip);
 }
 
 void PdfViewerTab::resizeEvent(QResizeEvent* event) {

@@ -111,6 +111,8 @@ PdfOpenMode pdf_open_mode_from_string(const QString& str) noexcept {
 
 QString pdf_color_mode_to_string(PdfColorMode mode) {
     switch (mode) {
+        case PdfColorMode::Auto:
+            return QStringLiteral("auto");
         case PdfColorMode::Normal:
             return QStringLiteral("normal");
         case PdfColorMode::Sepia:
@@ -123,6 +125,9 @@ QString pdf_color_mode_to_string(PdfColorMode mode) {
 
 PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept {
     const QString lower = str.trimmed().toLower();
+    if (lower == QStringLiteral("auto")) {
+        return PdfColorMode::Auto;
+    }
     if (lower == QStringLiteral("sepia")) {
         return PdfColorMode::Sepia;
     }

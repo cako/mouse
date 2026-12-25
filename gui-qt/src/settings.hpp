@@ -21,6 +21,7 @@ enum class PdfOpenMode {
 };
 
 enum class PdfColorMode {
+    Auto,
     Normal,
     Sepia,
     Dark,

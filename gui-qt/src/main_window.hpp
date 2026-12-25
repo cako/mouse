@@ -262,7 +262,7 @@ private:
     std::vector<std::pair<QString, QAction*>> theme_id_actions_;
     QAction* search_icon_action_ = nullptr;
     std::array<QAction*, 2> pdf_open_actions_{};
-    std::array<QAction*, 3> pdf_color_actions_{};
+    std::array<QAction*, 4> pdf_color_actions_{};
     QLabel* zoom_menu_label_ = nullptr;
     QSpinBox* zoom_spin_ = nullptr;
     QSplitter* main_splitter_ = nullptr;

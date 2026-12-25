@@ -260,6 +260,8 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     form->addRow(QStringLiteral("Default PDF Open:"), open_mode_combo_);
 
     color_mode_combo_ = new QComboBox(page);
+    color_mode_combo_->addItem(QStringLiteral("Auto (Follow Theme)"),
+                               static_cast<int>(PdfColorMode::Auto));
     color_mode_combo_->addItem(QStringLiteral("Normal"), static_cast<int>(PdfColorMode::Normal));
     color_mode_combo_->addItem(QStringLiteral("Warm Sepia"), static_cast<int>(PdfColorMode::Sepia));
     color_mode_combo_->addItem(QStringLiteral("Dark Reading"),

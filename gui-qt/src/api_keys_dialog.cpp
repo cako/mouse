@@ -147,7 +147,9 @@ void ApiKeysDialog::setup_ui() {
     test_btn_->setObjectName(QStringLiteral("testKeyButton"));
     connect(test_btn_, &QPushButton::clicked, this, &ApiKeysDialog::on_test_clicked);
     connect(tabs_, &QTabWidget::currentChanged, this, [this](int idx) {
-        if (!test_btn_->isEnabled()) {
+        const bool testable = (idx == 0 || idx == 1);
+        test_btn_->setVisible(testable);
+        if (!testable || !test_btn_->isEnabled()) {
             return;
         }
         test_btn_->setText(idx == 1 ? QStringLiteral("Test OpenRouter Key")
@@ -468,17 +470,26 @@ void ApiKeysDialog::on_remove_selected_clicked(ServiceTabUi& tab) {
 void ApiKeysDialog::set_testing(bool active) {
     test_btn_->setEnabled(!active);
     save_btn_->setEnabled(!active);
-    const bool openrouter_selected = (tabs_ != nullptr && tabs_->currentIndex() == 1);
+    const int idx = (tabs_ != nullptr) ? tabs_->currentIndex() : 0;
+    const bool testable = (idx == 0 || idx == 1);
+    test_btn_->setVisible(testable);
+    if (!testable) {
+        return;
+    }
     if (active) {
         test_btn_->setText(QStringLiteral("Testing..."));
     } else {
-        test_btn_->setText(openrouter_selected ? QStringLiteral("Test OpenRouter Key")
-                                               : QStringLiteral("Test Gemini Key"));
+        test_btn_->setText(idx == 1 ? QStringLiteral("Test OpenRouter Key")
+                                    : QStringLiteral("Test Gemini Key"));
     }
 }
 
 void ApiKeysDialog::on_test_clicked() {
-    const bool test_openrouter = (tabs_ != nullptr && tabs_->currentIndex() == 1);
+    const int idx = (tabs_ != nullptr) ? tabs_->currentIndex() : 0;
+    if (idx != 0 && idx != 1) {
+        return;
+    }
+    const bool test_openrouter = (idx == 1);
     const LlmProvider provider =
         test_openrouter ? LlmProvider::OpenRouter : LlmProvider::Gemini;
     const ApiService service =

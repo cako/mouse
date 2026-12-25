@@ -1325,8 +1325,21 @@ void MainWindow::set_pdf_open_mode(PdfOpenMode mode) {
 
 void MainWindow::set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs) {
     settings_.pdf_color_mode = mode;
-    const std::size_t idx =
-        (mode == PdfColorMode::Normal) ? 0 : (mode == PdfColorMode::Sepia ? 1 : 2);
+    std::size_t idx = 0;
+    switch (mode) {
+        case PdfColorMode::Auto:
+            idx = 0;
+            break;
+        case PdfColorMode::Normal:
+            idx = 1;
+            break;
+        case PdfColorMode::Sepia:
+            idx = 2;
+            break;
+        case PdfColorMode::Dark:
+            idx = 3;
+            break;
+    }
     if (pdf_color_actions_[idx] != nullptr) {
         pdf_color_actions_[idx]->setChecked(true);
     }
@@ -3789,6 +3802,11 @@ void MainWindow::toggle_filter_popover() {
 }
 
 void MainWindow::open_settings_dialog() {
+    const QString prev_theme_id = settings_.theme_id;
+    const int prev_zoom_level = settings_.zoom_level;
+    const PdfOpenMode prev_pdf_open_mode = settings_.pdf_open_mode;
+    const PdfColorMode prev_pdf_color_mode = settings_.pdf_color_mode;
+
     SettingsDialog dialog(settings_, this);
     connect(&dialog, &SettingsDialog::theme_id_selected, this, &MainWindow::set_theme_id);
     connect(&dialog, &SettingsDialog::reload_themes_requested, this, [this]() {
@@ -3810,6 +3828,19 @@ void MainWindow::open_settings_dialog() {
             import_activity_->refresh_action_states();
         }
         statusBar()->showMessage(QStringLiteral("Saved settings."), 3000);
+    } else {
+        if (settings_.theme_id != prev_theme_id) {
+            set_theme_id(prev_theme_id);
+        }
+        if (settings_.zoom_level != prev_zoom_level) {
+            set_zoom_level(prev_zoom_level, false);
+        }
+        if (settings_.pdf_open_mode != prev_pdf_open_mode) {
+            set_pdf_open_mode(prev_pdf_open_mode);
+        }
+        if (settings_.pdf_color_mode != prev_pdf_color_mode) {
+            set_pdf_color_mode(prev_pdf_color_mode, false);
+        }
     }
 }
 
