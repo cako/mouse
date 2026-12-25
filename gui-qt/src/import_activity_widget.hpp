@@ -84,6 +84,8 @@ private:
 
     void setup_ui();
     void start_cli(const QStringList& args, const QString& start_msg, bool quiet = false);
+    void start_bg_cli(const QStringList& args, const QString& task_label, const QString& start_msg);
+    void finish_bg_cli();
     void handle_stdout_chunk();
     void handle_json_line(const QByteArray& line);
     void upsert_row(const QString& key,
@@ -114,15 +116,19 @@ private:
     QPushButton* close_btn_ = nullptr;
     QTableWidget* table_ = nullptr;
     QProcess* process_ = nullptr;
+    QProcess* bg_process_ = nullptr;
     QFileSystemWatcher* inbox_watcher_ = nullptr;
     QTimer* inbox_debounce_timer_ = nullptr;
     QTimer* stats_tick_timer_ = nullptr;
     QElapsedTimer run_timer_;
     QString watched_inbox_dir_;
+    QString bg_task_label_;
     QByteArray stdout_buffer_;
     QHash<QString, RowState> rows_;
     QHash<QString, QString> doc_id_to_key_;
     bool running_ = false;
+    bool bg_running_ = false;
+    bool pending_inbox_sync_ = false;
     bool quiet_run_ = false;
     bool map_updated_ = false;
     int pending_enrich_count_ = 0;
