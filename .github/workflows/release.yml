@@ -54,7 +54,7 @@ jobs:
           cmake -S gui-qt -B gui-qt/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr
-          cmake --build gui-qt/build --parallel
+          cmake --build gui-qt/build --target mouse-qt --parallel
 
       - name: Package tarball
         shell: bash
@@ -76,7 +76,7 @@ jobs:
   build-windows:
     name: Build Windows (x86_64 Installer)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,7 +109,7 @@ jobs:
           cmake -S gui-qt -B gui-qt/build `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-          cmake --build gui-qt/build --config Release --parallel
+          cmake --build gui-qt/build --config Release --target mouse-qt --parallel
 
       - name: Stage bundle with windeployqt and build Inno Setup installer
         shell: pwsh
