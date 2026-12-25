@@ -88,10 +88,20 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Install SQLite3 via vcpkg
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-win-${{ hashFiles('.github/workflows/release.yml', 'gui-qt/CMakeLists.txt') }}
+          restore-keys: vcpkg-win-
+
+      - name: Install SQLite3 and MuPDF via vcpkg
         shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: "clear;files,${{ runner.temp }}/vcpkg-archives,readwrite"
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3[core,fts5]:x64-windows"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\vcpkg-archives" | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3[core,fts5]:x64-windows" "libmupdf:x64-windows"
 
       - name: Install Qt6
         uses: jurplel/install-qt-action@v4
@@ -120,9 +130,9 @@ jobs:
 
           Copy-Item "gui-qt\build\Release\mouse-qt.exe" $stageDir
           Get-ChildItem "gui-qt\build\Release\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
-          $vcpkgSqlite = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\sqlite3.dll"
-          if ((Test-Path $vcpkgSqlite) -and -not (Test-Path "$stageDir\sqlite3.dll")) {
-            Copy-Item $vcpkgSqlite $stageDir -Force
+          $vcpkgBin = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
+          if (Test-Path $vcpkgBin) {
+            Get-ChildItem "$vcpkgBin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
           }
           Copy-Item "target\release\mouse.exe" $stageDir
           Copy-Item "target\release\mouse-mcp.exe" $stageDir

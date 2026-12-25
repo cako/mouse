@@ -56,7 +56,7 @@ jobs:
   qt:
     name: Qt (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -82,11 +82,22 @@ jobs:
             libdjvulibre-dev \
             poppler-utils
 
-      - name: Install SQLite3 via vcpkg (Windows)
+      - name: Cache vcpkg binary archives (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-win-${{ hashFiles('.github/workflows/ci.yml', 'gui-qt/CMakeLists.txt') }}
+          restore-keys: vcpkg-win-
+
+      - name: Install SQLite3 and MuPDF via vcpkg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: "clear;files,${{ runner.temp }}/vcpkg-archives,readwrite"
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3[core,fts5]:x64-windows"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\vcpkg-archives" | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install "sqlite3[core,fts5]:x64-windows" "libmupdf:x64-windows"
 
       - name: Install Qt6
         uses: jurplel/install-qt-action@v4
