@@ -229,12 +229,15 @@ void ImportActivityWidget::import_paths(const QStringList& paths, bool move_file
         QStringLiteral("import"),
         QStringLiteral("--mode"),
         move_files ? QStringLiteral("move") : QStringLiteral("copy"),
+        QStringLiteral("--no-enrich"),
+        QStringLiteral("--no-embed"),
         QStringLiteral("--progress-json"),
     };
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
     args.append(paths);
+    kick_bg_after_import_ = true;
     start_cli(args,
               paths.size() == 1
                   ? QStringLiteral("Importing %1…").arg(QFileInfo(paths.front()).fileName())
@@ -242,15 +245,47 @@ void ImportActivityWidget::import_paths(const QStringList& paths, bool move_file
 }
 
 void ImportActivityWidget::sync_inbox(bool quiet) {
+    if (watched_inbox_dir_.isEmpty() || !QFileInfo::exists(watched_inbox_dir_)) {
+        if (!quiet) {
+            emit status_message(QStringLiteral("Inbox folder is not configured."));
+        }
+        return;
+    }
+    QDir inbox_dir(watched_inbox_dir_);
+    const QFileInfoList entries = inbox_dir.entryInfoList(
+        {QStringLiteral("*.pdf"), QStringLiteral("*.djvu"), QStringLiteral("*.djv")},
+        QDir::Files | QDir::Readable, QDir::Time);
+    QStringList paths;
+    paths.reserve(entries.size());
+    for (const QFileInfo& fi : entries) {
+        if (!fi.fileName().startsWith(QLatin1Char('.'))) {
+            paths.append(fi.absoluteFilePath());
+        }
+    }
+    if (paths.isEmpty()) {
+        if (!quiet) {
+            emit status_message(QStringLiteral("Inbox is empty."));
+        }
+        return;
+    }
     QStringList args = {
-        QStringLiteral("watch"),
-        QStringLiteral("--once"),
+        QStringLiteral("import"),
+        QStringLiteral("--mode"),
+        QStringLiteral("move"),
+        QStringLiteral("--no-enrich"),
+        QStringLiteral("--no-embed"),
         QStringLiteral("--progress-json"),
     };
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_cli(args, QStringLiteral("Scanning Inbox…"), quiet);
+    args.append(paths);
+    kick_bg_after_import_ = true;
+    start_cli(args,
+              paths.size() == 1
+                  ? QStringLiteral("Importing %1 from Inbox…").arg(QFileInfo(paths.front()).fileName())
+                  : QStringLiteral("Importing %1 item(s) from Inbox…").arg(paths.size()),
+              quiet);
 }
 
 void ImportActivityWidget::add_by_identifier(const QString& query) {
@@ -313,6 +348,12 @@ void ImportActivityWidget::reload_inbox_watcher() {
             }
             if (obj.contains(QStringLiteral("watch_inbox"))) {
                 watch_enabled = obj.value(QStringLiteral("watch_inbox")).toBool(true);
+            }
+            if (obj.contains(QStringLiteral("auto_enrich"))) {
+                auto_enrich_ = obj.value(QStringLiteral("auto_enrich")).toBool(true);
+            }
+            if (obj.contains(QStringLiteral("auto_embed"))) {
+                auto_embed_ = obj.value(QStringLiteral("auto_embed")).toBool(false);
             }
         }
     }
@@ -392,15 +433,26 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                 if (!was_quiet) {
                     emit library_changed();
                 }
+                const bool should_kick_bg = kick_bg_after_import_;
+                kick_bg_after_import_ = false;
                 if (pending_inbox_sync_) {
                     pending_inbox_sync_ = false;
                     sync_inbox(/*quiet=*/true);
+                }
+                if (should_kick_bg && !bg_running_) {
+                    if (auto_enrich_ && pending_enrich_count_ > 0) {
+                        pending_bg_embed_ = auto_embed_ && has_embedding_key_;
+                        enrich_pending();
+                    } else if (auto_embed_ && pending_embed_count_ > 0 && has_embedding_key_) {
+                        embed_pending();
+                    }
                 }
             });
     connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
         const bool was_quiet = quiet_run_;
         running_ = false;
         quiet_run_ = false;
+        kick_bg_after_import_ = false;
         if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
         refresh_action_states();
         update_summary_pill();
@@ -460,8 +512,15 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
                             : QStringLiteral("%1 failed: %2").arg(task_label, err));
                 }
                 emit library_changed();
+                if (pending_bg_embed_) {
+                    pending_bg_embed_ = false;
+                    if (pending_embed_count_ > 0 && has_embedding_key_) {
+                        embed_pending();
+                    }
+                }
             });
     connect(bg_process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        pending_bg_embed_ = false;
         finish_bg_cli();
         emit status_message(
             QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));

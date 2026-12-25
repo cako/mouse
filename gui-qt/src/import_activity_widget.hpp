@@ -129,6 +129,10 @@ private:
     bool running_ = false;
     bool bg_running_ = false;
     bool pending_inbox_sync_ = false;
+    bool kick_bg_after_import_ = false;
+    bool pending_bg_embed_ = false;
+    bool auto_enrich_ = true;
+    bool auto_embed_ = false;
     bool quiet_run_ = false;
     bool map_updated_ = false;
     int pending_enrich_count_ = 0;
