@@ -3,6 +3,7 @@
 #include <QFrame>
 #include <QPixmap>
 #include <QString>
+#include <cstdint>
 #include <vector>
 
 #include "paper.hpp"
@@ -54,6 +55,7 @@ private:
     QString active_doc_id_;
     QString in_flight_doc_id_;
     QString in_flight_cache_path_;
+    std::uint64_t render_gen_ = 0;
 };
 
 }  // namespace mouse
