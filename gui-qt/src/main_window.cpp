@@ -824,26 +824,33 @@ void MainWindow::setup_ui() {
     update_checker_ = new UpdateChecker(this);
     connect(update_checker_, &UpdateChecker::update_available, this,
             [this](const UpdateInfo& info) {
-                QMessageBox box(this);
-                box.setWindowTitle(QStringLiteral("Update Available"));
-                box.setText(QStringLiteral("Mouse %1 is available (you have %2).")
-                                .arg(info.tag_name, QCoreApplication::applicationVersion()));
-                QPushButton* install_btn =
-                    box.addButton(QStringLiteral("Download && Install"), QMessageBox::AcceptRole);
-                QPushButton* open_btn =
-                    box.addButton(QStringLiteral("Open Release Page"), QMessageBox::ActionRole);
-                box.addButton(QStringLiteral("Later"), QMessageBox::RejectRole);
-                box.exec();
-
-                if (box.clickedButton() == install_btn) {
-#ifdef Q_OS_WIN
-                    update_checker_->download_and_install_windows(info);
-#else
-                    update_checker_->download_and_install_linux(info);
-#endif
-                } else if (box.clickedButton() == open_btn && !info.html_url.isEmpty()) {
-                    QDesktopServices::openUrl(QUrl(info.html_url));
+                if (QApplication::activeModalWidget() != nullptr) {
+                    statusBar()->showMessage(
+                        QStringLiteral("Update available: Mouse %1").arg(info.tag_name), 8000);
+                    return;
                 }
+                auto* box = new QMessageBox(this);
+                box->setAttribute(Qt::WA_DeleteOnClose);
+                box->setWindowTitle(QStringLiteral("Update Available"));
+                box->setText(QStringLiteral("Mouse %1 is available (you have %2).")
+                                 .arg(info.tag_name, QCoreApplication::applicationVersion()));
+                QPushButton* install_btn =
+                    box->addButton(QStringLiteral("Download && Install"), QMessageBox::AcceptRole);
+                QPushButton* open_btn =
+                    box->addButton(QStringLiteral("Open Release Page"), QMessageBox::ActionRole);
+                box->addButton(QStringLiteral("Later"), QMessageBox::RejectRole);
+                connect(box, &QDialog::finished, this, [this, box, install_btn, open_btn, info](int) {
+                    if (box->clickedButton() == install_btn && update_checker_ != nullptr) {
+#ifdef Q_OS_WIN
+                        update_checker_->download_and_install_windows(info);
+#else
+                        update_checker_->download_and_install_linux(info);
+#endif
+                    } else if (box->clickedButton() == open_btn && !info.html_url.isEmpty()) {
+                        QDesktopServices::openUrl(QUrl(info.html_url));
+                    }
+                });
+                box->open();
             });
     connect(update_checker_, &UpdateChecker::no_update_available, this,
             [this](const QString& cur) {
@@ -882,8 +889,9 @@ void MainWindow::setup_ui() {
                 return;
             }
             const int ws_idx = pdf_idx + workspace_tabs_->pdf_tab_offset();
-            auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(ws_idx));
-            if (pdf_tab == nullptr) {
+            const QPointer<PdfViewerTab> pdf_tab(
+                qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(ws_idx)));
+            if (pdf_tab.isNull()) {
                 return;
             }
             QString base_id = pdf_tab->doc_id();
@@ -918,11 +926,17 @@ void MainWindow::setup_ui() {
                     map_tab_->select_doc_id(base_id);
                 }
             } else if (chosen == close_act) {
-                close_tab(ws_idx);
+                if (!pdf_tab.isNull()) {
+                    const int cur_idx = workspace_tabs_->indexOf(pdf_tab.data());
+                    if (cur_idx >= 0) {
+                        close_tab(cur_idx);
+                    }
+                }
             } else if (chosen == close_others_act) {
+                const int keep_idx = pdf_tab.isNull() ? -1 : workspace_tabs_->indexOf(pdf_tab.data());
                 const int offset = workspace_tabs_->pdf_tab_offset();
                 for (int i = workspace_tabs_->count() - 1; i >= offset; --i) {
-                    if (i != ws_idx) {
+                    if (i != keep_idx) {
                         close_tab(i);
                     }
                 }
@@ -1475,27 +1489,9 @@ void MainWindow::set_theme_id(const QString& theme_id) {
         apply_mouse_theme(*qApp, settings_.theme, settings_.theme_id);
     }
 
-    sync_theme_menu_checks();
     persist_settings();
     statusBar()->showMessage(
         QStringLiteral("Theme: %1").arg(ThemeManager::instance().tokens().name), 2000);
-}
-
-void MainWindow::sync_theme_menu_checks() {
-    const QString active_id = ThemeManager::instance().active_theme_id();
-    if (theme_auto_action_ != nullptr) {
-        theme_auto_action_->setChecked(
-            active_id.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0);
-    }
-    if (theme_native_action_ != nullptr) {
-        theme_native_action_->setChecked(
-            active_id.compare(QStringLiteral("native"), Qt::CaseInsensitive) == 0);
-    }
-    for (const auto& [id, act] : theme_id_actions_) {
-        if (act != nullptr) {
-            act->setChecked(active_id.compare(id, Qt::CaseInsensitive) == 0);
-        }
-    }
 }
 
 void MainWindow::refresh_theme_icons() {
@@ -1548,15 +1544,10 @@ void MainWindow::refresh_theme_icons() {
     if (map_tab_ != nullptr) {
         map_tab_->apply_theme();
     }
-    sync_theme_menu_checks();
 }
 
 void MainWindow::set_pdf_open_mode(PdfOpenMode mode) {
     settings_.pdf_open_mode = mode;
-    const std::size_t idx = (mode == PdfOpenMode::InApp) ? 0 : 1;
-    if (pdf_open_actions_[idx] != nullptr) {
-        pdf_open_actions_[idx]->setChecked(true);
-    }
     persist_settings();
     statusBar()->showMessage(
         QStringLiteral("PDF double-click default: %1")
@@ -1567,24 +1558,6 @@ void MainWindow::set_pdf_open_mode(PdfOpenMode mode) {
 
 void MainWindow::set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs) {
     settings_.pdf_color_mode = mode;
-    std::size_t idx = 0;
-    switch (mode) {
-        case PdfColorMode::Auto:
-            idx = 0;
-            break;
-        case PdfColorMode::Normal:
-            idx = 1;
-            break;
-        case PdfColorMode::Sepia:
-            idx = 2;
-            break;
-        case PdfColorMode::Dark:
-            idx = 3;
-            break;
-    }
-    if (pdf_color_actions_[idx] != nullptr) {
-        pdf_color_actions_[idx]->setChecked(true);
-    }
     if (propagate_to_tabs && workspace_tabs_ != nullptr) {
         for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
             if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
@@ -1603,10 +1576,6 @@ void MainWindow::set_zoom_level(int level, bool show_status) {
     const int clamped =
         std::clamp(level, AppSettings::kMinZoomLevel, AppSettings::kMaxZoomLevel);
     settings_.zoom_level = clamped;
-    if (zoom_spin_ != nullptr) {
-        const QSignalBlocker blocker(zoom_spin_);
-        zoom_spin_->setValue(clamped);
-    }
     apply_zoom(show_status);
     persist_settings();
 }
@@ -1647,15 +1616,6 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (settings_menu_ != nullptr) {
         settings_menu_->setFont(zoomed);
-    }
-    if (theme_menu_ != nullptr) {
-        theme_menu_->setFont(zoomed);
-    }
-    if (zoom_menu_label_ != nullptr) {
-        zoom_menu_label_->setFont(zoomed);
-    }
-    if (zoom_spin_ != nullptr) {
-        zoom_spin_->setFont(zoomed);
     }
     if (workspace_tabs_ != nullptr) {
         workspace_tabs_->apply_ui_font(zoomed);
@@ -1938,6 +1898,10 @@ void MainWindow::attach_or_relocate_file_for_row(int row, bool relocate_mode) {
     if (paper == nullptr) {
         return;
     }
+    const QString paper_id = paper->id;
+    const QString paper_title = paper->title;
+    const QString old_path = paper->file_path;
+
     const QString title = relocate_mode ? QStringLiteral("Relocate Missing File")
                                         : QStringLiteral("Attach PDF / DjVu");
     const QString chosen = QFileDialog::getOpenFileName(
@@ -1945,17 +1909,16 @@ void MainWindow::attach_or_relocate_file_for_row(int row, bool relocate_mode) {
     if (chosen.isEmpty()) {
         return;
     }
-    const QString old_path = paper->file_path;
     const auto res = Database::update_document_file_path(
-        db_path_, paper->id.toUtf8().toStdString(), chosen.toStdString(), old_path.toStdString());
+        db_path_, paper_id.toUtf8().toStdString(), chosen.toStdString(), old_path.toStdString());
     if (!res) {
         QMessageBox::warning(this, title, QString::fromStdString(res.error()));
         return;
     }
     reload_database();
     statusBar()->showMessage(
-        relocate_mode ? QStringLiteral("Relinked file for \"%1\"").arg(paper->title)
-                      : QStringLiteral("Attached file to \"%1\"").arg(paper->title),
+        relocate_mode ? QStringLiteral("Relinked file for \"%1\"").arg(paper_title)
+                      : QStringLiteral("Attached file to \"%1\"").arg(paper_title),
         3500);
 }
 
@@ -4181,13 +4144,19 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     if (paper == nullptr) {
         return;
     }
+    // Snapshot fields by value before menu.exec() spins a nested event loop,
+    // during which background reloads can replace model_'s underlying vector.
+    const QString paper_id = paper->id;
+    const QString paper_title = paper->title;
+    const QString paper_file_path = paper->file_path;
+    const EnrichmentStatus paper_enrichment = paper->enrichment_status;
 
     int refs_count = 0;
     int cited_by_count = 0;
     int total_refs_count = 0;
     bool has_embedding = false;
     if (db_) {
-        auto details_res = db_->get_paper_details(paper->id.toUtf8().toStdString());
+        auto details_res = db_->get_paper_details(paper_id.toUtf8().toStdString());
         if (details_res && details_res->has_value()) {
             refs_count = (*details_res)->in_library_references_count;
             cited_by_count = (*details_res)->in_library_cited_by_count;
@@ -4196,7 +4165,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         }
     }
 
-    const QString resolved_path = expand_home_path(paper->file_path).trimmed();
+    const QString resolved_path = expand_home_path(paper_file_path).trimmed();
     const bool has_path = !resolved_path.isEmpty();
     const bool file_exists = has_path && QFileInfo::exists(resolved_path);
 
@@ -4240,7 +4209,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
     QAction* mark_resolved_action = nullptr;
-    if (paper->enrichment_status != EnrichmentStatus::Enriched) {
+    if (paper_enrichment != EnrichmentStatus::Enriched) {
         menu.addSeparator();
         mark_resolved_action = menu.addAction(QStringLiteral("Mark as Resolved"));
     }
@@ -4265,10 +4234,10 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     } else if (chosen == cite_ieee_action) {
         copy_citation_for_row(row, CitationFormat::Ieee);
     } else if (chosen == copy_path_action) {
-        QApplication::clipboard()->setText(expand_home_path(paper->file_path));
+        QApplication::clipboard()->setText(expand_home_path(paper_file_path));
         statusBar()->showMessage(QStringLiteral("Copied file path"), 2000);
     } else if (chosen == copy_title_action) {
-        QApplication::clipboard()->setText(paper->title);
+        QApplication::clipboard()->setText(paper_title);
         statusBar()->showMessage(QStringLiteral("Copied title"), 2000);
     } else if (chosen == similar_action) {
         show_similar_for_row(row);
@@ -4281,7 +4250,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     } else if (chosen == cited_by_action) {
         show_cited_by_for_row(row);
     } else if (mark_resolved_action != nullptr && chosen == mark_resolved_action) {
-        mark_documents_resolved({paper->id.toUtf8().toStdString()}, paper->id);
+        mark_documents_resolved({paper_id.toUtf8().toStdString()}, paper_id);
     } else if (chosen == delete_action) {
         delete_selected_papers();
     }

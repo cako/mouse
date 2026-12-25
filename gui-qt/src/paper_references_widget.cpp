@@ -545,19 +545,22 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
     if (ref == nullptr) {
         return;
     }
+    // Snapshot by value before menu.exec() spins a nested event loop, during which
+    // set_references()/clear() can invalidate pointers into references_.
+    const PaperReference ref_copy = *ref;
 
     QMenu menu(this);
     QAction* select_act = nullptr;
     QAction* open_tab_act = nullptr;
     QAction* open_ext_act = nullptr;
-    if (!ref->resolved_document_id.isEmpty()) {
+    if (!ref_copy.resolved_document_id.isEmpty()) {
         select_act = menu.addAction(QStringLiteral("Select in Library"));
         open_tab_act = menu.addAction(QStringLiteral("Open in New Tab"));
         open_ext_act = menu.addAction(QStringLiteral("Open in External Viewer"));
         menu.addSeparator();
     }
 
-    const QString ref_doi = effective_ref_doi(*ref);
+    const QString ref_doi = effective_ref_doi(ref_copy);
     QAction* open_doi_act = nullptr;
     QAction* copy_doi_act = nullptr;
     if (!ref_doi.isEmpty()) {
@@ -567,7 +570,7 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
 
     QAction* open_arxiv_act = nullptr;
     QAction* copy_arxiv_act = nullptr;
-    if (!ref->arxiv_id.isEmpty()) {
+    if (!ref_copy.arxiv_id.isEmpty()) {
         open_arxiv_act = menu.addAction(QStringLiteral("Open arXiv in Browser"));
         copy_arxiv_act = menu.addAction(QStringLiteral("Copy arXiv ID"));
     }
@@ -578,7 +581,7 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
 
     QAction* copy_ref_act = menu.addAction(QStringLiteral("Copy Reference Text"));
     QAction* search_title_act = nullptr;
-    if (!ref->title.isEmpty()) {
+    if (!ref_copy.title.isEmpty()) {
         search_title_act = menu.addAction(QStringLiteral("Search Title in Library"));
     }
 
@@ -587,26 +590,26 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
         return;
     }
     if (chosen == select_act) {
-        emit select_paper_requested(ref->resolved_document_id);
+        emit select_paper_requested(ref_copy.resolved_document_id);
     } else if (chosen == open_tab_act) {
-        emit open_paper_in_tab_requested(ref->resolved_document_id);
+        emit open_paper_in_tab_requested(ref_copy.resolved_document_id);
     } else if (chosen == open_ext_act) {
-        emit open_paper_external_requested(ref->resolved_document_id);
+        emit open_paper_external_requested(ref_copy.resolved_document_id);
     } else if (chosen == open_doi_act) {
         QDesktopServices::openUrl(QUrl(resolve_doi_url(ref_doi, doi_resolver_)));
     } else if (chosen == copy_doi_act) {
         QApplication::clipboard()->setText(ref_doi);
         emit status_message(QStringLiteral("Copied DOI"));
     } else if (chosen == open_arxiv_act) {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://arxiv.org/abs/") + ref->arxiv_id));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://arxiv.org/abs/") + ref_copy.arxiv_id));
     } else if (chosen == copy_arxiv_act) {
-        QApplication::clipboard()->setText(ref->arxiv_id);
+        QApplication::clipboard()->setText(ref_copy.arxiv_id);
         emit status_message(QStringLiteral("Copied arXiv ID"));
     } else if (chosen == copy_ref_act) {
-        QApplication::clipboard()->setText(build_ref_copy_text(*ref));
+        QApplication::clipboard()->setText(build_ref_copy_text(ref_copy));
         emit status_message(QStringLiteral("Copied reference text"));
     } else if (chosen == search_title_act) {
-        emit search_title_requested(ref->title);
+        emit search_title_requested(ref_copy.title);
     }
 }
 

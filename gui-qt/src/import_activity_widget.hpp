@@ -2,19 +2,20 @@
 
 #include <QElapsedTimer>
 #include <QHash>
+#include <QPointer>
+#include <QProcess>
 #include <QString>
 #include <QStringList>
+#include <QToolButton>
 #include <QWidget>
 #include <filesystem>
 
 class QFileSystemWatcher;
 class QLabel;
-class QProcess;
 class QProgressBar;
 class QPushButton;
 class QTableWidget;
 class QTimer;
-class QToolButton;
 struct sqlite3;
 
 namespace mouse {
@@ -105,7 +106,7 @@ private:
     [[nodiscard]] static Stage parse_stage(const QString& raw);
 
     std::filesystem::path db_path_;
-    QToolButton* status_pill_ = nullptr;
+    QPointer<QToolButton> status_pill_;
     QLabel* header_label_ = nullptr;
     QLabel* stats_label_ = nullptr;
     QProgressBar* added_bar_ = nullptr;
@@ -117,8 +118,8 @@ private:
     QPushButton* clear_btn_ = nullptr;
     QPushButton* close_btn_ = nullptr;
     QTableWidget* table_ = nullptr;
-    QProcess* process_ = nullptr;
-    QProcess* bg_process_ = nullptr;
+    QPointer<QProcess> process_;
+    QPointer<QProcess> bg_process_;
     QFileSystemWatcher* inbox_watcher_ = nullptr;
     QTimer* inbox_debounce_timer_ = nullptr;
     QTimer* stats_tick_timer_ = nullptr;

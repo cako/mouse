@@ -64,6 +64,7 @@ void SearchChipBar::refresh_theme_icons() {
 void SearchChipBar::rebuild() {
     while (QLayoutItem* item = layout_->takeAt(0)) {
         if (QWidget* w = item->widget()) {
+            w->hide();
             w->deleteLater();
         }
         delete item;

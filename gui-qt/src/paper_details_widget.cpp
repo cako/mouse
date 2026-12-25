@@ -1160,7 +1160,10 @@ void PaperDetailsWidget::render_snippets() {
     while (QLayoutItem* item = snippets_layout_->takeAt(0)) {
         if (QWidget* w = item->widget()) {
             w->hide();
-            w->setParent(nullptr);
+            w->setObjectName(QString());
+            for (QObject* child : w->findChildren<QObject*>()) {
+                child->setObjectName(QString());
+            }
             w->deleteLater();
         }
         delete item;

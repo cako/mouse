@@ -216,9 +216,7 @@ private:
     QToolButton* refresh_btn_ = nullptr;
     QLabel* status_label_ = nullptr;
 
-    QSplitter* body_splitter_ = nullptr;
     TopicMapCanvas* canvas_ = nullptr;
-    QWidget* sidebar_ = nullptr;
     QListWidget* groups_list_ = nullptr;
     QListWidget* papers_list_ = nullptr;
     QPushButton* open_pdf_btn_ = nullptr;

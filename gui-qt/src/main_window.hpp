@@ -110,7 +110,6 @@ private:
     void update_title_brand_geometry();
     void toggle_fullscreen();
     void set_theme_id(const QString& theme_id);
-    void sync_theme_menu_checks();
     void refresh_theme_icons();
     void set_pdf_open_mode(PdfOpenMode mode);
     void set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs = true);
@@ -268,15 +267,7 @@ private:
     QLabel* title_brand_icon_ = nullptr;
     QToolButton* win_max_btn_ = nullptr;
     QAction* fullscreen_act_ = nullptr;
-    QMenu* theme_menu_ = nullptr;
-    QAction* theme_auto_action_ = nullptr;
-    QAction* theme_native_action_ = nullptr;
-    std::vector<std::pair<QString, QAction*>> theme_id_actions_;
     QAction* search_icon_action_ = nullptr;
-    std::array<QAction*, 2> pdf_open_actions_{};
-    std::array<QAction*, 4> pdf_color_actions_{};
-    QLabel* zoom_menu_label_ = nullptr;
-    QSpinBox* zoom_spin_ = nullptr;
     QMainWindow* library_dock_host_ = nullptr;
     QDockWidget* inspector_dock_ = nullptr;
     QDockWidget* thumbnail_dock_ = nullptr;

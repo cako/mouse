@@ -1,4 +1,5 @@
 #include "import_activity_widget.hpp"
+#include "database.hpp"
 #include "secret_store.hpp"
 
 #include <sqlite3.h>
@@ -72,10 +73,19 @@ ImportActivityWidget::~ImportActivityWidget() {
         inbox_debounce_timer_->blockSignals(true);
         disconnect(inbox_debounce_timer_, nullptr, this, nullptr);
     }
+    if (stats_tick_timer_ != nullptr) {
+        stats_tick_timer_->stop();
+        stats_tick_timer_->blockSignals(true);
+        disconnect(stats_tick_timer_, nullptr, this, nullptr);
+    }
     if (bg_poll_timer_ != nullptr) {
         bg_poll_timer_->stop();
         bg_poll_timer_->blockSignals(true);
         disconnect(bg_poll_timer_, nullptr, this, nullptr);
+    }
+    if (inbox_watcher_ != nullptr) {
+        inbox_watcher_->blockSignals(true);
+        disconnect(inbox_watcher_, nullptr, this, nullptr);
     }
     auto stop_proc = [this](QProcess* p) {
         if (p != nullptr) {
@@ -176,7 +186,7 @@ void ImportActivityWidget::setup_ui() {
     stats_label_->setObjectName(QStringLiteral("importStatsLabel"));
     root->addWidget(stats_label_);
 
-    status_pill_ = new QToolButton();
+    status_pill_ = new QToolButton(this);
     status_pill_->setAutoRaise(true);
     status_pill_->setVisible(false);
     status_pill_->setToolTip(QStringLiteral("Show or hide import activity"));
@@ -417,6 +427,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
         return;
     }
     if (process_ != nullptr) {
+        disconnect(process_, nullptr, this, nullptr);
         process_->deleteLater();
         process_ = nullptr;
     }
@@ -430,13 +441,18 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
     update_action_buttons();
 
     const QString exe = resolve_mouse_cli();
-    process_ = new QProcess(this);
-    process_->setProcessChannelMode(QProcess::SeparateChannels);
+    auto* proc = new QProcess(this);
+    process_ = proc;
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+    const QPointer<QProcess> proc_guard(proc);
 
-    connect(process_, &QProcess::readyReadStandardOutput, this,
+    connect(proc, &QProcess::readyReadStandardOutput, this,
             &ImportActivityWidget::handle_stdout_chunk);
-    connect(process_, &QProcess::finished, this,
-            [this](int exit_code, QProcess::ExitStatus exit_status) {
+    connect(proc, &QProcess::finished, this,
+            [this, proc_guard](int exit_code, QProcess::ExitStatus exit_status) {
+                if (proc_guard != process_) {
+                    return;
+                }
                 if (!stdout_buffer_.trimmed().isEmpty()) {
                     handle_json_line(stdout_buffer_);
                     stdout_buffer_.clear();
@@ -452,7 +468,9 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                         emit status_message(QStringLiteral("Import finished."));
                     }
                 } else if (!was_quiet) {
-                    const QString err = QString::fromUtf8(process_->readAllStandardError()).trimmed();
+                    const QString err = proc_guard
+                                            ? QString::fromUtf8(proc_guard->readAllStandardError()).trimmed()
+                                            : QString();
                     emit status_message(err.isEmpty()
                                             ? QStringLiteral("Import exited with code %1.").arg(exit_code)
                                             : QStringLiteral("Import failed: %1").arg(err));
@@ -493,31 +511,37 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                     }
                 }
             });
-    connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        const bool was_quiet = quiet_run_;
-        running_ = false;
-        quiet_run_ = false;
-        kick_bg_after_import_ = false;
-        if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
-        refresh_action_states();
-        update_summary_pill();
-        if (!was_quiet) {
-            emit status_message(
-                QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
-        }
-        if (pending_inbox_sync_) {
-            pending_inbox_sync_ = false;
-            sync_inbox(/*quiet=*/true);
-        }
-    });
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc_guard](QProcess::ProcessError err) {
+                if (proc_guard != process_ || err != QProcess::FailedToStart) {
+                    return;
+                }
+                const bool was_quiet = quiet_run_;
+                running_ = false;
+                quiet_run_ = false;
+                kick_bg_after_import_ = false;
+                if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
+                refresh_action_states();
+                update_summary_pill();
+                if (!was_quiet) {
+                    emit status_message(
+                        QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
+                }
+                if (pending_inbox_sync_) {
+                    pending_inbox_sync_ = false;
+                    sync_inbox(/*quiet=*/true);
+                }
+            });
 
     if (!quiet) {
-        status_pill_->setVisible(true);
-        status_pill_->setText(start_msg);
+        if (status_pill_ != nullptr) {
+            status_pill_->setVisible(true);
+            status_pill_->setText(start_msg);
+        }
         setVisible(true);
         emit status_message(start_msg);
     }
-    process_->start(exe, args);
+    proc->start(exe, args);
 }
 
 void ImportActivityWidget::start_bg_cli(const QStringList& args,
@@ -529,6 +553,7 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
         return;
     }
     if (bg_process_ != nullptr) {
+        disconnect(bg_process_, nullptr, this, nullptr);
         bg_process_->deleteLater();
         bg_process_ = nullptr;
     }
@@ -542,13 +567,18 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
     update_summary_pill();
 
     const QString exe = resolve_mouse_cli();
-    bg_process_ = new QProcess(this);
-    bg_process_->setProcessChannelMode(QProcess::SeparateChannels);
+    auto* bg_proc = new QProcess(this);
+    bg_process_ = bg_proc;
+    bg_proc->setProcessChannelMode(QProcess::SeparateChannels);
+    const QPointer<QProcess> bg_guard(bg_proc);
 
-    connect(bg_process_, &QProcess::finished, this,
-            [this, task_label](int exit_code, QProcess::ExitStatus exit_status) {
-                const QString err = bg_process_ != nullptr
-                                        ? QString::fromUtf8(bg_process_->readAllStandardError()).trimmed()
+    connect(bg_proc, &QProcess::finished, this,
+            [this, bg_guard, task_label](int exit_code, QProcess::ExitStatus exit_status) {
+                if (bg_guard != bg_process_) {
+                    return;
+                }
+                const QString err = bg_guard
+                                        ? QString::fromUtf8(bg_guard->readAllStandardError()).trimmed()
                                         : QString();
                 const bool ok = (exit_status == QProcess::NormalExit && exit_code == 0);
                 finish_bg_cli();
@@ -572,17 +602,23 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
                     setVisible(false);
                 }
             });
-    connect(bg_process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        pending_bg_embed_ = false;
-        finish_bg_cli();
-        emit status_message(
-            QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
-    });
+    connect(bg_proc, &QProcess::errorOccurred, this,
+            [this, bg_guard](QProcess::ProcessError err) {
+                if (bg_guard != bg_process_ || err != QProcess::FailedToStart) {
+                    return;
+                }
+                pending_bg_embed_ = false;
+                finish_bg_cli();
+                emit status_message(
+                    QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
+            });
 
-    status_pill_->setVisible(true);
+    if (status_pill_ != nullptr) {
+        status_pill_->setVisible(true);
+    }
     setVisible(true);
     emit status_message(start_msg);
-    bg_process_->start(exe, args);
+    bg_proc->start(exe, args);
 }
 
 void ImportActivityWidget::finish_bg_cli() {
@@ -661,7 +697,9 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
     const Stage stage = parse_stage(stage_str);
     if (quiet_run_) {
         quiet_run_ = false;
-        status_pill_->setVisible(true);
+        if (status_pill_ != nullptr) {
+            status_pill_->setVisible(true);
+        }
         setVisible(true);
     }
     upsert_row(key, stage, label, detail, file);
@@ -833,13 +871,17 @@ void ImportActivityWidget::update_summary_pill() {
     if (parts.isEmpty()) {
         if (bg_running_) {
             const QString bg_text = QStringLiteral("%1…").arg(bg_task_label_);
-            status_pill_->setVisible(true);
-            status_pill_->setText(bg_text);
+            if (status_pill_ != nullptr) {
+                status_pill_->setVisible(true);
+                status_pill_->setText(bg_text);
+            }
             header_label_->setText(QStringLiteral("Import Activity — %1").arg(bg_text));
             return;
         }
-        status_pill_->setVisible(running_);
-        status_pill_->setText(running_ ? QStringLiteral("Working…") : QString{});
+        if (status_pill_ != nullptr) {
+            status_pill_->setVisible(running_);
+            status_pill_->setText(running_ ? QStringLiteral("Working…") : QString{});
+        }
         header_label_->setText(QStringLiteral("Import Activity"));
         return;
     }
@@ -848,8 +890,10 @@ void ImportActivityWidget::update_summary_pill() {
     if (bg_running_) {
         summary = QStringLiteral("%1… · %2").arg(bg_task_label_, summary);
     }
-    status_pill_->setVisible(true);
-    status_pill_->setText(running_ ? QStringLiteral("Importing: %1").arg(summary) : summary);
+    if (status_pill_ != nullptr) {
+        status_pill_->setVisible(true);
+        status_pill_->setText(running_ ? QStringLiteral("Importing: %1").arg(summary) : summary);
+    }
     header_label_->setText(QStringLiteral("Import Activity — %1").arg(summary));
 }
 
@@ -895,10 +939,11 @@ void ImportActivityWidget::refresh_action_states() {
     int pending_embed = 0;
 
     if (!db_path_.empty() && std::filesystem::exists(db_path_)) {
-        sqlite3* raw_db = nullptr;
-        if (sqlite3_open_v2(db_path_.string().c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr) ==
-                SQLITE_OK &&
-            raw_db != nullptr) {
+        sqlite3* raw_db_ptr = nullptr;
+        const int open_rc =
+            sqlite3_open_v2(db_path_.string().c_str(), &raw_db_ptr, SQLITE_OPEN_READONLY, nullptr);
+        SqlitePtr raw_db(raw_db_ptr);
+        if (open_rc == SQLITE_OK && raw_db) {
             // Pending enrichment matches `mouse enrich --references` default filter.
             const char* enrich_sql =
                 "SELECT COUNT(*) FROM documents "
@@ -908,13 +953,12 @@ void ImportActivityWidget::refresh_action_states() {
                 "  AND COALESCE(tags, '') NOT LIKE '%\"stage2:api\"%' "
                 "  AND COALESCE(tags, '') NOT LIKE '%\"stage2:gemini\"%' "
                 "  AND COALESCE(tags, '') NOT LIKE '%\"enrich:api_attempted\"%'";
-            sqlite3_stmt* stmt = nullptr;
-            if (sqlite3_prepare_v2(raw_db, enrich_sql, -1, &stmt, nullptr) == SQLITE_OK) {
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
-                    pending_enrich = sqlite3_column_int(stmt, 0);
+            sqlite3_stmt* raw_stmt = nullptr;
+            if (sqlite3_prepare_v2(raw_db.get(), enrich_sql, -1, &raw_stmt, nullptr) == SQLITE_OK) {
+                StmtPtr stmt(raw_stmt);
+                if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                    pending_enrich = sqlite3_column_int(stmt.get(), 0);
                 }
-                sqlite3_finalize(stmt);
-                stmt = nullptr;
             }
 
             // Pending embeddings matches `mouse embed` default filter (gemini-embedding-2).
@@ -924,17 +968,14 @@ void ImportActivityWidget::refresh_action_states() {
                 "  SELECT DISTINCT document_id FROM document_chunks "
                 "  WHERE model = 'gemini-embedding-2'"
                 ")";
-            if (sqlite3_prepare_v2(raw_db, embed_sql, -1, &stmt, nullptr) == SQLITE_OK) {
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
-                    pending_embed = sqlite3_column_int(stmt, 0);
+            raw_stmt = nullptr;
+            if (sqlite3_prepare_v2(raw_db.get(), embed_sql, -1, &raw_stmt, nullptr) == SQLITE_OK) {
+                StmtPtr stmt(raw_stmt);
+                if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                    pending_embed = sqlite3_column_int(stmt.get(), 0);
                 }
-                sqlite3_finalize(stmt);
-                stmt = nullptr;
             }
-            sync_row_stages_from_db(raw_db);
-            sqlite3_close(raw_db);
-        } else if (raw_db != nullptr) {
-            sqlite3_close(raw_db);
+            sync_row_stages_from_db(raw_db.get());
         }
     }
 
@@ -952,10 +993,12 @@ void ImportActivityWidget::sync_row_stages_from_db(sqlite3* raw_db) {
         "       EXISTS(SELECT 1 FROM document_chunks c "
         "              WHERE c.document_id = d.id AND c.model = 'gemini-embedding-2') "
         "FROM documents d WHERE d.id = ?1 LIMIT 1";
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(raw_db, row_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    sqlite3_stmt* raw_stmt = nullptr;
+    if (sqlite3_prepare_v2(raw_db, row_sql, -1, &raw_stmt, nullptr) != SQLITE_OK) {
         return;
     }
+    StmtPtr stmt_guard(raw_stmt);
+    sqlite3_stmt* stmt = stmt_guard.get();
 
     bool changed = false;
     for (auto it = doc_id_to_key_.cbegin(); it != doc_id_to_key_.cend(); ++it) {
@@ -1005,7 +1048,6 @@ void ImportActivityWidget::sync_row_stages_from_db(sqlite3* raw_db) {
             changed = true;
         }
     }
-    sqlite3_finalize(stmt);
 
     if (changed) {
         update_summary_pill();

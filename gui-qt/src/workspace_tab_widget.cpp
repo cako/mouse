@@ -163,6 +163,7 @@ void WorkspaceTabWidget::set_library_page(QWidget* page, const QString& label) {
     } else if (stack_->widget(0) != page) {
         QWidget* old_page = stack_->widget(0);
         stack_->removeWidget(old_page);
+        old_page->deleteLater();
         stack_->insertWidget(0, page);
     }
 
@@ -201,6 +202,7 @@ void WorkspaceTabWidget::set_map_page(QWidget* page, const QString& label) {
     } else if (stack_->widget(1) != page) {
         QWidget* old_page = stack_->widget(1);
         stack_->removeWidget(old_page);
+        old_page->deleteLater();
         stack_->insertWidget(1, page);
     }
 

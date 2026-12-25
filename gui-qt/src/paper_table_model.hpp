@@ -6,6 +6,7 @@
 #include <QFont>
 #include <QFontMetrics>
 #include <QHash>
+#include <QPointer>
 #include <QString>
 #include <QStyledItemDelegate>
 #include <cstdint>
@@ -83,7 +84,7 @@ private:
     mutable QFontMetrics cached_title_fm_{cached_title_font_};
     mutable QFontMetrics cached_mono_fm_{cached_mono_font_};
     mutable QFontMetrics cached_mono_small_fm_{cached_mono_small_font_};
-    mutable const PaperTableModel* cached_model_ = nullptr;
+    mutable QPointer<const PaperTableModel> cached_model_;
     mutable std::uint64_t cached_generation_ = 0;
     mutable QHash<std::uint64_t, QString> elide_cache_;
 };
