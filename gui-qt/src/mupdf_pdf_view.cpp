@@ -546,10 +546,6 @@ void MuPdfView::set_zoom_anchored(double new_factor, const QPointF& viewport_anc
         }
     }
     update_current_page();
-    if (dy != 0 && !applying_content_frame_ &&
-        !(programmatic_scroll_ && last_jump_pt_.x() > 1.0)) {
-        emit vertical_scroll_changed();
-    }
     if (viewport() != nullptr) {
         viewport()->update();
     }
@@ -1554,10 +1550,6 @@ void MuPdfView::resizeEvent(QResizeEvent* event) {
     }
     rebuild_layout();
     update_current_page();
-    if (dy != 0 && !applying_content_frame_ &&
-        !(programmatic_scroll_ && last_jump_pt_.x() > 1.0)) {
-        emit vertical_scroll_changed();
-    }
     if (viewport() != nullptr) {
         viewport()->update();
     }

@@ -318,8 +318,6 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
             tree_dirty_ = true;
         }
     });
-    connect(tree_, &QTreeWidget::itemDoubleClicked, this,
-            [this](QTreeWidgetItem* item, int) { activate_item(item); });
     connect(tree_, &QTreeWidget::itemActivated, this,
             [this](QTreeWidgetItem* item, int) { activate_item(item); });
     connect(tree_, &QTreeWidget::customContextMenuRequested, this,
