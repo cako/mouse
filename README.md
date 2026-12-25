@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="./gui-qt/resources/icons/mouse-icon-dark.svg" alt="Mouse icon" width="88" height="88" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./gui-qt/resources/icons/mouse-icon-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./gui-qt/resources/icons/mouse-icon-light.svg" />
+    <img src="./gui-qt/resources/icons/mouse-icon-dark.svg" alt="Mouse icon" width="88" height="88" />
+  </picture>
 </p>
 
 <h1 align="center">Mouse</h1>
@@ -24,7 +28,7 @@
 
 | Library | Topic Map | PDF Reader |
 | :---: | :---: | :---: |
-| <img src="./docs/screenshots/library.png" alt="Mouse Library View" width="100%" /> | <img src="./docs/screenshots/map.png" alt="Mouse Topic Map View" width="100%" /> | <img src="./docs/screenshots/reader.png" alt="Mouse PDF Reader View" width="100%" /> |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/library-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/library-light.png" /><img src="./docs/screenshots/library-dark.png" alt="Mouse Library View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/map-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/map-light.png" /><img src="./docs/screenshots/map-dark.png" alt="Mouse Topic Map View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/reader-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/reader-light.png" /><img src="./docs/screenshots/reader-dark.png" alt="Mouse PDF Reader View" width="100%" /></picture> |
 
 ---
 
