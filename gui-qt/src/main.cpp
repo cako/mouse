@@ -17,7 +17,7 @@ int main(int argc, char* argv[]) {
     // QDesktopUnixServices registers the app ID with the host portal
     // immediately rather than deferring until after other portal D-Bus calls.
     QApplication::setApplicationName(QStringLiteral("Mouse"));
-    QApplication::setApplicationVersion(QStringLiteral("0.1.1"));
+    QApplication::setApplicationVersion(QStringLiteral(MOUSE_VERSION));
     QGuiApplication::setDesktopFileName(QStringLiteral("mouse"));
 
     QApplication app(argc, argv);

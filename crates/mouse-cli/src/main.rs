@@ -16,7 +16,7 @@ use walkdir::WalkDir;
 #[derive(Parser)]
 #[command(name = "mouse")]
 #[command(author = "Mouse Contributors")]
-#[command(version = "0.1.1")]
+#[command(version)]
 #[command(
     about = "🐭 Mouse: AI-first research paper manager & ingestion pipeline",
     long_about = "High-performance CLI for ingesting paper folders or files (PDF and DjVu), extracting metadata directly from document contents, querying CrossRef/arXiv APIs, extracting fulltext, and generating vector embeddings."

@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
-project(mouse-qt VERSION 0.1.1 LANGUAGES CXX)
+# Single source of truth for version: read [workspace.package].version from ../Cargo.toml
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml" _mouse_ver_line
+     REGEX "^version = \"[0-9]+\\.[0-9]+\\.[0-9]+\"$" LIMIT_COUNT 1)
+if(_mouse_ver_line MATCHES "\"([0-9]+\\.[0-9]+\\.[0-9]+)\"")
+    set(MOUSE_APP_VERSION "${CMAKE_MATCH_1}")
+else()
+    set(MOUSE_APP_VERSION "0.0.0")
+endif()
+project(mouse-qt VERSION ${MOUSE_APP_VERSION} LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
@@ -64,6 +72,7 @@ add_library(mouse_qt_core STATIC
     src/update_checker.hpp
     src/update_checker.cpp
 )
+target_compile_definitions(mouse_qt_core PUBLIC MOUSE_VERSION="${PROJECT_VERSION}")
 target_include_directories(mouse_qt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mouse_qt_core PUBLIC Qt6::Core Qt6::Network SQLite::SQLite3)
 if(UNIX AND NOT APPLE AND Qt6DBus_FOUND)
