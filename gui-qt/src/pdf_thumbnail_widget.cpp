@@ -23,7 +23,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QResizeEvent>
-#include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -153,7 +153,16 @@ QMutex& pdfium_render_mutex() {
     return result;
 }
 
-/// Launches an async thumbnail render on a worker thread and invokes `on_done` on `target`'s thread.
+QThreadPool* thumb_render_pool() {
+    static QThreadPool* pool = []() {
+        auto* p = new QThreadPool();
+        p->setMaxThreadCount(2);
+        return p;
+    }();
+    return pool;
+}
+
+/// Enqueues an async thumbnail render on `thumb_render_pool()` and invokes `on_done` on `target`'s thread.
 template <typename Target, typename Fn>
 void render_doc_thumb_async(Target* target,
                             const QString& resolved_path,
@@ -162,8 +171,8 @@ void render_doc_thumb_async(Target* target,
                             bool is_djvu,
                             Fn on_done) {
     QPointer<Target> guard(target);
-    QThread* worker = QThread::create([guard, resolved_path, cache_path, max_side, is_djvu,
-                                       on_done = std::move(on_done)]() mutable {
+    thumb_render_pool()->start([guard, resolved_path, cache_path, max_side, is_djvu,
+                                on_done = std::move(on_done)]() mutable {
         if (!guard) {
             return;
         }
@@ -180,8 +189,6 @@ void render_doc_thumb_async(Target* target,
             },
             Qt::QueuedConnection);
     });
-    QObject::connect(worker, &QThread::finished, worker, &QObject::deleteLater);
-    worker->start();
 }
 #endif
 
