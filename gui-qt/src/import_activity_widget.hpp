@@ -50,6 +50,14 @@ public:
     /// Run `mouse embed` in the background for unembedded documents.
     void embed_pending();
 
+    /// Re-query DB pending counts and embedding API key availability to update button states.
+    void refresh_action_states();
+
+    /// Update `Enrich Pending` and `Embed Pending` enabled states from explicit counts.
+    void set_action_states(int pending_enrich_count,
+                           int pending_embed_count,
+                           bool has_embedding_key);
+
 signals:
     /// Emitted when papers have been added, enriched, embedded, or the map updated.
     void library_changed();
@@ -84,6 +92,7 @@ private:
                     const QString& detail,
                     const QString& source_file = {});
     void update_summary_pill();
+    void update_action_buttons();
     void clean_inbox_duplicates();
     void toggle_drawer();
     void clear_finished();
@@ -116,6 +125,9 @@ private:
     bool running_ = false;
     bool quiet_run_ = false;
     bool map_updated_ = false;
+    int pending_enrich_count_ = 0;
+    int pending_embed_count_ = 0;
+    bool has_embedding_key_ = false;
 };
 
 }  // namespace mouse

@@ -10,7 +10,11 @@
 #include <QToolButton>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QPainter>
+#if defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK)
+#include <QPdfDocument>
+#endif
 #include <QProcess>
 #include <QResizeEvent>
 #include <QTimer>
@@ -70,7 +74,35 @@ bool is_djvu_thumb_path(const QString& path) {
            path.endsWith(QStringLiteral(".djv"), Qt::CaseInsensitive);
 }
 
-/// Clickable small page-1 thumbnail of one PDF/DjVu copy, rendered lazily with pdftoppm/ddjvu.
+#if defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK)
+[[nodiscard]] QPixmap render_pdf_thumb_qt(const QString& resolved_path, int max_side) {
+    QPdfDocument doc;
+    doc.load(resolved_path);
+    if (doc.error() != QPdfDocument::Error::None || doc.pageCount() <= 0) {
+        return {};
+    }
+    const QSizeF pt = doc.pagePointSize(0);
+    QSize target;
+    if (pt.width() > 0.0 && pt.height() > 0.0) {
+        const qreal scale = static_cast<qreal>(max_side) / std::max(pt.width(), pt.height());
+        target = QSize(std::max(1, static_cast<int>(pt.width() * scale)),
+                       std::max(1, static_cast<int>(pt.height() * scale)));
+    } else {
+        target = QSize(max_side, static_cast<int>(max_side * 1.294));
+    }
+    QImage rendered = doc.render(0, target);
+    if (rendered.isNull()) {
+        return {};
+    }
+    QPixmap pm(rendered.size());
+    pm.fill(Qt::white);
+    QPainter painter(&pm);
+    painter.drawImage(0, 0, rendered);
+    return pm;
+}
+#endif
+
+/// Clickable small page-1 thumbnail of one PDF/DjVu copy, rendered lazily with QtPdf or pdftoppm/ddjvu.
 class FileThumbButton final : public QToolButton {
 public:
     FileThumbButton(const PaperFile& file, QWidget* parent) : QToolButton(parent) {
@@ -95,9 +127,20 @@ public:
         if (!QFileInfo::exists(resolved) || (!is_pdf && !is_djvu)) {
             return;
         }
+#if defined(Q_OS_WIN) && (defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK))
+        if (is_pdf) {
+            QPixmap rendered = render_pdf_thumb_qt(resolved, 260);
+            if (!rendered.isNull()) {
+                QDir().mkpath(thumbnail_cache_dir());
+                rendered.save(cache, "PNG");
+                setIcon(QIcon(rendered));
+            }
+            return;
+        }
+#endif
         auto* proc = new QProcess(this);
         connect(proc, &QProcess::finished, this,
-                [this, proc, cache, is_djvu](int code, QProcess::ExitStatus st) {
+                [this, proc, cache, resolved, is_djvu](int code, QProcess::ExitStatus st) {
                     const QByteArray img_bytes = proc->readAllStandardOutput();
                     QPixmap rendered;
                     if (st == QProcess::NormalExit && code == 0 &&
@@ -113,6 +156,30 @@ public:
                         }
                         setIcon(QIcon(rendered));
                     }
+#if defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK)
+                    else if (!is_djvu) {
+                        rendered = render_pdf_thumb_qt(resolved, 260);
+                        if (!rendered.isNull()) {
+                            QDir().mkpath(thumbnail_cache_dir());
+                            rendered.save(cache, "PNG");
+                            setIcon(QIcon(rendered));
+                        }
+                    }
+#endif
+                    proc->deleteLater();
+                });
+        connect(proc, &QProcess::errorOccurred, this,
+                [this, proc, cache, resolved, is_djvu](QProcess::ProcessError) {
+#if defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK)
+                    if (!is_djvu) {
+                        QPixmap rendered = render_pdf_thumb_qt(resolved, 260);
+                        if (!rendered.isNull()) {
+                            QDir().mkpath(thumbnail_cache_dir());
+                            rendered.save(cache, "PNG");
+                            setIcon(QIcon(rendered));
+                        }
+                    }
+#endif
                     proc->deleteLater();
                 });
         if (is_djvu) {
@@ -393,14 +460,28 @@ void PdfThumbnailWidget::start_pending_preview() {
     cancel_render(false);
     show_placeholder(QStringLiteral("Rendering preview..."));
 
+#if defined(Q_OS_WIN) && (defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK))
+    if (is_pdf) {
+        QPixmap rendered = render_pdf_thumb_qt(resolved, 720);
+        if (!rendered.isNull()) {
+            QDir().mkpath(thumbnail_cache_dir());
+            rendered.save(cache_path, "PNG");
+            canvas_->set_pixmap(rendered);
+        } else {
+            show_placeholder(QStringLiteral("Preview unavailable"));
+        }
+        return;
+    }
+#endif
+
     in_flight_doc_id_ = doc_id;
     in_flight_cache_path_ = cache_path;
 
     render_proc_ = new QProcess(this);
     QProcess* proc = render_proc_;
     connect(proc, &QProcess::finished, this,
-            [this, proc, doc_id, cache_path, is_djvu](int exit_code,
-                                                      QProcess::ExitStatus exit_status) {
+            [this, proc, doc_id, cache_path, resolved, is_djvu](int exit_code,
+                                                                QProcess::ExitStatus exit_status) {
                 const QByteArray img_bytes = proc->readAllStandardOutput();
                 if (render_proc_ == proc) {
                     render_proc_ = nullptr;
@@ -425,17 +506,39 @@ void PdfThumbnailWidget::start_pending_preview() {
                     }
                     canvas_->set_pixmap(rendered);
                 } else {
+#if defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK)
+                    if (!is_djvu) {
+                        rendered = render_pdf_thumb_qt(resolved, 720);
+                        if (!rendered.isNull()) {
+                            QDir().mkpath(thumbnail_cache_dir());
+                            rendered.save(cache_path, "PNG");
+                            canvas_->set_pixmap(rendered);
+                            return;
+                        }
+                    }
+#endif
                     show_placeholder(QStringLiteral("Preview unavailable"));
                 }
             });
 
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, doc_id, is_djvu](QProcess::ProcessError) {
+            [this, proc, doc_id, cache_path, resolved, is_djvu](QProcess::ProcessError) {
                 if (render_proc_ == proc) {
                     render_proc_ = nullptr;
                 }
                 proc->deleteLater();
                 if (doc_id == active_doc_id_) {
+#if defined(MOUSE_HAS_QT_PDF) || defined(MOUSE_HAS_QT_PDF_FALLBACK)
+                    if (!is_djvu) {
+                        QPixmap rendered = render_pdf_thumb_qt(resolved, 720);
+                        if (!rendered.isNull()) {
+                            QDir().mkpath(thumbnail_cache_dir());
+                            rendered.save(cache_path, "PNG");
+                            canvas_->set_pixmap(rendered);
+                            return;
+                        }
+                    }
+#endif
                     show_placeholder(is_djvu ? QStringLiteral("ddjvu unavailable")
                                              : QStringLiteral("pdftoppm unavailable"));
                 }

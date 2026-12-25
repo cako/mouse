@@ -1,5 +1,7 @@
 #include "import_activity_widget.hpp"
+#include "secret_store.hpp"
 
+#include <sqlite3.h>
 #include <QAbstractItemView>
 #include <QCoreApplication>
 #include <QDir>
@@ -43,6 +45,7 @@ ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidge
     stats_tick_timer_ = new QTimer(this);
     stats_tick_timer_->setInterval(1000);
     connect(stats_tick_timer_, &QTimer::timeout, this, &ImportActivityWidget::update_summary_pill);
+    refresh_action_states();
     setVisible(false);
 }
 
@@ -348,8 +351,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
     quiet_run_ = quiet;
     run_timer_.start();
     if (stats_tick_timer_ != nullptr) stats_tick_timer_->start();
-    if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(false);
-    if (embed_btn_ != nullptr) embed_btn_->setEnabled(false);
+    update_action_buttons();
 
     const QString exe = resolve_mouse_cli();
     process_ = new QProcess(this);
@@ -367,8 +369,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                 running_ = false;
                 quiet_run_ = false;
                 if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
-                if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(true);
-                if (embed_btn_ != nullptr) embed_btn_->setEnabled(true);
+                refresh_action_states();
                 update_summary_pill();
                 if (exit_status == QProcess::NormalExit && exit_code == 0) {
                     if (!was_quiet) {
@@ -389,8 +390,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
         running_ = false;
         quiet_run_ = false;
         if (stats_tick_timer_ != nullptr) stats_tick_timer_->stop();
-        if (enrich_btn_ != nullptr) enrich_btn_->setEnabled(true);
-        if (embed_btn_ != nullptr) embed_btn_->setEnabled(true);
+        refresh_action_states();
         update_summary_pill();
         if (!was_quiet) {
             emit status_message(
@@ -689,6 +689,99 @@ void ImportActivityWidget::clean_inbox_duplicates() {
     } else if (trashed > 0) {
         emit status_message(
             QStringLiteral("Moved %1 duplicate(s) from Inbox to Trash.").arg(trashed));
+    }
+}
+
+void ImportActivityWidget::refresh_action_states() {
+    int pending_enrich = 0;
+    int pending_embed = 0;
+
+    if (!db_path_.empty() && std::filesystem::exists(db_path_)) {
+        sqlite3* raw_db = nullptr;
+        if (sqlite3_open_v2(db_path_.string().c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr) ==
+                SQLITE_OK &&
+            raw_db != nullptr) {
+            // Pending enrichment matches `mouse enrich --references` default filter.
+            const char* enrich_sql =
+                "SELECT COUNT(*) FROM documents "
+                "WHERE COALESCE(processing_status, '') != 'Enriched' "
+                "  AND COALESCE(tags, '') NOT LIKE '%\"enriched_by:api\"%' "
+                "  AND COALESCE(tags, '') NOT LIKE '%\"enriched_by:gemini\"%' "
+                "  AND COALESCE(tags, '') NOT LIKE '%\"stage2:api\"%' "
+                "  AND COALESCE(tags, '') NOT LIKE '%\"stage2:gemini\"%' "
+                "  AND COALESCE(tags, '') NOT LIKE '%\"enrich:api_attempted\"%'";
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(raw_db, enrich_sql, -1, &stmt, nullptr) == SQLITE_OK) {
+                if (sqlite3_step(stmt) == SQLITE_ROW) {
+                    pending_enrich = sqlite3_column_int(stmt, 0);
+                }
+                sqlite3_finalize(stmt);
+                stmt = nullptr;
+            }
+
+            // Pending embeddings matches `mouse embed` default filter (gemini-embedding-2).
+            const char* embed_sql =
+                "SELECT COUNT(*) FROM documents "
+                "WHERE id NOT IN ("
+                "  SELECT DISTINCT document_id FROM document_chunks "
+                "  WHERE model = 'gemini-embedding-2'"
+                ")";
+            if (sqlite3_prepare_v2(raw_db, embed_sql, -1, &stmt, nullptr) == SQLITE_OK) {
+                if (sqlite3_step(stmt) == SQLITE_ROW) {
+                    pending_embed = sqlite3_column_int(stmt, 0);
+                }
+                sqlite3_finalize(stmt);
+                stmt = nullptr;
+            }
+            sqlite3_close(raw_db);
+        } else if (raw_db != nullptr) {
+            sqlite3_close(raw_db);
+        }
+    }
+
+    const bool has_key = !SecretStore::resolve_gemini_api_key().value.isEmpty() ||
+                         !SecretStore::resolve_openrouter_api_key().value.isEmpty();
+    set_action_states(pending_enrich, pending_embed, has_key);
+}
+
+void ImportActivityWidget::set_action_states(int pending_enrich_count,
+                                             int pending_embed_count,
+                                             bool has_embedding_key) {
+    pending_enrich_count_ = std::max(0, pending_enrich_count);
+    pending_embed_count_ = std::max(0, pending_embed_count);
+    has_embedding_key_ = has_embedding_key;
+    update_action_buttons();
+}
+
+void ImportActivityWidget::update_action_buttons() {
+    if (enrich_btn_ != nullptr) {
+        const bool enable = !running_ && pending_enrich_count_ > 0;
+        enrich_btn_->setEnabled(enable);
+        if (running_) {
+            enrich_btn_->setToolTip(QStringLiteral("Wait for the current task to finish"));
+        } else if (pending_enrich_count_ == 0) {
+            enrich_btn_->setToolTip(QStringLiteral("All papers are already enriched"));
+        } else {
+            enrich_btn_->setToolTip(
+                QStringLiteral("Run online metadata + reference enrichment on %1 pending paper(s)")
+                    .arg(pending_enrich_count_));
+        }
+    }
+    if (embed_btn_ != nullptr) {
+        const bool enable = !running_ && pending_embed_count_ > 0 && has_embedding_key_;
+        embed_btn_->setEnabled(enable);
+        if (running_) {
+            embed_btn_->setToolTip(QStringLiteral("Wait for the current task to finish"));
+        } else if (!has_embedding_key_) {
+            embed_btn_->setToolTip(
+                QStringLiteral("No API key configured — add a Gemini or OpenRouter key in Settings"));
+        } else if (pending_embed_count_ == 0) {
+            embed_btn_->setToolTip(QStringLiteral("All papers are already embedded"));
+        } else {
+            embed_btn_->setToolTip(
+                QStringLiteral("Generate embeddings for %1 unembedded paper(s) (uses paid API)")
+                    .arg(pending_embed_count_));
+        }
     }
 }
 

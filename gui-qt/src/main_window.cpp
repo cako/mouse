@@ -2320,6 +2320,9 @@ void MainWindow::reload_database() {
     }
     reset_relation_banner();
     refresh_unresolved_badge_count();
+    if (import_activity_ != nullptr) {
+        import_activity_->refresh_action_states();
+    }
     update_chip_bar();
     run_query(true);
     if (map_tab_ != nullptr) {
@@ -3785,6 +3788,7 @@ void MainWindow::open_settings_dialog() {
     if (dialog.exec() == QDialog::Accepted) {
         if (import_activity_ != nullptr) {
             import_activity_->reload_inbox_watcher();
+            import_activity_->refresh_action_states();
         }
         statusBar()->showMessage(QStringLiteral("Saved settings."), 3000);
     }
@@ -3793,6 +3797,9 @@ void MainWindow::open_settings_dialog() {
 void MainWindow::open_api_keys_dialog() {
     ApiKeysDialog dlg(this);
     if (dlg.exec() == QDialog::Accepted) {
+        if (import_activity_ != nullptr) {
+            import_activity_->refresh_action_states();
+        }
         statusBar()->showMessage(QStringLiteral("Saved Gemini API key"), 3000);
         if (ai_search_mode_ && search_edit_ != nullptr &&
             !search_edit_->text().trimmed().isEmpty()) {
