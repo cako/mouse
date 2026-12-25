@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(mouse-qt VERSION 0.1.0 LANGUAGES CXX)
+project(mouse-qt VERSION 0.1.1 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
