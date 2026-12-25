@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -159,7 +160,8 @@ private:
     [[nodiscard]] QSize target_render_size(const PageGeometry& geom, qreal dpr) const;
     void schedule_renders(int first_vis, int last_vis);
     void enqueue_render(int page, const QSize& phys_size, qreal dpr, int priority);
-    void on_page_rendered(uint64_t epoch,
+    void on_page_rendered(uint64_t doc_epoch,
+                          uint64_t epoch,
                           int page,
                           const QSize& phys_size,
                           qreal dpr,
@@ -174,7 +176,7 @@ private:
     [[nodiscard]] bool hit_test(const QPointF& vp_pos,
                                 bool clamp_to_nearest,
                                 PageHit& out) const;
-    [[nodiscard]] const PdfPageLink* link_at(const PageHit& hit) const;
+    [[nodiscard]] std::optional<PdfPageLink> link_at(const PageHit& hit) const;
     void update_drag_selection(const PageHit& cur);
     void schedule_link_preview(int src_page, const PdfPageLink& link, const QPoint& global_pos);
     void schedule_hide_link_preview();
@@ -195,6 +197,7 @@ private:
     int current_page_ = 0;
 
     std::shared_ptr<std::atomic<bool>> cancel_token_;
+    uint64_t doc_epoch_ = 1;
     uint64_t render_epoch_ = 1;
     uint64_t cache_tick_ = 0;
     std::size_t cache_bytes_ = 0;

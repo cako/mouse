@@ -1,8 +1,10 @@
 #include "pdf_thumbnail_widget.hpp"
 #include "djvu_document.hpp"
+#include "document_backend.hpp"
 #include "mupdf_document.hpp"
 #include "theme.hpp"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QHBoxLayout>
@@ -154,15 +156,23 @@ QMutex& pdfium_render_mutex() {
 }
 
 QThreadPool* thumb_render_pool() {
-    static QThreadPool* pool = []() {
-        auto* p = new QThreadPool();
+    static QPointer<QThreadPool> pool;
+    if (pool.isNull()) {
+        auto* app = QCoreApplication::instance();
+        auto* p = new QThreadPool(app);
         p->setMaxThreadCount(2);
-        return p;
-    }();
-    return pool;
+        if (app != nullptr) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, p, [p]() {
+                p->clear();
+                p->waitForDone();
+            });
+        }
+        pool = p;
+    }
+    return pool.data();
 }
 
-/// Enqueues an async thumbnail render on `thumb_render_pool()` and invokes `on_done` on `target`'s thread.
+/// Enqueues an async thumbnail render on `thumb_render_pool()` and invokes `on_done` on the GUI thread.
 template <typename Target, typename Fn>
 void render_doc_thumb_async(Target* target,
                             const QString& resolved_path,
@@ -173,15 +183,14 @@ void render_doc_thumb_async(Target* target,
     QPointer<Target> guard(target);
     thumb_render_pool()->start([guard, resolved_path, cache_path, max_side, is_djvu,
                                 on_done = std::move(on_done)]() mutable {
-        if (!guard) {
+        auto* app = QCoreApplication::instance();
+        if (app == nullptr) {
             return;
         }
         QImage img = render_doc_thumb_image(resolved_path, cache_path, max_side, is_djvu);
-        if (!guard) {
-            return;
-        }
+        // Post via QCoreApplication so `guard` is only checked/dereferenced on the GUI thread.
         QMetaObject::invokeMethod(
-            guard.data(),
+            app,
             [guard, img = std::move(img), on_done = std::move(on_done)]() mutable {
                 if (guard) {
                     on_done(img);
@@ -210,6 +219,22 @@ void render_doc_thumb_async(Target* target,
     return false;
 }
 
+[[nodiscard]] QImage themed_thumb_image(const QImage& source, bool is_dark) {
+    if (source.isNull() || !is_dark) {
+        return source;
+    }
+    QImage copy = source;
+    apply_pdf_color_mode(copy, PdfColorMode::Dark);
+    return copy;
+}
+
+[[nodiscard]] QPixmap themed_thumb_pixmap(const QPixmap& source, bool is_dark) {
+    if (source.isNull() || !is_dark) {
+        return source;
+    }
+    return QPixmap::fromImage(themed_thumb_image(source.toImage(), true));
+}
+
 /// Clickable small page-1 thumbnail of one PDF/DjVu copy, rendered asynchronously in-process.
 class FileThumbButton final : public QToolButton {
 public:
@@ -224,10 +249,14 @@ public:
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         setMinimumWidth(110);
 
+        connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
+                &FileThumbButton::apply_theme_icon);
+
         const QString cache = file_thumb_cache_path(resolved);
-        QPixmap pm;
-        if (QFileInfo::exists(cache) && pm.load(cache)) {
-            setIcon(QIcon(pm));
+        QImage cached;
+        if (QFileInfo::exists(cache) && cached.load(cache)) {
+            source_image_ = std::move(cached);
+            apply_theme_icon();
             return;
         }
         const bool is_pdf = is_pdf_thumb_path(resolved);
@@ -240,7 +269,8 @@ public:
         if (has_in_process_thumb_backend(is_pdf, is_djvu)) {
             render_doc_thumb_async(this, resolved, cache, 260, is_djvu, [this](const QImage& img) {
                 if (!img.isNull()) {
-                    setIcon(QIcon(QPixmap::fromImage(img)));
+                    source_image_ = img;
+                    apply_theme_icon();
                 }
             });
             return;
@@ -249,11 +279,15 @@ public:
         if (is_djvu) {
             return;
         }
-        auto* proc = new QProcess(this);
-        connect(proc, &QProcess::finished, this,
+        proc_ = new QProcess(this);
+        QPointer<QProcess> proc(proc_);
+        connect(proc_, &QProcess::finished, this,
                 [this, proc, cache](int code, QProcess::ExitStatus st) {
+                    if (!proc) {
+                        return;
+                    }
                     const QByteArray img_bytes = proc->readAllStandardOutput();
-                    QPixmap rendered;
+                    QImage rendered;
                     if (st == QProcess::NormalExit && code == 0 &&
                         rendered.loadFromData(img_bytes, "PNG")) {
                         QDir().mkpath(thumbnail_cache_dir());
@@ -261,17 +295,52 @@ public:
                         if (out.open(QIODevice::WriteOnly)) {
                             out.write(img_bytes);
                         }
-                        setIcon(QIcon(rendered));
+                        source_image_ = std::move(rendered);
+                        apply_theme_icon();
+                    }
+                    if (proc_ == proc) {
+                        proc_ = nullptr;
                     }
                     proc->deleteLater();
                 });
-        connect(proc, &QProcess::errorOccurred, this,
-                [proc](QProcess::ProcessError) { proc->deleteLater(); });
-        proc->start(QStringLiteral("pdftoppm"),
-                    {QStringLiteral("-png"), QStringLiteral("-singlefile"), QStringLiteral("-f"),
-                     QStringLiteral("1"), QStringLiteral("-l"), QStringLiteral("1"),
-                     QStringLiteral("-scale-to"), QStringLiteral("260"), resolved});
+        connect(proc_, &QProcess::errorOccurred, this,
+                [this, proc](QProcess::ProcessError err) {
+                    if (err != QProcess::FailedToStart || !proc) {
+                        return;
+                    }
+                    if (proc_ == proc) {
+                        proc_ = nullptr;
+                    }
+                    proc->deleteLater();
+                });
+        proc_->start(QStringLiteral("pdftoppm"),
+                     {QStringLiteral("-png"), QStringLiteral("-singlefile"), QStringLiteral("-f"),
+                      QStringLiteral("1"), QStringLiteral("-l"), QStringLiteral("1"),
+                      QStringLiteral("-scale-to"), QStringLiteral("260"), resolved});
     }
+
+    ~FileThumbButton() override {
+        if (proc_ != nullptr) {
+            proc_->blockSignals(true);
+            disconnect(proc_, nullptr, this, nullptr);
+            if (proc_->state() != QProcess::NotRunning) {
+                proc_->kill();
+                proc_->waitForFinished(300);
+            }
+        }
+    }
+
+private:
+    void apply_theme_icon() {
+        if (source_image_.isNull()) {
+            return;
+        }
+        const bool is_dark = ThemeManager::instance().tokens().is_dark;
+        setIcon(QIcon(QPixmap::fromImage(themed_thumb_image(source_image_, is_dark))));
+    }
+
+    QImage source_image_;
+    QPointer<QProcess> proc_;
 };
 
 }  // namespace
@@ -302,19 +371,21 @@ public:
     }
 
     void set_pixmap(const QPixmap& pm) {
-        full_pixmap_ = pm;
-        fast_pixmap_ = (!pm.isNull() && pm.width() > 260)
-                           ? pm.scaledToWidth(260, Qt::SmoothTransformation)
-                           : pm;
+        source_pixmap_ = pm;
         placeholder_text_.clear();
-        hi_res_pixmap_ = QPixmap();
-        hi_res_target_size_ = QSize();
-        rebuild_hi_res();
+        apply_theme_pixmap(true);
+    }
+
+    void refresh_theme() {
+        if (!source_pixmap_.isNull()) {
+            apply_theme_pixmap(false);
+        }
         update();
     }
 
     void show_placeholder(const QString& text) {
         hi_res_timer_->stop();
+        source_pixmap_ = QPixmap();
         full_pixmap_ = QPixmap();
         fast_pixmap_ = QPixmap();
         hi_res_pixmap_ = QPixmap();
@@ -403,6 +474,23 @@ private:
         update();
     }
 
+    void apply_theme_pixmap(bool force) {
+        const bool is_dark = ThemeManager::instance().tokens().is_dark;
+        if (!force && is_dark == applied_dark_) {
+            return;
+        }
+        applied_dark_ = is_dark;
+        full_pixmap_ = themed_thumb_pixmap(source_pixmap_, is_dark);
+        fast_pixmap_ = (!full_pixmap_.isNull() && full_pixmap_.width() > 260)
+                           ? full_pixmap_.scaledToWidth(260, Qt::SmoothTransformation)
+                           : full_pixmap_;
+        hi_res_pixmap_ = QPixmap();
+        hi_res_target_size_ = QSize();
+        rebuild_hi_res();
+        update();
+    }
+
+    QPixmap source_pixmap_;
     QPixmap full_pixmap_;
     QPixmap fast_pixmap_;
     QPixmap hi_res_pixmap_;
@@ -411,6 +499,7 @@ private:
     QString placeholder_text_;
     QTimer* hi_res_timer_ = nullptr;
     bool live_resize_active_ = false;
+    bool applied_dark_ = false;
 };
 
 PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
@@ -446,7 +535,7 @@ PdfThumbnailWidget::PdfThumbnailWidget(QWidget* parent) : QFrame(parent) {
     debounce_timer_->setInterval(60);
     connect(debounce_timer_, &QTimer::timeout, this, &PdfThumbnailWidget::start_pending_preview);
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, canvas_,
-            qOverload<>(&QWidget::update));
+            [this]() { canvas_->refresh_theme(); });
 
     clear();
 }
@@ -601,7 +690,10 @@ void PdfThumbnailWidget::start_pending_preview() {
             });
 
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, doc_id, gen](QProcess::ProcessError) {
+            [this, proc, doc_id, gen](QProcess::ProcessError err) {
+                if (err != QProcess::FailedToStart) {
+                    return;
+                }
                 if (render_proc_ == proc) {
                     render_proc_ = nullptr;
                 }

@@ -11,6 +11,7 @@
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QAction>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
@@ -166,14 +167,19 @@ public:
                             std::make_move_iterator(page_hits.begin()),
                             std::make_move_iterator(page_hits.end()));
         }
-        if (gen_counter_->load(std::memory_order_relaxed) != gen_ || owner_.isNull()) {
+        if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        }
+        auto* app = QCoreApplication::instance();
+        if (app == nullptr) {
             return;
         }
         QPointer<PdfViewerTab> target = owner_;
         auto cb = std::move(on_done_);
         const uint64_t g = gen_;
+        // Post via QCoreApplication so `target` is only checked/dereferenced on the GUI thread.
         QMetaObject::invokeMethod(
-            target,
+            app,
             [target, g, hits = std::move(all_hits), cb = std::move(cb)]() mutable {
                 if (!target.isNull() && cb) {
                     cb(g, std::move(hits));

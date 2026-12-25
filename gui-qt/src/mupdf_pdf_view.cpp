@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QEnterEvent>
 #include <QEvent>
@@ -47,6 +48,7 @@ constexpr int kLinkHideGraceMs = 380;
 constexpr int kFitContentSettleMs = 120;
 constexpr double kPreviewMaxHeightPt = 75.0;
 constexpr std::size_t kMaxPreviewPageCache = 4;
+constexpr std::size_t kMaxFallbackCachePages = 24;
 
 struct ScopedFlag {
     bool& flag;
@@ -59,13 +61,21 @@ struct ScopedFlag {
 };
 
 QThreadPool* mupdf_render_pool() {
-    static QThreadPool* pool = []() {
-        auto* p = new QThreadPool();
+    static QPointer<QThreadPool> pool;
+    if (pool.isNull()) {
+        auto* app = QCoreApplication::instance();
+        auto* p = new QThreadPool(app);
         const int cores = std::max(2, QThread::idealThreadCount());
         p->setMaxThreadCount(std::clamp(cores / 2, 2, 4));
-        return p;
-    }();
-    return pool;
+        if (app != nullptr) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, p, [p]() {
+                p->clear();
+                p->waitForDone();
+            });
+        }
+        pool = p;
+    }
+    return pool.data();
 }
 
 class PageRenderTask final : public QRunnable {
@@ -100,7 +110,8 @@ public:
             return;
         }
         QPointer<MuPdfView> target = view_;
-        if (target.isNull()) {
+        auto* app = QCoreApplication::instance();
+        if (app == nullptr) {
             return;
         }
         auto cb = std::move(callback_);
@@ -109,8 +120,9 @@ public:
         const QSize sz = phys_size_;
         const qreal dpr = dpr_;
         const PdfColorMode mode = mode_;
+        // Post via QCoreApplication so `target` is only checked/dereferenced on the GUI thread.
         QMetaObject::invokeMethod(
-            target,
+            app,
             [target, epoch, page, sz, dpr, mode, img = std::move(img),
              cb = std::move(cb)]() mutable {
                 if (!target.isNull() && cb) {
@@ -412,6 +424,9 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
 }
 
 MuPdfView::~MuPdfView() {
+    if (link_preview_popup_ != nullptr) {
+        link_preview_popup_->set_callbacks({}, {}, {});
+    }
     hide_link_preview();
     stop_smooth_scroll();
     if (cancel_token_) {
@@ -426,6 +441,7 @@ void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     hide_link_preview();
     stop_smooth_scroll();
     cancel_live_content_zoom();
+    ++doc_epoch_;
     doc_ = std::move(doc);
     current_page_ = 0;
     selections_.clear();
@@ -966,21 +982,27 @@ void MuPdfView::enqueue_render(int page, const QSize& phys_size, qreal dpr, int 
     }
     in_flight_pages_.insert(page);
 
+    const uint64_t captured_doc_epoch = doc_epoch_;
     auto* task = new PageRenderTask(
         QPointer<MuPdfView>(this), doc_, cancel_token_, render_epoch_, page, phys_size, dpr,
         color_mode_,
-        [this](uint64_t epoch, int p, QSize sz, qreal r_dpr, PdfColorMode mode, QImage img) {
-            on_page_rendered(epoch, p, sz, r_dpr, mode, img);
+        [this, captured_doc_epoch](uint64_t epoch, int p, QSize sz, qreal r_dpr, PdfColorMode mode,
+                                   QImage img) {
+            on_page_rendered(captured_doc_epoch, epoch, p, sz, r_dpr, mode, img);
         });
     mupdf_render_pool()->start(task, priority);
 }
 
-void MuPdfView::on_page_rendered(uint64_t epoch,
+void MuPdfView::on_page_rendered(uint64_t doc_epoch,
+                                 uint64_t epoch,
                                  int page,
                                  const QSize& phys_size,
                                  qreal dpr,
                                  PdfColorMode mode,
                                  const QImage& image) {
+    if (doc_epoch != doc_epoch_) {
+        return;
+    }
     if (image.isNull()) {
         if (epoch == render_epoch_) {
             in_flight_pages_.erase(page);
@@ -991,15 +1013,34 @@ void MuPdfView::on_page_rendered(uint64_t epoch,
     QPixmap pix = QPixmap::fromImage(image);
     pix.setDevicePixelRatio(dpr);
 
+    auto store_fallback = [this](int pg, const QPixmap& pm) {
+        if (!fallback_cache_.contains(pg) && fallback_cache_.size() >= kMaxFallbackCachePages) {
+            // Evict the page furthest from current_page_.
+            int furthest = -1;
+            int max_dist = -1;
+            for (const auto& [cached_pg, _] : fallback_cache_) {
+                const int d = std::abs(cached_pg - current_page_);
+                if (d > max_dist) {
+                    max_dist = d;
+                    furthest = cached_pg;
+                }
+            }
+            if (furthest >= 0) {
+                fallback_cache_.erase(furthest);
+            }
+        }
+        fallback_cache_[pg] = pm;
+    };
+
     if (epoch != render_epoch_ || mode != color_mode_) {
         if (mode == color_mode_ && !fallback_cache_.contains(page)) {
-            fallback_cache_[page] = pix;
+            store_fallback(page, pix);
         }
         return;
     }
 
     in_flight_pages_.erase(page);
-    fallback_cache_[page] = pix;
+    store_fallback(page, pix);
 
     const std::size_t bytes = static_cast<std::size_t>(image.sizeInBytes());
     if (const auto old = page_cache_.find(page); old != page_cache_.end()) {
@@ -1347,19 +1388,17 @@ bool MuPdfView::hit_test(const QPointF& vp_pos, bool clamp_to_nearest, PageHit& 
     return true;
 }
 
-const PdfPageLink* MuPdfView::link_at(const PageHit& hit) const {
+std::optional<PdfPageLink> MuPdfView::link_at(const PageHit& hit) const {
     if (!doc_) {
-        return nullptr;
+        return std::nullopt;
     }
-    // Note: page_links returns cached vector by value; store in thread_local or lookup cleanly.
-    static thread_local std::vector<PdfPageLink> scratch;
-    scratch = doc_->page_links(hit.page);
-    for (const PdfPageLink& link : scratch) {
+    const std::vector<PdfPageLink> links = doc_->page_links(hit.page);
+    for (const PdfPageLink& link : links) {
         if (link.rect_pt.contains(hit.page_pt)) {
-            return &link;
+            return link;
         }
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 void MuPdfView::update_drag_selection(const PageHit& cur) {
@@ -1733,7 +1772,7 @@ void MuPdfView::mouseMoveEvent(QMouseEvent* event) {
     if (viewport() != nullptr) {
         PageHit hit;
         if (hit_test(event->position(), false, hit)) {
-            if (const PdfPageLink* link = link_at(hit)) {
+            if (const std::optional<PdfPageLink> link = link_at(hit)) {
                 viewport()->setCursor(Qt::PointingHandCursor);
                 if (!link->external_uri.isEmpty()) {
                     hide_link_preview();
@@ -1777,7 +1816,7 @@ void MuPdfView::mouseReleaseEvent(QMouseEvent* event) {
         if (!was_dragging && (event->position() - press_pos_vp_).manhattanLength() < 4.0) {
             PageHit hit;
             if (hit_test(event->position(), false, hit)) {
-                if (const PdfPageLink* link = link_at(hit)) {
+                if (const std::optional<PdfPageLink> link = link_at(hit)) {
                     if (!link->external_uri.isEmpty()) {
                         QDesktopServices::openUrl(QUrl(link->external_uri));
                     } else if (link->dest_page >= 0) {
@@ -2031,13 +2070,13 @@ void MuPdfView::show_link_preview_now() {
         target_phys,
         dpr,
         color_mode_,
-        [this](uint64_t epoch,
-               int page,
-               QSize phys_size,
-               qreal /*dpr*/,
-               PdfColorMode mode,
-               QImage img) {
-            if (img.isNull() || mode != color_mode_) {
+        [this, captured_doc_epoch = doc_epoch_](uint64_t epoch,
+                                                int page,
+                                                QSize phys_size,
+                                                qreal /*dpr*/,
+                                                PdfColorMode mode,
+                                                QImage img) {
+            if (captured_doc_epoch != doc_epoch_ || img.isNull() || mode != color_mode_) {
                 return;
             }
             if (preview_page_cache_.size() >= kMaxPreviewPageCache) {
