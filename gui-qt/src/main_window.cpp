@@ -722,7 +722,8 @@ void MainWindow::setup_ui() {
     table_view_->setColumnWidth(PaperTableModel::ColTitle, 440);
     table_view_->setColumnWidth(PaperTableModel::ColVenue, 140);
     table_view_->setColumnWidth(PaperTableModel::ColAdded, 136);
-    header->setSortIndicatorShown(false);
+    header->setSortIndicator(PaperTableModel::ColAdded, Qt::DescendingOrder);
+    header->setSortIndicatorShown(true);
 
     right_splitter_ = new QSplitter(Qt::Vertical, main_splitter_);
 
@@ -2425,12 +2426,32 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     }
 
     const auto count = res->size();
+    const std::string query_utf8 = query_text.toUtf8().toStdString();
+    const ParsedQuery parsed = parse_search_query(query_utf8);
 
-    // Preserve FTS5 BM25 ranking during active search; allow manual header sorting anytime.
-    table_view_->horizontalHeader()->setSortIndicatorShown(false);
+    QHeaderView* header = table_view_->horizontalHeader();
+    const int sort_col = (header != nullptr) ? header->sortIndicatorSection()
+                                             : PaperTableModel::ColAdded;
+    const Qt::SortOrder sort_order =
+        (header != nullptr) ? header->sortIndicatorOrder() : Qt::DescendingOrder;
+    const bool keep_manual_sort =
+        (header != nullptr && header->isSortIndicatorShown()) &&
+        (!parsed.root.has_value() || !preserve_selection_id_.isEmpty());
+
     model_->set_metric_header(QStringLiteral("Sim"));
     table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     model_->set_papers(std::move(*res));
+    if (keep_manual_sort && sort_col >= 0 && sort_col < PaperTableModel::ColCount) {
+        model_->sort(sort_col, sort_order);
+    } else if (parsed.root.has_value() && header != nullptr) {
+        // Preserve FTS5 BM25 ranking during active search; allow manual header sorting anytime.
+        header->setSortIndicatorShown(false);
+    } else if (header != nullptr && !filter_unresolved) {
+        const QSignalBlocker blocker(header);
+        model_->sort(PaperTableModel::ColAdded, Qt::DescendingOrder);
+        header->setSortIndicator(PaperTableModel::ColAdded, Qt::DescendingOrder);
+        header->setSortIndicatorShown(true);
+    }
     if (count > 0) {
         int target_row = 0;
         const bool restoring = !preserve_selection_id_.isEmpty();
@@ -2457,8 +2478,6 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     }
     update_merge_action_state();
 
-    const std::string query_utf8 = query_text.toUtf8().toStdString();
-    const ParsedQuery parsed = parse_search_query(query_utf8);
     const QString db_display = QString::fromStdString(db_path_.string());
     const QString filter_tag =
         filter_unresolved ? QStringLiteral(" [Unresolved filter]") : QString();
