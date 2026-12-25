@@ -589,7 +589,7 @@ void PdfThumbnailWidget::clear() {
     pending_doc_id_.clear();
     pending_path_.clear();
     active_doc_id_.clear();
-    canvas_->show_placeholder(QStringLiteral("Select a paper"));
+    canvas_->show_placeholder(QStringLiteral("Select a document"));
 }
 
 void PdfThumbnailWidget::apply_font(const QFont& base_font) {

@@ -297,7 +297,7 @@ PaperReferencesWidget::PaperReferencesWidget(QWidget* parent) : QWidget(parent) 
     tree_->setItemDelegateForColumn(0, new ReferenceBadgeDelegate(tree_));
     root->addWidget(tree_, 1);
 
-    empty_label_ = new QLabel(QStringLiteral("No parsed references for this paper."), this);
+    empty_label_ = new QLabel(QStringLiteral("No parsed references for this document."), this);
     empty_label_->setObjectName(QStringLiteral("detailsEmptyLabel"));
     empty_label_->setAlignment(Qt::AlignCenter);
     root->addWidget(empty_label_, 1);
@@ -380,7 +380,7 @@ void PaperReferencesWidget::set_references(std::vector<PaperReference> refs) {
     tree_->hide();
     if (references_.empty()) {
         summary_label_->setText(QStringLiteral("0 references"));
-        empty_label_->setText(QStringLiteral("No parsed references for this paper."));
+        empty_label_->setText(QStringLiteral("No parsed references for this document."));
         empty_label_->show();
     } else {
         int total_in_lib = 0;
@@ -404,7 +404,7 @@ void PaperReferencesWidget::clear() {
     update_resolve_button();
     tree_->clear();
     tree_->hide();
-    empty_label_->setText(QStringLiteral("Select a paper to view references."));
+    empty_label_->setText(QStringLiteral("Select a document to view references."));
     empty_label_->show();
     summary_label_->setText(QStringLiteral("0 references"));
 }
@@ -436,7 +436,7 @@ void PaperReferencesWidget::rebuild_tree() {
 
     if (references_.empty()) {
         tree_->hide();
-        empty_label_->setText(QStringLiteral("No parsed references for this paper."));
+        empty_label_->setText(QStringLiteral("No parsed references for this document."));
         empty_label_->show();
         summary_label_->setText(QStringLiteral("0 references"));
         return;
@@ -480,7 +480,7 @@ void PaperReferencesWidget::rebuild_tree() {
 
         const QString ref_doi = effective_ref_doi(ref);
         if (in_lib) {
-            item->setToolTip(1, QStringLiteral("In Library — double-click to select paper"));
+            item->setToolTip(1, QStringLiteral("In Library — double-click to select document"));
         } else if (!ref_doi.isEmpty() || !ref.arxiv_id.isEmpty()) {
             item->setToolTip(1, QStringLiteral("Double-click to open link in browser"));
         }

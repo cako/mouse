@@ -353,7 +353,7 @@ void test_paper_details_global_edit_lock(QApplication& app) {
             continue;
         }
         const QString ph = ed->placeholderText();
-        if (ph == QStringLiteral("Paper title")) {
+        if (ph == QStringLiteral("Document title")) {
             ed->setText(QStringLiteral("Edited Paper Title"));
         } else if (ph.startsWith(QStringLiteral("First Last"))) {
             ed->setText(QStringLiteral("Yuting Duan, Paul Sava"));
@@ -491,20 +491,17 @@ void test_paper_details_arxiv_fetching_state(QApplication& app) {
     MOUSE_CHECK(arxiv_search_btn->isEnabled());
     MOUSE_CHECK(arxiv_search_btn->toolTip().contains(QStringLiteral("Search arXiv")));
 
-    // Empty arXiv shows "(none)" read-only placeholder and disables search button.
+    // Empty arXiv hides the row in read-only mode and disables search button.
     d.arxiv_id.clear();
     details_widget.set_details(d);
     QCoreApplication::processEvents();
     MOUSE_CHECK(!arxiv_search_btn->isEnabled());
-    bool found_none_arxiv = false;
-    for (QLabel* lbl : details_widget.findChildren<QLabel*>(QStringLiteral("detailsValueLabel"))) {
-        if (lbl->isVisible() && lbl->text() == QStringLiteral("(none)") &&
-            lbl->toolTip().contains(QStringLiteral("No arXiv ID"))) {
-            found_none_arxiv = true;
-            break;
-        }
-    }
-    MOUSE_CHECK(found_none_arxiv);
+    MOUSE_CHECK(!arxiv_search_btn->isVisible());
+
+    // Unlocking for editing reveals the empty arXiv row again.
+    details_widget.set_edit_unlocked(true);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(arxiv_search_btn->isVisible());
 }
 
 void test_paper_details_similar_button_label(QApplication& app) {

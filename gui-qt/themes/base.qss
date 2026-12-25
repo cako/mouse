@@ -250,6 +250,55 @@ QLineEdit:focus, QSpinBox:focus, QComboBox#detailsCombo:focus, QPlainTextEdit#de
     background-color: @bg_surface@;
     border-color: @accent@;
 }
+QSpinBox {
+    padding-right: 22px;
+}
+QSpinBox::up-button, QSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 18px;
+    border: none;
+    background-color: transparent;
+}
+QSpinBox::up-button {
+    subcontrol-position: top right;
+    border-top-right-radius: @radius_md@px;
+}
+QSpinBox::down-button {
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: @radius_md@px;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {
+    background-color: @bg_hover@;
+}
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed {
+    background-color: @bg_active@;
+}
+QSpinBox::up-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 5px solid @text_secondary@;
+}
+QSpinBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid @text_secondary@;
+}
+QSpinBox::up-arrow:hover {
+    border-bottom-color: @text_primary@;
+}
+QSpinBox::down-arrow:hover {
+    border-top-color: @text_primary@;
+}
+QSpinBox::up-arrow:disabled {
+    border-bottom-color: @text_muted@;
+}
+QSpinBox::down-arrow:disabled {
+    border-top-color: @text_muted@;
+}
 QComboBox#detailsCombo::drop-down {
     border: none;
     width: 18px;

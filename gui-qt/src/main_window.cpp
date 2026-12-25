@@ -423,7 +423,7 @@ struct SynthCandidateRef {
 
 [[nodiscard]] QString standard_search_placeholder() {
     return QStringLiteral(
-        "Search papers (e.g. wapenaar, venue:geophysics, year:2020..2025, text:marchenko)  (Ctrl+F)");
+        "Search documents (e.g. wapenaar, venue:geophysics, year:2020..2025, text:marchenko)  (Ctrl+F)");
 }
 
 [[nodiscard]] QString ai_search_placeholder() {
@@ -634,7 +634,7 @@ void MainWindow::setup_ui() {
     unresolved_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     unresolved_btn_->setIconSize(QSize(14, 14));
     unresolved_btn_->setToolTip(
-        QStringLiteral("Filter to unresolved and pending papers — press F5 to refresh"));
+        QStringLiteral("Filter to unresolved and pending documents — press F5 to refresh"));
     unresolved_btn_->setCheckable(true);
     unresolved_btn_->setAutoRaise(false);
     unresolved_btn_->setFocusPolicy(Qt::NoFocus);
@@ -1169,7 +1169,7 @@ void MainWindow::setup_menu_bar() {
     connect(add_id_act, &QAction::triggered, this, &MainWindow::add_by_identifier_dialog);
 
     QAction* sync_inbox_act = file_menu_->addAction(QStringLiteral("Sync Inbox Now"));
-    sync_inbox_act->setToolTip(QStringLiteral("Move and rename new papers waiting in your Inbox folder"));
+    sync_inbox_act->setToolTip(QStringLiteral("Move and rename new documents waiting in your Inbox folder"));
     connect(sync_inbox_act, &QAction::triggered, this, &MainWindow::sync_inbox);
 
     file_menu_->addSeparator();
@@ -1192,7 +1192,7 @@ void MainWindow::setup_menu_bar() {
     connect(edit_doi_act, &QAction::triggered, this,
             [this]() { edit_doi_for_row(selected_row()); });
 
-    merge_menu_act_ = file_menu_->addAction(QStringLiteral("Merge Selected Papers..."));
+    merge_menu_act_ = file_menu_->addAction(QStringLiteral("Merge Selected Documents..."));
     merge_menu_act_->setEnabled(false);
     connect(merge_menu_act_, &QAction::triggered, this, &MainWindow::merge_selected_papers);
 
@@ -2138,7 +2138,7 @@ void MainWindow::import_folder_dialog() {
 void MainWindow::add_by_identifier_dialog() {
     bool ok = false;
     const QString query = QInputDialog::getText(
-        this, QStringLiteral("Add Paper by DOI, arXiv, or ISBN"),
+        this, QStringLiteral("Add Document by DOI, arXiv, or ISBN"),
         QStringLiteral("Enter a DOI (10.1038/...), arXiv ID/URL (1706.03762), or ISBN:"),
         QLineEdit::Normal, QString(), &ok);
     if (ok && !query.trimmed().isEmpty() && import_activity_ != nullptr) {
@@ -2164,7 +2164,7 @@ void MainWindow::attach_or_relocate_file_for_row(int row, bool relocate_mode) {
     const QString title = relocate_mode ? QStringLiteral("Relocate Missing File")
                                         : QStringLiteral("Attach PDF / DjVu");
     const QString chosen = QFileDialog::getOpenFileName(
-        this, title, QString(), QStringLiteral("Papers (*.pdf *.djvu *.djv);;All Files (*)"));
+        this, title, QString(), QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
     if (chosen.isEmpty()) {
         return;
     }
@@ -2428,7 +2428,7 @@ void MainWindow::show_similar_for_rows(const std::vector<int>& rows) {
                                             .arg(doc_ids.size())
                                             .arg(mode_tag)
                                       : mode_tag;
-        banner = QStringLiteral("Similar to centroid of %1 papers (%2)")
+        banner = QStringLiteral("Similar to centroid of %1 documents (%2)")
                      .arg(doc_ids.size())
                      .arg(seed_note);
     }
@@ -2516,7 +2516,7 @@ void MainWindow::show_cited_by_for_row(int row) {
         QStringLiteral("Cited by in library (%1): %2")
             .arg(res->size())
             .arg(truncate_for_banner(anchor_title));
-    const QString status = QStringLiteral("%1 citing papers in library  |  %2 ms  |  %3")
+    const QString status = QStringLiteral("%1 citing documents in library  |  %2 ms  |  %3")
                                .arg(res->size())
                                .arg(elapsed_ms, 0, 'f', 1)
                                .arg(QString::fromStdString(db_path_.string()));
@@ -2545,10 +2545,10 @@ void MainWindow::show_bibliographic_coupling_for_row(int row) {
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const QString banner =
-        QStringLiteral("Shares references with (%1 papers): %2")
+        QStringLiteral("Shares references with (%1 documents): %2")
             .arg(res->size())
             .arg(truncate_for_banner(anchor_title));
-    const QString status = QStringLiteral("%1 papers sharing references  |  %2 ms  |  %3")
+    const QString status = QStringLiteral("%1 documents sharing references  |  %2 ms  |  %3")
                                .arg(res->size())
                                .arg(elapsed_ms, 0, 'f', 1)
                                .arg(QString::fromStdString(db_path_.string()));
@@ -2577,10 +2577,10 @@ void MainWindow::show_co_cited_for_row(int row) {
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const QString banner =
-        QStringLiteral("Co-cited in library (%1 papers): %2")
+        QStringLiteral("Co-cited in library (%1 documents): %2")
             .arg(res->size())
             .arg(truncate_for_banner(anchor_title));
-    const QString status = QStringLiteral("%1 co-cited papers  |  %2 ms  |  %3")
+    const QString status = QStringLiteral("%1 co-cited documents  |  %2 ms  |  %3")
                                .arg(res->size())
                                .arg(elapsed_ms, 0, 'f', 1)
                                .arg(QString::fromStdString(db_path_.string()));
@@ -2852,7 +2852,7 @@ void MainWindow::refresh_unresolved_badge_count() {
     unresolved_btn_->setIcon(
         icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
     unresolved_btn_->setToolTip(
-        QStringLiteral("Filter to unresolved (%1) and pending (%2) papers — press F5 to refresh")
+        QStringLiteral("Filter to unresolved (%1) and pending (%2) documents — press F5 to refresh")
             .arg(unresolved_count)
             .arg(pending_count));
 }
@@ -2980,7 +2980,7 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     const QString filter_tag =
         filter_unresolved ? QStringLiteral(" [Unresolved filter]") : QString();
     if (!parsed.root.has_value()) {
-        statusBar()->showMessage(QStringLiteral("%1 papers%2  |  %3 ms  |  %4")
+        statusBar()->showMessage(QStringLiteral("%1 documents%2  |  %3 ms  |  %4")
                                      .arg(count)
                                      .arg(filter_tag)
                                      .arg(elapsed_ms, 0, 'f', 1)
@@ -3047,7 +3047,7 @@ void MainWindow::merge_selected_papers() {
     }
     const std::vector<int> rows = selected_rows();
     if (rows.size() < 2) {
-        statusBar()->showMessage(QStringLiteral("Select at least 2 papers to merge."), 3000);
+        statusBar()->showMessage(QStringLiteral("Select at least 2 documents to merge."), 3000);
         return;
     }
 
@@ -3070,8 +3070,8 @@ void MainWindow::merge_selected_papers() {
     }
 
     if (candidates.size() < 2) {
-        QMessageBox::warning(this, QStringLiteral("Merge Papers"),
-                             QStringLiteral("Could not load details for at least 2 selected papers."));
+        QMessageBox::warning(this, QStringLiteral("Merge Documents"),
+                             QStringLiteral("Could not load details for at least 2 selected documents."));
         return;
     }
 
@@ -3118,7 +3118,7 @@ void MainWindow::merge_selected_papers() {
         }
     }
     statusBar()->showMessage(
-        QStringLiteral("Merged %1 papers into \"%2\"").arg(secondary_ids.size() + 1).arg(primary_title),
+        QStringLiteral("Merged %1 documents into \"%2\"").arg(secondary_ids.size() + 1).arg(primary_title),
         5000);
 }
 
@@ -3129,7 +3129,7 @@ void MainWindow::delete_selected_papers() {
     const std::vector<int> rows = selected_rows();
     if (rows.empty()) {
         statusBar()->showMessage(
-            QStringLiteral("Select at least 1 paper to remove from the database."), 3000);
+            QStringLiteral("Select at least 1 document to remove from the database."), 3000);
         return;
     }
 
@@ -3184,7 +3184,7 @@ void MainWindow::delete_selected_papers() {
             "database.\n\nBy default, files on disk are kept."));
     } else {
         msg.setText(
-            QStringLiteral("Remove %1 selected papers from the Mouse database?").arg(doc_ids.size()));
+            QStringLiteral("Remove %1 selected documents from the Mouse database?").arg(doc_ids.size()));
         QStringList preview;
         const std::size_t max_show = std::min<std::size_t>(titles.size(), 5);
         for (std::size_t i = 0; i < max_show; ++i) {
@@ -3285,11 +3285,11 @@ void MainWindow::delete_selected_papers() {
         status = (doc_ids.size() == 1)
                      ? QStringLiteral("\"%1\" was already removed from database (refreshed list)")
                            .arg(titles.front())
-                     : QStringLiteral("Selected papers were already removed from database (refreshed list)");
+                     : QStringLiteral("Selected documents were already removed from database (refreshed list)");
     } else if (deleted_rows == 1 && doc_ids.size() == 1) {
         status = QStringLiteral("Removed \"%1\" from database").arg(titles.front());
     } else {
-        status = QStringLiteral("Removed %1 of %2 papers from database")
+        status = QStringLiteral("Removed %1 of %2 documents from database")
                      .arg(deleted_rows)
                      .arg(doc_ids.size());
     }
@@ -3471,7 +3471,7 @@ void MainWindow::open_paper_by_id_in_tab(const QString& doc_id,
 
     auto details_res = db_->get_paper_details(doc_id.toUtf8().toStdString());
     if (!details_res || !details_res->has_value()) {
-        statusBar()->showMessage(QStringLiteral("Paper not found in library"), 3000);
+        statusBar()->showMessage(QStringLiteral("Document not found in library"), 3000);
         return;
     }
     const PaperDetails& d = **details_res;
@@ -3519,7 +3519,7 @@ void MainWindow::select_paper_by_id(const QString& doc_id) {
         update_inspector_for_row(row);
         table_view_->setFocus();
     } else {
-        statusBar()->showMessage(QStringLiteral("Paper not found in database"), 3000);
+        statusBar()->showMessage(QStringLiteral("Document not found in database"), 3000);
     }
 }
 
@@ -4382,9 +4382,9 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         }
         QMenu multi_menu(this);
         QAction* multi_sim_act = multi_menu.addAction(
-            QStringLiteral("Find Similar to Selected (%1 papers)").arg(rows.size()));
+            QStringLiteral("Find Similar to Selected (%1 documents)").arg(rows.size()));
         QAction* multi_merge_act = multi_menu.addAction(
-            QStringLiteral("Merge Selected Papers (%1)...").arg(rows.size()));
+            QStringLiteral("Merge Selected Documents (%1)...").arg(rows.size()));
         QAction* multi_resolve_act = nullptr;
         if (!unresolved_ids.empty()) {
             multi_resolve_act = multi_menu.addAction(
@@ -4462,8 +4462,8 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     menu.addSeparator();
     const QString similar_label =
         has_embedding
-            ? QStringLiteral("Find Similar Papers (AI Embedding)")
-            : QStringLiteral("Find Similar Papers (Lexical Fallback — unembedded)");
+            ? QStringLiteral("Find Similar Documents (AI Embedding)")
+            : QStringLiteral("Find Similar Documents (Lexical Fallback — unembedded)");
     QAction* similar_action = menu.addAction(similar_label);
     QAction* coupling_action = menu.addAction(QStringLiteral("Shares References With (Coupling)"));
     coupling_action->setEnabled(total_refs_count > 0 || refs_count > 0);
@@ -4543,8 +4543,8 @@ void MainWindow::mark_documents_resolved(const std::vector<std::string>& doc_ids
     }
     const int count = *res;
     statusBar()->showMessage(
-        count == 1 ? QStringLiteral("Marked paper as resolved")
-                   : QStringLiteral("Marked %1 papers as resolved").arg(count),
+        count == 1 ? QStringLiteral("Marked document as resolved")
+                   : QStringLiteral("Marked %1 documents as resolved").arg(count),
         3000);
 }
 
@@ -4567,7 +4567,7 @@ void MainWindow::edit_metadata_lookup_for_row(int row,
     const QString doc_id = paper->id;
     auto details_res = db_->get_paper_details(doc_id.toUtf8().toStdString());
     if (!details_res || !details_res->has_value()) {
-        statusBar()->showMessage(QStringLiteral("Failed to load paper details."), 3000);
+        statusBar()->showMessage(QStringLiteral("Failed to load document details."), 3000);
         return;
     }
 

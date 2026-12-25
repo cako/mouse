@@ -16,6 +16,7 @@
 #include <QListWidget>
 #include <QListWidgetItem>
 #include <QMainWindow>
+#include <QMenu>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
@@ -23,7 +24,6 @@
 #include <QPaintEvent>
 #include <QPixmap>
 #include <QPointer>
-#include <QPushButton>
 #include <QResizeEvent>
 #include <QRunnable>
 #include <QSignalBlocker>
@@ -1088,7 +1088,7 @@ void TopicMapCanvas::draw_tooltip_card(QPainter& p,
     constexpr double kInnerW = kMaxCardWidth - 2.0 * kPadX;
 
     const QString raw_title =
-        pt.title.trimmed().isEmpty() ? QStringLiteral("Untitled Paper") : pt.title.trimmed();
+        pt.title.trimmed().isEmpty() ? QStringLiteral("Untitled Document") : pt.title.trimmed();
     const QRect title_bound = title_fm.boundingRect(
         QRect(0, 0, static_cast<int>(kInnerW), title_fm.lineSpacing() * 3),
         Qt::TextWordWrap | Qt::AlignLeft, raw_title);
@@ -1474,6 +1474,7 @@ void TopicMapTab::setup_ui() {
 
     auto_groups_btn_ = new QToolButton(toolbar);
     auto_groups_btn_->setText(QStringLiteral("Auto"));
+    auto_groups_btn_->setCheckable(true);
     auto_groups_btn_->setAutoRaise(true);
     auto_groups_btn_->setToolTip(
         QStringLiteral("Automatically choose the optimal number of groups via elbow/Kneedle curvature"));
@@ -1484,7 +1485,7 @@ void TopicMapTab::setup_ui() {
     overlap_slider_->setValue(45);
     overlap_slider_->setFixedWidth(100);
     overlap_slider_->setToolTip(
-        QStringLiteral("How generously papers join multiple overlapping topic groups"));
+        QStringLiteral("How generously documents join multiple overlapping topic groups"));
     overlap_value_label_ = new QLabel(QStringLiteral("45%"), toolbar);
     overlap_value_label_->setMinimumWidth(34);
 
@@ -1500,17 +1501,22 @@ void TopicMapTab::setup_ui() {
     multi_group_btn_->setCheckable(true);
     multi_group_btn_->setChecked(false);
     multi_group_btn_->setAutoRaise(true);
-    multi_group_btn_->setToolTip(QStringLiteral("Highlight only papers belonging to 2+ groups"));
+    multi_group_btn_->setToolTip(QStringLiteral("Highlight only documents belonging to 2+ groups"));
 
     filter_edit_ = new QLineEdit(toolbar);
-    filter_edit_->setPlaceholderText(QStringLiteral("Filter papers on map..."));
+    filter_edit_->setPlaceholderText(QStringLiteral("Filter documents on map..."));
     filter_edit_->setClearButtonEnabled(true);
     filter_edit_->setMaximumWidth(240);
 
     fit_btn_ = new QToolButton(toolbar);
     fit_btn_->setText(QStringLiteral("Fit"));
     fit_btn_->setAutoRaise(true);
-    fit_btn_->setToolTip(QStringLiteral("Fit all papers in view"));
+    fit_btn_->setToolTip(QStringLiteral("Fit all documents in view"));
+
+    reset_btn_ = new QToolButton(toolbar);
+    reset_btn_->setText(QStringLiteral("Reset"));
+    reset_btn_->setAutoRaise(true);
+    reset_btn_->setToolTip(QStringLiteral("Reset all map options and filters to defaults"));
 
     refresh_btn_ = new QToolButton(toolbar);
     refresh_btn_->setText(QStringLiteral("Refresh"));
@@ -1534,6 +1540,7 @@ void TopicMapTab::setup_ui() {
     tb_layout->addWidget(multi_group_btn_);
     tb_layout->addWidget(filter_edit_);
     tb_layout->addWidget(fit_btn_);
+    tb_layout->addWidget(reset_btn_);
     tb_layout->addWidget(refresh_btn_);
     tb_layout->addStretch(1);
     tb_layout->addWidget(status_label_);
@@ -1555,30 +1562,14 @@ void TopicMapTab::setup_ui() {
     groups_list_->setSelectionMode(QAbstractItemView::SingleSelection);
     groups_dock->setWidget(groups_list_);
 
-    auto* papers_dock = new QDockWidget(QStringLiteral("Papers in View"), dock_host);
+    auto* papers_dock = new QDockWidget(QStringLiteral("Documents in View"), dock_host);
     papers_dock->setObjectName(QStringLiteral("topicPapersDock"));
     papers_dock->setAllowedAreas(Qt::AllDockWidgetAreas);
     papers_dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
-    auto* papers_panel = new QWidget(papers_dock);
-    auto* pap_layout = new QVBoxLayout(papers_panel);
-    pap_layout->setContentsMargins(6, 6, 6, 6);
-    pap_layout->setSpacing(6);
-    papers_list_ = new QListWidget(papers_panel);
+    papers_list_ = new QListWidget(papers_dock);
     papers_list_->setSelectionMode(QAbstractItemView::SingleSelection);
-
-    auto* btn_row = new QHBoxLayout();
-    btn_row->setContentsMargins(0, 2, 0, 0);
-    btn_row->setSpacing(6);
-    open_pdf_btn_ = new QPushButton(QStringLiteral("Open PDF"), papers_panel);
-    show_in_library_btn_ = new QPushButton(QStringLiteral("Show in Library"), papers_panel);
-    open_pdf_btn_->setEnabled(false);
-    show_in_library_btn_->setEnabled(false);
-    btn_row->addWidget(open_pdf_btn_);
-    btn_row->addWidget(show_in_library_btn_);
-
-    pap_layout->addWidget(papers_list_, 1);
-    pap_layout->addLayout(btn_row);
-    papers_dock->setWidget(papers_panel);
+    papers_list_->setContextMenuPolicy(Qt::CustomContextMenu);
+    papers_dock->setWidget(papers_list_);
 
     dock_host->addDockWidget(Qt::RightDockWidgetArea, groups_dock);
     dock_host->splitDockWidget(groups_dock, papers_dock, Qt::Vertical);
@@ -1589,12 +1580,29 @@ void TopicMapTab::setup_ui() {
     root_layout->addWidget(dock_host, 1);
 
     // Control connections
-    connect(groups_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
-            [this](int) { schedule_recluster(); });
+    connect(groups_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+        if (auto_groups_btn_ != nullptr && auto_groups_btn_->isChecked()) {
+            const QSignalBlocker blocker(auto_groups_btn_);
+            auto_groups_btn_->setChecked(false);
+        }
+        schedule_recluster();
+    });
 
     connect(auto_groups_btn_, &QToolButton::clicked, this, [this]() {
         if (recluster_timer_ != nullptr) {
             recluster_timer_->stop();
+        }
+        if (auto_groups_btn_ != nullptr) {
+            const QSignalBlocker blocker(auto_groups_btn_);
+            auto_groups_btn_->setChecked(true);
+        }
+        if (has_loaded_ && !dirty_needs_reload_ && cached_auto_num_groups_.has_value()) {
+            if (groups_spin_ != nullptr) {
+                const QSignalBlocker blocker(groups_spin_);
+                groups_spin_->setValue(*cached_auto_num_groups_);
+            }
+            launch_load_and_cluster(false, false);
+            return;
         }
         launch_load_and_cluster(!has_loaded_, true);
     });
@@ -1619,6 +1627,7 @@ void TopicMapTab::setup_ui() {
     });
 
     connect(fit_btn_, &QToolButton::clicked, canvas_, &TopicMapCanvas::fit_to_view);
+    connect(reset_btn_, &QToolButton::clicked, this, &TopicMapTab::reset_options);
     connect(refresh_btn_, &QToolButton::clicked, this, &TopicMapTab::reload_from_database);
 
     // Canvas -> Tab sync
@@ -1647,13 +1656,12 @@ void TopicMapTab::setup_ui() {
         populate_papers_list();
         if (!ids.isEmpty() && status_label_ != nullptr) {
             status_label_->setText(
-                QStringLiteral("%1 papers selected (click empty space to clear)").arg(ids.size()));
+                QStringLiteral("%1 documents selected (click empty space to clear)").arg(ids.size()));
         }
     });
 
     connect(canvas_, &TopicMapCanvas::paper_selected, this, [this](const QString& doc_id) {
         selected_doc_id_ = doc_id;
-        update_action_buttons();
         const QSignalBlocker blocker(papers_list_);
         if (doc_id.isEmpty()) {
             papers_list_->clearSelection();
@@ -1697,7 +1705,6 @@ void TopicMapTab::setup_ui() {
                 }
                 selected_doc_id_ = doc_id;
                 canvas_->set_selected_doc_id(selected_doc_id_);
-                update_action_buttons();
             });
 
     connect(papers_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
@@ -1710,17 +1717,28 @@ void TopicMapTab::setup_ui() {
         }
     });
 
-    connect(open_pdf_btn_, &QPushButton::clicked, this, [this]() {
-        if (!selected_doc_id_.isEmpty()) {
-            emit paper_open_requested(selected_doc_id_);
-        }
-    });
+    connect(papers_list_, &QListWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) {
+                QListWidgetItem* item = papers_list_->itemAt(pos);
+                if (item == nullptr) {
+                    return;
+                }
+                const QString doc_id = item->data(Qt::UserRole).toString();
+                if (doc_id.isEmpty()) {
+                    return;
+                }
+                papers_list_->setCurrentItem(item);
 
-    connect(show_in_library_btn_, &QPushButton::clicked, this, [this]() {
-        if (!selected_doc_id_.isEmpty()) {
-            emit paper_reveal_in_library_requested(selected_doc_id_);
-        }
-    });
+                QMenu menu(this);
+                QAction* open_act = menu.addAction(QStringLiteral("Open Document"));
+                QAction* reveal_act = menu.addAction(QStringLiteral("Show in Library"));
+                QAction* chosen = menu.exec(papers_list_->viewport()->mapToGlobal(pos));
+                if (chosen == open_act) {
+                    emit paper_open_requested(doc_id);
+                } else if (chosen == reveal_act) {
+                    emit paper_reveal_in_library_requested(doc_id);
+                }
+            });
 }
 
 TopicGroupingParams TopicMapTab::current_params() const {
@@ -1791,20 +1809,77 @@ void TopicMapTab::select_doc_id(const QString& doc_id) {
             }
         }
     }
-    update_action_buttons();
+}
+
+void TopicMapTab::reset_options() {
+    if (recluster_timer_ != nullptr) {
+        recluster_timer_->stop();
+    }
+    if (overlap_slider_ != nullptr) {
+        const QSignalBlocker blocker(overlap_slider_);
+        overlap_slider_->setValue(45);
+    }
+    if (overlap_value_label_ != nullptr) {
+        overlap_value_label_->setText(QStringLiteral("45%"));
+    }
+    if (regions_btn_ != nullptr) {
+        const QSignalBlocker blocker(regions_btn_);
+        regions_btn_->setChecked(true);
+    }
+    if (multi_group_btn_ != nullptr) {
+        const QSignalBlocker blocker(multi_group_btn_);
+        multi_group_btn_->setChecked(false);
+    }
+    if (filter_edit_ != nullptr) {
+        const QSignalBlocker blocker(filter_edit_);
+        filter_edit_->clear();
+    }
+    if (auto_groups_btn_ != nullptr) {
+        const QSignalBlocker blocker(auto_groups_btn_);
+        auto_groups_btn_->setChecked(true);
+    }
+
+    active_group_filter_ = -1;
+    box_selected_ids_.clear();
+
+    if (canvas_ != nullptr) {
+        canvas_->set_show_regions(true);
+        canvas_->set_multi_group_only(false);
+        canvas_->set_search_filter(QString());
+        canvas_->set_active_group_filter(-1);
+        canvas_->fit_to_view();
+    }
+
+    if (has_loaded_ && !dirty_needs_reload_ && cached_auto_num_groups_.has_value()) {
+        if (groups_spin_ != nullptr) {
+            const QSignalBlocker blocker(groups_spin_);
+            groups_spin_->setValue(*cached_auto_num_groups_);
+        }
+        launch_load_and_cluster(false, false);
+    } else {
+        if (groups_spin_ != nullptr) {
+            const QSignalBlocker blocker(groups_spin_);
+            groups_spin_->setValue(10);
+        }
+        launch_load_and_cluster(!has_loaded_, true);
+    }
 }
 
 void TopicMapTab::reload_from_database() {
-    launch_load_and_cluster(true, /*auto_groups=*/false, /*force_recompute=*/true);
+    cached_auto_num_groups_.reset();
+    const bool keep_auto = auto_groups_btn_ != nullptr && auto_groups_btn_->isChecked();
+    launch_load_and_cluster(true, /*auto_groups=*/keep_auto, /*force_recompute=*/true);
 }
 
 void TopicMapTab::invalidate_and_reload_if_visible(const std::filesystem::path& db_path) {
     db_path_ = db_path;
     cached_inputs_.clear();
+    cached_auto_num_groups_.reset();
     has_loaded_ = false;
     dirty_needs_reload_ = true;
     if (isVisible()) {
-        launch_load_and_cluster(true);
+        const bool keep_auto = auto_groups_btn_ != nullptr && auto_groups_btn_->isChecked();
+        launch_load_and_cluster(true, keep_auto);
     }
 }
 
@@ -1834,6 +1909,9 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups,
     status_label_->setText(loading_msg);
     if (auto_groups_btn_ != nullptr) {
         auto_groups_btn_->setEnabled(false);
+    }
+    if (reset_btn_ != nullptr) {
+        reset_btn_->setEnabled(false);
     }
     if (refresh_btn_ != nullptr) {
         refresh_btn_->setEnabled(false);
@@ -1938,6 +2016,9 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups,
                         if (tgt->auto_groups_btn_ != nullptr) {
                             tgt->auto_groups_btn_->setEnabled(true);
                         }
+                        if (tgt->reset_btn_ != nullptr) {
+                            tgt->reset_btn_->setEnabled(true);
+                        }
                         if (tgt->refresh_btn_ != nullptr) {
                             tgt->refresh_btn_->setEnabled(true);
                         }
@@ -1989,9 +2070,16 @@ void TopicMapTab::apply_computed_data(TopicMapData map_data, double elapsed_ms, 
     current_data_ = std::move(map_data);
     last_elapsed_ms_ = elapsed_ms;
 
-    if (sync_groups_spin && groups_spin_ != nullptr && current_data_.chosen_num_groups >= 2) {
-        const QSignalBlocker blocker(groups_spin_);
-        groups_spin_->setValue(current_data_.chosen_num_groups);
+    if (sync_groups_spin && current_data_.chosen_num_groups >= 2) {
+        cached_auto_num_groups_ = current_data_.chosen_num_groups;
+        if (groups_spin_ != nullptr) {
+            const QSignalBlocker blocker(groups_spin_);
+            groups_spin_->setValue(current_data_.chosen_num_groups);
+        }
+        if (auto_groups_btn_ != nullptr) {
+            const QSignalBlocker blocker(auto_groups_btn_);
+            auto_groups_btn_->setChecked(true);
+        }
     }
 
     if (active_group_filter_ >= static_cast<int>(current_data_.groups.size())) {
@@ -2007,7 +2095,6 @@ void TopicMapTab::apply_computed_data(TopicMapData map_data, double elapsed_ms, 
     populate_groups_list();
     populate_papers_list();
     update_status_label(elapsed_ms);
-    update_action_buttons();
 }
 
 void TopicMapTab::populate_groups_list() {
@@ -2019,7 +2106,7 @@ void TopicMapTab::populate_groups_list() {
 
     const bool dark = ThemeManager::instance().tokens().is_dark;
     auto* all_item = new QListWidgetItem(
-        QStringLiteral("All Papers (%1)").arg(current_data_.points.size()), groups_list_);
+        QStringLiteral("All Documents (%1)").arg(current_data_.points.size()), groups_list_);
     all_item->setData(Qt::UserRole, -1);
 
     int row_to_select = 0;
@@ -2115,25 +2202,15 @@ void TopicMapTab::populate_papers_list() {
     }
 }
 
-void TopicMapTab::update_action_buttons() {
-    const bool has_sel = !selected_doc_id_.isEmpty();
-    if (open_pdf_btn_ != nullptr) {
-        open_pdf_btn_->setEnabled(has_sel);
-    }
-    if (show_in_library_btn_ != nullptr) {
-        show_in_library_btn_->setEnabled(has_sel);
-    }
-}
-
 void TopicMapTab::update_status_label(double elapsed_ms) {
     if (status_label_ == nullptr) {
         return;
     }
     if (current_data_.points.empty()) {
-        status_label_->setText(QStringLiteral("No embedded papers"));
+        status_label_->setText(QStringLiteral("No embedded documents"));
         return;
     }
-    QString msg = QStringLiteral("%1 papers · %2 groups · %3 multi-group · %4 ms")
+    QString msg = QStringLiteral("%1 documents · %2 groups · %3 multi-group · %4 ms")
                       .arg(current_data_.points.size())
                       .arg(current_data_.groups.size())
                       .arg(current_data_.multi_group_doc_count)

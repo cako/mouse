@@ -118,11 +118,11 @@ void ImportActivityWidget::setup_ui() {
     header_label_->setFont(hf);
 
     enrich_btn_ = new QPushButton(QStringLiteral("Enrich Pending"), this);
-    enrich_btn_->setToolTip(QStringLiteral("Run online metadata + reference enrichment on pending papers"));
+    enrich_btn_->setToolTip(QStringLiteral("Run online metadata + reference enrichment on pending documents"));
     connect(enrich_btn_, &QPushButton::clicked, this, &ImportActivityWidget::enrich_pending);
 
     embed_btn_ = new QPushButton(QStringLiteral("Embed Pending"), this);
-    embed_btn_->setToolTip(QStringLiteral("Generate embeddings for unembedded papers (uses paid API)"));
+    embed_btn_->setToolTip(QStringLiteral("Generate embeddings for unembedded documents (uses paid API)"));
     connect(embed_btn_, &QPushButton::clicked, this, &ImportActivityWidget::embed_pending);
 
     clean_dups_btn_ = new QPushButton(QStringLiteral("Clean Duplicates"), this);
@@ -147,7 +147,7 @@ void ImportActivityWidget::setup_ui() {
 
     table_ = new QTableWidget(0, 3, this);
     table_->setHorizontalHeaderLabels(
-        {QStringLiteral("Paper / File"), QStringLiteral("Stage"), QStringLiteral("Details")});
+        {QStringLiteral("Document / File"), QStringLiteral("Stage"), QStringLiteral("Details")});
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -350,7 +350,7 @@ void ImportActivityWidget::enrich_pending() {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args, QStringLiteral("Enriching"), QStringLiteral("Enriching pending papers…"));
+    start_bg_cli(args, QStringLiteral("Enriching"), QStringLiteral("Enriching pending documents…"));
 }
 
 void ImportActivityWidget::embed_pending() {
@@ -360,7 +360,7 @@ void ImportActivityWidget::embed_pending() {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args, QStringLiteral("Embedding"), QStringLiteral("Embedding pending papers…"));
+    start_bg_cli(args, QStringLiteral("Embedding"), QStringLiteral("Embedding pending documents…"));
 }
 
 void ImportActivityWidget::reload_inbox_watcher() {
@@ -1071,10 +1071,10 @@ void ImportActivityWidget::update_action_buttons() {
         if (busy) {
             enrich_btn_->setToolTip(QStringLiteral("Wait for the current task to finish"));
         } else if (pending_enrich_count_ == 0) {
-            enrich_btn_->setToolTip(QStringLiteral("All papers are already enriched"));
+            enrich_btn_->setToolTip(QStringLiteral("All documents are already enriched"));
         } else {
             enrich_btn_->setToolTip(
-                QStringLiteral("Run online metadata + reference enrichment on %1 pending paper(s)")
+                QStringLiteral("Run online metadata + reference enrichment on %1 pending document(s)")
                     .arg(pending_enrich_count_));
         }
     }
@@ -1087,10 +1087,10 @@ void ImportActivityWidget::update_action_buttons() {
             embed_btn_->setToolTip(
                 QStringLiteral("No API key configured — add a Gemini or OpenRouter key in Settings"));
         } else if (pending_embed_count_ == 0) {
-            embed_btn_->setToolTip(QStringLiteral("All papers are already embedded"));
+            embed_btn_->setToolTip(QStringLiteral("All documents are already embedded"));
         } else {
             embed_btn_->setToolTip(
-                QStringLiteral("Generate embeddings for %1 unembedded paper(s) (uses paid API)")
+                QStringLiteral("Generate embeddings for %1 unembedded document(s) (uses paid API)")
                     .arg(pending_embed_count_));
         }
     }

@@ -133,7 +133,7 @@ namespace {
 
 MergePapersDialog::MergePapersDialog(std::vector<Candidate> candidates, QWidget* parent)
     : QDialog(parent), candidates_(std::move(candidates)) {
-    setWindowTitle(QStringLiteral("Merge Papers"));
+    setWindowTitle(QStringLiteral("Merge Documents"));
     setModal(true);
     resize(740, 520);
     setup_ui();
@@ -143,7 +143,7 @@ void MergePapersDialog::setup_ui() {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
-    outer->addWidget(make_dialog_title_bar(this, QStringLiteral("Merge Papers")));
+    outer->addWidget(make_dialog_title_bar(this, QStringLiteral("Merge Documents")));
 
     auto* root = new QVBoxLayout();
     root->setContentsMargins(16, 14, 16, 14);
@@ -261,7 +261,7 @@ void MergePapersDialog::setup_ui() {
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     if (QPushButton* ok_btn = buttons->button(QDialogButtonBox::Ok)) {
-        ok_btn->setText(QStringLiteral("Merge Papers"));
+        ok_btn->setText(QStringLiteral("Merge Documents"));
     }
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);

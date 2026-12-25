@@ -391,7 +391,7 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     root->setContentsMargins(16, 14, 16, 16);
     root->setSpacing(12);
 
-    empty_label_ = new QLabel(QStringLiteral("Select a paper to view details."), content_widget_);
+    empty_label_ = new QLabel(QStringLiteral("Select a document to view details."), content_widget_);
     empty_label_->setObjectName(QStringLiteral("detailsEmptyLabel"));
     empty_label_->setAlignment(Qt::AlignCenter);
     root->addWidget(empty_label_);
@@ -440,7 +440,7 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     mark_resolved_btn_->setObjectName(QStringLiteral("detailsActionButton"));
     mark_resolved_btn_->setFocusPolicy(Qt::NoFocus);
     mark_resolved_btn_->setToolTip(
-        QStringLiteral("Mark this paper's metadata as resolved (Enriched)"));
+        QStringLiteral("Mark this document's metadata as resolved (Enriched)"));
     mark_resolved_btn_->hide();
     connect(mark_resolved_btn_, &QPushButton::clicked, this, [this]() {
         if (current_details_.has_value()) {
@@ -492,7 +492,7 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     body->addWidget(title_label_);
 
     title_edit_ = new QLineEdit(details_body_);
-    title_edit_->setPlaceholderText(QStringLiteral("Paper title"));
+    title_edit_->setPlaceholderText(QStringLiteral("Document title"));
     title_edit_->hide();
     body->addWidget(title_edit_);
 
@@ -684,11 +684,11 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
         b->setFocusPolicy(Qt::NoFocus);
     }
 
-    similar_btn_->setToolTip(QStringLiteral("Rank all library papers by similarity"));
-    references_btn_->setToolTip(QStringLiteral("Papers in your library cited by this paper"));
-    cited_by_btn_->setToolTip(QStringLiteral("Papers in your library that cite this paper"));
+    similar_btn_->setToolTip(QStringLiteral("Rank all library documents by similarity"));
+    references_btn_->setToolTip(QStringLiteral("Documents in your library cited by this document"));
+    cited_by_btn_->setToolTip(QStringLiteral("Documents in your library that cite this document"));
     coupling_btn_->setToolTip(
-        QStringLiteral("Find library papers sharing overlapping references (bibliographic coupling)"));
+        QStringLiteral("Find library documents sharing overlapping references (bibliographic coupling)"));
 
     relations_row->addWidget(similar_btn_);
     relations_row->addWidget(references_btn_);
@@ -921,7 +921,9 @@ void PaperDetailsWidget::restore_read_only_rows() {
         form_layout_->setRowVisible(venue_short_edit_, false);
         form_layout_->setRowVisible(date_row_widget_, false);
         form_layout_->setRowVisible(publisher_row_widget_, false);
+        form_layout_->setRowVisible(doi_row_widget_, false);
         form_layout_->setRowVisible(arxiv_row_widget_, false);
+        form_layout_->setRowVisible(isbn_row_widget_, false);
         form_layout_->setRowVisible(keywords_row_widget_, false);
         abstract_heading_->hide();
         abstract_val_->hide();
@@ -952,25 +954,18 @@ void PaperDetailsWidget::restore_read_only_rows() {
     set_form_row(publisher_row_widget_, publisher_val_, details.publisher.trimmed());
 
     if (saved_doi_.isEmpty()) {
-        doi_val_->setTextFormat(Qt::PlainText);
-        doi_val_->setText(QStringLiteral("(none)"));
-        doi_val_->setEnabled(false);
-        doi_val_->setToolTip(
-            QStringLiteral("No DOI recorded — click lock icon to edit metadata"));
+        form_layout_->setRowVisible(doi_row_widget_, false);
     } else {
         const QString doi_url = resolve_doi_url(saved_doi_, doi_resolver_);
         doi_val_->setEnabled(true);
         doi_val_->setTextFormat(Qt::RichText);
         doi_val_->setText(styled_link_html(doi_url, saved_doi_));
         doi_val_->setToolTip(doi_url);
+        form_layout_->setRowVisible(doi_row_widget_, true);
     }
 
     if (saved_arxiv_id_.isEmpty()) {
-        arxiv_val_->setTextFormat(Qt::PlainText);
-        arxiv_val_->setText(QStringLiteral("(none)"));
-        arxiv_val_->setEnabled(false);
-        arxiv_val_->setToolTip(
-            QStringLiteral("No arXiv ID recorded — click lock icon to edit metadata"));
+        form_layout_->setRowVisible(arxiv_row_widget_, false);
     } else {
         const QString arxiv_url = QStringLiteral("https://arxiv.org/abs/") + saved_arxiv_id_;
         arxiv_val_->setEnabled(true);
@@ -978,22 +973,18 @@ void PaperDetailsWidget::restore_read_only_rows() {
         arxiv_val_->setText(
             styled_link_html(arxiv_url, QStringLiteral("arXiv:%1").arg(saved_arxiv_id_)));
         arxiv_val_->setToolTip(arxiv_url);
+        form_layout_->setRowVisible(arxiv_row_widget_, true);
     }
-    form_layout_->setRowVisible(arxiv_row_widget_, true);
 
     if (saved_isbn_.isEmpty()) {
-        isbn_val_->setTextFormat(Qt::PlainText);
-        isbn_val_->setText(QStringLiteral("(none)"));
-        isbn_val_->setEnabled(false);
-        isbn_val_->setToolTip(
-            QStringLiteral("No ISBN recorded — click lock icon to edit metadata"));
+        form_layout_->setRowVisible(isbn_row_widget_, false);
     } else {
         isbn_val_->setEnabled(true);
         isbn_val_->setTextFormat(Qt::PlainText);
         isbn_val_->setText(saved_isbn_);
         isbn_val_->setToolTip(QStringLiteral("ISBN-13: %1").arg(saved_isbn_));
+        form_layout_->setRowVisible(isbn_row_widget_, true);
     }
-    form_layout_->setRowVisible(isbn_row_widget_, true);
 
     set_rich_form_row(keywords_row_widget_, keywords_val_, build_clickable_keywords_html(details),
                       QStringLiteral("Click a keyword to filter library"));
@@ -1064,7 +1055,7 @@ void PaperDetailsWidget::set_edit_unlocked(bool unlocked) {
 
         for (QWidget* row_w :
              {authors_row_widget_, venue_row_widget_, date_row_widget_, publisher_row_widget_,
-              arxiv_row_widget_, isbn_row_widget_, keywords_row_widget_}) {
+              doi_row_widget_, arxiv_row_widget_, isbn_row_widget_, keywords_row_widget_}) {
             form_layout_->setRowVisible(row_w, true);
         }
         form_layout_->setRowVisible(venue_short_edit_, true);
@@ -1545,7 +1536,7 @@ void PaperDetailsWidget::update_similar_button() {
         similar_btn_->setText(QStringLiteral("Similar (Lexical)"));
         similar_btn_->setIcon(icon(IconId::Search, t.status_warning, 13));
         similar_btn_->setToolTip(QStringLiteral(
-            "No AI embedding stored for this paper — ranks by lexical keyword match (FTS5 BM25)"));
+            "No AI embedding stored for this document — ranks by lexical keyword match (FTS5 BM25)"));
     }
 }
 
@@ -1600,6 +1591,7 @@ void PaperDetailsWidget::refresh_link_colors() {
     if (unlocked) {
         form_layout_->setRowVisible(authors_row_widget_, true);
         form_layout_->setRowVisible(keywords_row_widget_, true);
+        form_layout_->setRowVisible(doi_row_widget_, true);
         form_layout_->setRowVisible(arxiv_row_widget_, true);
         form_layout_->setRowVisible(isbn_row_widget_, true);
     }

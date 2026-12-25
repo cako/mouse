@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
     app.setWindowIcon(win_icon);
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Bare-bones Mouse paper browser (Qt 6)"));
+    parser.setApplicationDescription(QStringLiteral("Bare-bones Mouse document browser (Qt 6)"));
     parser.addHelpOption();
     parser.addVersionOption();
 

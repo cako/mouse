@@ -259,15 +259,15 @@ std::vector<SearchCompleterPopup::Suggestion> build_search_suggestions(
             {"author:", "Filter by author name"},
             {"year:", "Publication year or range (2015..2024, >=2020)"},
             {"venue:", "Journal, conference, or short venue"},
-            {"title:", "Search inside paper titles"},
+            {"title:", "Search inside document titles"},
             {"abstract:", "Search inside abstracts"},
             {"text:", "Search inside full text"},
-            {"keyword:", "Filter by paper keyword"},
+            {"keyword:", "Filter by document keyword"},
             {"tag:", "Filter by library tag"},
             {"has:", "Check presence (pdf, tex, abstract, doi, embeddings, refs)"},
             {"is:", "Enrichment state (unresolved, pending, enriched, needs-review)"},
-            {"cites:", "Papers citing an author, title, or ID"},
-            {"cited-by:", "Papers cited by an author, title, or ID"},
+            {"cites:", "Documents citing an author, title, or ID"},
+            {"cited-by:", "Documents cited by an author, title, or ID"},
             {"doi:", "Match DOI"},
             {"arxiv:", "Match arXiv ID"},
             {"type:", "Document type (article, preprint, book, ...)"},
@@ -334,7 +334,7 @@ std::vector<SearchCompleterPopup::Suggestion> build_search_suggestions(
                 {"arxiv", "Has arXiv ID"},
                 {"embeddings", "Has semantic chunk/doc embeddings"},
                 {"refs", "Has outgoing references"},
-                {"citations", "Cited by other library papers"},
+                {"citations", "Cited by other library documents"},
             }};
             std::vector<SearchCompleterPopup::Suggestion> out;
             for (const auto& o : kHasOpts) {

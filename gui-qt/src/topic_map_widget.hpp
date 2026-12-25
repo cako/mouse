@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class QLabel;
@@ -185,7 +186,7 @@ private:
                              bool sync_groups_spin = false);
     void populate_groups_list();
     void populate_papers_list();
-    void update_action_buttons();
+    void reset_options();
     void update_status_label(double elapsed_ms);
     [[nodiscard]] TopicGroupingParams current_params() const;
 
@@ -198,6 +199,7 @@ private:
     double last_elapsed_ms_ = 0.0;
 
     int active_group_filter_ = -1;
+    std::optional<int> cached_auto_num_groups_;
     QString selected_doc_id_;
     QSet<QString> box_selected_ids_;
 
@@ -213,14 +215,13 @@ private:
     QToolButton* multi_group_btn_ = nullptr;
     QLineEdit* filter_edit_ = nullptr;
     QToolButton* fit_btn_ = nullptr;
+    QToolButton* reset_btn_ = nullptr;
     QToolButton* refresh_btn_ = nullptr;
     QLabel* status_label_ = nullptr;
 
     TopicMapCanvas* canvas_ = nullptr;
     QListWidget* groups_list_ = nullptr;
     QListWidget* papers_list_ = nullptr;
-    QPushButton* open_pdf_btn_ = nullptr;
-    QPushButton* show_in_library_btn_ = nullptr;
 };
 
 }  // namespace mouse
