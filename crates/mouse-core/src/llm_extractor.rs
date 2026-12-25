@@ -466,7 +466,7 @@ BIBLIOGRAPHY TEXT:\n\
             return Ok(Vec::new());
         }
 
-        let prompt = "You are an expert academic bibliography and citation extractor. Perform OCR on these research paper bibliography / references pages.\nExtract EVERY cited reference into a clean JSON array matching this schema:\n[\n  {\n    \"title\": \"Cited title\",\n    \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n    \"year\": 2015,\n    \"venue\": \"Cited journal or conference name\",\n    \"doi\": \"10.xxxx/... or null\",\n    \"raw_citation\": \"Unstructured citation text\"\n  }\n]";
+        let prompt = "You are an expert academic bibliography and citation extractor. Perform OCR on these research paper bibliography / references pages.\nExtract EVERY cited reference into a clean JSON array matching this schema:\n[\n  {\n    \"title\": \"Cited title\",\n    \"authors\": [{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}],\n    \"year\": 2015,\n    \"venue\": \"Cited journal or conference name\",\n    \"doi\": \"10.xxxx/... or null\",\n    \"raw_citation\": \"Unstructured citation text\"\n  }\n]\nIf none of the provided pages contain a bibliography or references section, return ONLY an empty JSON array: []";
 
         let text_part = self.post_chat_with_images(image_bytes, prompt)?;
         let clean_json = strip_code_fences(&text_part);
@@ -474,12 +474,18 @@ BIBLIOGRAPHY TEXT:\n\
         let parsed: Value = match serde_json::from_str(clean_json) {
             Ok(v) => v,
             Err(e) => {
-                if let Some(repaired) = try_repair_json_array(clean_json) {
+                if let Some(v) = extract_json_array_slice(clean_json)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                {
+                    v
+                } else if let Some(repaired) = try_repair_json_array(clean_json) {
                     serde_json::from_str(&repaired).map_err(|e2| {
                         LlmError::Json(format!(
                             "Failed to parse LLM vision JSON: {e} (repair also failed: {e2}) - Raw: {text_part}"
                         ))
                     })?
+                } else if looks_like_no_references_prose(clean_json) {
+                    return Ok(Vec::new());
                 } else {
                     return Err(LlmError::Json(format!(
                         "Failed to parse LLM vision JSON: {e} - Raw: {text_part}"
@@ -1396,6 +1402,30 @@ pub fn chunk_bibliography_text(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+/// Detects prose-only refusals/explanations where a vision model explicitly states no
+/// bibliography or references section appears in the rendered pages.
+fn looks_like_no_references_prose(s: &str) -> bool {
+    let low = s.to_lowercase();
+    (low.contains("bibliography") || low.contains("reference"))
+        && (low.contains("not appear to contain")
+            || low.contains("do not contain")
+            || low.contains("does not contain")
+            || low.contains("did not find")
+            || low.contains("no bibliography")
+            || low.contains("no references"))
+}
+
+/// Extracts the outermost `[...]` JSON array substring when a model wraps its response in prose.
+fn extract_json_array_slice(s: &str) -> Option<&str> {
+    let start = s.find('[')?;
+    let end = s.rfind(']')?;
+    if end > start {
+        Some(&s[start..=end])
+    } else {
+        None
+    }
+}
+
 /// Attempts to repair a truncated JSON array by finding the last complete object and closing the array.
 pub fn try_repair_json_array(s: &str) -> Option<String> {
     let trimmed = s.trim();
@@ -1413,6 +1443,32 @@ pub fn try_repair_json_array(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_looks_like_no_references_prose() {
+        assert!(looks_like_no_references_prose(
+            "I did not find any bibliography or references section in the provided pages."
+        ));
+        assert!(looks_like_no_references_prose(
+            "The provided images do not appear to contain any bibliography or reference lists."
+        ));
+        assert!(!looks_like_no_references_prose("Internal server error"));
+        assert!(!looks_like_no_references_prose(
+            "{\"error\": \"rate limited\"}"
+        ));
+    }
+
+    #[test]
+    fn test_extract_json_array_slice() {
+        let wrapped = "I did not find any bibliography.\n[]";
+        assert_eq!(extract_json_array_slice(wrapped), Some("[]"));
+        let wrapped_obj = "Here are the refs:\n[{\"title\": \"A\"}]\nDone.";
+        assert_eq!(
+            extract_json_array_slice(wrapped_obj),
+            Some("[{\"title\": \"A\"}]")
+        );
+        assert_eq!(extract_json_array_slice("no array here"), None);
+    }
 
     #[test]
     fn test_try_repair_json_array() {

@@ -2232,7 +2232,10 @@ impl MetadataEngine {
             }
 
             // 3. Fallback to visual OCR on tail pages if text extraction yielded nothing
-            //    (skip if text extraction already hit a rate limit / quota error)
+            //    (skip if text extraction already hit a rate limit / quota error).
+            //    Start with the last 3 pages, then step backwards in non-overlapping windows
+            //    so references placed before appendices/plates (e.g. classic Geophysics papers)
+            //    are still discovered without penalizing the common end-of-paper case.
             let hit_rate_limit = last_llm_err
                 .as_deref()
                 .map(is_rate_limit_msg)
@@ -2243,9 +2246,11 @@ impl MetadataEngine {
                     updated.title
                 );
                 let total_pages = get_pdf_page_count(&updated.file_path).unwrap_or(1);
-                let start_page = if total_pages > 3 { total_pages - 2 } else { 1 };
-                let images = render_pdf_pages_to_png(&updated.file_path, start_page, total_pages);
-                if !images.is_empty() {
+                for (start_page, end_page) in vision_fallback_page_windows(total_pages) {
+                    let images = render_pdf_pages_to_png(&updated.file_path, start_page, end_page);
+                    if images.is_empty() {
+                        continue;
+                    }
                     match llm.extract_references_from_images(&images) {
                         Ok(refs) if !refs.is_empty() => {
                             extracted_refs = refs;
@@ -2254,15 +2259,26 @@ impl MetadataEngine {
                             } else {
                                 "Gemini vision".to_string()
                             };
+                            break;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            tracing::info!(
+                                "No references found in pages {}-{} of \"{}\"; checking earlier window if available",
+                                start_page,
+                                end_page,
+                                updated.title
+                            );
+                        }
                         Err(e) => {
                             let es = e.to_string();
                             tracing::warn!(
-                                "LLM vision reference extraction failed for \"{}\": {es}",
-                                updated.title
+                                "LLM vision reference extraction failed for \"{}\" (pages {}-{}): {es}",
+                                updated.title,
+                                start_page,
+                                end_page
                             );
                             last_llm_err = Some(es);
+                            break;
                         }
                     }
                 }
@@ -2859,6 +2875,38 @@ fn render_djvu_page_to_png(path: &Path, page: usize) -> Option<Vec<u8>> {
 }
 
 /// Renders PDF (or DjVu) pages into PNG image bytes (150 DPI) using pdftoppm or ddjvu.
+/// Computes non-overlapping tail-to-earlier PDF page windows `(start_page, end_page)` (1-indexed,
+/// inclusive) for LLM vision reference extraction fallback.
+///
+/// The first window covers the last 3 pages (common case). If no references are found there (e.g.
+/// scanned PDFs where `REFERENCES` precedes appendices or figure plates), subsequent windows step
+/// backwards up to 11 trailing pages total.
+fn vision_fallback_page_windows(total_pages: usize) -> Vec<(usize, usize)> {
+    const FIRST_WINDOW: usize = 3;
+    const STEP_WINDOW: usize = 4;
+    const MAX_WINDOWS: usize = 3;
+
+    if total_pages == 0 {
+        return Vec::new();
+    }
+
+    let mut windows = Vec::new();
+    let mut end = total_pages;
+    for i in 0..MAX_WINDOWS {
+        if end == 0 {
+            break;
+        }
+        let width = if i == 0 { FIRST_WINDOW } else { STEP_WINDOW };
+        let start = end.saturating_sub(width - 1).max(1);
+        windows.push((start, end));
+        if start == 1 {
+            break;
+        }
+        end = start - 1;
+    }
+    windows
+}
+
 pub fn render_pdf_pages_to_png(path: &Path, start_page: usize, end_page: usize) -> Vec<Vec<u8>> {
     if crate::scanner::is_djvu_path(path) {
         let start = start_page.max(1);

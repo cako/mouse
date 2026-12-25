@@ -27,36 +27,14 @@ namespace {
 
 constexpr std::size_t kMaxTokens = 16;
 
-constexpr std::string_view kListAllSqlWithCreatedAt = R"sql(
-SELECT d.id,
-       d.title,
-       d.year,
-       COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
-       d.file_path,
-       d.has_et_al,
-       COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                 FROM document_authors a WHERE a.document_id = d.id), ''),
-       COALESCE(d.created_at, '')
-FROM documents d
-ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
-)sql";
-
-constexpr std::string_view kListAllSqlNoCreatedAt = R"sql(
-SELECT d.id,
-       d.title,
-       d.year,
-       COALESCE(NULLIF(d.venue_short, ''), d.venue, ''),
-       d.file_path,
-       d.has_et_al,
-       COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position)
-                 FROM document_authors a WHERE a.document_id = d.id), ''),
-       ''
-FROM documents d
-ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC
-)sql";
-
 [[nodiscard]] const char* created_at_sql_expr(const Database::SchemaCaps& caps) noexcept {
     return caps.has_created_at_col ? "COALESCE(d.created_at, '')" : "''";
+}
+
+[[nodiscard]] const char* venue_display_sql_expr(const Database::SchemaCaps& caps) noexcept {
+    return caps.has_publisher_col
+        ? "COALESCE(NULLIF(TRIM(d.venue_short), ''), NULLIF(TRIM(d.venue), ''), NULLIF(TRIM(d.publisher), ''), '')"
+        : "COALESCE(NULLIF(TRIM(d.venue_short), ''), NULLIF(TRIM(d.venue), ''), '')";
 }
 
 constexpr std::string_view kGetPaperDetailsBasicSql = R"sql(
@@ -995,8 +973,17 @@ std::string Database::build_fts_query(std::string_view raw_input, SearchField fi
 }
 
 std::expected<std::vector<Paper>, std::string> Database::list_all() const {
-    const std::string_view sql =
-        caps_.has_created_at_col ? kListAllSqlWithCreatedAt : kListAllSqlNoCreatedAt;
+    std::string sql =
+        "SELECT d.id, d.title, d.year, ";
+    sql.append(venue_display_sql_expr(caps_));
+    sql.append(
+        ", d.file_path, d.has_et_al, "
+        "COALESCE((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position) "
+        "          FROM document_authors a WHERE a.document_id = d.id), ''), ");
+    sql.append(created_at_sql_expr(caps_));
+    sql.append(
+        "\nFROM documents d\n"
+        "ORDER BY COALESCE(d.year, 0) DESC, d.title COLLATE NOCASE ASC");
     auto stmt_res = prepare_stmt(db_.get(), sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
@@ -1720,12 +1707,13 @@ std::expected<std::vector<Paper>, std::string> Database::search(std::string_view
 
         if (!combined_fts.empty()) {
             std::string sql =
-                "SELECT d.id, d.title, d.year, "
-                "COALESCE(NULLIF(d.venue_short, ''), d.venue, ''), "
-                "d.file_path, d.has_et_al, "
+                "SELECT d.id, d.title, d.year, ";
+            sql.append(venue_display_sql_expr(caps_));
+            sql.append(
+                ", d.file_path, d.has_et_al, "
                 "COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position) "
                 "                 FROM document_authors a WHERE a.document_id = d.id), ''), "
-                "         fts.authors, ''), ";
+                "         fts.authors, ''), ");
             sql.append(created_at_sql_expr(caps_));
             sql.append(
                 "\nFROM documents_fts fts\n"
@@ -1755,9 +1743,9 @@ std::expected<std::vector<Paper>, std::string> Database::search(std::string_view
 
     auto run_general = [&](bool allow_fts) -> std::expected<std::vector<Paper>, std::string> {
         std::string sql =
-            "SELECT d.id, d.title, d.year, "
-            "COALESCE(NULLIF(d.venue_short, ''), d.venue, ''), "
-            "d.file_path, d.has_et_al, ";
+            "SELECT d.id, d.title, d.year, ";
+        sql.append(venue_display_sql_expr(caps_));
+        sql.append(", d.file_path, d.has_et_al, ");
         if (caps_.has_document_authors) {
             sql.append(
                 "COALESCE(NULLIF((SELECT GROUP_CONCAT(COALESCE(NULLIF(TRIM(a.last_name), ''), TRIM(a.first_name)), ', ' ORDER BY a.position) "

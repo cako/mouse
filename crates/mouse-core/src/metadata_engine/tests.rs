@@ -891,6 +891,26 @@ fn test_extract_pdftotext_only_tags_corrupted_and_clears_on_recovery() {
 }
 
 #[test]
+fn test_vision_fallback_page_windows() {
+    assert_eq!(
+        vision_fallback_page_windows(0),
+        Vec::<(usize, usize)>::new()
+    );
+    assert_eq!(vision_fallback_page_windows(1), vec![(1, 1)]);
+    assert_eq!(vision_fallback_page_windows(3), vec![(1, 3)]);
+    assert_eq!(vision_fallback_page_windows(5), vec![(3, 5), (1, 2)]);
+    assert_eq!(
+        vision_fallback_page_windows(10),
+        vec![(8, 10), (4, 7), (1, 3)]
+    );
+    // Trorey (1970): 23 pages, REFERENCES on page 20 before Appendices I-III (pp. 20-23)
+    assert_eq!(
+        vision_fallback_page_windows(23),
+        vec![(21, 23), (17, 20), (13, 16)]
+    );
+}
+
+#[test]
 fn test_apply_openalex_s2_and_grounded_helpers() {
     use crate::llm_extractor::LlmExtractedMetadata;
     use crate::openalex::OpenAlexMetadata;

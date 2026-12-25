@@ -48,12 +48,16 @@ namespace {
     const QString raw_role = file.role.trimmed();
     const QString lower_role = raw_role.toLower();
     const QString lower_name = QFileInfo(file.path).fileName().toLower();
+    const QString ext = QFileInfo(file.path).suffix().toLower();
 
     static const QRegularExpression supp_re(
         QStringLiteral("(\\bsupp(lement(ary)?)?\\b|\\bappendix\\b|\\bsm\\b|supporting)"),
         QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression preprint_re(
         QStringLiteral("(arxiv|preprint|eprint|^\\d{4}\\.\\d{4,5}(v\\d+)?\\.pdf$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression scan_re(
+        QStringLiteral("(\\bscan(ned)?\\b|\\bocr\\b)"),
         QRegularExpression::CaseInsensitiveOption);
 
     if (lower_role.startsWith(QStringLiteral("supplementary")) || supp_re.match(lower_name).hasMatch()) {
@@ -65,6 +69,25 @@ namespace {
     if (lower_role == QStringLiteral("preprint")) {
         return QStringLiteral("Preprint");
     }
+    if (lower_role == QStringLiteral("journal") || lower_role == QStringLiteral("published")) {
+        return QStringLiteral("Journal");
+    }
+    // Preserve any existing custom role assigned in a previous merge.
+    if (!raw_role.isEmpty() && lower_role != QStringLiteral("canonical") &&
+        lower_role != QStringLiteral("primary")) {
+        return raw_role;
+    }
+    if (ext == QStringLiteral("djvu") || ext == QStringLiteral("djv")) {
+        return QStringLiteral("DjVu");
+    }
+    if (scan_re.match(lower_name).hasMatch()) {
+        return QStringLiteral("PDF Scan");
+    }
+    const bool is_source_book =
+        source_details.document_type.compare(QStringLiteral("book"), Qt::CaseInsensitive) == 0;
+    if (is_source_book) {
+        return QStringLiteral("Book");
+    }
     const bool is_source_preprint =
         source_details.document_type.compare(QStringLiteral("preprint"), Qt::CaseInsensitive) == 0;
     if (is_source_preprint && file.path == source_details.file_path) {
@@ -72,9 +95,6 @@ namespace {
     }
     if (preprint_re.match(lower_name).hasMatch()) {
         return QStringLiteral("Preprint");
-    }
-    if (lower_role == QStringLiteral("journal") || lower_role == QStringLiteral("published")) {
-        return QStringLiteral("Journal");
     }
     return QStringLiteral("Journal");
 }
@@ -170,8 +190,16 @@ void MergePapersDialog::setup_ui() {
     const QStringList role_options{
         QStringLiteral("Journal"),
         QStringLiteral("Preprint"),
+        QStringLiteral("Book"),
+        QStringLiteral("PDF Scan"),
+        QStringLiteral("DjVu"),
+        QStringLiteral("eBook"),
         QStringLiteral("Supplementary"),
         QStringLiteral("Presentation"),
+        QStringLiteral("Erratum"),
+        QStringLiteral("Thesis"),
+        QStringLiteral("Manuscript"),
+        QStringLiteral("Other"),
     };
 
     for (const Candidate& cand : candidates_) {
@@ -206,11 +234,15 @@ void MergePapersDialog::setup_ui() {
             files_table_->setItem(row, 1, src_item);
 
             auto* combo = new QComboBox(files_table_);
+            combo->setEditable(true);
+            combo->setInsertPolicy(QComboBox::NoInsert);
             combo->addItems(role_options);
             const QString initial_role = infer_initial_role(cand.details, f);
-            const int role_idx = combo->findText(initial_role);
+            const int role_idx = combo->findText(initial_role, Qt::MatchFixedString);
             if (role_idx >= 0) {
                 combo->setCurrentIndex(role_idx);
+            } else {
+                combo->setCurrentText(initial_role);
             }
             files_table_->setCellWidget(row, 2, combo);
             files_table_->setRowHeight(row, 34);
@@ -259,8 +291,9 @@ std::vector<MergeFileSpec> MergePapersDialog::final_files() const {
     std::vector<MergeFileSpec> out;
     out.reserve(file_rows_.size());
     for (const FileRow& row : file_rows_) {
-        const QString role =
-            row.role_combo != nullptr ? row.role_combo->currentText() : QStringLiteral("Journal");
+        const QString raw_role =
+            row.role_combo != nullptr ? row.role_combo->currentText().trimmed() : QString();
+        const QString role = raw_role.isEmpty() ? QStringLiteral("Other") : raw_role;
         out.push_back(MergeFileSpec{row.file_path, role});
     }
     return out;
