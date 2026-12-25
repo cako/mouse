@@ -264,7 +264,7 @@ impl IsbnClient {
     pub fn with_cache_dir(cache_dir: Option<PathBuf>) -> Self {
         let client = crate::create_blocking_http_client(
             12,
-            Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
+            Some("Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
         let google_books_api_key = find_env_var(&["GOOGLE_BOOKS_API_KEY"]);
         Self {

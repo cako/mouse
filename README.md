@@ -141,6 +141,12 @@ ctest --test-dir build --output-on-failure
 
 ---
 
+## Contributing
+
+This project is currently **not accepting contributions**. Issues, Pull Requests, Discussions, and Projects are disabled on this repository for now.
+
+---
+
 ## License
 
 [GNU AGPL v3.0 or later](./LICENSE) (selected for compatibility with MuPDF; DjVuLibre is GPL-2.0-or-later and Qt6 is LGPL-3.0 dynamically linked).

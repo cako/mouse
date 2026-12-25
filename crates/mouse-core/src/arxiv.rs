@@ -203,7 +203,7 @@ impl ArxivClient {
     pub fn new() -> Self {
         let client = crate::create_blocking_http_client(
             60,
-            Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
+            Some("Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
         Self { client }
     }

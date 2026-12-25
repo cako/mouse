@@ -791,7 +791,7 @@ void PaperReferencesWidget::start_doi_resolution(bool manual_trigger) {
     QNetworkRequest req{oa_url};
     req.setRawHeader(
         "User-Agent",
-        "Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)");
+        "Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)");
     req.setTransferTimeout(15000);
 
     const QString oa_key = oa_secret.value;
@@ -875,7 +875,7 @@ void PaperReferencesWidget::start_next_crossref_step(std::uint64_t generation) {
     QNetworkRequest req{QUrl(url_str)};
     req.setRawHeader(
         "User-Agent",
-        "Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)");
+        "Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)");
     req.setTransferTimeout(15000);
 
     QNetworkReply* reply = nam_->get(req);

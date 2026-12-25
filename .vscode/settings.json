@@ -7,5 +7,5 @@
   "rust-analyzer.check.allTargets": true,
   "rust-analyzer.cargo.allTargets": true,
   "rust-analyzer.rustfmt.extraArgs": [],
-  "cmake.sourceDirectory": "/home/cdacosta/Coding/rust/mouse/gui-qt"
+  "cmake.sourceDirectory": "${workspaceFolder}/gui-qt"
 }

@@ -16,6 +16,8 @@ version = "0.1.3"
 edition = "2021"
 authors = ["Mouse Contributors"]
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/cako/mouse"
+homepage = "https://github.com/cako/mouse"
 description = "Mouse: AI-first research paper manager and knowledge graph"
 
 [workspace.dependencies]

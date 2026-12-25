@@ -9,7 +9,6 @@ fn test_metadata_engine_three_papers() {
     let Some(sample_dir) = [
         PathBuf::from("sample_articles"),
         PathBuf::from("../../sample_articles"),
-        PathBuf::from("/home/cdacosta/Coding/rust/mouse/sample_articles"),
     ]
     .into_iter()
     .find(|p| p.exists()) else {
@@ -81,7 +80,6 @@ fn test_metadata_engine_ten_papers_with_simhash_graph() {
     let Some(sample_dir) = [
         PathBuf::from("sample_articles"),
         PathBuf::from("../../sample_articles"),
-        PathBuf::from("/home/cdacosta/Coding/rust/mouse/sample_articles"),
     ]
     .into_iter()
     .find(|p| p.exists()) else {
@@ -238,7 +236,6 @@ fn test_smart_extract_local_and_populate_identifiers() {
     let Some(sample_dir) = [
         PathBuf::from("sample_articles"),
         PathBuf::from("../../sample_articles"),
-        PathBuf::from("/home/cdacosta/Coding/rust/mouse/sample_articles"),
     ]
     .into_iter()
     .find(|p| p.exists()) else {

@@ -51,7 +51,7 @@ Specialized rules are defined in `.agents/rules/`:
 4. **[Architecture & Runtime Safety](file:///.agents/rules/architecture.md)** (`.agents/rules/architecture.md`):
    - **Async/Blocking Runtime Safety**: Never drop a Tokio runtime or block inside an async context. Use `crate::http_client::run_blocking_safe` or `std::thread::spawn` with channel notifications.
    - **Managed Library Layout**: Explicit imports **copy** into `library_dir` (`~/Mouseion` default); Inbox watching **moves** and renames files; existing files in `~/Articles` are never modified by default.
-   - **CLI Installation**: Remember to reinstall `/home/cdacosta/.cargo/bin/mouse` (`cargo install --path crates/mouse-cli --force --locked`) when testing `mouse-cli` changes from `mouse-qt`.
+   - **CLI Installation**: Remember to reinstall `~/.cargo/bin/mouse` (`cargo install --path crates/mouse-cli --force --locked`) when testing `mouse-cli` changes from `mouse-qt`.
 
 5. **[C++ / Qt6 Memory Management & Performance](file:///.agents/rules/cpp-memory-and-performance.md)** (`.agents/rules/cpp-memory-and-performance.md`):
    - **RAII & Pointer Discipline**: Wrap all C-library handles (`fz_*`, `ddjvu_*`, `sqlite3*`, `CFTypeRef`, `PCREDENTIALW`) in RAII; use `QPointer<T>` for nullable/transient/cross-widget `QObject*`s; avoid defensive `nullptr` checks on unconditionally constructed children; delete dead pointers immediately.

@@ -46,9 +46,9 @@ namespace mouse {
 namespace {
 
 constexpr const char* kDefaultUserAgent =
-    "Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)";
+    "Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)";
 constexpr const char* kArxivUserAgent =
-    "MouseAcademicClient/0.1 (https://github.com/cdacosta/mouse; "
+    "MouseAcademicClient/0.1 (https://github.com/cako/mouse; "
     "mailto:mouse-app@users.noreply.github.com)";
 constexpr std::chrono::milliseconds kArxivMinSpacing{3000};
 constexpr std::uint64_t kBucketArxiv = 1;

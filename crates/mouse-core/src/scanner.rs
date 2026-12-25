@@ -55,11 +55,7 @@ impl LibraryScanner {
 
     /// Path to sample_articles dataset directory
     pub fn sample_articles_path() -> PathBuf {
-        for dir in [
-            "sample_articles",
-            "../../sample_articles",
-            "/home/cdacosta/Coding/rust/mouse/sample_articles",
-        ] {
+        for dir in ["sample_articles", "../../sample_articles"] {
             let candidate = PathBuf::from(dir);
             if candidate.exists() {
                 return candidate;

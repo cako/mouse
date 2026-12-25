@@ -396,9 +396,12 @@ Here is appendix text that should NOT be part of the bibliography snippet.
 
 #[test]
 fn test_alkhalifah_tsvankin_authors() {
-    let path = std::path::Path::new("/home/cdacosta/Articles/Alkhalifah, Tsvankin/1995/Alkhalifah, Tsvankin - 1995 - Velocity analysis for transversely isotropic media.pdf");
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let path = home.join("Articles/Alkhalifah, Tsvankin/1995/Alkhalifah, Tsvankin - 1995 - Velocity analysis for transversely isotropic media.pdf");
     if path.exists() {
-        let doc = smart_extract_local(path);
+        let doc = smart_extract_local(&path);
         assert_eq!(
             doc.title,
             "Velocity analysis for transversely isotropic media"
@@ -756,8 +759,11 @@ fn test_book_filename_fallback_and_toc_index_snippets() {
 
 #[test]
 fn test_book_real_sample_extraction_if_present() {
-    let sample_pdf = std::path::PathBuf::from(
-        "/home/cdacosta/Books/Mathematics/Analysis/Bridges, Douglas S.; Vîţa, Luminiţa Simona - Techniques of Constructive Analysis - 9780387336466.pdf",
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let sample_pdf = home.join(
+        "Books/Mathematics/Analysis/Bridges, Douglas S.; Vîţa, Luminiţa Simona - Techniques of Constructive Analysis - 9780387336466.pdf",
     );
     if sample_pdf.exists() {
         let doc = smart_extract_local(&sample_pdf);

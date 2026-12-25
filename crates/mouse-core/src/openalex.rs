@@ -85,7 +85,7 @@ impl OpenAlexClient {
     pub fn with_api_key(api_key: Option<String>) -> Self {
         let client = crate::create_blocking_http_client(
             12,
-            Some("Mouse/0.1 (https://github.com/cdacosta/mouse; mailto:mouse-app@users.noreply.github.com)"),
+            Some("Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
         Self { client, api_key }
     }
