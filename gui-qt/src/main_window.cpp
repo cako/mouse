@@ -23,6 +23,7 @@
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFile>
@@ -697,11 +698,14 @@ void MainWindow::setup_ui() {
     banner_vbox->addWidget(ai_answer_label_);
     relation_banner_->hide();
 
-    main_splitter_ = new QSplitter(Qt::Horizontal, library_page_);
+    library_dock_host_ = new QMainWindow(library_page_);
+    library_dock_host_->setWindowFlags(Qt::Widget);
+    library_dock_host_->setDockNestingEnabled(true);
+    library_dock_host_->setObjectName(QStringLiteral("libraryDockHost"));
 
     model_ = new PaperTableModel(this);
 
-    table_view_ = new QTableView(main_splitter_);
+    table_view_ = new QTableView(library_dock_host_);
     table_view_->setModel(model_);
     table_view_->setItemDelegate(new PaperItemDelegate(table_view_));
     table_view_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -743,17 +747,30 @@ void MainWindow::setup_ui() {
     header->setSortIndicator(PaperTableModel::ColAdded, Qt::DescendingOrder);
     header->setSortIndicatorShown(true);
 
-    right_splitter_ = new QSplitter(Qt::Vertical, main_splitter_);
+    library_dock_host_->setCentralWidget(table_view_);
 
-    inspector_tabs_ = new QTabWidget(right_splitter_);
+    inspector_dock_ = new QDockWidget(QStringLiteral("Inspector"), library_dock_host_);
+    inspector_dock_->setObjectName(QStringLiteral("libraryInspectorDock"));
+    inspector_dock_->setAllowedAreas(Qt::AllDockWidgetAreas);
+    inspector_dock_->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+
+    inspector_tabs_ = new QTabWidget(inspector_dock_);
     inspector_tabs_->setObjectName(QStringLiteral("inspectorTabs"));
     details_widget_ = new PaperDetailsWidget(inspector_tabs_);
+    details_widget_->set_doi_resolver(settings_.doi_resolver);
     references_widget_ = new PaperReferencesWidget(inspector_tabs_);
     references_widget_->set_database_path(db_path_);
+    references_widget_->set_doi_resolver(settings_.doi_resolver);
     inspector_tabs_->addTab(details_widget_, QStringLiteral("Details"));
     inspector_tabs_->addTab(references_widget_, QStringLiteral("References"));
+    inspector_dock_->setWidget(inspector_tabs_);
 
-    thumbnail_widget_ = new PdfThumbnailWidget(right_splitter_);
+    thumbnail_dock_ = new QDockWidget(QStringLiteral("Preview"), library_dock_host_);
+    thumbnail_dock_->setObjectName(QStringLiteral("libraryPreviewDock"));
+    thumbnail_dock_->setAllowedAreas(Qt::AllDockWidgetAreas);
+    thumbnail_dock_->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+
+    thumbnail_widget_ = new PdfThumbnailWidget(thumbnail_dock_);
     connect(thumbnail_widget_, &PdfThumbnailWidget::file_activated, this,
             [this](const QString& doc_id, const QString& path, const QString& role) {
                 QString title = doc_id;
@@ -769,30 +786,17 @@ void MainWindow::setup_ui() {
                                         title + QStringLiteral(" [") + role + QLatin1Char(']'),
                                         path, true);
             });
+    thumbnail_dock_->setWidget(thumbnail_widget_);
 
-    right_splitter_->addWidget(inspector_tabs_);
-    right_splitter_->addWidget(thumbnail_widget_);
-    right_splitter_->setStretchFactor(0, 1);
-    right_splitter_->setStretchFactor(1, 0);
-    right_splitter_->setSizes({370, 360});
-
-    main_splitter_->addWidget(table_view_);
-    main_splitter_->addWidget(right_splitter_);
-    main_splitter_->setStretchFactor(0, 1);
-    main_splitter_->setStretchFactor(1, 0);
-    main_splitter_->setSizes({860, 410});
-
-    if (QSplitterHandle* main_handle = main_splitter_->handle(1)) {
-        main_handle->installEventFilter(this);
-    }
-    if (QSplitterHandle* right_handle = right_splitter_->handle(1)) {
-        right_handle->installEventFilter(this);
-    }
+    library_dock_host_->addDockWidget(Qt::RightDockWidgetArea, inspector_dock_);
+    library_dock_host_->splitDockWidget(inspector_dock_, thumbnail_dock_, Qt::Vertical);
+    library_dock_host_->resizeDocks({inspector_dock_, thumbnail_dock_}, {370, 360}, Qt::Vertical);
+    library_dock_host_->resizeDocks({inspector_dock_}, {410}, Qt::Horizontal);
 
     layout->addWidget(search_row_wrap);
     layout->addWidget(chip_bar_);
     layout->addWidget(relation_banner_);
-    layout->addWidget(main_splitter_, 1);
+    layout->addWidget(library_dock_host_, 1);
 
     setAcceptDrops(true);
     import_reload_timer_ = new QTimer(this);
@@ -967,10 +971,14 @@ void MainWindow::setup_ui() {
                     schedule_layout_save();
                 }
             });
-    connect(main_splitter_, &QSplitter::splitterMoved, this,
-            [this](int, int) { schedule_layout_save(); });
-    connect(right_splitter_, &QSplitter::splitterMoved, this,
-            [this](int, int) { schedule_layout_save(); });
+    connect(inspector_dock_, &QDockWidget::dockLocationChanged, this,
+            [this](Qt::DockWidgetArea) { schedule_layout_save(); });
+    connect(inspector_dock_, &QDockWidget::topLevelChanged, this,
+            [this](bool) { schedule_layout_save(); });
+    connect(thumbnail_dock_, &QDockWidget::dockLocationChanged, this,
+            [this](Qt::DockWidgetArea) { schedule_layout_save(); });
+    connect(thumbnail_dock_, &QDockWidget::topLevelChanged, this,
+            [this](bool) { schedule_layout_save(); });
 
     connect(search_edit_, &QLineEdit::textEdited, this, [this](const QString& text) {
         focus_table_on_search_done_ = false;
@@ -1764,11 +1772,17 @@ void MainWindow::restore_layout() {
         }
     }
 
-    if (settings_.main_splitter.size() == 2) {
-        main_splitter_->setSizes({settings_.main_splitter[0], settings_.main_splitter[1]});
-    }
-    if (settings_.right_splitter.size() == 2) {
-        right_splitter_->setSizes({settings_.right_splitter[0], settings_.right_splitter[1]});
+    if (library_dock_host_ != nullptr) {
+        if (!settings_.library_dock_state.isEmpty()) {
+            library_dock_host_->restoreState(settings_.library_dock_state);
+        } else if (inspector_dock_ != nullptr && thumbnail_dock_ != nullptr &&
+                   settings_.main_splitter.size() == 2 && settings_.right_splitter.size() == 2) {
+            library_dock_host_->resizeDocks({inspector_dock_}, {settings_.main_splitter[1]},
+                                            Qt::Horizontal);
+            library_dock_host_->resizeDocks({inspector_dock_, thumbnail_dock_},
+                                            {settings_.right_splitter[0], settings_.right_splitter[1]},
+                                            Qt::Vertical);
+        }
     }
 }
 
@@ -1822,14 +1836,8 @@ void MainWindow::capture_layout_into_settings() {
         settings_.column_widths.push_back(std::max(32, table_view_->columnWidth(col)));
     }
 
-    const QList<int> main_sizes = main_splitter_->sizes();
-    if (main_sizes.size() == 2 && main_sizes[0] > 0 && main_sizes[1] > 0) {
-        settings_.main_splitter = {main_sizes[0], main_sizes[1]};
-    }
-
-    const QList<int> right_sizes = right_splitter_->sizes();
-    if (right_sizes.size() == 2 && right_sizes[0] > 0 && right_sizes[1] > 0) {
-        settings_.right_splitter = {right_sizes[0], right_sizes[1]};
+    if (library_dock_host_ != nullptr) {
+        settings_.library_dock_state = library_dock_host_->saveState();
     }
 
     settings_.open_pdf_tabs.clear();
@@ -2471,22 +2479,6 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             !filter_popover_->isAncestorOf(w) && w != add_filter_btn_ &&
             !add_filter_btn_->isAncestorOf(w)) {
             filter_popover_->close_popover();
-        }
-    }
-    if ((main_splitter_ != nullptr && watched == main_splitter_->handle(1)) ||
-        (right_splitter_ != nullptr && watched == right_splitter_->handle(1))) {
-        if (event->type() == QEvent::MouseButtonPress) {
-            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
-            if (mouse_ev->button() == Qt::LeftButton) {
-                details_widget_->set_live_resize_active(true);
-                thumbnail_widget_->set_live_resize_active(true);
-            }
-        } else if (event->type() == QEvent::MouseButtonRelease) {
-            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
-            if (mouse_ev->button() == Qt::LeftButton) {
-                details_widget_->set_live_resize_active(false);
-                thumbnail_widget_->set_live_resize_active(false);
-            }
         }
     }
     if (watched == search_edit_ && event->type() == QEvent::FocusOut) {
@@ -3375,7 +3367,7 @@ void MainWindow::copy_citation_for_row(int row, CitationFormat fmt) {
     if (!details_res || !details_res->has_value()) {
         return;
     }
-    const QString formatted = format_citation(**details_res, fmt);
+    const QString formatted = format_citation(**details_res, fmt, settings_.doi_resolver);
     QApplication::clipboard()->setText(formatted);
     statusBar()->showMessage(
         QStringLiteral("Copied %1 citation").arg(citation_format_label(fmt)), 2500);
@@ -3389,7 +3381,8 @@ void MainWindow::copy_citation_for_current(CitationFormat fmt) {
         if (const auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
             auto details_res = db_->get_paper_details(pdf_tab->doc_id().section(QStringLiteral("::"), 0, 0).toUtf8().toStdString());
             if (details_res && details_res->has_value()) {
-                QApplication::clipboard()->setText(format_citation(**details_res, fmt));
+                QApplication::clipboard()->setText(
+                    format_citation(**details_res, fmt, settings_.doi_resolver));
                 statusBar()->showMessage(
                     QStringLiteral("Copied %1 citation").arg(citation_format_label(fmt)), 2500);
                 return;
@@ -3398,7 +3391,7 @@ void MainWindow::copy_citation_for_current(CitationFormat fmt) {
     }
 
     if (const auto& cached = details_widget_->current_details()) {
-        QApplication::clipboard()->setText(format_citation(*cached, fmt));
+        QApplication::clipboard()->setText(format_citation(*cached, fmt, settings_.doi_resolver));
         statusBar()->showMessage(
             QStringLiteral("Copied %1 citation").arg(citation_format_label(fmt)), 2500);
         return;
@@ -4064,11 +4057,24 @@ void MainWindow::toggle_filter_popover() {
         add_filter_btn_, search_edit_->text().toUtf8().toStdString());
 }
 
+void MainWindow::set_doi_resolver(const QString& resolver) {
+    const QString normalized = normalize_doi_resolver(resolver);
+    settings_.doi_resolver = normalized;
+    if (details_widget_ != nullptr) {
+        details_widget_->set_doi_resolver(normalized);
+    }
+    if (references_widget_ != nullptr) {
+        references_widget_->set_doi_resolver(normalized);
+    }
+    persist_settings();
+}
+
 void MainWindow::open_settings_dialog() {
     const QString prev_theme_id = settings_.theme_id;
     const int prev_zoom_level = settings_.zoom_level;
     const PdfOpenMode prev_pdf_open_mode = settings_.pdf_open_mode;
     const PdfColorMode prev_pdf_color_mode = settings_.pdf_color_mode;
+    const QString prev_doi_resolver = settings_.doi_resolver;
 
     SettingsDialog dialog(settings_, this);
     connect(&dialog, &SettingsDialog::theme_id_selected, this, &MainWindow::set_theme_id);
@@ -4085,7 +4091,9 @@ void MainWindow::open_settings_dialog() {
     connect(&dialog, &SettingsDialog::pdf_open_mode_changed, this, &MainWindow::set_pdf_open_mode);
     connect(&dialog, &SettingsDialog::pdf_color_mode_changed, this,
             [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });
+    connect(&dialog, &SettingsDialog::doi_resolver_changed, this, &MainWindow::set_doi_resolver);
     if (dialog.exec() == QDialog::Accepted) {
+        set_doi_resolver(dialog.doi_resolver());
         if (import_activity_ != nullptr) {
             import_activity_->reload_inbox_watcher();
             import_activity_->refresh_action_states();
@@ -4103,6 +4111,9 @@ void MainWindow::open_settings_dialog() {
         }
         if (settings_.pdf_color_mode != prev_pdf_color_mode) {
             set_pdf_color_mode(prev_pdf_color_mode, false);
+        }
+        if (settings_.doi_resolver != prev_doi_resolver) {
+            set_doi_resolver(prev_doi_resolver);
         }
     }
 }

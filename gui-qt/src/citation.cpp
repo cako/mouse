@@ -1,4 +1,5 @@
 #include "citation.hpp"
+#include "settings.hpp"
 
 #include <QChar>
 #include <QStringList>
@@ -196,7 +197,7 @@ namespace {
     return QStringLiteral("@%1{%2,\n%3\n}").arg(entry_type, key, fields.join(QStringLiteral(",\n")));
 }
 
-[[nodiscard]] QString format_apa(const PaperDetails& details) {
+[[nodiscard]] QString format_apa(const PaperDetails& details, const QString& doi_resolver) {
     QStringList parts;
 
     if (!details.authors.empty()) {
@@ -251,10 +252,7 @@ namespace {
     const QString doi = details.doi.trimmed();
     const QString arxiv = details.arxiv_id.trimmed();
     if (!doi.isEmpty()) {
-        const QString doi_url = doi.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
-                                    ? doi
-                                    : (QStringLiteral("https://doi.org/") + doi);
-        parts.append(doi_url);
+        parts.append(resolve_doi_url(doi, doi_resolver));
     } else if (!arxiv.isEmpty()) {
         parts.append(QStringLiteral("arXiv:%1").arg(arxiv));
     }
@@ -351,12 +349,14 @@ QString make_bibtex_key(const PaperDetails& details) {
     return QStringLiteral("paper") + details.id.left(8);
 }
 
-QString format_citation(const PaperDetails& details, CitationFormat format) {
+QString format_citation(const PaperDetails& details,
+                        CitationFormat format,
+                        const QString& doi_resolver) {
     switch (format) {
         case CitationFormat::BibTeX:
             return format_bibtex(details);
         case CitationFormat::Apa:
-            return format_apa(details);
+            return format_apa(details, doi_resolver);
         case CitationFormat::Ieee:
             return format_ieee(details);
     }

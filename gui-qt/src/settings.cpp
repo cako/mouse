@@ -163,6 +163,34 @@ PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept {
     return PdfZoomMode::FitContent;
 }
 
+QString normalize_doi_resolver(const QString& raw) {
+    QString cleaned = raw.trimmed();
+    if (cleaned.isEmpty()) {
+        return QString::fromLatin1(AppSettings::kDefaultDoiResolver);
+    }
+    if (!cleaned.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
+        !cleaned.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+        cleaned.prepend(QStringLiteral("https://"));
+    }
+    if (!cleaned.endsWith(QLatin1Char('/')) && !cleaned.endsWith(QLatin1Char('=')) &&
+        !cleaned.endsWith(QLatin1Char('?'))) {
+        cleaned.append(QLatin1Char('/'));
+    }
+    return cleaned;
+}
+
+QString resolve_doi_url(const QString& doi, const QString& resolver) {
+    const QString trimmed = doi.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    if (trimmed.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
+        trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+        return trimmed;
+    }
+    return normalize_doi_resolver(resolver) + trimmed;
+}
+
 AppSettings load_settings(const std::filesystem::path& path) {
     AppSettings settings;
     const QString qpath = QString::fromStdString(path.string());
@@ -183,6 +211,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
     }
     if (obj.contains(QStringLiteral("theme_id")) && obj.value(QStringLiteral("theme_id")).isString()) {
         settings.theme_id = obj.value(QStringLiteral("theme_id")).toString().trimmed();
+    }
+    if (obj.value(QStringLiteral("doi_resolver")).isString()) {
+        settings.doi_resolver =
+            normalize_doi_resolver(obj.value(QStringLiteral("doi_resolver")).toString());
     }
     if (obj.contains(QStringLiteral("pdf_open_mode")) &&
         obj.value(QStringLiteral("pdf_open_mode")).isString()) {
@@ -239,6 +271,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
     settings.column_widths = read_int_array(obj, "column_widths", kMaxSavedSizes);
     settings.main_splitter = read_int_array(obj, "main_splitter", kMaxSavedSizes);
     settings.right_splitter = read_int_array(obj, "right_splitter", kMaxSavedSizes);
+    if (obj.value(QStringLiteral("library_dock_state")).isString()) {
+        settings.library_dock_state =
+            QByteArray::fromBase64(obj.value(QStringLiteral("library_dock_state")).toString().toLatin1());
+    }
 
     if (obj.value(QStringLiteral("pdf_positions")).isObject()) {
         const QJsonObject pos_obj = obj.value(QStringLiteral("pdf_positions")).toObject();
@@ -315,6 +351,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     if (!settings.theme_id.isEmpty()) {
         obj.insert(QStringLiteral("theme_id"), settings.theme_id);
     }
+    obj.insert(QStringLiteral("doi_resolver"), normalize_doi_resolver(settings.doi_resolver));
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
     obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);
@@ -346,6 +383,10 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     write_int_array(obj, "column_widths", settings.column_widths);
     write_int_array(obj, "main_splitter", settings.main_splitter);
     write_int_array(obj, "right_splitter", settings.right_splitter);
+    if (!settings.library_dock_state.isEmpty()) {
+        obj.insert(QStringLiteral("library_dock_state"),
+                   QString::fromLatin1(settings.library_dock_state.toBase64()));
+    }
 
     if (!settings.pdf_positions.empty()) {
         QJsonObject pos_obj;

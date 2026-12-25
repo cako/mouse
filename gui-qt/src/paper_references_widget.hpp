@@ -34,6 +34,7 @@ public:
     ~PaperReferencesWidget() override;
 
     void set_database_path(std::filesystem::path db_path);
+    void set_doi_resolver(const QString& resolver);
     void set_references(std::vector<PaperReference> refs);
     void clear();
     void apply_font(const QFont& base_font);
@@ -76,6 +77,7 @@ private:
     QTimer* crossref_step_timer_ = nullptr;
 
     std::filesystem::path db_path_;
+    QString doi_resolver_;
     std::vector<PaperReference> references_;
     std::vector<QString> pending_crossref_dois_;
     QSet<QString> attempted_dois_;

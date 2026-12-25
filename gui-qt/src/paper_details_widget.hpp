@@ -38,6 +38,7 @@ public:
     void clear();
     void apply_font(const QFont& base_font);
     void set_live_resize_active(bool active);
+    void set_doi_resolver(const QString& resolver);
     void set_doi_fetching(bool fetching);
     void set_arxiv_fetching(bool fetching);
     void set_isbn_fetching(bool fetching);
@@ -170,6 +171,7 @@ private:
     QFont current_font_;
     QString current_file_path_;
     QString saved_doi_;
+    QString doi_resolver_;
     QString saved_arxiv_id_;
     QString saved_isbn_;
     std::optional<PaperDetails> current_details_;

@@ -56,6 +56,12 @@ std::filesystem::path SettingsDialog::default_config_path() {
     return std::filesystem::path(home.toStdString()) / ".mouse" / "config.json";
 }
 
+QString SettingsDialog::doi_resolver() const {
+    return doi_resolver_edit_ != nullptr
+               ? normalize_doi_resolver(doi_resolver_edit_->text())
+               : QString::fromLatin1(AppSettings::kDefaultDoiResolver);
+}
+
 void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -282,6 +288,30 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
         }
     });
     form->addRow(QStringLiteral("PDF Reading Tone:"), color_mode_combo_);
+
+    auto* resolver_row = new QHBoxLayout();
+    doi_resolver_edit_ = new QLineEdit(page);
+    doi_resolver_edit_->setPlaceholderText(QString::fromLatin1(AppSettings::kDefaultDoiResolver));
+    doi_resolver_edit_->setText(current_settings.doi_resolver);
+    doi_resolver_edit_->setToolTip(
+        QStringLiteral("Base URL prepended when opening or citing DOIs (e.g. "
+                       "https://dx.doi.org/ or https://doi.org/)."));
+    connect(doi_resolver_edit_, &QLineEdit::editingFinished, this, [this]() {
+        const QString normalized = normalize_doi_resolver(doi_resolver_edit_->text());
+        if (doi_resolver_edit_->text() != normalized) {
+            doi_resolver_edit_->setText(normalized);
+        }
+        emit doi_resolver_changed(normalized);
+    });
+    auto* reset_resolver_btn = new QPushButton(QStringLiteral("Reset"), page);
+    connect(reset_resolver_btn, &QPushButton::clicked, this, [this]() {
+        const QString def = QString::fromLatin1(AppSettings::kDefaultDoiResolver);
+        doi_resolver_edit_->setText(def);
+        emit doi_resolver_changed(def);
+    });
+    resolver_row->addWidget(doi_resolver_edit_, 1);
+    resolver_row->addWidget(reset_resolver_btn);
+    form->addRow(QStringLiteral("DOI Resolver:"), resolver_row);
 
     vbox->addLayout(form);
     vbox->addStretch(1);

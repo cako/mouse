@@ -32,6 +32,7 @@ struct TempDir {
 void test_factory_defaults() {
     const mouse::AppSettings defaults;
     assert(defaults.theme == mouse::ThemeMode::System);
+    assert(defaults.doi_resolver == QStringLiteral("https://dx.doi.org/"));
     assert(defaults.pdf_open_mode == mouse::PdfOpenMode::InApp);
     assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitContent);
     assert(defaults.pdf_zoom_factor == 1.0);
@@ -54,6 +55,7 @@ void test_round_trip_and_clamping() {
     mouse::AppSettings s;
     s.theme = mouse::ThemeMode::Dark;
     s.theme_id = QStringLiteral("warm_dark");
+    s.doi_resolver = QStringLiteral("doi.org");
     s.pdf_open_mode = mouse::PdfOpenMode::External;
     s.pdf_color_mode = mouse::PdfColorMode::Sepia;
     s.pdf_outline_visible = true;
@@ -71,6 +73,7 @@ void test_round_trip_and_clamping() {
     const auto loaded = mouse::load_settings(cfg_path);
     assert(loaded.theme == mouse::ThemeMode::Dark);
     assert(loaded.theme_id == QStringLiteral("warm_dark"));
+    assert(loaded.doi_resolver == QStringLiteral("https://doi.org/"));
     assert(loaded.pdf_open_mode == mouse::PdfOpenMode::External);
     assert(loaded.pdf_color_mode == mouse::PdfColorMode::Sepia);
     assert(loaded.pdf_outline_visible);
@@ -123,6 +126,17 @@ void test_corrupt_json_falls_back_to_defaults() {
         std::ofstream out(bad_path);
         out << "{ not valid json !!!";
     }
+    assert(mouse::normalize_doi_resolver(QStringLiteral("")) ==
+           QStringLiteral("https://dx.doi.org/"));
+    assert(mouse::normalize_doi_resolver(QStringLiteral("dx.doi.org")) ==
+           QStringLiteral("https://dx.doi.org/"));
+    assert(mouse::resolve_doi_url(QStringLiteral("10.1000/182")) ==
+           QStringLiteral("https://dx.doi.org/10.1000/182"));
+    assert(mouse::resolve_doi_url(QStringLiteral("10.1000/182"), QStringLiteral("https://doi.org/")) ==
+           QStringLiteral("https://doi.org/10.1000/182"));
+    assert(mouse::resolve_doi_url(QStringLiteral("https://example.org/10.1000/182")) ==
+           QStringLiteral("https://example.org/10.1000/182"));
+
     const auto loaded = mouse::load_settings(bad_path);
     assert(loaded.theme == mouse::ThemeMode::System);
     assert(loaded.zoom_level == 0);
@@ -143,6 +157,7 @@ void test_window_geometry_and_layout() {
     s.column_widths = {80, 520, 210, 170};
     s.main_splitter = {980, 440};
     s.right_splitter = {420, 460};
+    s.library_dock_state = QByteArray("dock-state-bytes");
     assert(mouse::save_settings(cfg_path, s));
 
     const auto loaded = mouse::load_settings(cfg_path);
@@ -156,6 +171,7 @@ void test_window_geometry_and_layout() {
     assert((loaded.column_widths == std::vector<int>{80, 520, 210, 170}));
     assert((loaded.main_splitter == std::vector<int>{980, 440}));
     assert((loaded.right_splitter == std::vector<int>{420, 460}));
+    assert(loaded.library_dock_state == QByteArray("dock-state-bytes"));
 
     // Tiny invalid dimensions are ignored while theme/zoom remain intact.
     const auto tiny_path = dir.path / "tiny.json";

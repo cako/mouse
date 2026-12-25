@@ -1,6 +1,7 @@
 #include "paper_details_widget.hpp"
 #include "crossref.hpp"
 #include "icons.hpp"
+#include "settings.hpp"
 #include "theme.hpp"
 
 #include <QApplication>
@@ -957,10 +958,7 @@ void PaperDetailsWidget::restore_read_only_rows() {
         doi_val_->setToolTip(
             QStringLiteral("No DOI recorded — click lock icon to edit metadata"));
     } else {
-        const QString doi_url =
-            saved_doi_.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
-                ? saved_doi_
-                : QStringLiteral("https://doi.org/") + saved_doi_;
+        const QString doi_url = resolve_doi_url(saved_doi_, doi_resolver_);
         doi_val_->setEnabled(true);
         doi_val_->setTextFormat(Qt::RichText);
         doi_val_->setText(styled_link_html(doi_url, saved_doi_));
@@ -1589,11 +1587,9 @@ void PaperDetailsWidget::refresh_link_colors() {
             styled_link_html(arxiv_url, QStringLiteral("arXiv:%1").arg(saved_arxiv_id_)));
     }
     if (!unlocked && !saved_doi_.isEmpty()) {
-        const QString doi_url =
-            saved_doi_.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
-                ? saved_doi_
-                : QStringLiteral("https://doi.org/") + saved_doi_;
+        const QString doi_url = resolve_doi_url(saved_doi_, doi_resolver_);
         doi_val_->setText(styled_link_html(doi_url, saved_doi_));
+        doi_val_->setToolTip(doi_url);
     }
     if (!current_snippets_.empty()) {
         render_snippets();
@@ -1606,6 +1602,19 @@ void PaperDetailsWidget::refresh_link_colors() {
     }
     content_dirty_ = true;
     sync_content_geometry(true);
+}
+
+void PaperDetailsWidget::set_doi_resolver(const QString& resolver) {
+    const QString normalized = normalize_doi_resolver(resolver);
+    if (doi_resolver_ == normalized) {
+        return;
+    }
+    doi_resolver_ = normalized;
+    if (!is_edit_unlocked() && !saved_doi_.isEmpty() && doi_val_ != nullptr) {
+        const QString doi_url = resolve_doi_url(saved_doi_, doi_resolver_);
+        doi_val_->setText(styled_link_html(doi_url, saved_doi_));
+        doi_val_->setToolTip(doi_url);
+    }
 }
 
 void PaperDetailsWidget::refresh_doi_icons() {

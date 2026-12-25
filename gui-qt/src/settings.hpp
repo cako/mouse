@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QString>
 #include <filesystem>
 #include <optional>
@@ -57,9 +58,11 @@ struct AppSettings {
     static constexpr int kMinZoomLevel = -5;
     static constexpr int kMaxZoomLevel = 16;
     static constexpr int kFactoryZoomLevel = 0;
+    static constexpr const char* kDefaultDoiResolver = "https://dx.doi.org/";
 
     ThemeMode theme = ThemeMode::System;
     QString theme_id;
+    QString doi_resolver = QString::fromLatin1(kDefaultDoiResolver);
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Normal;
     bool pdf_outline_visible = false;
@@ -70,6 +73,7 @@ struct AppSettings {
     std::vector<int> column_widths;
     std::vector<int> main_splitter;
     std::vector<int> right_splitter;
+    QByteArray library_dock_state;
     std::unordered_map<std::string, PdfReadingState> pdf_positions;
     std::vector<SavedPdfTab> open_pdf_tabs;
     int active_tab_index = 0;
@@ -84,6 +88,8 @@ struct AppSettings {
 [[nodiscard]] PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept;
 [[nodiscard]] QString pdf_zoom_mode_to_string(PdfZoomMode mode);
 [[nodiscard]] PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept;
+[[nodiscard]] QString normalize_doi_resolver(const QString& raw);
+[[nodiscard]] QString resolve_doi_url(const QString& doi, const QString& resolver = {});
 [[nodiscard]] AppSettings load_settings(const std::filesystem::path& path);
 [[nodiscard]] bool save_settings(const std::filesystem::path& path, const AppSettings& settings);
 

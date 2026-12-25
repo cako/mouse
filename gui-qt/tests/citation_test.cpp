@@ -38,7 +38,11 @@ void test_bibtex_key_and_formats() {
     const QString apa = mouse::format_citation(d, mouse::CitationFormat::Apa);
     assert(apa.contains(QStringLiteral("Smith, J., Chan, W., et al.")));
     assert(apa.contains(QStringLiteral("(2022).")));
-    assert(apa.contains(QStringLiteral("https://doi.org/10.1190/geo2022-0001")));
+    assert(apa.contains(QStringLiteral("https://dx.doi.org/10.1190/geo2022-0001")));
+
+    const QString apa_custom =
+        mouse::format_citation(d, mouse::CitationFormat::Apa, QStringLiteral("doi.org"));
+    assert(apa_custom.contains(QStringLiteral("https://doi.org/10.1190/geo2022-0001")));
 
     const QString ieee = mouse::format_citation(d, mouse::CitationFormat::Ieee);
     assert(ieee.contains(QStringLiteral("J. Smith, W. Chan et al.")));

@@ -1124,6 +1124,7 @@ QDockWidget::title {
     border-bottom: 1px solid @border_subtle@;
     border-top: 1px solid @border_subtle@;
 }
+QMainWindow#libraryDockHost::separator,
 QMainWindow#topicMapDockHost::separator {
     background-color: @border_subtle@;
     width: 1px;

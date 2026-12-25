@@ -474,6 +474,24 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                         embed_pending();
                     }
                 }
+                if (exit_status == QProcess::NormalExit && exit_code == 0 && !running_ &&
+                    !bg_running_ && !pending_bg_embed_ && !pending_inbox_sync_ &&
+                    pending_embed_count_ == 0 && !rows_.isEmpty()) {
+                    bool has_unembedded_active = false;
+                    bool has_embedded = false;
+                    for (auto it = rows_.cbegin(); it != rows_.cend(); ++it) {
+                        if (it->stage == Stage::Embedded) {
+                            has_embedded = true;
+                        } else if (it->stage == Stage::Queued || it->stage == Stage::Added ||
+                                   it->stage == Stage::Enriched ||
+                                   it->stage == Stage::NeedsReview) {
+                            has_unembedded_active = true;
+                        }
+                    }
+                    if (has_embedded && !has_unembedded_active) {
+                        setVisible(false);
+                    }
+                }
             });
     connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
         const bool was_quiet = quiet_run_;
@@ -532,8 +550,9 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
                 const QString err = bg_process_ != nullptr
                                         ? QString::fromUtf8(bg_process_->readAllStandardError()).trimmed()
                                         : QString();
+                const bool ok = (exit_status == QProcess::NormalExit && exit_code == 0);
                 finish_bg_cli();
-                if (exit_status == QProcess::NormalExit && exit_code == 0) {
+                if (ok) {
                     emit status_message(QStringLiteral("%1 finished.").arg(task_label));
                 } else {
                     emit status_message(
@@ -547,6 +566,10 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
                     if (pending_embed_count_ > 0 && has_embedding_key_) {
                         embed_pending();
                     }
+                }
+                if (ok && !running_ && !bg_running_ && !pending_bg_embed_ &&
+                    !pending_inbox_sync_ && pending_embed_count_ == 0) {
+                    setVisible(false);
                 }
             });
     connect(bg_process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {

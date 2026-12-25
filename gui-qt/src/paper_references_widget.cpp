@@ -2,6 +2,7 @@
 #include "database.hpp"
 #include "icons.hpp"
 #include "secret_store.hpp"
+#include "settings.hpp"
 #include "theme.hpp"
 
 #include <QAbstractItemView>
@@ -528,7 +529,7 @@ void PaperReferencesWidget::activate_item(QTreeWidgetItem* item) {
     }
     const QString ref_doi = effective_ref_doi(*ref);
     if (!ref_doi.isEmpty()) {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://doi.org/") + ref_doi));
+        QDesktopServices::openUrl(QUrl(resolve_doi_url(ref_doi, doi_resolver_)));
         return;
     }
     if (!ref->arxiv_id.isEmpty()) {
@@ -594,7 +595,7 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
     } else if (chosen == open_ext_act) {
         emit open_paper_external_requested(ref->resolved_document_id);
     } else if (chosen == open_doi_act) {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://doi.org/") + ref_doi));
+        QDesktopServices::openUrl(QUrl(resolve_doi_url(ref_doi, doi_resolver_)));
     } else if (chosen == copy_doi_act) {
         QApplication::clipboard()->setText(ref_doi);
         emit status_message(QStringLiteral("Copied DOI"));
@@ -609,6 +610,10 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
     } else if (chosen == search_title_act) {
         emit search_title_requested(ref->title);
     }
+}
+
+void PaperReferencesWidget::set_doi_resolver(const QString& resolver) {
+    doi_resolver_ = normalize_doi_resolver(resolver);
 }
 
 void PaperReferencesWidget::apply_font(const QFont& base_font) {

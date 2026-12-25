@@ -16,6 +16,8 @@ enum class CitationFormat {
 [[nodiscard]] QString make_bibtex_key(const PaperDetails& details);
 
 /// Formats `details` into BibTeX, APA, or IEEE citation text.
-[[nodiscard]] QString format_citation(const PaperDetails& details, CitationFormat format);
+[[nodiscard]] QString format_citation(const PaperDetails& details,
+                                      CitationFormat format,
+                                      const QString& doi_resolver = {});
 
 }  // namespace mouse

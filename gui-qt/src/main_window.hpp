@@ -23,6 +23,7 @@
 
 class QAction;
 class QCloseEvent;
+class QDockWidget;
 class QDragEnterEvent;
 class QDropEvent;
 class QFrame;
@@ -113,6 +114,7 @@ private:
     void refresh_theme_icons();
     void set_pdf_open_mode(PdfOpenMode mode);
     void set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs = true);
+    void set_doi_resolver(const QString& resolver);
     void set_zoom_level(int level, bool show_status);
     void adjust_zoom(int delta_steps);
     void reset_zoom();
@@ -275,8 +277,9 @@ private:
     std::array<QAction*, 4> pdf_color_actions_{};
     QLabel* zoom_menu_label_ = nullptr;
     QSpinBox* zoom_spin_ = nullptr;
-    QSplitter* main_splitter_ = nullptr;
-    QSplitter* right_splitter_ = nullptr;
+    QMainWindow* library_dock_host_ = nullptr;
+    QDockWidget* inspector_dock_ = nullptr;
+    QDockWidget* thumbnail_dock_ = nullptr;
     QTabWidget* inspector_tabs_ = nullptr;
     PaperDetailsWidget* details_widget_ = nullptr;
     PaperReferencesWidget* references_widget_ = nullptr;
