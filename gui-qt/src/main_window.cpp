@@ -539,21 +539,18 @@ void MainWindow::setup_ui() {
     const double app_pt = QApplication::font().pointSizeF();
     base_font_pt_ = (app_pt > 0.0) ? app_pt : 10.0;
 
-    workspace_tabs_ = new WorkspaceTabWidget(this);
-    setCentralWidget(workspace_tabs_);
+    auto* central_host = new QWidget(this);
+    auto* root_layout = new QVBoxLayout(central_host);
+    root_layout->setContentsMargins(0, 0, 0, 0);
+    root_layout->setSpacing(0);
+    setCentralWidget(central_host);
 
-    library_page_ = new QWidget(workspace_tabs_);
-    library_page_->setObjectName(QStringLiteral("libraryPage"));
-    auto* layout = new QVBoxLayout(library_page_);
-    layout->setContentsMargins(0, 8, 0, 0);
-    layout->setSpacing(6);
-
-    auto* search_row_wrap = new QWidget(library_page_);
+    auto* search_row_wrap = new QWidget(central_host);
     auto* search_row = new QHBoxLayout(search_row_wrap);
-    search_row->setContentsMargins(12, 0, 12, 2);
+    search_row->setContentsMargins(12, 6, 12, 4);
     search_row->setSpacing(6);
 
-    search_edit_ = new QLineEdit(library_page_);
+    search_edit_ = new QLineEdit(search_row_wrap);
     search_edit_->setObjectName(QStringLiteral("searchInput"));
     search_edit_->setClearButtonEnabled(true);
     search_edit_->setPlaceholderText(standard_search_placeholder());
@@ -567,7 +564,7 @@ void MainWindow::setup_ui() {
 
     gemini_client_ = new GeminiClient(this);
 
-    ai_search_btn_ = new QToolButton(library_page_);
+    ai_search_btn_ = new QToolButton(search_row_wrap);
     ai_search_btn_->setObjectName(QStringLiteral("aiSearchButton"));
     ai_search_btn_->setText(QStringLiteral("AI Search"));
     ai_search_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -581,7 +578,7 @@ void MainWindow::setup_ui() {
             [this](bool checked) { set_ai_search_mode(checked, true); });
     search_row->addWidget(ai_search_btn_);
 
-    add_filter_btn_ = new QToolButton(library_page_);
+    add_filter_btn_ = new QToolButton(search_row_wrap);
     add_filter_btn_->setObjectName(QStringLiteral("addFilterButton"));
     add_filter_btn_->setText(QStringLiteral("Filter"));
     add_filter_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -593,8 +590,8 @@ void MainWindow::setup_ui() {
     connect(add_filter_btn_, &QToolButton::clicked, this, &MainWindow::toggle_filter_popover);
     search_row->addWidget(add_filter_btn_);
 
-    chip_bar_ = new SearchChipBar(library_page_);
-    chip_bar_->setContentsMargins(12, 0, 12, 0);
+    chip_bar_ = new SearchChipBar(central_host);
+    chip_bar_->setContentsMargins(12, 0, 12, 4);
     connect(chip_bar_, &SearchChipBar::remove_chip_requested, this,
             &MainWindow::on_remove_chip_requested);
     connect(chip_bar_, &SearchChipBar::edit_chip_requested, this,
@@ -602,11 +599,11 @@ void MainWindow::setup_ui() {
     connect(chip_bar_, &SearchChipBar::clear_all_chips_requested, this,
             &MainWindow::on_clear_all_chips_requested);
 
-    completer_popup_ = new SearchCompleterPopup(library_page_);
+    completer_popup_ = new SearchCompleterPopup(central_host);
     connect(completer_popup_, &SearchCompleterPopup::suggestion_chosen, this,
             &MainWindow::apply_completion_suggestion);
 
-    filter_popover_ = new SearchFilterPopover(library_page_);
+    filter_popover_ = new SearchFilterPopover(central_host);
     connect(filter_popover_, &SearchFilterPopover::apply_requested, this,
             [this](const QString& new_query) {
                 if (completer_popup_ != nullptr) {
@@ -630,7 +627,7 @@ void MainWindow::setup_ui() {
         qApp->installEventFilter(this);
     }
 
-    unresolved_btn_ = new QToolButton(library_page_);
+    unresolved_btn_ = new QToolButton(search_row_wrap);
     unresolved_btn_->setText(QStringLiteral("Unresolved"));
     unresolved_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     unresolved_btn_->setIconSize(QSize(14, 14));
@@ -647,7 +644,7 @@ void MainWindow::setup_ui() {
     });
     search_row->addWidget(unresolved_btn_);
 
-    relation_banner_ = new QFrame(library_page_);
+    relation_banner_ = new QFrame(central_host);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
     auto* banner_vbox = new QVBoxLayout(relation_banner_);
     banner_vbox->setContentsMargins(12, 6, 8, 6);
@@ -698,6 +695,18 @@ void MainWindow::setup_ui() {
     banner_vbox->addLayout(banner_layout);
     banner_vbox->addWidget(ai_answer_label_);
     relation_banner_->hide();
+
+    workspace_tabs_ = new WorkspaceTabWidget(central_host);
+    root_layout->addWidget(search_row_wrap);
+    root_layout->addWidget(chip_bar_);
+    root_layout->addWidget(relation_banner_);
+    root_layout->addWidget(workspace_tabs_, 1);
+
+    library_page_ = new QWidget(workspace_tabs_);
+    library_page_->setObjectName(QStringLiteral("libraryPage"));
+    auto* layout = new QVBoxLayout(library_page_);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(6);
 
     library_dock_host_ = new QMainWindow(library_page_);
     library_dock_host_->setWindowFlags(Qt::Widget);
@@ -799,9 +808,6 @@ void MainWindow::setup_ui() {
     library_dock_host_->resizeDocks({inspector_dock_, thumbnail_dock_}, {370, 360}, Qt::Vertical);
     library_dock_host_->resizeDocks({inspector_dock_}, {410}, Qt::Horizontal);
 
-    layout->addWidget(search_row_wrap);
-    layout->addWidget(chip_bar_);
-    layout->addWidget(relation_banner_);
     layout->addWidget(library_dock_host_, 1);
 
     setAcceptDrops(true);
@@ -2738,7 +2744,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             fit_columns_to_width(false);
         }
     }
-    if (watched == menuBar() && menuBar() != nullptr) {
+    if (title_brand_ != nullptr && watched == menuBar()) {
         if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
             update_title_brand_geometry();
         } else if (event->type() == QEvent::MouseButtonPress) {
