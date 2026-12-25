@@ -959,7 +959,7 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
             r += 1.8;
         }
 
-        const double alpha = is_isolated_other ? 0.05 : (is_active ? 0.96 : 0.06);
+        const double alpha = is_isolated_other ? 0.025 : (is_active ? 0.96 : 0.03);
         p.save();
         p.setOpacity(alpha);
 
