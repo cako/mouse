@@ -38,8 +38,8 @@ struct EnvVarGuard {
     std::optional<std::string> prev;
 
     explicit EnvVarGuard(const char* env_name) : name(env_name) {
-        if (const char* cur = std::getenv(env_name)) {
-            prev = std::string(cur);
+        if (qEnvironmentVariableIsSet(env_name)) {
+            prev = qgetenv(env_name).toStdString();
         }
 #if defined(_WIN32)
         _putenv_s(name, "");

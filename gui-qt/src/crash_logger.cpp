@@ -271,12 +271,12 @@ void install_posix_signal(int sig) noexcept {
 }  // namespace
 
 std::filesystem::path default_crash_log_path() {
-    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        return std::filesystem::path(home) / ".mouse" / "logs" / "mouse-qt.log";
+    if (const QByteArray home = qgetenv("HOME"); !home.isEmpty()) {
+        return std::filesystem::path(home.constData()) / ".mouse" / "logs" / "mouse-qt.log";
     }
 #ifdef _WIN32
-    if (const char* profile = std::getenv("USERPROFILE"); profile != nullptr && *profile != '\0') {
-        return std::filesystem::path(profile) / ".mouse" / "logs" / "mouse-qt.log";
+    if (const QByteArray profile = qgetenv("USERPROFILE"); !profile.isEmpty()) {
+        return std::filesystem::path(profile.constData()) / ".mouse" / "logs" / "mouse-qt.log";
     }
 #endif
     return std::filesystem::path("./logs/mouse-qt.log");

@@ -771,8 +771,8 @@ std::string search_fields_label(SearchField fields) {
 }
 
 std::filesystem::path Database::default_db_path() {
-    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        return std::filesystem::path(home) / ".mouse" / "mouse.db";
+    if (const QByteArray home = qgetenv("HOME"); !home.isEmpty()) {
+        return std::filesystem::path(home.constData()) / ".mouse" / "mouse.db";
     }
     return std::filesystem::path("./mouse.db");
 }

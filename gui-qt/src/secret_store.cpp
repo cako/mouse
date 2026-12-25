@@ -908,18 +908,15 @@ struct ServiceSpec {
 [[nodiscard]] std::vector<std::pair<QString, QString>> collect_env_var_keys(const ServiceSpec& spec) {
     std::vector<std::pair<QString, QString>> raw_hits;
     auto push_single = [&](const QString& var_name) {
-        const QByteArray utf8 = var_name.toUtf8();
-        if (const char* env_val = std::getenv(utf8.constData())) {
-            const QString clean = QString::fromUtf8(env_val).trimmed();
-            if (!clean.isEmpty()) {
-                raw_hits.emplace_back(var_name, clean);
-            }
+        const QString clean = qEnvironmentVariable(var_name.toUtf8().constData()).trimmed();
+        if (!clean.isEmpty()) {
+            raw_hits.emplace_back(var_name, clean);
         }
     };
     auto push_list = [&](const QString& var_name) {
-        const QByteArray utf8 = var_name.toUtf8();
-        if (const char* env_val = std::getenv(utf8.constData())) {
-            for (const QString& item : split_env_list_values(QString::fromUtf8(env_val))) {
+        const QString env_val = qEnvironmentVariable(var_name.toUtf8().constData());
+        if (!env_val.isEmpty()) {
+            for (const QString& item : split_env_list_values(env_val)) {
                 raw_hits.emplace_back(var_name, item);
             }
         }
@@ -1610,12 +1607,9 @@ std::expected<void, QString> SecretStore::clear_openrouter_api_key(bool allow_ke
 std::optional<QString> SecretStore::resolve_config_var(
     const QString& var_name,
     const std::vector<std::filesystem::path>& extra_env_files) {
-    const QByteArray utf8 = var_name.toUtf8();
-    if (const char* env_val = std::getenv(utf8.constData())) {
-        const QString clean = QString::fromUtf8(env_val).trimmed();
-        if (!clean.isEmpty()) {
-            return clean;
-        }
+    const QString clean = qEnvironmentVariable(var_name.toUtf8().constData()).trimmed();
+    if (!clean.isEmpty()) {
+        return clean;
     }
     const QStringList names{var_name};
     for (const std::filesystem::path& path : build_dotenv_candidates(extra_env_files)) {

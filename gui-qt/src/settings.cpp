@@ -62,8 +62,8 @@ void write_int_array(QJsonObject& obj, const char* key, const std::vector<int>& 
 }  // namespace
 
 std::filesystem::path default_settings_path() {
-    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        return std::filesystem::path(home) / ".mouse" / "settings.json";
+    if (const QByteArray home = qgetenv("HOME"); !home.isEmpty()) {
+        return std::filesystem::path(home.constData()) / ".mouse" / "settings.json";
     }
     return std::filesystem::path("./settings.json");
 }
