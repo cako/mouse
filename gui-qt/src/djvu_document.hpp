@@ -19,6 +19,8 @@ public:
 
     DjvuDocument(const DjvuDocument&) = delete;
     DjvuDocument& operator=(const DjvuDocument&) = delete;
+    DjvuDocument(DjvuDocument&&) = delete;
+    DjvuDocument& operator=(DjvuDocument&&) = delete;
 
     [[nodiscard]] static std::shared_ptr<DjvuDocument> open(const QString& file_path,
                                                             QString* error_out = nullptr);

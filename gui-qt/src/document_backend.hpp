@@ -57,7 +57,12 @@ void apply_pdf_color_mode(QImage& img, PdfColorMode mode);
 /// Abstract thread-safe paged document backend (MuPDF for PDF, DjVuLibre for DjVu).
 class DocumentBackend {
 public:
+    DocumentBackend() = default;
     virtual ~DocumentBackend() = default;
+    DocumentBackend(const DocumentBackend&) = delete;
+    DocumentBackend& operator=(const DocumentBackend&) = delete;
+    DocumentBackend(DocumentBackend&&) = delete;
+    DocumentBackend& operator=(DocumentBackend&&) = delete;
 
     [[nodiscard]] virtual int page_count() const noexcept = 0;
     [[nodiscard]] virtual QSizeF page_point_size(int page) const = 0;

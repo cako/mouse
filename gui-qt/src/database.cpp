@@ -6429,10 +6429,9 @@ std::expected<std::vector<TopicMapInputDoc>, std::string> Database::load_topic_m
                         const std::string key(reinterpret_cast<const char*>(id_ptr),
                                               static_cast<std::size_t>(id_bytes));
                         if (const auto it = id_to_idx.find(key); it != id_to_idx.end()) {
-                            decode_and_append(docs[it->second],
-                                              sqlite3_column_blob(raw, 1),
-                                              sqlite3_column_bytes(raw, 1),
-                                              chunk_dims);
+                            const void* blob = sqlite3_column_blob(raw, 1);
+                            const int blob_bytes = sqlite3_column_bytes(raw, 1);
+                            decode_and_append(docs[it->second], blob, blob_bytes, chunk_dims);
                             loaded_chunks = true;
                         }
                     }
@@ -6473,10 +6472,9 @@ std::expected<std::vector<TopicMapInputDoc>, std::string> Database::load_topic_m
                     const std::string key(reinterpret_cast<const char*>(id_ptr),
                                           static_cast<std::size_t>(id_bytes));
                     if (const auto it = id_to_idx.find(key); it != id_to_idx.end()) {
-                        decode_and_append(docs[it->second],
-                                          sqlite3_column_blob(raw, 1),
-                                          sqlite3_column_bytes(raw, 1),
-                                          doc_dims);
+                        const void* blob = sqlite3_column_blob(raw, 1);
+                        const int blob_bytes = sqlite3_column_bytes(raw, 1);
+                        decode_and_append(docs[it->second], blob, blob_bytes, doc_dims);
                     }
                 }
             }

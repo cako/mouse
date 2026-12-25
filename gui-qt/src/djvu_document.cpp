@@ -5,7 +5,9 @@
 #include <QByteArray>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace mouse {
@@ -14,6 +16,37 @@ namespace {
 
 constexpr int kMaxSelectionQuads = 4096;
 constexpr int kMaxSearchHitsPerPage = 512;
+
+struct DdjvuPageDeleter {
+    void operator()(ddjvu_page_t* p) const noexcept {
+        if (p != nullptr) {
+            ddjvu_page_release(p);
+        }
+    }
+};
+using DdjvuPagePtr = std::unique_ptr<ddjvu_page_t, DdjvuPageDeleter>;
+
+struct DdjvuFormatDeleter {
+    void operator()(ddjvu_format_t* f) const noexcept {
+        if (f != nullptr) {
+            ddjvu_format_release(f);
+        }
+    }
+};
+using DdjvuFormatPtr = std::unique_ptr<ddjvu_format_t, DdjvuFormatDeleter>;
+
+struct DdjvuMiniexpGuard {
+    ddjvu_document_t* doc = nullptr;
+    miniexp_t expr = miniexp_nil;
+    DdjvuMiniexpGuard(ddjvu_document_t* d, miniexp_t e) noexcept : doc(d), expr(e) {}
+    ~DdjvuMiniexpGuard() {
+        if (doc != nullptr && expr != miniexp_nil && expr != miniexp_dummy) {
+            ddjvu_miniexp_release(doc, expr);
+        }
+    }
+    DdjvuMiniexpGuard(const DdjvuMiniexpGuard&) = delete;
+    DdjvuMiniexpGuard& operator=(const DdjvuMiniexpGuard&) = delete;
+};
 
 QString extract_context_snippet(const QString& full_text, int match_pos, int match_len) {
     constexpr int kRadius = 60;
@@ -290,15 +323,14 @@ std::vector<PdfOutlineNode> DjvuDocument::load_outline() const {
     while ((outline = ddjvu_document_get_outline(doc_)) == miniexp_dummy) {
         pump_messages_locked(true);
     }
+    DdjvuMiniexpGuard outline_guard(doc_, outline);
     if (outline == miniexp_nil || !miniexp_consp(outline)) {
         return {};
     }
 
     miniexp_t list = expr_is_symbol(miniexp_car(outline), "bookmarks") ? miniexp_cdr(outline)
                                                                      : outline;
-    std::vector<PdfOutlineNode> result = parse_outline_list(list);
-    ddjvu_miniexp_release(doc_, outline);
-    return result;
+    return parse_outline_list(list);
 }
 
 std::vector<PdfPageLink> DjvuDocument::page_links(int /*page*/) const {
@@ -324,35 +356,31 @@ QImage DjvuDocument::render_page(int page,
             return {};
         }
 
-        ddjvu_page_t* dpage = ddjvu_page_create_by_pageno(doc_, page);
-        if (dpage == nullptr) {
+        DdjvuPagePtr dpage(ddjvu_page_create_by_pageno(doc_, page));
+        if (!dpage) {
             return {};
         }
 
-        while (!ddjvu_page_decoding_done(dpage)) {
+        while (!ddjvu_page_decoding_done(dpage.get())) {
             if (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed)) {
-                ddjvu_page_release(dpage);
                 return {};
             }
             pump_messages_locked(true);
-            if (ddjvu_page_decoding_error(dpage)) {
-                ddjvu_page_release(dpage);
+            if (ddjvu_page_decoding_error(dpage.get())) {
                 return {};
             }
         }
 
         if (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed)) {
-            ddjvu_page_release(dpage);
             return {};
         }
 
-        ddjvu_format_t* fmt = ddjvu_format_create(DDJVU_FORMAT_RGB24, 0, nullptr);
-        if (fmt == nullptr) {
-            ddjvu_page_release(dpage);
+        DdjvuFormatPtr fmt(ddjvu_format_create(DDJVU_FORMAT_RGB24, 0, nullptr));
+        if (!fmt) {
             return {};
         }
-        ddjvu_format_set_row_order(fmt, 1);
-        ddjvu_format_set_y_direction(fmt, 1);
+        ddjvu_format_set_row_order(fmt.get(), 1);
+        ddjvu_format_set_y_direction(fmt.get(), 1);
 
         QImage rgb(target_px, QImage::Format_RGB888);
         if (!rgb.isNull()) {
@@ -360,14 +388,11 @@ QImage DjvuDocument::render_page(int page,
             ddjvu_rect_t prect{0, 0, static_cast<unsigned int>(target_px.width()),
                                static_cast<unsigned int>(target_px.height())};
             ddjvu_rect_t rrect = prect;
-            ddjvu_page_render(dpage, DDJVU_RENDER_COLOR, &prect, &rrect, fmt,
+            ddjvu_page_render(dpage.get(), DDJVU_RENDER_COLOR, &prect, &rrect, fmt.get(),
                               static_cast<unsigned long>(rgb.bytesPerLine()),
                               reinterpret_cast<char*>(rgb.bits()));
             img = rgb.convertToFormat(QImage::Format_ARGB32);
         }
-
-        ddjvu_format_release(fmt);
-        ddjvu_page_release(dpage);
     }
 
     if (img.isNull() || (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed))) {
@@ -398,6 +423,7 @@ const std::vector<DjvuDocument::DjvuWord>& DjvuDocument::ensure_words_locked(int
     while ((text_expr = ddjvu_document_get_pagetext(doc_, page, nullptr)) == miniexp_dummy) {
         pump_messages_locked(true);
     }
+    DdjvuMiniexpGuard text_guard(doc_, text_expr);
     if (text_expr == miniexp_nil || !miniexp_consp(text_expr)) {
         return words_cache_[idx];
     }
@@ -406,7 +432,6 @@ const std::vector<DjvuDocument::DjvuWord>& DjvuDocument::ensure_words_locked(int
     const double scale_y = metrics.point_size.height() / static_cast<double>(metrics.height_px);
     collect_pagetext_words(text_expr, metrics.height_px, scale_x, scale_y, false,
                            words_cache_[idx]);
-    ddjvu_miniexp_release(doc_, text_expr);
     return words_cache_[idx];
 }
 

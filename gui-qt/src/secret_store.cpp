@@ -348,46 +348,58 @@ std::expected<std::optional<QString>, QString> SecretStore::get_keyring_secret(
     }
     return val;
 #elif defined(Q_OS_MACOS)
+    struct CFDeleter {
+        void operator()(CFTypeRef ref) const noexcept {
+            if (ref != nullptr) {
+                CFRelease(ref);
+            }
+        }
+    };
+    using CFScopedStr = std::unique_ptr<const __CFString, CFDeleter>;
+    using CFScopedDict = std::unique_ptr<__CFDictionary, CFDeleter>;
+    using CFScopedType = std::unique_ptr<const void, CFDeleter>;
+
     const QByteArray svc_utf8 = service.toUtf8();
     const QByteArray acc_utf8 = account.toUtf8();
-    CFStringRef svc_cf = CFStringCreateWithBytes(
+    CFScopedStr svc_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(svc_utf8.constData()), svc_utf8.size(),
-        kCFStringEncodingUTF8, false);
-    CFStringRef acc_cf = CFStringCreateWithBytes(
+        kCFStringEncodingUTF8, false));
+    CFScopedStr acc_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(acc_utf8.constData()), acc_utf8.size(),
-        kCFStringEncodingUTF8, false);
+        kCFStringEncodingUTF8, false));
+    CFScopedDict query(CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    if (!svc_cf || !acc_cf || !query) {
+        return std::unexpected(QStringLiteral("macOS Keychain allocation error"));
+    }
 
-    CFMutableDictionaryRef query = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(query, kSecAttrService, svc_cf);
-    CFDictionarySetValue(query, kSecAttrAccount, acc_cf);
-    CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
-    CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+    CFDictionarySetValue(query.get(), kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(query.get(), kSecAttrService, svc_cf.get());
+    CFDictionarySetValue(query.get(), kSecAttrAccount, acc_cf.get());
+    CFDictionarySetValue(query.get(), kSecReturnData, kCFBooleanTrue);
+    CFDictionarySetValue(query.get(), kSecMatchLimit, kSecMatchLimitOne);
 
-    CFTypeRef result_ref = nullptr;
-    const OSStatus status = SecItemCopyMatching(query, &result_ref);
-    CFRelease(query);
-    CFRelease(svc_cf);
-    CFRelease(acc_cf);
+    CFTypeRef result_raw = nullptr;
+    const OSStatus status = SecItemCopyMatching(query.get(), &result_raw);
+    CFScopedType result_ref(result_raw);
 
     if (status == errSecItemNotFound) {
         return std::optional<QString>{};
     }
-    if (status != errSecSuccess || result_ref == nullptr) {
+    if (status != errSecSuccess || !result_ref ||
+        CFGetTypeID(result_ref.get()) != CFDataGetTypeID()) {
         return std::unexpected(
             QStringLiteral("macOS Keychain read error: %1").arg(static_cast<int>(status)));
     }
-    const auto data_ref = static_cast<CFDataRef>(result_ref);
+    const auto data_ref = static_cast<CFDataRef>(result_ref.get());
     const QByteArray bytes(reinterpret_cast<const char*>(CFDataGetBytePtr(data_ref)),
                            static_cast<qsizetype>(CFDataGetLength(data_ref)));
-    CFRelease(result_ref);
     const QString out = QString::fromUtf8(bytes).trimmed();
     return out.isEmpty() ? std::optional<QString>{} : std::optional<QString>{out};
 #elif defined(Q_OS_WIN)
     const std::wstring target = (service + QLatin1Char('/') + account).toStdWString();
-    PCREDENTIALW cred = nullptr;
-    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred)) {
+    PCREDENTIALW cred_raw = nullptr;
+    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &cred_raw)) {
         const DWORD err = GetLastError();
         if (err == ERROR_NOT_FOUND) {
             return std::optional<QString>{};
@@ -395,14 +407,19 @@ std::expected<std::optional<QString>, QString> SecretStore::get_keyring_secret(
         return std::unexpected(
             QStringLiteral("Windows Credential Manager read error: %1").arg(err));
     }
+    struct CredDeleter {
+        void operator()(PCREDENTIALW p) const noexcept {
+            if (p != nullptr) {
+                CredFree(p);
+            }
+        }
+    };
+    std::unique_ptr<CREDENTIALW, CredDeleter> cred(cred_raw);
     QString out;
-    if (cred != nullptr && cred->CredentialBlob != nullptr && cred->CredentialBlobSize > 0) {
+    if (cred && cred->CredentialBlob != nullptr && cred->CredentialBlobSize > 0) {
         out = QString::fromUtf8(reinterpret_cast<const char*>(cred->CredentialBlob),
                                 static_cast<qsizetype>(cred->CredentialBlobSize))
                   .trimmed();
-    }
-    if (cred != nullptr) {
-        CredFree(cred);
     }
     return out.isEmpty() ? std::optional<QString>{} : std::optional<QString>{out};
 #else
@@ -469,54 +486,62 @@ std::expected<void, QString> SecretStore::set_keyring_secret(const QString& serv
     }
     return {};
 #elif defined(Q_OS_MACOS)
+    struct CFDeleter {
+        void operator()(CFTypeRef ref) const noexcept {
+            if (ref != nullptr) {
+                CFRelease(ref);
+            }
+        }
+    };
+    using CFScopedStr = std::unique_ptr<const __CFString, CFDeleter>;
+    using CFScopedData = std::unique_ptr<const __CFData, CFDeleter>;
+    using CFScopedDict = std::unique_ptr<__CFDictionary, CFDeleter>;
+
     const QByteArray svc_utf8 = service.toUtf8();
     const QByteArray acc_utf8 = account.toUtf8();
     const QByteArray val_utf8 = clean.toUtf8();
     const QByteArray lbl_utf8 = label.toUtf8();
-    CFStringRef svc_cf = CFStringCreateWithBytes(
+    CFScopedStr svc_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(svc_utf8.constData()), svc_utf8.size(),
-        kCFStringEncodingUTF8, false);
-    CFStringRef acc_cf = CFStringCreateWithBytes(
+        kCFStringEncodingUTF8, false));
+    CFScopedStr acc_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(acc_utf8.constData()), acc_utf8.size(),
-        kCFStringEncodingUTF8, false);
-    CFStringRef lbl_cf = CFStringCreateWithBytes(
+        kCFStringEncodingUTF8, false));
+    CFScopedStr lbl_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(lbl_utf8.constData()), lbl_utf8.size(),
-        kCFStringEncodingUTF8, false);
-    CFDataRef val_cf = CFDataCreate(
-        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(val_utf8.constData()), val_utf8.size());
-
-    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(attrs, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(attrs, kSecAttrService, svc_cf);
-    CFDictionarySetValue(attrs, kSecAttrAccount, acc_cf);
-    CFDictionarySetValue(attrs, kSecAttrLabel, lbl_cf);
-    CFDictionarySetValue(attrs, kSecValueData, val_cf);
-
-    OSStatus status = SecItemAdd(attrs, nullptr);
-    if (status == errSecDuplicateItem) {
-        CFMutableDictionaryRef query = CFDictionaryCreateMutable(
-            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
-        CFDictionarySetValue(query, kSecAttrService, svc_cf);
-        CFDictionarySetValue(query, kSecAttrAccount, acc_cf);
-
-        CFMutableDictionaryRef update = CFDictionaryCreateMutable(
-            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(update, kSecValueData, val_cf);
-        CFDictionarySetValue(update, kSecAttrLabel, lbl_cf);
-        status = SecItemUpdate(query, update);
-        CFRelease(query);
-        CFRelease(update);
+        kCFStringEncodingUTF8, false));
+    CFScopedData val_cf(CFDataCreate(
+        kCFAllocatorDefault, reinterpret_cast<const UInt8*>(val_utf8.constData()), val_utf8.size()));
+    CFScopedDict attrs(CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    if (!svc_cf || !acc_cf || !lbl_cf || !val_cf || !attrs) {
+        return std::unexpected(QStringLiteral("macOS Keychain allocation error"));
     }
 
-    CFRelease(attrs);
-    CFRelease(val_cf);
-    CFRelease(lbl_cf);
-    CFRelease(acc_cf);
-    CFRelease(svc_cf);
+    CFDictionarySetValue(attrs.get(), kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(attrs.get(), kSecAttrService, svc_cf.get());
+    CFDictionarySetValue(attrs.get(), kSecAttrAccount, acc_cf.get());
+    CFDictionarySetValue(attrs.get(), kSecAttrLabel, lbl_cf.get());
+    CFDictionarySetValue(attrs.get(), kSecValueData, val_cf.get());
+
+    OSStatus status = SecItemAdd(attrs.get(), nullptr);
+    if (status == errSecDuplicateItem) {
+        CFScopedDict query(CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks));
+        CFScopedDict update(CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks));
+        if (!query || !update) {
+            return std::unexpected(QStringLiteral("macOS Keychain allocation error"));
+        }
+        CFDictionarySetValue(query.get(), kSecClass, kSecClassGenericPassword);
+        CFDictionarySetValue(query.get(), kSecAttrService, svc_cf.get());
+        CFDictionarySetValue(query.get(), kSecAttrAccount, acc_cf.get());
+        CFDictionarySetValue(update.get(), kSecValueData, val_cf.get());
+        CFDictionarySetValue(update.get(), kSecAttrLabel, lbl_cf.get());
+        status = SecItemUpdate(query.get(), update.get());
+    }
 
     if (status != errSecSuccess) {
         return std::unexpected(
@@ -579,24 +604,34 @@ std::expected<void, QString> SecretStore::delete_keyring_secret(const QString& s
     }
     return {};
 #elif defined(Q_OS_MACOS)
+    struct CFDeleter {
+        void operator()(CFTypeRef ref) const noexcept {
+            if (ref != nullptr) {
+                CFRelease(ref);
+            }
+        }
+    };
+    using CFScopedStr = std::unique_ptr<const __CFString, CFDeleter>;
+    using CFScopedDict = std::unique_ptr<__CFDictionary, CFDeleter>;
+
     const QByteArray svc_utf8 = service.toUtf8();
     const QByteArray acc_utf8 = account.toUtf8();
-    CFStringRef svc_cf = CFStringCreateWithBytes(
+    CFScopedStr svc_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(svc_utf8.constData()), svc_utf8.size(),
-        kCFStringEncodingUTF8, false);
-    CFStringRef acc_cf = CFStringCreateWithBytes(
+        kCFStringEncodingUTF8, false));
+    CFScopedStr acc_cf(CFStringCreateWithBytes(
         kCFAllocatorDefault, reinterpret_cast<const UInt8*>(acc_utf8.constData()), acc_utf8.size(),
-        kCFStringEncodingUTF8, false);
+        kCFStringEncodingUTF8, false));
+    CFScopedDict query(CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+    if (!svc_cf || !acc_cf || !query) {
+        return std::unexpected(QStringLiteral("macOS Keychain allocation error"));
+    }
 
-    CFMutableDictionaryRef query = CFDictionaryCreateMutable(
-        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(query, kSecAttrService, svc_cf);
-    CFDictionarySetValue(query, kSecAttrAccount, acc_cf);
-    const OSStatus status = SecItemDelete(query);
-    CFRelease(query);
-    CFRelease(svc_cf);
-    CFRelease(acc_cf);
+    CFDictionarySetValue(query.get(), kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(query.get(), kSecAttrService, svc_cf.get());
+    CFDictionarySetValue(query.get(), kSecAttrAccount, acc_cf.get());
+    const OSStatus status = SecItemDelete(query.get());
     if (status != errSecSuccess && status != errSecItemNotFound) {
         return std::unexpected(
             QStringLiteral("macOS Keychain delete error: %1").arg(static_cast<int>(status)));

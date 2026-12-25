@@ -103,14 +103,96 @@ fz_display_list* try_create_display_list(fz_context* ctx, fz_document* doc, int 
     return list;
 }
 
+struct FzContextDeleter {
+    void operator()(fz_context* ctx) const noexcept {
+        if (ctx != nullptr) {
+            fz_drop_context(ctx);
+        }
+    }
+};
+using FzContextPtr = std::unique_ptr<fz_context, FzContextDeleter>;
+
+struct FzDisplayListGuard {
+    fz_context* ctx = nullptr;
+    fz_display_list* list = nullptr;
+    FzDisplayListGuard(fz_context* c, fz_display_list* l) noexcept : ctx(c), list(l) {}
+    ~FzDisplayListGuard() {
+        if (ctx != nullptr && list != nullptr) {
+            fz_drop_display_list(ctx, list);
+        }
+    }
+    FzDisplayListGuard(const FzDisplayListGuard&) = delete;
+    FzDisplayListGuard& operator=(const FzDisplayListGuard&) = delete;
+};
+
+struct FzStextPageGuard {
+    fz_context* ctx = nullptr;
+    fz_stext_page* page = nullptr;
+    FzStextPageGuard(fz_context* c, fz_stext_page* p) noexcept : ctx(c), page(p) {}
+    ~FzStextPageGuard() {
+        if (ctx != nullptr && page != nullptr) {
+            fz_drop_stext_page(ctx, page);
+        }
+    }
+    FzStextPageGuard(const FzStextPageGuard&) = delete;
+    FzStextPageGuard& operator=(const FzStextPageGuard&) = delete;
+};
+
+struct FzAllocGuard {
+    fz_context* ctx = nullptr;
+    void* ptr = nullptr;
+    FzAllocGuard(fz_context* c, void* p) noexcept : ctx(c), ptr(p) {}
+    ~FzAllocGuard() {
+        if (ctx != nullptr && ptr != nullptr) {
+            fz_free(ctx, ptr);
+        }
+    }
+    FzAllocGuard(const FzAllocGuard&) = delete;
+    FzAllocGuard& operator=(const FzAllocGuard&) = delete;
+};
+
+struct FzOutlineGuard {
+    fz_context* ctx = nullptr;
+    fz_outline* outline = nullptr;
+    FzOutlineGuard(fz_context* c, fz_outline* o) noexcept : ctx(c), outline(o) {}
+    ~FzOutlineGuard() {
+        if (ctx != nullptr && outline != nullptr) {
+            fz_drop_outline(ctx, outline);
+        }
+    }
+    FzOutlineGuard(const FzOutlineGuard&) = delete;
+    FzOutlineGuard& operator=(const FzOutlineGuard&) = delete;
+};
+
+struct FzLinkGuard {
+    fz_context* ctx = nullptr;
+    fz_link* links = nullptr;
+    FzLinkGuard(fz_context* c, fz_link* l) noexcept : ctx(c), links(l) {}
+    ~FzLinkGuard() {
+        if (ctx != nullptr && links != nullptr) {
+            fz_drop_link(ctx, links);
+        }
+    }
+    FzLinkGuard(const FzLinkGuard&) = delete;
+    FzLinkGuard& operator=(const FzLinkGuard&) = delete;
+};
+
+int try_page_number_from_location(fz_context* ctx, fz_document* doc, fz_location loc) {
+    int volatile page_num = -1;
+    fz_try(ctx) {
+        page_num = fz_page_number_from_location(ctx, doc, loc);
+    }
+    fz_catch(ctx) {
+        page_num = -1;
+    }
+    return page_num;
+}
+
 fz_stext_page* try_create_stext_page(fz_context* ctx, fz_display_list* list) {
     fz_stext_page* volatile st = nullptr;
     fz_stext_options opts = {};
     fz_try(ctx) {
         st = fz_new_stext_page_from_display_list(ctx, list, &opts);
-    }
-    fz_always(ctx) {
-        fz_drop_display_list(ctx, list);
     }
     fz_catch(ctx) {
         if (st != nullptr) {
@@ -222,7 +304,6 @@ bool try_render_display_list(fz_context* ctx,
         if (pix != nullptr) {
             fz_drop_pixmap(ctx, pix);
         }
-        fz_drop_display_list(ctx, list);
         fz_set_warning_callback(ctx, warn_state.prev_cb, warn_state.prev_user);
     }
     fz_catch(ctx) {
@@ -246,9 +327,6 @@ int try_highlight_and_copy(fz_context* ctx,
     fz_try(ctx) {
         count = fz_highlight_selection(ctx, st, fa, fb, quads, max_quads);
         copied = fz_copy_selection(ctx, st, fa, fb, 0);
-    }
-    fz_always(ctx) {
-        fz_drop_stext_page(ctx, st);
     }
     fz_catch(ctx) {
         count = 0;
@@ -275,9 +353,6 @@ int try_snap_word_and_copy(fz_context* ctx,
         (void)fz_snap_selection(ctx, st, &fa, &fb, FZ_SELECT_WORDS);
         count = fz_highlight_selection(ctx, st, fa, fb, quads, max_quads);
         copied = fz_copy_selection(ctx, st, fa, fb, 0);
-    }
-    fz_always(ctx) {
-        fz_drop_stext_page(ctx, st);
     }
     fz_catch(ctx) {
         count = 0;
@@ -365,12 +440,6 @@ bool try_search_stext(fz_context* ctx,
     bool volatile ok = true;
     fz_try(ctx) {
         fz_search_stext_page_cb(ctx, st, needle, cb, state);
-        if (state != nullptr && state->hits != nullptr && !state->hits->empty()) {
-            populate_hit_contexts(st, state);
-        }
-    }
-    fz_always(ctx) {
-        fz_drop_stext_page(ctx, st);
     }
     fz_catch(ctx) {
         ok = false;
@@ -398,7 +467,7 @@ void convert_outline_list(fz_context* ctx,
         if (cur->title != nullptr) {
             node.title = QString::fromUtf8(cur->title);
         }
-        int page_num = fz_page_number_from_location(ctx, doc, cur->page);
+        int page_num = try_page_number_from_location(ctx, doc, cur->page);
         float px = cur->x;
         float py = cur->y;
 
@@ -429,23 +498,28 @@ int on_mupdf_search_hit(fz_context*,
                         void* opaque,
                         int num_quads,
                         fz_quad* hit_bbox) {
-    auto* state = static_cast<SearchCallbackState*>(opaque);
-    if (state == nullptr || state->hits == nullptr || num_quads <= 0 || hit_bbox == nullptr) {
+    try {
+        auto* state = static_cast<SearchCallbackState*>(opaque);
+        if (state == nullptr || state->hits == nullptr || num_quads <= 0 || hit_bbox == nullptr) {
+            return 0;
+        }
+        if (static_cast<int>(state->hits->size()) >= kMaxSearchHitsPerPage) {
+            return 1;
+        }
+        PdfSearchHit hit;
+        hit.page = state->page;
+        hit.quads_pt.reserve(static_cast<std::size_t>(num_quads));
+        for (int i = 0; i < num_quads; ++i) {
+            hit.quads_pt.push_back(quad_to_polygon(hit_bbox[i], state->origin));
+        }
+        hit.location_pt = QPointF(
+            std::max(0.0, static_cast<double>(hit_bbox[0].ul.x) - state->origin.x()),
+            std::max(0.0, static_cast<double>(hit_bbox[0].ul.y) - state->origin.y()));
+        state->hits->push_back(std::move(hit));
         return 0;
-    }
-    if (static_cast<int>(state->hits->size()) >= kMaxSearchHitsPerPage) {
+    } catch (...) {
         return 1;
     }
-    PdfSearchHit hit;
-    hit.page = state->page;
-    hit.quads_pt.reserve(static_cast<std::size_t>(num_quads));
-    for (int i = 0; i < num_quads; ++i) {
-        hit.quads_pt.push_back(quad_to_polygon(hit_bbox[i], state->origin));
-    }
-    hit.location_pt = QPointF(std::max(0.0, static_cast<double>(hit_bbox[0].ul.x) - state->origin.x()),
-                              std::max(0.0, static_cast<double>(hit_bbox[0].ul.y) - state->origin.y()));
-    state->hits->push_back(std::move(hit));
-    return 0;
 }
 
 }  // namespace
@@ -560,56 +634,47 @@ QPointF MuPdfDocument::page_origin_pt(int page) const noexcept {
     return QPointF(static_cast<double>(b.x0), static_cast<double>(b.y0));
 }
 
-fz_display_list* MuPdfDocument::retain_display_list(int page) const {
-    if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
+fz_display_list* MuPdfDocument::retain_display_list(fz_context* ctx, int page) const {
+    if (ctx == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lock(doc_mutex_);
     const std::size_t idx = static_cast<std::size_t>(page);
     if (display_lists_[idx] != nullptr) {
-        return fz_keep_display_list(base_ctx_, display_lists_[idx]);
+        return fz_keep_display_list(ctx, display_lists_[idx]);
     }
 
     // Clear cached store entries before building a new display list to work around
     // a MuPDF 1.27 store-collision bug where a previously cached ICCBased colorspace
     // causes subsequent Indexed images on later pages to be decoded with 3 components
     // instead of 1 (producing 3x horizontal tiling and black-padded bottom rows).
-    fz_empty_store(base_ctx_);
-    fz_display_list* list = try_create_display_list(base_ctx_, doc_, page);
+    fz_empty_store(ctx);
+    fz_display_list* list = try_create_display_list(ctx, doc_, page);
     if (list == nullptr) {
         return nullptr;
     }
     display_lists_[idx] = list;
-    return fz_keep_display_list(base_ctx_, list);
+    return fz_keep_display_list(ctx, list);
 }
 
-fz_stext_page* MuPdfDocument::retain_stext_page(int page) const {
-    if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
+fz_stext_page* MuPdfDocument::retain_stext_page(fz_context* ctx, int page) const {
+    if (ctx == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
         return nullptr;
     }
     {
         std::lock_guard<std::mutex> lock(stext_mutex_);
         const std::size_t idx = static_cast<std::size_t>(page);
         if (stext_pages_[idx] != nullptr) {
-            return fz_keep_stext_page(base_ctx_, stext_pages_[idx]);
+            return fz_keep_stext_page(ctx, stext_pages_[idx]);
         }
     }
 
-    fz_display_list* list = retain_display_list(page);
-    if (list == nullptr) {
+    FzDisplayListGuard list(ctx, retain_display_list(ctx, page));
+    if (list.list == nullptr) {
         return nullptr;
     }
 
-    fz_context* ctx = fz_clone_context(base_ctx_);
-    if (ctx == nullptr) {
-        std::lock_guard<std::mutex> lock(doc_mutex_);
-        fz_drop_display_list(base_ctx_, list);
-        return nullptr;
-    }
-
-    fz_stext_page* st = try_create_stext_page(ctx, list);
-    fz_drop_context(ctx);
-
+    fz_stext_page* st = try_create_stext_page(ctx, list.list);
     if (st == nullptr) {
         return nullptr;
     }
@@ -619,9 +684,9 @@ fz_stext_page* MuPdfDocument::retain_stext_page(int page) const {
     if (stext_pages_[idx] == nullptr) {
         stext_pages_[idx] = st;
     } else {
-        fz_drop_stext_page(base_ctx_, st);
+        fz_drop_stext_page(ctx, st);
     }
-    return fz_keep_stext_page(base_ctx_, stext_pages_[idx]);
+    return fz_keep_stext_page(ctx, stext_pages_[idx]);
 }
 
 std::vector<PdfOutlineNode> MuPdfDocument::load_outline() const {
@@ -630,17 +695,34 @@ std::vector<PdfOutlineNode> MuPdfDocument::load_outline() const {
         return nodes;
     }
 
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
+        return nodes;
+    }
+
     std::lock_guard<std::mutex> lock(doc_mutex_);
-    fz_outline* outline = try_load_outline(base_ctx_, doc_);
-    if (outline != nullptr) {
-        convert_outline_list(base_ctx_, doc_, outline, page_bounds_, nodes);
-        fz_drop_outline(base_ctx_, outline);
+    FzOutlineGuard outline(ctx.get(), try_load_outline(ctx.get(), doc_));
+    if (outline.outline != nullptr) {
+        convert_outline_list(ctx.get(), doc_, outline.outline, page_bounds_, nodes);
     }
     return nodes;
 }
 
 std::vector<PdfPageLink> MuPdfDocument::page_links(int page) const {
     if (base_ctx_ == nullptr || doc_ == nullptr || page < 0 || page >= page_count_) {
+        return {};
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(doc_mutex_);
+        const std::size_t idx = static_cast<std::size_t>(page);
+        if (links_loaded_[idx]) {
+            return links_cache_[idx];
+        }
+    }
+
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
         return {};
     }
 
@@ -651,10 +733,10 @@ std::vector<PdfPageLink> MuPdfDocument::page_links(int page) const {
     }
     links_loaded_[idx] = true;
 
-    fz_link* raw_links = try_load_links(base_ctx_, doc_, page);
+    FzLinkGuard raw_links(ctx.get(), try_load_links(ctx.get(), doc_, page));
     const fz_rect& b = page_bounds_[idx];
     std::vector<PdfPageLink> parsed;
-    for (fz_link* cur = raw_links; cur != nullptr; cur = cur->next) {
+    for (fz_link* cur = raw_links.links; cur != nullptr; cur = cur->next) {
         if (cur->uri == nullptr || *cur->uri == '\0') {
             continue;
         }
@@ -663,13 +745,13 @@ std::vector<PdfPageLink> MuPdfDocument::page_links(int page) const {
                                static_cast<double>(cur->rect.y0 - b.y0),
                                static_cast<double>(cur->rect.x1 - cur->rect.x0),
                                static_cast<double>(cur->rect.y1 - cur->rect.y0));
-        if (fz_is_external_link(base_ctx_, cur->uri)) {
+        if (fz_is_external_link(ctx.get(), cur->uri)) {
             entry.external_uri = QString::fromUtf8(cur->uri);
             parsed.push_back(std::move(entry));
         } else {
             float tx = 0.0f;
             float ty = 0.0f;
-            const int dest_page = try_resolve_link_page(base_ctx_, doc_, cur->uri, &tx, &ty);
+            const int dest_page = try_resolve_link_page(ctx.get(), doc_, cur->uri, &tx, &ty);
             if (dest_page >= 0 && dest_page < page_count_) {
                 entry.dest_page = dest_page;
                 const fz_rect& db = page_bounds_[static_cast<std::size_t>(dest_page)];
@@ -679,9 +761,6 @@ std::vector<PdfPageLink> MuPdfDocument::page_links(int page) const {
                 parsed.push_back(std::move(entry));
             }
         }
-    }
-    if (raw_links != nullptr) {
-        fz_drop_link(base_ctx_, raw_links);
     }
 
     links_cache_[idx] = parsed;
@@ -700,15 +779,13 @@ QImage MuPdfDocument::render_page(int page,
         return {};
     }
 
-    fz_display_list* list = retain_display_list(page);
-    if (list == nullptr) {
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
         return {};
     }
 
-    fz_context* ctx = fz_clone_context(base_ctx_);
-    if (ctx == nullptr) {
-        std::lock_guard<std::mutex> lock(doc_mutex_);
-        fz_drop_display_list(base_ctx_, list);
+    FzDisplayListGuard list(ctx.get(), retain_display_list(ctx.get(), page));
+    if (list.list == nullptr) {
         return {};
     }
 
@@ -722,16 +799,13 @@ QImage MuPdfDocument::render_page(int page,
 
     QImage img(target_px, QImage::Format_ARGB32);
     if (img.isNull()) {
-        fz_drop_display_list(ctx, list);
-        fz_drop_context(ctx);
         return {};
     }
 
     bool saw_truncated_image = false;
     const bool ok = try_render_display_list(
-        ctx, list, target_px.width(), target_px.height(), img.bits(), ctm,
+        ctx.get(), list.list, target_px.width(), target_px.height(), img.bits(), ctm,
         &saw_truncated_image);
-    fz_drop_context(ctx);
 
     if (!ok || (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed))) {
         return {};
@@ -770,15 +844,16 @@ QImage MuPdfDocument::render_page(int page,
 
 PdfTextSelection MuPdfDocument::select_range(int page, QPointF a_pt, QPointF b_pt) const {
     PdfTextSelection result;
-    fz_stext_page* st = retain_stext_page(page);
-    if (st == nullptr) {
+    if (base_ctx_ == nullptr) {
+        return result;
+    }
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
         return result;
     }
 
-    fz_context* ctx = fz_clone_context(base_ctx_);
-    if (ctx == nullptr) {
-        std::lock_guard<std::mutex> lock(stext_mutex_);
-        fz_drop_stext_page(base_ctx_, st);
+    FzStextPageGuard st(ctx.get(), retain_stext_page(ctx.get(), page));
+    if (st.page == nullptr) {
         return result;
     }
 
@@ -791,13 +866,12 @@ PdfTextSelection MuPdfDocument::select_range(int page, QPointF a_pt, QPointF b_p
     std::vector<fz_quad> quads(static_cast<std::size_t>(kMaxSelectionQuads));
     char* copied = nullptr;
     const int count = try_highlight_and_copy(
-        ctx, st, fa, fb, quads.data(), kMaxSelectionQuads, &copied);
+        ctx.get(), st.page, fa, fb, quads.data(), kMaxSelectionQuads, &copied);
+    FzAllocGuard copied_guard(ctx.get(), copied);
 
     if (copied != nullptr) {
         result.text = QString::fromUtf8(copied);
-        fz_free(ctx, copied);
     }
-    fz_drop_context(ctx);
 
     const int n = std::clamp(count, 0, kMaxSelectionQuads);
     result.quads_pt.reserve(static_cast<std::size_t>(n));
@@ -809,15 +883,16 @@ PdfTextSelection MuPdfDocument::select_range(int page, QPointF a_pt, QPointF b_p
 
 PdfTextSelection MuPdfDocument::select_word_at(int page, QPointF pt) const {
     PdfTextSelection result;
-    fz_stext_page* st = retain_stext_page(page);
-    if (st == nullptr) {
+    if (base_ctx_ == nullptr) {
+        return result;
+    }
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
         return result;
     }
 
-    fz_context* ctx = fz_clone_context(base_ctx_);
-    if (ctx == nullptr) {
-        std::lock_guard<std::mutex> lock(stext_mutex_);
-        fz_drop_stext_page(base_ctx_, st);
+    FzStextPageGuard st(ctx.get(), retain_stext_page(ctx.get(), page));
+    if (st.page == nullptr) {
         return result;
     }
 
@@ -827,13 +902,12 @@ PdfTextSelection MuPdfDocument::select_word_at(int page, QPointF pt) const {
 
     std::vector<fz_quad> quads(64);
     char* copied = nullptr;
-    const int count = try_snap_word_and_copy(ctx, st, fpt, quads.data(), 64, &copied);
+    const int count = try_snap_word_and_copy(ctx.get(), st.page, fpt, quads.data(), 64, &copied);
+    FzAllocGuard copied_guard(ctx.get(), copied);
 
     if (copied != nullptr) {
         result.text = QString::fromUtf8(copied).trimmed();
-        fz_free(ctx, copied);
     }
-    fz_drop_context(ctx);
 
     const int n = std::clamp(count, 0, 64);
     result.quads_pt.reserve(static_cast<std::size_t>(n));
@@ -854,19 +928,17 @@ PdfTextSelection MuPdfDocument::select_all_text(int page) const {
 std::vector<PdfSearchHit> MuPdfDocument::search_page(int page, const QString& query) const {
     std::vector<PdfSearchHit> hits;
     const QString cleaned = query.trimmed();
-    if (cleaned.isEmpty()) {
+    if (cleaned.isEmpty() || base_ctx_ == nullptr) {
         return hits;
     }
 
-    fz_stext_page* st = retain_stext_page(page);
-    if (st == nullptr) {
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
         return hits;
     }
 
-    fz_context* ctx = fz_clone_context(base_ctx_);
-    if (ctx == nullptr) {
-        std::lock_guard<std::mutex> lock(stext_mutex_);
-        fz_drop_stext_page(base_ctx_, st);
+    FzStextPageGuard st(ctx.get(), retain_stext_page(ctx.get(), page));
+    if (st.page == nullptr) {
         return hits;
     }
 
@@ -876,17 +948,20 @@ std::vector<PdfSearchHit> MuPdfDocument::search_page(int page, const QString& qu
     cb_state.page = page;
     cb_state.origin = page_origin_pt(page);
 
-    if (!try_search_stext(ctx, st, needle.constData(), &on_mupdf_search_hit, &cb_state)) {
+    if (!try_search_stext(ctx.get(), st.page, needle.constData(), &on_mupdf_search_hit, &cb_state)) {
         hits.clear();
+    } else if (!hits.empty()) {
+        // Run C++ allocating context extraction outside MuPDF's fz_try/setjmp frame.
+        populate_hit_contexts(st.page, &cb_state);
     }
 
-    fz_drop_context(ctx);
     return hits;
 }
 
 std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) const {
     std::vector<PageHorizontalBox> boxes;
-    if (page < 0 || page >= page_count_ || static_cast<std::size_t>(page) >= page_bounds_.size()) {
+    if (base_ctx_ == nullptr || page < 0 || page >= page_count_ ||
+        static_cast<std::size_t>(page) >= page_bounds_.size()) {
         return boxes;
     }
 
@@ -896,12 +971,17 @@ std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) co
         return boxes;
     }
 
-    fz_stext_page* st = retain_stext_page(page);
-    if (st == nullptr) {
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
         return boxes;
     }
 
-    for (const fz_stext_block* blk = st->first_block; blk != nullptr; blk = blk->next) {
+    FzStextPageGuard st(ctx.get(), retain_stext_page(ctx.get(), page));
+    if (st.page == nullptr) {
+        return boxes;
+    }
+
+    for (const fz_stext_block* blk = st.page->first_block; blk != nullptr; blk = blk->next) {
         if (blk->type == FZ_STEXT_BLOCK_IMAGE) {
             const double lf = std::clamp((static_cast<double>(blk->bbox.x0) - pb.x0) / page_w, 0.0, 1.0);
             const double rf = std::clamp((static_cast<double>(blk->bbox.x1) - pb.x0) / page_w, 0.0, 1.0);
@@ -951,10 +1031,6 @@ std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) co
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(stext_mutex_);
-        fz_drop_stext_page(base_ctx_, st);
-    }
     return boxes;
 }
 

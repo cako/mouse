@@ -24,6 +24,8 @@ public:
 
     MuPdfDocument(const MuPdfDocument&) = delete;
     MuPdfDocument& operator=(const MuPdfDocument&) = delete;
+    MuPdfDocument(MuPdfDocument&&) = delete;
+    MuPdfDocument& operator=(MuPdfDocument&&) = delete;
 
     [[nodiscard]] static std::shared_ptr<MuPdfDocument> open(const QString& file_path,
                                                              QString* error_out = nullptr);
@@ -49,8 +51,8 @@ public:
 private:
     MuPdfDocument() = default;
 
-    [[nodiscard]] fz_display_list* retain_display_list(int page) const;
-    [[nodiscard]] fz_stext_page* retain_stext_page(int page) const;
+    [[nodiscard]] fz_display_list* retain_display_list(fz_context* ctx, int page) const;
+    [[nodiscard]] fz_stext_page* retain_stext_page(fz_context* ctx, int page) const;
     [[nodiscard]] QPointF page_origin_pt(int page) const noexcept;
 
     static void lock_mutex(void* user, int lock);

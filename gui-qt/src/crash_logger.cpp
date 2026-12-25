@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -38,17 +39,25 @@ constexpr int kMaxBacktraceFrames = 64;
 std::mutex g_log_mutex;
 std::filesystem::path g_log_path;
 std::atomic<int> g_log_fd{-1};
+std::atomic_flag g_in_fatal_signal = ATOMIC_FLAG_INIT;
 bool g_handlers_installed = false;
-QtMessageHandler g_prev_qt_handler = nullptr;
-std::terminate_handler g_prev_terminate = nullptr;
+std::atomic<QtMessageHandler> g_prev_qt_handler{nullptr};
+std::atomic<std::terminate_handler> g_prev_terminate{nullptr};
 
 #ifdef _WIN32
 void write_raw_fd(int fd, const char* data, std::size_t len) noexcept {
     if (fd < 0 || data == nullptr || len == 0) {
         return;
     }
-    const int chunk = static_cast<int>(std::min<std::size_t>(len, 1U << 20));
-    (void)::_write(fd, data, static_cast<unsigned int>(chunk));
+    while (len > 0) {
+        const unsigned int chunk = static_cast<unsigned int>(std::min<std::size_t>(len, 1U << 20));
+        const int n = ::_write(fd, data, chunk);
+        if (n <= 0) {
+            break;
+        }
+        data += static_cast<std::size_t>(n);
+        len -= static_cast<std::size_t>(n);
+    }
 }
 #else
 void write_raw_fd(int fd, const char* data, std::size_t len) noexcept {
@@ -57,7 +66,13 @@ void write_raw_fd(int fd, const char* data, std::size_t len) noexcept {
     }
     while (len > 0) {
         const ssize_t n = ::write(fd, data, len);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
             break;
         }
         data += static_cast<std::size_t>(n);
@@ -105,12 +120,14 @@ void dump_backtrace_fd(int fd) noexcept {
 }
 
 void fatal_signal_handler(int sig) noexcept {
-    const int fd = g_log_fd.load(std::memory_order_relaxed);
-    if (fd >= 0) {
-        write_cstr_fd(fd, "\n[FATAL] Caught signal: ");
-        write_cstr_fd(fd, signal_name(sig));
-        write_cstr_fd(fd, "\n");
-        dump_backtrace_fd(fd);
+    if (!g_in_fatal_signal.test_and_set(std::memory_order_acq_rel)) {
+        const int fd = g_log_fd.load(std::memory_order_relaxed);
+        if (fd >= 0) {
+            write_cstr_fd(fd, "\n[FATAL] Caught signal: ");
+            write_cstr_fd(fd, signal_name(sig));
+            write_cstr_fd(fd, "\n");
+            dump_backtrace_fd(fd);
+        }
     }
     std::signal(sig, SIG_DFL);
     std::raise(sig);
@@ -152,8 +169,8 @@ void terminate_handler() noexcept {
         write_cstr_fd(fd, "\n");
         dump_backtrace_fd(fd);
     }
-    if (g_prev_terminate != nullptr) {
-        g_prev_terminate();
+    if (const auto prev = g_prev_terminate.load(std::memory_order_acquire); prev != nullptr) {
+        prev();
     }
     std::abort();
 }
@@ -208,8 +225,8 @@ void qt_message_handler(QtMsgType type, const QMessageLogContext& context, const
         }
     }
 
-    if (g_prev_qt_handler != nullptr) {
-        g_prev_qt_handler(type, context, msg);
+    if (const auto prev = g_prev_qt_handler.load(std::memory_order_acquire); prev != nullptr) {
+        prev(type, context, msg);
     } else if (level != nullptr) {
         const QByteArray utf8 = msg.toUtf8();
         std::fprintf(stderr, "%s\n", utf8.constData());
@@ -246,7 +263,7 @@ void install_posix_signal(int sig) noexcept {
     struct sigaction sa{};
     sa.sa_handler = fatal_signal_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+    sa.sa_flags = SA_ONSTACK;
     (void)::sigaction(sig, &sa, nullptr);
 }
 #endif
@@ -305,8 +322,16 @@ std::filesystem::path install_crash_logger(const std::filesystem::path& log_path
     write_log_line_locked("INFO", header.c_str());
 
     if (!g_handlers_installed) {
-        g_prev_qt_handler = qInstallMessageHandler(qt_message_handler);
-        g_prev_terminate = std::set_terminate(terminate_handler);
+#ifndef _WIN32
+        // Warm up glibc's libgcc_s dlopen outside signal context so ::backtrace()
+        // is safe to call from fatal_signal_handler.
+        std::array<void*, 4> warmup{};
+        (void)::backtrace(warmup.data(), static_cast<int>(warmup.size()));
+#endif
+        g_prev_qt_handler.store(qInstallMessageHandler(qt_message_handler),
+                                std::memory_order_release);
+        g_prev_terminate.store(std::set_terminate(terminate_handler),
+                               std::memory_order_release);
         g_handlers_installed = true;
     }
 

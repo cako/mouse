@@ -119,7 +119,7 @@ struct SearchFacets {
 struct SqliteCloser {
     void operator()(sqlite3* db) const noexcept {
         if (db != nullptr) {
-            sqlite3_close(db);
+            sqlite3_close_v2(db);
         }
     }
 };
