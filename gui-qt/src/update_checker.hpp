@@ -16,6 +16,8 @@ struct UpdateInfo {
     QString html_url;
     QString installer_url;
     QString installer_name;
+    QString linux_tarball_url;
+    QString linux_tarball_name;
     QString checksums_url;
 };
 
@@ -33,6 +35,11 @@ public:
     /// Downloads the Windows installer and `SHA256SUMS.txt`, verifies SHA-256,
     /// spawns the installer with silent upgrade flags, and emits `ready_to_restart()`.
     void download_and_install_windows(const UpdateInfo& info);
+
+    /// Downloads the Linux tarball and `SHA256SUMS.txt`, verifies SHA-256, extracts,
+    /// atomically replaces `~/.local/bin/{mouse-qt,mouse,mouse-mcp}`, relaunches `mouse-qt`,
+    /// and emits `ready_to_restart()`.
+    void download_and_install_linux(const UpdateInfo& info);
 
     // Pure helpers (unit-tested).
     [[nodiscard]] static std::optional<std::array<int, 3>> parse_semver(const QString& raw);

@@ -805,32 +805,22 @@ void MainWindow::setup_ui() {
                 box.setWindowTitle(QStringLiteral("Update Available"));
                 box.setText(QStringLiteral("Mouse %1 is available (you have %2).")
                                 .arg(info.tag_name, QCoreApplication::applicationVersion()));
-#ifdef Q_OS_WIN
                 QPushButton* install_btn =
                     box.addButton(QStringLiteral("Download && Install"), QMessageBox::AcceptRole);
-#else
-                QPushButton* install_btn = nullptr;
-                QPushButton* copy_cmd_btn =
-                    box.addButton(QStringLiteral("Copy Update Command"), QMessageBox::ActionRole);
-#endif
                 QPushButton* open_btn =
                     box.addButton(QStringLiteral("Open Release Page"), QMessageBox::ActionRole);
                 box.addButton(QStringLiteral("Later"), QMessageBox::RejectRole);
                 box.exec();
 
-                if (install_btn != nullptr && box.clickedButton() == install_btn) {
+                if (box.clickedButton() == install_btn) {
+#ifdef Q_OS_WIN
                     update_checker_->download_and_install_windows(info);
+#else
+                    update_checker_->download_and_install_linux(info);
+#endif
                 } else if (box.clickedButton() == open_btn && !info.html_url.isEmpty()) {
                     QDesktopServices::openUrl(QUrl(info.html_url));
                 }
-#ifndef Q_OS_WIN
-                else if (box.clickedButton() == copy_cmd_btn) {
-                    QApplication::clipboard()->setText(QStringLiteral(
-                        "curl -fsSL https://raw.githubusercontent.com/cako/mouse/main/install.sh | sh"));
-                    statusBar()->showMessage(QStringLiteral("Copied update command to clipboard."),
-                                             3500);
-                }
-#endif
             });
     connect(update_checker_, &UpdateChecker::no_update_available, this,
             [this](const QString& cur) {

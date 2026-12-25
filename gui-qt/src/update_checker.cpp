@@ -145,6 +145,9 @@ void UpdateChecker::check_for_updates(bool manual) {
             if (name.endsWith(QLatin1String("-windows-x86_64-setup.exe"))) {
                 info.installer_name = name;
                 info.installer_url = url;
+            } else if (name.endsWith(QLatin1String("-linux-x86_64.tar.gz"))) {
+                info.linux_tarball_name = name;
+                info.linux_tarball_url = url;
             } else if (name == QLatin1String("SHA256SUMS.txt")) {
                 info.checksums_url = url;
             }
@@ -214,6 +217,156 @@ void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
                         emit install_failed(QStringLiteral("Could not launch installer: %1").arg(dest));
                         return;
                     }
+                    emit ready_to_restart();
+                });
+    });
+}
+
+void UpdateChecker::download_and_install_linux(const UpdateInfo& info) {
+    if (info.linux_tarball_url.isEmpty() || info.checksums_url.isEmpty() ||
+        info.linux_tarball_name.isEmpty()) {
+        emit install_failed(
+            QStringLiteral("Release is missing the Linux tarball or SHA256SUMS.txt."));
+        return;
+    }
+
+    emit install_status(QStringLiteral("Downloading checksums for %1…").arg(info.tag_name));
+    QNetworkReply* sum_reply = nam_->get(make_request(QUrl(info.checksums_url)));
+    connect(sum_reply, &QNetworkReply::finished, this, [this, sum_reply, info]() {
+        sum_reply->deleteLater();
+        if (sum_reply->error() != QNetworkReply::NoError) {
+            emit install_failed(
+                QStringLiteral("Failed to download SHA256SUMS.txt: %1").arg(sum_reply->errorString()));
+            return;
+        }
+        const QString expected_sha =
+            extract_sha256_for_asset(sum_reply->readAll(), info.linux_tarball_name);
+        if (expected_sha.isEmpty()) {
+            emit install_failed(
+                QStringLiteral("SHA256SUMS.txt did not contain an entry for %1.")
+                    .arg(info.linux_tarball_name));
+            return;
+        }
+
+        emit install_status(QStringLiteral("Downloading %1…").arg(info.linux_tarball_name));
+        QNetworkReply* tar_reply = nam_->get(make_request(QUrl(info.linux_tarball_url)));
+        connect(tar_reply, &QNetworkReply::finished, this,
+                [this, tar_reply, info, expected_sha]() {
+                    tar_reply->deleteLater();
+                    if (tar_reply->error() != QNetworkReply::NoError) {
+                        emit install_failed(QStringLiteral("Failed to download tarball: %1")
+                                                .arg(tar_reply->errorString()));
+                        return;
+                    }
+                    const QString stage = QDir::temp().filePath(
+                        QStringLiteral("mouse-update-%1").arg(info.version));
+                    QDir(stage).removeRecursively();
+                    QDir().mkpath(stage);
+
+                    const QString archive = QDir(stage).filePath(info.linux_tarball_name);
+                    QFile f(archive);
+                    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        emit install_failed(
+                            QStringLiteral("Could not write %1: %2").arg(archive, f.errorString()));
+                        return;
+                    }
+                    f.write(tar_reply->readAll());
+                    f.close();
+
+                    if (!verify_file_sha256(archive, expected_sha)) {
+                        QDir(stage).removeRecursively();
+                        emit install_failed(
+                            QStringLiteral("SHA-256 checksum mismatch for %1; update aborted.")
+                                .arg(info.linux_tarball_name));
+                        return;
+                    }
+
+                    emit install_status(QStringLiteral("Installing %1…").arg(info.tag_name));
+                    QProcess tar_proc;
+                    tar_proc.start(QStringLiteral("tar"),
+                                   {QStringLiteral("-C"), stage, QStringLiteral("-xzf"), archive});
+                    if (!tar_proc.waitForFinished(30000) || tar_proc.exitCode() != 0) {
+                        QDir(stage).removeRecursively();
+                        emit install_failed(QStringLiteral("Failed to extract update archive."));
+                        return;
+                    }
+
+                    const QString pkg_dir =
+                        QDir(stage).filePath(QStringLiteral("mouse-%1-linux-x86_64").arg(info.version));
+                    const QString bin_dir = QDir::homePath() + QStringLiteral("/.local/bin");
+                    const QString app_dir =
+                        QDir::homePath() + QStringLiteral("/.local/share/applications");
+                    const QString icon_dir = QDir::homePath() +
+                                             QStringLiteral("/.local/share/icons/hicolor/scalable/apps");
+                    QDir().mkpath(bin_dir);
+                    QDir().mkpath(app_dir);
+                    QDir().mkpath(icon_dir);
+
+                    auto atomic_install = [](const QString& src, const QString& dst) -> bool {
+                        if (!QFile::exists(src)) {
+                            return false;
+                        }
+                        const QString tmp = dst + QStringLiteral(".new");
+                        QFile::remove(tmp);
+                        if (!QFile::copy(src, tmp)) {
+                            return false;
+                        }
+                        QFile::setPermissions(
+                            tmp, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                     QFileDevice::ExeOwner | QFileDevice::ReadGroup |
+                                     QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                     QFileDevice::ExeOther);
+                        if (QFile::exists(dst)) {
+                            QFile::remove(dst);
+                        }
+                        return QFile::rename(tmp, dst);
+                    };
+
+                    const QString qt_src = QFile::exists(pkg_dir + QStringLiteral("/usr/bin/mouse-qt"))
+                                               ? pkg_dir + QStringLiteral("/usr/bin/mouse-qt")
+                                               : pkg_dir + QStringLiteral("/bin/mouse-qt");
+                    const bool ok_qt = atomic_install(qt_src, bin_dir + QStringLiteral("/mouse-qt"));
+                    atomic_install(pkg_dir + QStringLiteral("/bin/mouse"),
+                                   bin_dir + QStringLiteral("/mouse"));
+                    atomic_install(pkg_dir + QStringLiteral("/bin/mouse-mcp"),
+                                   bin_dir + QStringLiteral("/mouse-mcp"));
+
+                    const QString icon_src =
+                        pkg_dir + QStringLiteral("/usr/share/icons/hicolor/scalable/apps/mouseion.svg");
+                    if (QFile::exists(icon_src)) {
+                        const QString icon_dst = icon_dir + QStringLiteral("/mouseion.svg");
+                        QFile::remove(icon_dst);
+                        QFile::copy(icon_src, icon_dst);
+                    }
+                    const QString desktop_src =
+                        pkg_dir + QStringLiteral("/usr/share/applications/mouse.desktop");
+                    if (QFile::exists(desktop_src)) {
+                        QFile df(desktop_src);
+                        if (df.open(QIODevice::ReadOnly)) {
+                            QString contents = QString::fromUtf8(df.readAll());
+                            df.close();
+                            static const QRegularExpression exec_re(
+                                QStringLiteral(R"(^Exec=.*$)"),
+                                QRegularExpression::MultilineOption);
+                            contents.replace(exec_re,
+                                             QStringLiteral("Exec=%1/mouse-qt %F").arg(bin_dir));
+                            QFile out(app_dir + QStringLiteral("/mouse.desktop"));
+                            if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                                out.write(contents.toUtf8());
+                                out.close();
+                            }
+                        }
+                    }
+
+                    QDir(stage).removeRecursively();
+                    if (!ok_qt) {
+                        emit install_failed(
+                            QStringLiteral("Could not install updated mouse-qt binary to %1.")
+                                .arg(bin_dir));
+                        return;
+                    }
+
+                    QProcess::startDetached(bin_dir + QStringLiteral("/mouse-qt"), {});
                     emit ready_to_restart();
                 });
     });
