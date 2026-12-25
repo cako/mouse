@@ -723,6 +723,7 @@ void MainWindow::setup_ui() {
         ThemeManager::instance().tokens().table_row_height);
     if (table_view_->viewport() != nullptr) {
         table_view_->viewport()->setAttribute(Qt::WA_Hover, true);
+        table_view_->viewport()->installEventFilter(this);
     }
     table_view_->installEventFilter(this);
 
@@ -735,6 +736,9 @@ void MainWindow::setup_ui() {
     header->setSectionResizeMode(PaperTableModel::ColAdded, QHeaderView::Interactive);
     header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     header->setStretchLastSection(true);
+    header->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(header, &QHeaderView::customContextMenuRequested, this,
+            &MainWindow::show_header_context_menu);
     table_view_->setColumnWidth(PaperTableModel::ColSimilarity, 108);
     table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     table_view_->setItemDelegateForColumn(PaperTableModel::ColSimilarity,
@@ -981,7 +985,7 @@ void MainWindow::setup_ui() {
 
     connect(header, &QHeaderView::sectionResized, this,
             [this](int logical_index, int, int) {
-                if (logical_index != PaperTableModel::ColSimilarity) {
+                if (!fitting_columns_ && logical_index != PaperTableModel::ColSimilarity) {
                     schedule_layout_save();
                 }
             });
@@ -1746,6 +1750,261 @@ void MainWindow::restore_layout() {
     }
 }
 
+void MainWindow::fit_columns_to_width(bool schedule_save) {
+    if (table_view_ == nullptr || table_view_->viewport() == nullptr || model_ == nullptr) {
+        return;
+    }
+    QHeaderView* header = table_view_->horizontalHeader();
+    if (header == nullptr) {
+        return;
+    }
+
+    const int avail = table_view_->viewport()->width();
+    if (avail <= 0) {
+        return;
+    }
+    last_table_viewport_width_ = avail;
+
+    const QFontMetrics fm(table_view_->font());
+    constexpr int kCellPad = 24;
+
+    auto fixed_width_for = [&fm, header](int col) -> int {
+        const QString hdr = header->model() != nullptr
+                                ? header->model()->headerData(col, Qt::Horizontal).toString()
+                                : QString{};
+        const int hdr_w = hdr.isEmpty() ? 0 : (fm.horizontalAdvance(hdr) + kCellPad);
+        switch (col) {
+            case PaperTableModel::ColSimilarity:
+                return std::max({104, fm.horizontalAdvance(QStringLiteral("100%")) + 62, hdr_w});
+            case PaperTableModel::ColYear:
+                return std::max(fm.horizontalAdvance(QStringLiteral("2025")) + kCellPad, hdr_w);
+            case PaperTableModel::ColAdded: {
+                // Exact finite set of strings emitted by format_added_time().
+                const int max_added = std::max({
+                    fm.horizontalAdvance(QStringLiteral("Last Wednesday")),
+                    fm.horizontalAdvance(QStringLiteral("Today 23:59")),
+                    fm.horizontalAdvance(QStringLiteral("Dec 25, 2026")),
+                    fm.horizontalAdvance(QStringLiteral("4 weeks ago")),
+                    fm.horizontalAdvance(QStringLiteral("Yesterday")),
+                    fm.horizontalAdvance(QStringLiteral("Just now")),
+                });
+                return std::max(max_added + kCellPad, hdr_w);
+            }
+            default:
+                return -1;
+        }
+    };
+
+    auto is_fixed_col = [](int col) -> bool {
+        return col == PaperTableModel::ColSimilarity || col == PaperTableModel::ColYear ||
+               col == PaperTableModel::ColAdded;
+    };
+
+    // Fallback average character lengths when the library (or a column) is empty.
+    auto fallback_avg_chars = [](int col) -> double {
+        switch (col) {
+            case PaperTableModel::ColAuthors:
+                return 24.0;
+            case PaperTableModel::ColTitle:
+                return 58.0;
+            case PaperTableModel::ColVenue:
+                return 14.0;
+            default:
+                return 16.0;
+        }
+    };
+
+    auto min_var_width = [](int col) -> int {
+        switch (col) {
+            case PaperTableModel::ColAuthors:
+                return 80;
+            case PaperTableModel::ColTitle:
+                return 160;
+            case PaperTableModel::ColVenue:
+                return 64;
+            default:
+                return 48;
+        }
+    };
+
+    std::vector<int> cols;
+    std::vector<int> target;
+    std::vector<int> fixed_indices;
+    std::vector<int> var_indices;
+    int title_var_pos = -1;
+
+    for (int v = 0; v < header->count(); ++v) {
+        const int col = header->logicalIndex(v);
+        if (table_view_->isColumnHidden(col)) {
+            continue;
+        }
+        const int idx = static_cast<int>(cols.size());
+        cols.push_back(col);
+        if (is_fixed_col(col)) {
+            target.push_back(fixed_width_for(col));
+            fixed_indices.push_back(idx);
+        } else {
+            target.push_back(min_var_width(col));
+            if (col == PaperTableModel::ColTitle) {
+                title_var_pos = static_cast<int>(var_indices.size());
+            }
+            var_indices.push_back(idx);
+        }
+    }
+
+    if (cols.empty()) {
+        return;
+    }
+
+    int fixed_sum = 0;
+    for (int idx : fixed_indices) {
+        fixed_sum += target[idx];
+    }
+
+    // Measure average character count for each visible variable column across the library
+    // (capped to a fast sample so large libraries stay instantaneous).
+    const int row_count = model_->rowCount();
+    const int sample_n = std::min(row_count, 500);
+    std::vector<double> weights(var_indices.size(), 0.0);
+    if (!var_indices.empty()) {
+        std::vector<double> sum_chars(var_indices.size(), 0.0);
+        std::vector<int> non_empty(var_indices.size(), 0);
+        for (int r = 0; r < sample_n; ++r) {
+            const Paper* p = model_->paper_at(r);
+            if (p == nullptr) {
+                continue;
+            }
+            for (std::size_t j = 0; j < var_indices.size(); ++j) {
+                const int col = cols[var_indices[j]];
+                int len = 0;
+                if (col == PaperTableModel::ColAuthors) {
+                    len = p->authors.size();
+                } else if (col == PaperTableModel::ColTitle) {
+                    len = p->title.size();
+                } else if (col == PaperTableModel::ColVenue) {
+                    len = p->venue.size();
+                }
+                if (len > 0) {
+                    sum_chars[j] += static_cast<double>(len);
+                    ++non_empty[j];
+                }
+            }
+        }
+        for (std::size_t j = 0; j < var_indices.size(); ++j) {
+            const int col = cols[var_indices[j]];
+            const double avg = (non_empty[j] > 0) ? (sum_chars[j] / non_empty[j])
+                                                  : fallback_avg_chars(col);
+            // Clamp extreme outliers so one noisy column can't starve the others.
+            weights[j] = std::clamp(avg, 6.0, 90.0);
+        }
+    }
+
+    int min_var_sum = 0;
+    for (int idx : var_indices) {
+        min_var_sum += target[idx];
+    }
+
+    if (fixed_sum + min_var_sum >= avail) {
+        // Very narrow viewport: scale everything down proportionally from its desired minimum
+        // so there is still no horizontal scrollbar.
+        const int total_base = std::max(1, fixed_sum + min_var_sum);
+        const int floor_w = std::min(32, avail / static_cast<int>(cols.size()));
+        int assigned = 0;
+        for (std::size_t i = 0; i < cols.size(); ++i) {
+            const int scaled = static_cast<int>(
+                (static_cast<qint64>(target[i]) * avail) / total_base);
+            target[i] = std::max(floor_w, scaled);
+            assigned += target[i];
+        }
+        int diff = avail - assigned;
+        const int rem_idx = (title_var_pos >= 0) ? var_indices[title_var_pos]
+                                                 : static_cast<int>(cols.size()) - 1;
+        target[rem_idx] = std::max(floor_w, target[rem_idx] + diff);
+    } else if (!var_indices.empty()) {
+        // Give fixed columns their exact width and distribute remaining width to variable columns
+        // proportionally to their average character length.
+        const int remaining = avail - fixed_sum;
+        double weight_sum = 0.0;
+        for (double w : weights) {
+            weight_sum += w;
+        }
+        weight_sum = std::max(1.0, weight_sum);
+
+        std::vector<int> mins(var_indices.size(), 0);
+        std::vector<int> var_w(var_indices.size(), 0);
+        int assigned = 0;
+        for (std::size_t j = 0; j < var_indices.size(); ++j) {
+            mins[j] = target[var_indices[j]];
+            const int ideal = static_cast<int>(std::lround((weights[j] / weight_sum) * remaining));
+            var_w[j] = std::max(mins[j], ideal);
+            assigned += var_w[j];
+        }
+
+        // If min-clamping pushed total above remaining, trim from columns with slack.
+        int diff = remaining - assigned;
+        if (diff < 0) {
+            int need_trim = -diff;
+            while (need_trim > 0) {
+                int total_slack = 0;
+                for (std::size_t j = 0; j < var_indices.size(); ++j) {
+                    total_slack += std::max(0, var_w[j] - mins[j]);
+                }
+                if (total_slack <= 0) {
+                    break;
+                }
+                int trimmed = 0;
+                for (std::size_t j = 0; j < var_indices.size() && need_trim > 0; ++j) {
+                    const int slack = std::max(0, var_w[j] - mins[j]);
+                    if (slack <= 0) {
+                        continue;
+                    }
+                    const int cut = std::min(slack, std::max(1, (slack * need_trim) / total_slack));
+                    var_w[j] -= cut;
+                    trimmed += cut;
+                    need_trim -= cut;
+                }
+                if (trimmed == 0) {
+                    break;
+                }
+            }
+        } else if (diff > 0) {
+            const int rem_pos = (title_var_pos >= 0) ? title_var_pos
+                                                     : static_cast<int>(var_indices.size()) - 1;
+            var_w[rem_pos] += diff;
+        }
+
+        for (std::size_t j = 0; j < var_indices.size(); ++j) {
+            target[var_indices[j]] = var_w[j];
+        }
+    }
+
+    fitting_columns_ = true;
+    const bool prev_stretch = header->stretchLastSection();
+    header->setStretchLastSection(false);
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+        table_view_->setColumnWidth(cols[i], target[i]);
+    }
+    header->setStretchLastSection(prev_stretch);
+    fitting_columns_ = false;
+
+    if (schedule_save) {
+        schedule_layout_save();
+    }
+}
+
+void MainWindow::show_header_context_menu(const QPoint& pos) {
+    if (table_view_ == nullptr || table_view_->horizontalHeader() == nullptr) {
+        return;
+    }
+    QHeaderView* header = table_view_->horizontalHeader();
+    QMenu menu(this);
+    QAction* fit_action = menu.addAction(QStringLiteral("Fit Columns to Width"));
+    QAction* chosen = menu.exec(header->mapToGlobal(pos));
+    if (chosen == fit_action) {
+        fit_columns_to_width(true);
+    }
+}
+
 void MainWindow::restore_open_tabs() {
     if (settings_.open_pdf_tabs.empty()) {
         return;
@@ -2411,6 +2670,14 @@ void MainWindow::clear_relation_mode() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (table_view_ != nullptr && watched == table_view_->viewport() &&
+        event->type() == QEvent::Resize) {
+        const int vw = table_view_->viewport()->width();
+        if (!restoring_layout_ && !fitting_columns_ && vw > 0 &&
+            vw != last_table_viewport_width_) {
+            fit_columns_to_width(false);
+        }
+    }
     if (watched == menuBar() && menuBar() != nullptr) {
         if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
             update_title_brand_geometry();

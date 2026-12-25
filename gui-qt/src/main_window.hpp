@@ -90,6 +90,7 @@ private slots:
     void close_current_tab();
     void close_tab(int index);
     void show_context_menu(const QPoint& pos);
+    void show_header_context_menu(const QPoint& pos);
 
 private:
     enum class RelationMode {
@@ -119,6 +120,7 @@ private:
     void reset_zoom();
     void apply_zoom(bool show_status = true);
     void restore_layout();
+    void fit_columns_to_width(bool schedule_save = true);
     void restore_open_tabs();
     void schedule_layout_save();
     void capture_layout_into_settings();
@@ -232,6 +234,8 @@ private:
     bool focus_table_on_search_done_ = false;
     double base_font_pt_ = 10.0;
     bool restoring_layout_ = true;
+    bool fitting_columns_ = false;
+    int last_table_viewport_width_ = -1;
     std::shared_ptr<std::atomic<std::uint64_t>> search_gen_;
     std::shared_ptr<std::atomic<std::uint64_t>> ai_search_gen_;
     std::uint64_t ai_synthesis_rev_ = 0;
