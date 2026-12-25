@@ -1693,6 +1693,7 @@ async fn run_enrich_step(
         }
     }
 
+    let cfg = mouse_core::load_config();
     let start = Instant::now();
     let pb = ProgressBar::new(total as u64);
     pb.set_style(progress_bar_style());
@@ -1741,7 +1742,18 @@ async fn run_enrich_step(
                     .iter()
                     .any(|s| s.contains("Gemini") || s.contains("OpenRouter"));
                 let changes = format_document_changes(&doc, &report.document);
+                let mut enriched_doc = report.document;
+                let renamed_to = import_pipeline::rename_doc_to_canonical_if_managed(
+                    &mut enriched_doc,
+                    &cfg,
+                    database,
+                );
                 print_enrich_outcome(&pb, &doc.file_name, &report.sources, &changes);
+                if let Some(new_path) = renamed_to {
+                    if let Some(new_name) = new_path.file_name().and_then(|s| s.to_str()) {
+                        pb.println(format!("    {} renamed → {}", "↳".dimmed(), new_name));
+                    }
+                }
                 if used_llm {
                     tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;
                 }

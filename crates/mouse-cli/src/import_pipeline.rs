@@ -393,7 +393,12 @@ pub async fn import_files(
                                                 f.path = refined.clone();
                                             }
                                         }
-                                        doc.file_path = refined;
+                                        doc.file_path = refined.clone();
+                                        if let Some(name) =
+                                            refined.file_name().and_then(|s| s.to_str())
+                                        {
+                                            doc.file_name = name.to_string();
+                                        }
                                     }
                                 }
                                 if doc.doi.is_none() {
@@ -447,7 +452,10 @@ pub async fn import_files(
                                 f.path = refined.clone();
                             }
                         }
-                        doc.file_path = refined;
+                        doc.file_path = refined.clone();
+                        if let Some(name) = refined.file_name().and_then(|s| s.to_str()) {
+                            doc.file_name = name.to_string();
+                        }
                         let _ = database.upsert_document(&doc);
                     }
 
@@ -532,6 +540,67 @@ pub async fn import_files(
     Ok(summary)
 }
 
+/// Renames a managed document file on disk to match its canonical metadata filename.
+///
+/// Only touches files located inside `cfg.resolved_library_dir()` so external folders
+/// (e.g. `~/Articles`) are never modified. Updates `doc.file_path`, `doc.file_name`,
+/// matching `doc.files` entries, and persists the change to `database`.
+pub fn rename_doc_to_canonical_if_managed(
+    doc: &mut mouse_core::Document,
+    cfg: &MouseConfig,
+    database: &Database,
+) -> Option<PathBuf> {
+    let current = doc.file_path.clone();
+    if !current.exists() {
+        return None;
+    }
+
+    let library_dir = cfg.resolved_library_dir();
+    let in_library = match (
+        std::fs::canonicalize(&current),
+        std::fs::canonicalize(&library_dir),
+    ) {
+        (Ok(cur_c), Ok(lib_c)) => cur_c.starts_with(&lib_c),
+        _ => current.starts_with(&library_dir),
+    };
+    if !in_library {
+        return None;
+    }
+
+    let ext = current
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pdf");
+    let desired = format_canonical_filename(doc, &cfg.filename_template, ext);
+    let target_dir = current.parent().unwrap_or(&library_dir);
+    let refined = resolve_collision_safe_path(target_dir, &desired, Some(&current));
+    if refined == current {
+        return None;
+    }
+
+    if copy_or_move_file(&current, &refined, ImportMode::Move).is_err() {
+        return None;
+    }
+
+    for f in &mut doc.files {
+        if f.path == current {
+            f.path = refined.clone();
+        }
+    }
+    doc.file_path = refined.clone();
+    if let Some(name) = refined.file_name().and_then(|s| s.to_str()) {
+        doc.file_name = name.to_string();
+    }
+    if let Err(e) = database.upsert_document(doc) {
+        tracing::warn!(
+            "Failed to persist renamed path {:?} for doc {}: {e}",
+            refined,
+            doc.id
+        );
+    }
+    Some(refined)
+}
+
 /// Watches `cfg.inbox_dir` for new PDF/DjVu files, moving and renaming them into `cfg.library_dir`.
 pub async fn watch_inbox(
     cfg: &MouseConfig,
@@ -580,4 +649,77 @@ pub async fn watch_inbox(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mouse_core::test_utils::{mock_author, mock_document, mock_file};
+
+    #[test]
+    fn test_rename_doc_to_canonical_only_inside_library_dir() {
+        let base =
+            std::env::temp_dir().join(format!("mouse_cli_rename_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib_dir = base.join("Mouseion");
+        let ext_dir = base.join("Articles");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let cfg = MouseConfig {
+            library_dir: lib_dir.to_string_lossy().to_string(),
+            inbox_dir: lib_dir.join("Inbox").to_string_lossy().to_string(),
+            filename_template: "{author} - {year} - {title}".to_string(),
+            auto_enrich: true,
+            auto_embed: false,
+            watch_inbox: true,
+        };
+        let db = Database::open_in_memory().unwrap();
+
+        // Managed file inside library_dir gets renamed and DB updated.
+        let managed_src = lib_dir.join("VOL - 2001 - A SIMPLE THEORY.pdf");
+        std::fs::write(&managed_src, b"pdf-a").unwrap();
+        let mut managed_doc = mock_document("doc_in", "A simple theory for seismic diffractions");
+        managed_doc.file_path = managed_src.clone();
+        managed_doc.file_name = "VOL - 2001 - A SIMPLE THEORY.pdf".to_string();
+        managed_doc.files = vec![mock_file(
+            managed_src.clone(),
+            mouse_core::FileRole::Canonical,
+            5,
+        )];
+        managed_doc.year = Some(1970);
+        managed_doc.authors = vec![mock_author("A. W.", "Trorey")];
+        db.upsert_document(&managed_doc).unwrap();
+
+        let renamed = rename_doc_to_canonical_if_managed(&mut managed_doc, &cfg, &db);
+        let expected_name = "Trorey - 1970 - A simple theory for seismic diffractions.pdf";
+        assert_eq!(
+            renamed
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(expected_name)
+        );
+        assert!(!managed_src.exists());
+        assert!(lib_dir.join(expected_name).exists());
+        let saved = db.get_document("doc_in").unwrap().unwrap();
+        assert_eq!(saved.file_name, expected_name);
+        assert_eq!(saved.file_path, lib_dir.join(expected_name));
+        assert_eq!(saved.files[0].path, lib_dir.join(expected_name));
+
+        // External file outside library_dir is never touched.
+        let ext_src = ext_dir.join("Untouched.pdf");
+        std::fs::write(&ext_src, b"pdf-b").unwrap();
+        let mut ext_doc = mock_document("doc_out", "Clean Title");
+        ext_doc.file_path = ext_src.clone();
+        ext_doc.file_name = "Untouched.pdf".to_string();
+        ext_doc.year = Some(2020);
+        ext_doc.authors = vec![mock_author("Jane", "Doe")];
+        db.upsert_document(&ext_doc).unwrap();
+
+        assert!(rename_doc_to_canonical_if_managed(&mut ext_doc, &cfg, &db).is_none());
+        assert!(ext_src.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
