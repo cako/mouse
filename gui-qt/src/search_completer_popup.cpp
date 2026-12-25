@@ -133,7 +133,8 @@ void SearchCompleterPopup::show_suggestions(QWidget* anchor,
         auto* item = new QListWidgetItem(display, list_);
         item->setData(Qt::UserRole, static_cast<int>(i));
     }
-    list_->setCurrentRow(passive_mode_ ? -1 : 0);
+    // Never pre-select row 0 so Enter submits typed text as-is; Tab still accepts row 0.
+    list_->setCurrentRow(-1);
 
     reposition(anchor);
     show();

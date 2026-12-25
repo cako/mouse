@@ -193,12 +193,12 @@ void TopicMapCanvas::set_show_regions(bool enabled) {
     update();
 }
 
-void TopicMapCanvas::set_search_filter(const QString& query) {
-    const QString trimmed = query.trimmed();
-    if (search_query_ == trimmed) {
+void TopicMapCanvas::set_library_filter(bool active, const QSet<QString>& allowed_doc_ids) {
+    if (library_filter_active_ == active && library_filter_ids_ == allowed_doc_ids) {
         return;
     }
-    search_query_ = trimmed;
+    library_filter_active_ = active;
+    library_filter_ids_ = active ? allowed_doc_ids : QSet<QString>();
     rebuild_search_matches();
     update();
 }
@@ -317,17 +317,11 @@ void TopicMapCanvas::rebuild_spatial_grid() {
 
 void TopicMapCanvas::rebuild_search_matches() {
     search_matches_.assign(data_.points.size(), true);
-    if (search_query_.isEmpty()) {
+    if (!library_filter_active_) {
         return;
     }
     for (std::size_t i = 0; i < data_.points.size(); ++i) {
-        const auto& pt = data_.points[i];
-        const bool match = pt.title.contains(search_query_, Qt::CaseInsensitive) ||
-                           pt.authors.contains(search_query_, Qt::CaseInsensitive) ||
-                           pt.venue.contains(search_query_, Qt::CaseInsensitive) ||
-                           (pt.year.has_value() &&
-                            QString::number(*pt.year).contains(search_query_));
-        search_matches_[i] = match;
+        search_matches_[i] = library_filter_ids_.contains(data_.points[i].doc_id);
     }
 }
 
@@ -965,7 +959,7 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
             r += 1.8;
         }
 
-        const double alpha = is_isolated_other ? 0.10 : (is_active ? 0.96 : 0.16);
+        const double alpha = is_isolated_other ? 0.05 : (is_active ? 0.96 : 0.06);
         p.save();
         p.setOpacity(alpha);
 
@@ -1503,10 +1497,10 @@ void TopicMapTab::setup_ui() {
     multi_group_btn_->setAutoRaise(true);
     multi_group_btn_->setToolTip(QStringLiteral("Highlight only documents belonging to 2+ groups"));
 
-    filter_edit_ = new QLineEdit(toolbar);
-    filter_edit_->setPlaceholderText(QStringLiteral("Filter documents on map..."));
-    filter_edit_->setClearButtonEnabled(true);
-    filter_edit_->setMaximumWidth(240);
+    library_filter_chip_ = new QToolButton(toolbar);
+    library_filter_chip_->setAutoRaise(true);
+    library_filter_chip_->setToolTip(QStringLiteral("Click to clear the active Library filter"));
+    library_filter_chip_->hide();
 
     fit_btn_ = new QToolButton(toolbar);
     fit_btn_->setText(QStringLiteral("Fit"));
@@ -1527,6 +1521,8 @@ void TopicMapTab::setup_ui() {
     status_label_ = new QLabel(QStringLiteral("Open Map tab to compute topic groups"), toolbar);
     status_label_->setObjectName(QStringLiteral("topicMapStatus"));
     status_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    status_label_->setMinimumWidth(0);
+    status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
     tb_layout->addWidget(groups_lbl);
     tb_layout->addWidget(groups_spin_);
@@ -1538,23 +1534,23 @@ void TopicMapTab::setup_ui() {
     tb_layout->addSpacing(4);
     tb_layout->addWidget(regions_btn_);
     tb_layout->addWidget(multi_group_btn_);
-    tb_layout->addWidget(filter_edit_);
+    tb_layout->addWidget(library_filter_chip_);
     tb_layout->addWidget(fit_btn_);
     tb_layout->addWidget(reset_btn_);
     tb_layout->addWidget(refresh_btn_);
-    tb_layout->addStretch(1);
-    tb_layout->addWidget(status_label_);
+    tb_layout->addWidget(status_label_, 1);
 
     // Dockable map workspace: canvas in center, movable/floatable/tabbable side docks on right
-    auto* dock_host = new QMainWindow(this);
-    dock_host->setWindowFlags(Qt::Widget);
-    dock_host->setDockNestingEnabled(true);
-    dock_host->setObjectName(QStringLiteral("topicMapDockHost"));
+    dock_host_ = new QMainWindow(this);
+    dock_host_->setWindowFlags(Qt::Widget);
+    dock_host_->setAnimated(false);
+    dock_host_->setDockNestingEnabled(true);
+    dock_host_->setObjectName(QStringLiteral("topicMapDockHost"));
 
-    canvas_ = new TopicMapCanvas(dock_host);
-    dock_host->setCentralWidget(canvas_);
+    canvas_ = new TopicMapCanvas(dock_host_);
+    dock_host_->setCentralWidget(canvas_);
 
-    auto* groups_dock = new QDockWidget(QStringLiteral("Topic Groups"), dock_host);
+    auto* groups_dock = new QDockWidget(QStringLiteral("Topic Groups"), dock_host_);
     groups_dock->setObjectName(QStringLiteral("topicGroupsDock"));
     groups_dock->setAllowedAreas(Qt::AllDockWidgetAreas);
     groups_dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
@@ -1562,7 +1558,7 @@ void TopicMapTab::setup_ui() {
     groups_list_->setSelectionMode(QAbstractItemView::SingleSelection);
     groups_dock->setWidget(groups_list_);
 
-    auto* papers_dock = new QDockWidget(QStringLiteral("Documents in View"), dock_host);
+    auto* papers_dock = new QDockWidget(QStringLiteral("Documents in View"), dock_host_);
     papers_dock->setObjectName(QStringLiteral("topicPapersDock"));
     papers_dock->setAllowedAreas(Qt::AllDockWidgetAreas);
     papers_dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
@@ -1571,13 +1567,22 @@ void TopicMapTab::setup_ui() {
     papers_list_->setContextMenuPolicy(Qt::CustomContextMenu);
     papers_dock->setWidget(papers_list_);
 
-    dock_host->addDockWidget(Qt::RightDockWidgetArea, groups_dock);
-    dock_host->splitDockWidget(groups_dock, papers_dock, Qt::Vertical);
-    dock_host->resizeDocks({groups_dock, papers_dock}, {240, 360}, Qt::Vertical);
-    dock_host->resizeDocks({groups_dock}, {290}, Qt::Horizontal);
+    dock_host_->addDockWidget(Qt::RightDockWidgetArea, groups_dock);
+    dock_host_->splitDockWidget(groups_dock, papers_dock, Qt::Vertical);
+    dock_host_->resizeDocks({groups_dock, papers_dock}, {240, 360}, Qt::Vertical);
+    dock_host_->resizeDocks({groups_dock}, {290}, Qt::Horizontal);
+
+    connect(groups_dock, &QDockWidget::dockLocationChanged, this,
+            [this](Qt::DockWidgetArea) { emit dock_layout_changed(); });
+    connect(groups_dock, &QDockWidget::topLevelChanged, this,
+            [this](bool) { emit dock_layout_changed(); });
+    connect(papers_dock, &QDockWidget::dockLocationChanged, this,
+            [this](Qt::DockWidgetArea) { emit dock_layout_changed(); });
+    connect(papers_dock, &QDockWidget::topLevelChanged, this,
+            [this](bool) { emit dock_layout_changed(); });
 
     root_layout->addWidget(toolbar);
-    root_layout->addWidget(dock_host, 1);
+    root_layout->addWidget(dock_host_, 1);
 
     // Control connections
     connect(groups_spin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
@@ -1621,10 +1626,8 @@ void TopicMapTab::setup_ui() {
         populate_papers_list();
     });
 
-    connect(filter_edit_, &QLineEdit::textChanged, this, [this](const QString& text) {
-        canvas_->set_search_filter(text);
-        populate_papers_list();
-    });
+    connect(library_filter_chip_, &QToolButton::clicked, this,
+            [this]() { emit clear_library_filter_requested(); });
 
     connect(fit_btn_, &QToolButton::clicked, canvas_, &TopicMapCanvas::fit_to_view);
     connect(reset_btn_, &QToolButton::clicked, this, &TopicMapTab::reset_options);
@@ -1762,19 +1765,14 @@ void TopicMapTab::ensure_loaded() {
 void TopicMapTab::select_doc_id(const QString& doc_id) {
     ensure_loaded();
 
-    // Clear all active filters so only the requested paper is highlighted.
+    // Clear all active filters so only the requested document is highlighted.
     const bool had_filters =
         (active_group_filter_ != -1) ||
-        (multi_group_btn_ != nullptr && multi_group_btn_->isChecked()) ||
-        (filter_edit_ != nullptr && !filter_edit_->text().isEmpty());
+        (multi_group_btn_ != nullptr && multi_group_btn_->isChecked());
     active_group_filter_ = -1;
     if (multi_group_btn_ != nullptr) {
         const QSignalBlocker b(multi_group_btn_);
         multi_group_btn_->setChecked(false);
-    }
-    if (filter_edit_ != nullptr) {
-        const QSignalBlocker b(filter_edit_);
-        filter_edit_->clear();
     }
     if (groups_list_ != nullptr) {
         const QSignalBlocker b(groups_list_);
@@ -1786,9 +1784,10 @@ void TopicMapTab::select_doc_id(const QString& doc_id) {
     if (canvas_ != nullptr) {
         canvas_->set_active_group_filter(-1);
         canvas_->set_multi_group_only(false);
-        canvas_->set_search_filter({});
     }
-    if (had_filters) {
+    if (library_filter_active_ && !library_filter_ids_.contains(doc_id)) {
+        emit clear_library_filter_requested();
+    } else if (had_filters) {
         populate_papers_list();
     }
 
@@ -1811,6 +1810,33 @@ void TopicMapTab::select_doc_id(const QString& doc_id) {
     }
 }
 
+void TopicMapTab::set_library_filter(bool active,
+                                     const QSet<QString>& allowed_doc_ids,
+                                     const QString& description) {
+    library_filter_active_ = active;
+    library_filter_ids_ = active ? allowed_doc_ids : QSet<QString>();
+
+    if (library_filter_chip_ != nullptr) {
+        if (active) {
+            library_filter_chip_->setText(
+                QStringLiteral("Filter: %1 \u00D7").arg(library_filter_ids_.size()));
+            const QString tip = description.trimmed().isEmpty()
+                                    ? QStringLiteral("Active Library filter — click to clear")
+                                    : QStringLiteral("Library filter: %1\nClick to clear")
+                                          .arg(description.trimmed());
+            library_filter_chip_->setToolTip(tip);
+            library_filter_chip_->show();
+        } else {
+            library_filter_chip_->hide();
+        }
+    }
+
+    if (canvas_ != nullptr) {
+        canvas_->set_library_filter(active, library_filter_ids_);
+    }
+    populate_papers_list();
+}
+
 void TopicMapTab::reset_options() {
     if (recluster_timer_ != nullptr) {
         recluster_timer_->stop();
@@ -1830,10 +1856,6 @@ void TopicMapTab::reset_options() {
         const QSignalBlocker blocker(multi_group_btn_);
         multi_group_btn_->setChecked(false);
     }
-    if (filter_edit_ != nullptr) {
-        const QSignalBlocker blocker(filter_edit_);
-        filter_edit_->clear();
-    }
     if (auto_groups_btn_ != nullptr) {
         const QSignalBlocker blocker(auto_groups_btn_);
         auto_groups_btn_->setChecked(true);
@@ -1845,9 +1867,12 @@ void TopicMapTab::reset_options() {
     if (canvas_ != nullptr) {
         canvas_->set_show_regions(true);
         canvas_->set_multi_group_only(false);
-        canvas_->set_search_filter(QString());
         canvas_->set_active_group_filter(-1);
         canvas_->fit_to_view();
+    }
+
+    if (library_filter_active_) {
+        emit clear_library_filter_requested();
     }
 
     if (has_loaded_ && !dirty_needs_reload_ && cached_auto_num_groups_.has_value()) {
@@ -2136,7 +2161,6 @@ void TopicMapTab::populate_papers_list() {
     const QSignalBlocker blocker(papers_list_);
     papers_list_->clear();
 
-    const QString query = (filter_edit_ != nullptr) ? filter_edit_->text().trimmed() : QString();
     const bool multi_only = (multi_group_btn_ != nullptr) && multi_group_btn_->isChecked();
     const bool dark = ThemeManager::instance().tokens().is_dark;
 
@@ -2155,15 +2179,8 @@ void TopicMapTab::populate_papers_list() {
         if (multi_only && pt.groups.size() < 2) {
             continue;
         }
-        if (!query.isEmpty()) {
-            const bool match =
-                pt.title.contains(query, Qt::CaseInsensitive) ||
-                pt.authors.contains(query, Qt::CaseInsensitive) ||
-                pt.venue.contains(query, Qt::CaseInsensitive) ||
-                (pt.year.has_value() && QString::number(*pt.year).contains(query));
-            if (!match) {
-                continue;
-            }
+        if (library_filter_active_ && !library_filter_ids_.contains(pt.doc_id)) {
+            continue;
         }
 
         ++total_matching;
@@ -2210,7 +2227,7 @@ void TopicMapTab::update_status_label(double elapsed_ms) {
         status_label_->setText(QStringLiteral("No embedded documents"));
         return;
     }
-    QString msg = QStringLiteral("%1 documents · %2 groups · %3 multi-group · %4 ms")
+    QString msg = QStringLiteral("%1 docs · %2 groups · %3 multi · %4 ms")
                       .arg(current_data_.points.size())
                       .arg(current_data_.groups.size())
                       .arg(current_data_.multi_group_doc_count)
@@ -2219,6 +2236,7 @@ void TopicMapTab::update_status_label(double elapsed_ms) {
         msg += QStringLiteral(" · %1 unembedded").arg(current_data_.unembedded_count);
     }
     status_label_->setText(msg);
+    status_label_->setToolTip(msg);
 }
 
 void TopicMapTab::apply_theme() {
@@ -2246,6 +2264,17 @@ void TopicMapTab::apply_ui_font(const QFont& font) {
     if (canvas_ != nullptr) {
         canvas_->update();
     }
+}
+
+QByteArray TopicMapTab::save_dock_state() const {
+    return (dock_host_ != nullptr) ? dock_host_->saveState() : QByteArray();
+}
+
+bool TopicMapTab::restore_dock_state(const QByteArray& state) {
+    if (dock_host_ == nullptr || state.isEmpty()) {
+        return false;
+    }
+    return dock_host_->restoreState(state);
 }
 
 }  // namespace mouse

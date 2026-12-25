@@ -109,6 +109,7 @@ private:
     void refresh_unresolved_badge_count();
     void update_window_controls();
     void update_title_brand_geometry();
+    void toggle_maximize();
     void toggle_fullscreen();
     void set_theme_id(const QString& theme_id);
     void refresh_theme_icons();
@@ -139,6 +140,7 @@ private:
     void show_co_cited_for_row(int row);
     void reset_relation_banner();
     void clear_relation_mode();
+    void sync_library_filter_to_map();
     void apply_relation_results(RelationMode mode,
                                 const QString& anchor_id,
                                 const QString& anchor_title,
@@ -270,6 +272,8 @@ private:
     QWidget* title_brand_ = nullptr;
     QLabel* title_brand_icon_ = nullptr;
     QToolButton* win_max_btn_ = nullptr;
+    bool title_drag_pending_ = false;
+    QPoint title_drag_press_pos_;
     QAction* fullscreen_act_ = nullptr;
     QAction* search_icon_action_ = nullptr;
     QMainWindow* library_dock_host_ = nullptr;

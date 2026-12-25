@@ -22,6 +22,7 @@
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QMainWindow;
 class QMouseEvent;
 class QPaintEvent;
 class QPushButton;
@@ -50,7 +51,7 @@ public:
     void set_active_group_filter(int group_id);
     void set_multi_group_only(bool enabled);
     void set_show_regions(bool enabled);
-    void set_search_filter(const QString& query);
+    void set_library_filter(bool active, const QSet<QString>& allowed_doc_ids);
     void set_selected_doc_id(const QString& doc_id);
     void set_isolate_selected(bool enabled);
     void clear_box_selection();
@@ -131,7 +132,8 @@ private:
     bool multi_group_only_ = false;
     bool isolate_selected_ = false;
     bool show_regions_ = true;
-    QString search_query_;
+    bool library_filter_active_ = false;
+    QSet<QString> library_filter_ids_;
     QString selected_doc_id_;
     int selected_point_idx_ = -1;
     int hovered_point_idx_ = -1;
@@ -162,11 +164,16 @@ public:
 
     void ensure_loaded();
     void select_doc_id(const QString& doc_id);
+    void set_library_filter(bool active,
+                            const QSet<QString>& allowed_doc_ids,
+                            const QString& description = {});
     void reload_from_database();
     void invalidate_and_reload_if_visible(const std::filesystem::path& db_path);
 
     void apply_theme();
     void apply_ui_font(const QFont& font);
+    [[nodiscard]] QByteArray save_dock_state() const;
+    bool restore_dock_state(const QByteArray& state);
 
     [[nodiscard]] TopicMapCanvas* canvas() const noexcept { return canvas_; }
     [[nodiscard]] QListWidget* groups_list() const noexcept { return groups_list_; }
@@ -176,6 +183,8 @@ public:
 signals:
     void paper_open_requested(const QString& doc_id);
     void paper_reveal_in_library_requested(const QString& doc_id);
+    void clear_library_filter_requested();
+    void dock_layout_changed();
 
 private:
     void setup_ui();
@@ -200,6 +209,8 @@ private:
 
     int active_group_filter_ = -1;
     std::optional<int> cached_auto_num_groups_;
+    bool library_filter_active_ = false;
+    QSet<QString> library_filter_ids_;
     QString selected_doc_id_;
     QSet<QString> box_selected_ids_;
 
@@ -213,12 +224,13 @@ private:
     QLabel* overlap_value_label_ = nullptr;
     QToolButton* regions_btn_ = nullptr;
     QToolButton* multi_group_btn_ = nullptr;
-    QLineEdit* filter_edit_ = nullptr;
+    QToolButton* library_filter_chip_ = nullptr;
     QToolButton* fit_btn_ = nullptr;
     QToolButton* reset_btn_ = nullptr;
     QToolButton* refresh_btn_ = nullptr;
     QLabel* status_label_ = nullptr;
 
+    QMainWindow* dock_host_ = nullptr;
     TopicMapCanvas* canvas_ = nullptr;
     QListWidget* groups_list_ = nullptr;
     QListWidget* papers_list_ = nullptr;

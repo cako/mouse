@@ -477,7 +477,8 @@ MainWindow::MainWindow(std::filesystem::path db_path,
       settings_(std::move(settings)),
       search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)),
       ai_search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)) {
-    setWindowFlags(windowFlags() | Qt::FramelessWindowHint);
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowMinMaxButtonsHint |
+                   Qt::WindowCloseButtonHint);
     setMouseTracking(true);
     setup_ui();
     setup_menu_bar();
@@ -700,6 +701,7 @@ void MainWindow::setup_ui() {
 
     library_dock_host_ = new QMainWindow(library_page_);
     library_dock_host_->setWindowFlags(Qt::Widget);
+    library_dock_host_->setAnimated(false);
     library_dock_host_->setDockNestingEnabled(true);
     library_dock_host_->setObjectName(QStringLiteral("libraryDockHost"));
 
@@ -883,6 +885,19 @@ void MainWindow::setup_ui() {
             [this](const QString& doc_id) { open_paper_by_id_in_tab(doc_id); });
     connect(map_tab_, &TopicMapTab::paper_reveal_in_library_requested, this,
             &MainWindow::select_paper_by_id);
+    connect(map_tab_, &TopicMapTab::dock_layout_changed, this,
+            [this]() { schedule_layout_save(); });
+    connect(map_tab_, &TopicMapTab::clear_library_filter_requested, this, [this]() {
+        if (search_edit_ != nullptr) {
+            const QSignalBlocker blocker(search_edit_);
+            search_edit_->clear();
+        }
+        if (unresolved_btn_ != nullptr) {
+            const QSignalBlocker blocker(unresolved_btn_);
+            unresolved_btn_->setChecked(false);
+        }
+        clear_relation_mode();
+    });
 
     connect(workspace_tabs_, &WorkspaceTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
     if (QTabBar* pdf_bar = workspace_tabs_->pdf_tab_bar()) {
@@ -1257,13 +1272,7 @@ void MainWindow::setup_menu_bar() {
     auto* close_btn = make_ctrl_btn("winCloseBtn", QStringLiteral("\u2715"), QStringLiteral("Close"));
 
     connect(min_btn, &QToolButton::clicked, this, &QWidget::showMinimized);
-    connect(win_max_btn_, &QToolButton::clicked, this, [this]() {
-        if (isMaximized()) {
-            showNormal();
-        } else {
-            showMaximized();
-        }
-    });
+    connect(win_max_btn_, &QToolButton::clicked, this, &MainWindow::toggle_maximize);
     connect(close_btn, &QToolButton::clicked, this, &QWidget::close);
 
     menuBar()->setCornerWidget(win_controls, Qt::TopRightCorner);
@@ -1327,6 +1336,15 @@ void MainWindow::update_window_controls() {
         fullscreen_act_->setChecked(full);
     }
     update_title_brand_geometry();
+}
+
+void MainWindow::toggle_maximize() {
+    if (isMaximized() || isFullScreen()) {
+        showNormal();
+    } else {
+        showMaximized();
+    }
+    update_window_controls();
 }
 
 void MainWindow::toggle_fullscreen() {
@@ -1748,6 +1766,9 @@ void MainWindow::restore_layout() {
                                             Qt::Vertical);
         }
     }
+    if (map_tab_ != nullptr && !settings_.topic_map_dock_state.isEmpty()) {
+        map_tab_->restore_dock_state(settings_.topic_map_dock_state);
+    }
 }
 
 void MainWindow::fit_columns_to_width(bool schedule_save) {
@@ -2057,6 +2078,9 @@ void MainWindow::capture_layout_into_settings() {
 
     if (library_dock_host_ != nullptr) {
         settings_.library_dock_state = library_dock_host_->saveState();
+    }
+    if (map_tab_ != nullptr) {
+        settings_.topic_map_dock_state = map_tab_->save_dock_state();
     }
 
     settings_.open_pdf_tabs.clear();
@@ -2652,6 +2676,7 @@ void MainWindow::apply_relation_results(RelationMode mode,
 
     const auto count = papers.size();
     model_->set_papers(std::move(papers));
+    sync_library_filter_to_map();
     if (count > 0) {
         table_view_->selectRow(0);
         update_inspector_for_row(0);
@@ -2661,6 +2686,41 @@ void MainWindow::apply_relation_results(RelationMode mode,
     update_merge_action_state();
 
     statusBar()->showMessage(status_text);
+}
+
+void MainWindow::sync_library_filter_to_map() {
+    if (map_tab_ == nullptr || model_ == nullptr) {
+        return;
+    }
+    const QString query = (search_edit_ != nullptr) ? search_edit_->text().trimmed() : QString();
+    const bool unresolved_only = (unresolved_btn_ != nullptr) && unresolved_btn_->isChecked();
+    const bool has_relation = (relation_mode_ != RelationMode::None);
+    const bool active = !query.isEmpty() || unresolved_only || has_relation || ai_search_mode_;
+    if (!active) {
+        map_tab_->set_library_filter(false, {}, {});
+        return;
+    }
+
+    QSet<QString> ids;
+    const int n = model_->rowCount();
+    ids.reserve(n);
+    for (int r = 0; r < n; ++r) {
+        if (const Paper* p = model_->paper_at(r); p != nullptr && !p->id.isEmpty()) {
+            ids.insert(p->id);
+        }
+    }
+
+    QStringList parts;
+    if (has_relation && relation_mode_badge_ != nullptr && !relation_mode_badge_->text().isEmpty()) {
+        parts.push_back(relation_mode_badge_->text());
+    }
+    if (!query.isEmpty()) {
+        parts.push_back(query);
+    }
+    if (unresolved_only) {
+        parts.push_back(QStringLiteral("Unresolved"));
+    }
+    map_tab_->set_library_filter(true, ids, parts.join(QStringLiteral(" · ")));
 }
 
 void MainWindow::clear_relation_mode() {
@@ -2684,20 +2744,32 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         } else if (event->type() == QEvent::MouseButtonPress) {
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
             if (mouse_ev->button() == Qt::LeftButton &&
-                menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr &&
-                windowHandle() != nullptr) {
-                windowHandle()->startSystemMove();
-                return true;
+                menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr) {
+                title_drag_pending_ = true;
+                title_drag_press_pos_ = mouse_ev->globalPosition().toPoint();
             }
+        } else if (event->type() == QEvent::MouseMove) {
+            if (title_drag_pending_) {
+                const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+                if ((mouse_ev->buttons() & Qt::LeftButton) == 0) {
+                    title_drag_pending_ = false;
+                } else if ((mouse_ev->globalPosition().toPoint() - title_drag_press_pos_)
+                               .manhattanLength() >= QApplication::startDragDistance()) {
+                    title_drag_pending_ = false;
+                    if (windowHandle() != nullptr) {
+                        windowHandle()->startSystemMove();
+                        return true;
+                    }
+                }
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            title_drag_pending_ = false;
         } else if (event->type() == QEvent::MouseButtonDblClick) {
+            title_drag_pending_ = false;
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
             if (mouse_ev->button() == Qt::LeftButton &&
                 menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr) {
-                if (isMaximized()) {
-                    showNormal();
-                } else {
-                    showMaximized();
-                }
+                toggle_maximize();
                 return true;
             }
         }
@@ -2939,6 +3011,7 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     model_->set_metric_header(QStringLiteral("Sim"));
     table_view_->setColumnHidden(PaperTableModel::ColSimilarity, true);
     model_->set_papers(std::move(*res));
+    sync_library_filter_to_map();
     if (keep_manual_sort && sort_col >= 0 && sort_col < PaperTableModel::ColCount) {
         model_->sort(sort_col, sort_order);
     } else if (parsed.root.has_value() && header != nullptr) {
@@ -4166,6 +4239,7 @@ void MainWindow::on_ai_hybrid_search_finished(std::uint64_t gen,
     table_view_->horizontalHeader()->setSortIndicatorShown(false);
 
     model_->set_papers(std::move(res->papers));
+    sync_library_filter_to_map();
     if (count > 0) {
         table_view_->selectRow(0);
         update_inspector_for_row(0);

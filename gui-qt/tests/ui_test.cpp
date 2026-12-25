@@ -1053,11 +1053,18 @@ void test_search_chip_bar_and_completer(QApplication& app) {
     MOUSE_CHECK(chosen->label == QStringLiteral("Geophysical Journal International"));
     chosen.reset();
 
-    // Active mode: starts at row 0, Down selects row 1, Esc hides
+    // Never pre-selects row 0 so Enter submits typed text as-is; Down selects row 0, Esc hides
     popup.show_suggestions(&anchor, venue_sugs, false);
     QCoreApplication::processEvents();
     MOUSE_CHECK(popup.isVisible());
     MOUSE_CHECK(popup.suggestion_count() == 2);
+    MOUSE_CHECK(popup.current_row() == -1);
+    MOUSE_CHECK(!popup.handle_key_event(&enter_ev));
+    MOUSE_CHECK(!chosen.has_value());
+    MOUSE_CHECK(!popup.isVisible());
+
+    popup.show_suggestions(&anchor, venue_sugs, false);
+    MOUSE_CHECK(popup.handle_key_event(&down_ev));
     MOUSE_CHECK(popup.current_row() == 0);
     MOUSE_CHECK(popup.handle_key_event(&down_ev));
     MOUSE_CHECK(popup.current_row() == 1);

@@ -74,6 +74,7 @@ struct AppSettings {
     std::vector<int> main_splitter;
     std::vector<int> right_splitter;
     QByteArray library_dock_state;
+    QByteArray topic_map_dock_state;
     std::unordered_map<std::string, PdfReadingState> pdf_positions;
     std::vector<SavedPdfTab> open_pdf_tabs;
     int active_tab_index = 0;

@@ -275,6 +275,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
         settings.library_dock_state =
             QByteArray::fromBase64(obj.value(QStringLiteral("library_dock_state")).toString().toLatin1());
     }
+    if (obj.value(QStringLiteral("topic_map_dock_state")).isString()) {
+        settings.topic_map_dock_state = QByteArray::fromBase64(
+            obj.value(QStringLiteral("topic_map_dock_state")).toString().toLatin1());
+    }
 
     if (obj.value(QStringLiteral("pdf_positions")).isObject()) {
         const QJsonObject pos_obj = obj.value(QStringLiteral("pdf_positions")).toObject();
@@ -386,6 +390,10 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     if (!settings.library_dock_state.isEmpty()) {
         obj.insert(QStringLiteral("library_dock_state"),
                    QString::fromLatin1(settings.library_dock_state.toBase64()));
+    }
+    if (!settings.topic_map_dock_state.isEmpty()) {
+        obj.insert(QStringLiteral("topic_map_dock_state"),
+                   QString::fromLatin1(settings.topic_map_dock_state.toBase64()));
     }
 
     if (!settings.pdf_positions.empty()) {
