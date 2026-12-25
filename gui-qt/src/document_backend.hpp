@@ -42,6 +42,15 @@ struct PdfSearchHit {
     QString context;
 };
 
+/// Normalized horizontal extent of a text line or image block on a page.
+struct PageHorizontalBox {
+    double left_frac = 0.0;
+    double right_frac = 1.0;
+    bool is_rotated = false;
+    bool is_image = false;
+    QString text;
+};
+
 /// Applies a reading tone (Sepia or hue-preserving Dark inversion) in-place on ARGB32 images.
 void apply_pdf_color_mode(QImage& img, PdfColorMode mode);
 
@@ -68,6 +77,10 @@ public:
     [[nodiscard]] virtual PdfTextSelection select_all_text(int page) const = 0;
     [[nodiscard]] virtual std::vector<PdfSearchHit> search_page(int page,
                                                                   const QString& query) const = 0;
+    [[nodiscard]] virtual std::vector<PageHorizontalBox> page_horizontal_boxes(int page) const {
+        (void)page;
+        return {};
+    }
 };
 
 /// Returns true if the path has a `.djvu` or `.djv` extension (case-insensitive).

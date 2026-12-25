@@ -721,7 +721,27 @@ void MuPdfView::select_current_page() {
 }
 
 void MuPdfView::rebuild_layout() {
+    if (rebuilding_layout_) {
+        return;
+    }
+    ScopedFlag rebuild_guard(rebuilding_layout_);
     ScopedFlag guard(programmatic_scroll_);
+
+    int anchor_page = -1;
+    double anchor_rel_y = 0.0;
+    if (!layout_.empty() && verticalScrollBar() != nullptr && viewport() != nullptr) {
+        const double sy = static_cast<double>(verticalScrollBar()->value());
+        const double probe_y = sy + static_cast<double>(viewport()->height()) * 0.35;
+        auto it = std::lower_bound(
+            layout_.begin(), layout_.end(), probe_y,
+            [](const PageGeometry& g, double y) { return g.doc_rect.bottom() < y; });
+        const PageGeometry& g = (it != layout_.end()) ? *it : layout_.back();
+        anchor_page = g.page;
+        if (g.doc_rect.height() > 1.0) {
+            anchor_rel_y = std::clamp((sy - g.doc_rect.top()) / g.doc_rect.height(), -0.5, 1.5);
+        }
+    }
+
     const double prev_ratio_y =
         (verticalScrollBar() && verticalScrollBar()->maximum() > 0)
             ? static_cast<double>(verticalScrollBar()->value()) /
@@ -823,9 +843,16 @@ void MuPdfView::rebuild_layout() {
         if (last_jump_page_ >= 0 && last_jump_page_ < static_cast<int>(layout_.size())) {
             apply_jump_scroll(last_jump_page_, last_jump_pt_);
         } else {
-            if (max_y > 0 && prev_ratio_y > 0.0) {
-                vbar->setValue(
-                    std::clamp(static_cast<int>(std::lround(prev_ratio_y * max_y)), 0, max_y));
+            int restored_y = -1;
+            if (anchor_page >= 0 && anchor_page < static_cast<int>(layout_.size())) {
+                const PageGeometry& g = layout_[static_cast<std::size_t>(anchor_page)];
+                restored_y = static_cast<int>(
+                    std::lround(g.doc_rect.top() + anchor_rel_y * g.doc_rect.height()));
+            } else if (max_y > 0 && prev_ratio_y > 0.0) {
+                restored_y = static_cast<int>(std::lround(prev_ratio_y * max_y));
+            }
+            if (restored_y >= 0) {
+                vbar->setValue(std::clamp(restored_y, 0, max_y));
             }
             smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
         }
@@ -1277,6 +1304,9 @@ void MuPdfView::paintEvent(QPaintEvent* event) {
 
 void MuPdfView::resizeEvent(QResizeEvent* event) {
     QAbstractScrollArea::resizeEvent(event);
+    if (rebuilding_layout_) {
+        return;
+    }
     rebuild_layout();
     update_current_page();
     if (viewport() != nullptr) {
@@ -1287,6 +1317,9 @@ void MuPdfView::resizeEvent(QResizeEvent* event) {
 void MuPdfView::scrollContentsBy(int dx, int dy) {
     hide_link_preview();
     QAbstractScrollArea::scrollContentsBy(dx, dy);
+    if (rebuilding_layout_) {
+        return;
+    }
     if (!programmatic_scroll_) {
         last_jump_page_ = -1;
         last_jump_pt_ = QPointF{};

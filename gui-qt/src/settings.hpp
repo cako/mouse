@@ -34,7 +34,7 @@ enum class PdfZoomMode {
 
 struct PdfReadingState {
     int page = 1;
-    PdfZoomMode zoom_mode = PdfZoomMode::FitWidth;
+    PdfZoomMode zoom_mode = PdfZoomMode::FitContent;
     double zoom_factor = 1.0;
 };
 
@@ -62,7 +62,7 @@ struct AppSettings {
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Normal;
     bool pdf_outline_visible = false;
-    PdfZoomMode pdf_zoom_mode = PdfZoomMode::FitWidth;
+    PdfZoomMode pdf_zoom_mode = PdfZoomMode::FitContent;
     double pdf_zoom_factor = 1.0;
     int zoom_level = kFactoryZoomLevel;
     WindowGeometry window;

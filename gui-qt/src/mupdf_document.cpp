@@ -884,6 +884,80 @@ std::vector<PdfSearchHit> MuPdfDocument::search_page(int page, const QString& qu
     return hits;
 }
 
+std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) const {
+    std::vector<PageHorizontalBox> boxes;
+    if (page < 0 || page >= page_count_ || static_cast<std::size_t>(page) >= page_bounds_.size()) {
+        return boxes;
+    }
+
+    const fz_rect pb = page_bounds_[static_cast<std::size_t>(page)];
+    const double page_w = static_cast<double>(pb.x1 - pb.x0);
+    if (page_w <= 1.0) {
+        return boxes;
+    }
+
+    fz_stext_page* st = retain_stext_page(page);
+    if (st == nullptr) {
+        return boxes;
+    }
+
+    for (const fz_stext_block* blk = st->first_block; blk != nullptr; blk = blk->next) {
+        if (blk->type == FZ_STEXT_BLOCK_IMAGE) {
+            const double lf = std::clamp((static_cast<double>(blk->bbox.x0) - pb.x0) / page_w, 0.0, 1.0);
+            const double rf = std::clamp((static_cast<double>(blk->bbox.x1) - pb.x0) / page_w, 0.0, 1.0);
+            if (rf > lf) {
+                boxes.push_back(PageHorizontalBox{lf, rf, false, true, {}});
+            }
+            continue;
+        }
+        if (blk->type != FZ_STEXT_BLOCK_TEXT) {
+            continue;
+        }
+        for (const fz_stext_line* ln = blk->u.t.first_line; ln != nullptr; ln = ln->next) {
+            QString line_text;
+            for (const fz_stext_char* ch = ln->first_char; ch != nullptr; ch = ch->next) {
+                if (ch->c <= 0 || ch->c > 0x10FFFF) {
+                    continue;
+                }
+                const char32_t cp = static_cast<char32_t>(ch->c);
+                if (QChar::requiresSurrogates(cp)) {
+                    line_text.append(QChar(QChar::highSurrogate(cp)));
+                    line_text.append(QChar(QChar::lowSurrogate(cp)));
+                } else {
+                    line_text.append(QChar(static_cast<char16_t>(cp)));
+                }
+            }
+            const QString simplified = line_text.simplified();
+            if (simplified.isEmpty()) {
+                continue;
+            }
+            double x0 = static_cast<double>(ln->bbox.x0);
+            double x1 = static_cast<double>(ln->bbox.x1);
+            if (x1 <= x0 && ln->first_char != nullptr) {
+                x0 = static_cast<double>(ln->first_char->origin.x);
+                x1 = x0;
+                for (const fz_stext_char* ch = ln->first_char; ch != nullptr; ch = ch->next) {
+                    x0 = std::min(x0, static_cast<double>(ch->origin.x));
+                    x1 = std::max(x1, static_cast<double>(ch->origin.x));
+                }
+            }
+            const double lf = std::clamp((x0 - pb.x0) / page_w, 0.0, 1.0);
+            const double rf = std::clamp((x1 - pb.x0) / page_w, 0.0, 1.0);
+            if (rf <= lf) {
+                continue;
+            }
+            const bool is_rotated = std::abs(ln->dir.y) > std::abs(ln->dir.x);
+            boxes.push_back(PageHorizontalBox{lf, rf, is_rotated, false, simplified});
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(stext_mutex_);
+        fz_drop_stext_page(base_ctx_, st);
+    }
+    return boxes;
+}
+
 #endif
 
 }  // namespace mouse

@@ -66,6 +66,8 @@ add_library(mouse_qt_core STATIC
     src/paper.hpp
     src/citation.hpp
     src/citation.cpp
+    src/crash_logger.hpp
+    src/crash_logger.cpp
     src/crossref.hpp
     src/crossref.cpp
     src/database.hpp

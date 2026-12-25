@@ -44,6 +44,7 @@ public:
     [[nodiscard]] PdfTextSelection select_all_text(int page) const override;
     [[nodiscard]] std::vector<PdfSearchHit> search_page(int page,
                                                         const QString& query) const override;
+    [[nodiscard]] std::vector<PageHorizontalBox> page_horizontal_boxes(int page) const override;
 
 private:
     MuPdfDocument() = default;

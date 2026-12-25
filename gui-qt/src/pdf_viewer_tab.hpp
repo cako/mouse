@@ -78,6 +78,9 @@ public:
 
     [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+    [[nodiscard]] static ContentBounds compute_structured_content_bounds(
+        const std::vector<PageHorizontalBox>& primary,
+        const std::vector<std::vector<PageHorizontalBox>>& neighbors);
     [[nodiscard]] static int select_best_search_hit(const std::vector<PdfSearchHit>& hits,
                                                     int target_occurrence,
                                                     const QString& context_hint);
@@ -162,12 +165,13 @@ private:
 
     int page_count_ = 1;
     int current_page_ = 1;
-    PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
+    PdfZoomMode zoom_mode_ = PdfZoomMode::FitContent;
     double zoom_factor_ = 1.0;
     double last_content_center_ = 0.5;
     PdfColorMode color_mode_ = PdfColorMode::Normal;
     bool outline_visible_ = false;
     bool doc_ready_ = false;
+    bool applying_fit_content_ = false;
     PdfReadingState pending_initial_state_;
     QString pending_find_term_;
     int pending_target_occurrence_ = 0;

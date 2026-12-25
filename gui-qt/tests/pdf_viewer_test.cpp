@@ -222,8 +222,92 @@ bool test_compute_content_bounds() {
             return false;
         }
     }
+
+    // 5. Dense tall thin vertical watermark (high ink_frac, narrow width) should be trimmed.
+    {
+        QImage img(320, 420, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        fill_text_block(img, 8, 30, 14, 390, 2);
+        fill_text_block(img, 55, 60, 265, 360, 6);
+        const auto b = mouse::PdfViewerTab::compute_content_bounds(img);
+        if (!b.valid || b.left_frac < 0.13 || b.right_frac < 0.82) {
+            std::cerr << "Dense vertical watermark test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
     return true;
 }
+
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+bool test_compute_structured_content_bounds() {
+    using mouse::PageHorizontalBox;
+    using mouse::PdfViewerTab;
+
+    // 1. Rotated vertical watermark in left margin is excluded.
+    {
+        const std::vector<PageHorizontalBox> primary = {
+            PageHorizontalBox{0.02, 0.05, true, false,
+                              QStringLiteral("Redistribution subject to SEG license")},
+            PageHorizontalBox{0.14, 0.86, false, false, QStringLiteral("Main body line")},
+        };
+        const auto b = PdfViewerTab::compute_structured_content_bounds(primary, {});
+        if (!b.valid || b.left_frac < 0.11 || b.right_frac < 0.85) {
+            std::cerr << "Rotated stamp test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+
+    // 2. Repeated outer-margin boilerplate across pages is excluded (digits ignored).
+    {
+        const std::vector<PageHorizontalBox> primary = {
+            PageHorizontalBox{0.03, 0.11, false, false,
+                              QStringLiteral("Downloaded 2026-12-25 Terms of Use")},
+            PageHorizontalBox{0.16, 0.84, false, false, QStringLiteral("Body paragraph text")},
+            PageHorizontalBox{0.89, 0.96, false, false, QStringLiteral("Copy ID 1042")},
+        };
+        const std::vector<std::vector<PageHorizontalBox>> neighbors = {{
+            PageHorizontalBox{0.03, 0.11, false, false,
+                              QStringLiteral("Downloaded 2026-12-24 Terms of Use")},
+            PageHorizontalBox{0.89, 0.96, false, false, QStringLiteral("Copy ID 9981")},
+        }};
+        const auto b = PdfViewerTab::compute_structured_content_bounds(primary, neighbors);
+        if (!b.valid || b.left_frac < 0.13 || b.right_frac > 0.87) {
+            std::cerr << "Repeated margin test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+
+    // 3. Full-page scanned image with no text layer returns invalid so pixel fallback runs.
+    {
+        const std::vector<PageHorizontalBox> primary = {
+            PageHorizontalBox{0.0, 1.0, false, true, {}},
+        };
+        const auto b = PdfViewerTab::compute_structured_content_bounds(primary, {});
+        if (b.valid) {
+            std::cerr << "Scanned fallback test failed: expected invalid bounds\n";
+            return false;
+        }
+    }
+
+    // 4. Full-page background image WITH OCR text layer uses the text bounds instead.
+    {
+        const std::vector<PageHorizontalBox> primary = {
+            PageHorizontalBox{0.0, 1.0, false, true, {}},
+            PageHorizontalBox{0.18, 0.82, false, false, QStringLiteral("OCR body text")},
+        };
+        const auto b = PdfViewerTab::compute_structured_content_bounds(primary, {});
+        if (!b.valid || b.left_frac < 0.15 || b.right_frac > 0.85) {
+            std::cerr << "OCR + full-page image test failed: valid=" << b.valid
+                      << " left=" << b.left_frac << " right=" << b.right_frac << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 #ifdef MOUSE_HAS_MUPDF
 bool test_select_best_search_hit() {
@@ -333,6 +417,9 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
 
     MOUSE_REQUIRE(test_compute_content_bounds());
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+    MOUSE_REQUIRE(test_compute_structured_content_bounds());
+#endif
 #ifdef MOUSE_HAS_MUPDF
     MOUSE_REQUIRE(test_select_best_search_hit());
 #endif

@@ -207,6 +207,7 @@ private:
     int last_jump_page_ = -1;
     QPointF last_jump_pt_;
     bool programmatic_scroll_ = false;
+    bool rebuilding_layout_ = false;
 
     LinkPreviewPopup* link_preview_popup_ = nullptr;
     QTimer* link_hover_timer_ = nullptr;

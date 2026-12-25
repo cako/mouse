@@ -146,13 +146,16 @@ QString pdf_zoom_mode_to_string(PdfZoomMode mode) {
 
 PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept {
     const QString lower = str.trimmed().toLower();
+    if (lower == QStringLiteral("fit_width")) {
+        return PdfZoomMode::FitWidth;
+    }
     if (lower == QStringLiteral("fit_content")) {
         return PdfZoomMode::FitContent;
     }
     if (lower == QStringLiteral("custom")) {
         return PdfZoomMode::Custom;
     }
-    return PdfZoomMode::FitWidth;
+    return PdfZoomMode::FitContent;
 }
 
 AppSettings load_settings(const std::filesystem::path& path) {

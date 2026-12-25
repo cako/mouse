@@ -1,5 +1,8 @@
+#include "crash_logger.hpp"
 #include "settings.hpp"
 #include "update_checker.hpp"
+
+#include <QFile>
 
 #include <cassert>
 #include <chrono>
@@ -30,7 +33,7 @@ void test_factory_defaults() {
     const mouse::AppSettings defaults;
     assert(defaults.theme == mouse::ThemeMode::System);
     assert(defaults.pdf_open_mode == mouse::PdfOpenMode::InApp);
-    assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
+    assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitContent);
     assert(defaults.pdf_zoom_factor == 1.0);
     assert(defaults.zoom_level == 0);
     assert(mouse::AppSettings::kFactoryZoomLevel == 0);
@@ -83,7 +86,8 @@ void test_round_trip_and_clamping() {
     assert(loaded.open_pdf_tabs[0].doc_id == QStringLiteral("doc_a"));
     assert(loaded.active_tab_index == 1);
     assert(mouse::pdf_color_mode_from_string("dark") == mouse::PdfColorMode::Dark);
-    assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitWidth);
+    assert(mouse::pdf_zoom_mode_from_string("fit_width") == mouse::PdfZoomMode::FitWidth);
+    assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitContent);
 
     s.theme = mouse::ThemeMode::Light;
     s.pdf_open_mode = mouse::PdfOpenMode::InApp;
@@ -196,6 +200,21 @@ void test_update_checker_helpers() {
                .isEmpty());
 }
 
+void test_crash_logger() {
+    TempDir dir;
+    const auto log_path = dir.path / "logs" / "mouse-qt.log";
+    const auto active = mouse::install_crash_logger(log_path);
+    assert(active == log_path);
+    assert(mouse::active_crash_log_path() == log_path);
+    mouse::log_crash_message("WARN", "sample warning line");
+
+    QFile f(QString::fromStdString(log_path.string()));
+    assert(f.open(QIODevice::ReadOnly));
+    const QByteArray content = f.readAll();
+    assert(content.contains("mouse-qt session start"));
+    assert(content.contains("sample warning line"));
+}
+
 }  // namespace
 
 int main() {
@@ -205,6 +224,7 @@ int main() {
     test_corrupt_json_falls_back_to_defaults();
     test_window_geometry_and_layout();
     test_update_checker_helpers();
+    test_crash_logger();
     std::cout << "All mouse_qt_settings_tests passed.\n";
     return 0;
 }

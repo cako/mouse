@@ -1,3 +1,4 @@
+#include "crash_logger.hpp"
 #include "database.hpp"
 #include "icons.hpp"
 #include "main_window.hpp"
@@ -21,6 +22,7 @@ int main(int argc, char* argv[]) {
     QGuiApplication::setDesktopFileName(QStringLiteral("mouse"));
 
     QApplication app(argc, argv);
+    mouse::install_crash_logger();
     mouse::QuietUrlOpener::install(&app);
 
     mouse::init_theme_system(app);
