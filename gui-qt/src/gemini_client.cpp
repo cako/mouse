@@ -322,6 +322,7 @@ void GeminiClient::cancel_all() {
     active_replies_.clear();
     for (const QPointer<QNetworkReply>& reply : to_abort) {
         if (!reply.isNull()) {
+            reply->disconnect(this);
             reply->abort();
             reply->deleteLater();
         }

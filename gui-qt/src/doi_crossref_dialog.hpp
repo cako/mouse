@@ -59,6 +59,8 @@ public:
                                LookupMode initial_mode = LookupMode::Doi);
     ~DoiCrossRefDialog() override;
 
+    void done(int result) override;
+
     [[nodiscard]] Outcome outcome() const noexcept { return outcome_; }
     [[nodiscard]] QString applied_source_name() const { return applied_source_name_; }
     [[nodiscard]] LookupMode lookup_mode() const noexcept { return mode_; }

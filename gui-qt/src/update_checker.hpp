@@ -59,6 +59,7 @@ signals:
 
 private:
     QNetworkAccessManager* nam_ = nullptr;
+    bool install_in_progress_ = false;
 };
 
 }  // namespace mouse

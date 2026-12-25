@@ -222,7 +222,7 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     tab.list_widget->setObjectName(list_obj_name);
     tab.list_widget->setSelectionMode(QAbstractItemView::SingleSelection);
     tab.list_widget->setMinimumHeight(110);
-    connect(tab.list_widget, &QListWidget::currentRowChanged, page,
+    connect(tab.list_widget, &QListWidget::currentRowChanged, this,
             [this, &tab](int) { update_tab_selection_buttons(tab); });
     lay->addWidget(tab.list_widget, 1);
 
@@ -231,13 +231,13 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     tab.set_active_btn = new QPushButton(QStringLiteral("Set Active"), page);
     tab.set_active_btn->setObjectName(active_obj_name);
     tab.set_active_btn->setFocusPolicy(Qt::NoFocus);
-    connect(tab.set_active_btn, &QPushButton::clicked, page,
+    connect(tab.set_active_btn, &QPushButton::clicked, this,
             [this, &tab]() { on_set_active_clicked(tab); });
 
     tab.remove_btn = new QPushButton(QStringLiteral("Remove Selected"), page);
     tab.remove_btn->setObjectName(remove_obj_name);
     tab.remove_btn->setFocusPolicy(Qt::NoFocus);
-    connect(tab.remove_btn, &QPushButton::clicked, page,
+    connect(tab.remove_btn, &QPushButton::clicked, this,
             [this, &tab]() { on_remove_selected_clicked(tab); });
 
     list_actions->addWidget(tab.set_active_btn);
@@ -277,7 +277,7 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     tab.add_btn = new QPushButton(QStringLiteral("Add Key"), add_frame);
     tab.add_btn->setObjectName(add_obj_name);
     tab.add_btn->setFocusPolicy(Qt::NoFocus);
-    connect(tab.add_btn, &QPushButton::clicked, page,
+    connect(tab.add_btn, &QPushButton::clicked, this,
             [this, &tab]() { on_add_key_clicked(tab); });
 
     add_lay->addWidget(tab.label_edit);

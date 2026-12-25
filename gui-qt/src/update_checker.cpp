@@ -20,10 +20,11 @@ namespace {
 
 constexpr auto kLatestReleaseApiUrl = "https://api.github.com/repos/cako/mouse/releases/latest";
 
-QNetworkRequest make_request(const QUrl& url) {
+QNetworkRequest make_request(const QUrl& url, int timeout_ms = 30000) {
     QNetworkRequest req(url);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(timeout_ms);
     const QString ver = QCoreApplication::applicationVersion().isEmpty()
                             ? QStringLiteral("0.1.0")
                             : QCoreApplication::applicationVersion();
@@ -157,6 +158,10 @@ void UpdateChecker::check_for_updates(bool manual) {
 }
 
 void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
+    if (install_in_progress_) {
+        emit install_failed(QStringLiteral("An update installation is already in progress."));
+        return;
+    }
     if (info.installer_url.isEmpty() || info.checksums_url.isEmpty() ||
         info.installer_name.isEmpty()) {
         emit install_failed(
@@ -164,11 +169,13 @@ void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
         return;
     }
 
+    install_in_progress_ = true;
     emit install_status(QStringLiteral("Downloading checksums for %1…").arg(info.tag_name));
     QNetworkReply* sum_reply = nam_->get(make_request(QUrl(info.checksums_url)));
     connect(sum_reply, &QNetworkReply::finished, this, [this, sum_reply, info]() {
         sum_reply->deleteLater();
         if (sum_reply->error() != QNetworkReply::NoError) {
+            install_in_progress_ = false;
             emit install_failed(
                 QStringLiteral("Failed to download SHA256SUMS.txt: %1").arg(sum_reply->errorString()));
             return;
@@ -176,6 +183,7 @@ void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
         const QString expected_sha =
             extract_sha256_for_asset(sum_reply->readAll(), info.installer_name);
         if (expected_sha.isEmpty()) {
+            install_in_progress_ = false;
             emit install_failed(
                 QStringLiteral("SHA256SUMS.txt did not contain an entry for %1.")
                     .arg(info.installer_name));
@@ -183,10 +191,11 @@ void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
         }
 
         emit install_status(QStringLiteral("Downloading %1…").arg(info.installer_name));
-        QNetworkReply* exe_reply = nam_->get(make_request(QUrl(info.installer_url)));
+        QNetworkReply* exe_reply = nam_->get(make_request(QUrl(info.installer_url), 120000));
         connect(exe_reply, &QNetworkReply::finished, this,
                 [this, exe_reply, info, expected_sha]() {
                     exe_reply->deleteLater();
+                    install_in_progress_ = false;
                     if (exe_reply->error() != QNetworkReply::NoError) {
                         emit install_failed(QStringLiteral("Failed to download installer: %1")
                                                 .arg(exe_reply->errorString()));
@@ -223,6 +232,10 @@ void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
 }
 
 void UpdateChecker::download_and_install_linux(const UpdateInfo& info) {
+    if (install_in_progress_) {
+        emit install_failed(QStringLiteral("An update installation is already in progress."));
+        return;
+    }
     if (info.linux_tarball_url.isEmpty() || info.checksums_url.isEmpty() ||
         info.linux_tarball_name.isEmpty()) {
         emit install_failed(
@@ -230,11 +243,13 @@ void UpdateChecker::download_and_install_linux(const UpdateInfo& info) {
         return;
     }
 
+    install_in_progress_ = true;
     emit install_status(QStringLiteral("Downloading checksums for %1…").arg(info.tag_name));
     QNetworkReply* sum_reply = nam_->get(make_request(QUrl(info.checksums_url)));
     connect(sum_reply, &QNetworkReply::finished, this, [this, sum_reply, info]() {
         sum_reply->deleteLater();
         if (sum_reply->error() != QNetworkReply::NoError) {
+            install_in_progress_ = false;
             emit install_failed(
                 QStringLiteral("Failed to download SHA256SUMS.txt: %1").arg(sum_reply->errorString()));
             return;
@@ -242,6 +257,7 @@ void UpdateChecker::download_and_install_linux(const UpdateInfo& info) {
         const QString expected_sha =
             extract_sha256_for_asset(sum_reply->readAll(), info.linux_tarball_name);
         if (expected_sha.isEmpty()) {
+            install_in_progress_ = false;
             emit install_failed(
                 QStringLiteral("SHA256SUMS.txt did not contain an entry for %1.")
                     .arg(info.linux_tarball_name));
@@ -249,10 +265,11 @@ void UpdateChecker::download_and_install_linux(const UpdateInfo& info) {
         }
 
         emit install_status(QStringLiteral("Downloading %1…").arg(info.linux_tarball_name));
-        QNetworkReply* tar_reply = nam_->get(make_request(QUrl(info.linux_tarball_url)));
+        QNetworkReply* tar_reply = nam_->get(make_request(QUrl(info.linux_tarball_url), 120000));
         connect(tar_reply, &QNetworkReply::finished, this,
                 [this, tar_reply, info, expected_sha]() {
                     tar_reply->deleteLater();
+                    install_in_progress_ = false;
                     if (tar_reply->error() != QNetworkReply::NoError) {
                         emit install_failed(QStringLiteral("Failed to download tarball: %1")
                                                 .arg(tar_reply->errorString()));

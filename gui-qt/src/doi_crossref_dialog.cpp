@@ -25,6 +25,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSignalBlocker>
@@ -311,6 +312,11 @@ DoiCrossRefDialog::DoiCrossRefDialog(std::filesystem::path db_path,
 
 DoiCrossRefDialog::~DoiCrossRefDialog() {
     abort_active_fetch();
+}
+
+void DoiCrossRefDialog::done(int result) {
+    abort_active_fetch();
+    QDialog::done(result);
 }
 
 void DoiCrossRefDialog::setup_ui() {
@@ -1184,14 +1190,14 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(15000);
 
-    active_reply_ = nam_->get(req);
-    connect(active_reply_, &QNetworkReply::finished, this, [this, generation]() {
-        if (generation != fetch_generation_) {
-            return;
+    QNetworkReply* reply = nam_->get(req);
+    active_reply_ = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        if (active_reply_ == reply) {
+            active_reply_ = nullptr;
         }
-        QNetworkReply* reply = active_reply_;
-        active_reply_ = nullptr;
-        if (reply == nullptr) {
+        if (generation != fetch_generation_) {
+            reply->deleteLater();
             return;
         }
 
@@ -1412,15 +1418,15 @@ void DoiCrossRefDialog::start_supplemental_references_fetch(
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(12000);
 
-    active_reply_ = nam_->get(req);
-    connect(active_reply_, &QNetworkReply::finished, this,
-            [this, generation, active_s2_key, tried_keys = std::move(tried_s2_keys)]() {
-                if (generation != fetch_generation_) {
-                    return;
+    QNetworkReply* reply = nam_->get(req);
+    active_reply_ = reply;
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, generation, active_s2_key, tried_keys = std::move(tried_s2_keys)]() {
+                if (active_reply_ == reply) {
+                    active_reply_ = nullptr;
                 }
-                QNetworkReply* reply = active_reply_;
-                active_reply_ = nullptr;
-                if (reply == nullptr) {
+                if (generation != fetch_generation_) {
+                    reply->deleteLater();
                     return;
                 }
 
@@ -1545,11 +1551,12 @@ void DoiCrossRefDialog::save_identifier_only() {
                               : ((mode_ == LookupMode::Arxiv) ? QStringLiteral("arXiv ID")
                                                               : QStringLiteral("ISBN"));
     if (!orig.isEmpty() && norm.compare(orig, Qt::CaseInsensitive) != 0) {
+        const QPointer<DoiCrossRefDialog> self(this);
         const auto ans = QMessageBox::question(
             this, QStringLiteral("Replace Existing %1?").arg(label),
             QStringLiteral("Replace existing %1 \"%2\" with \"%3\"?").arg(label, orig, norm),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (ans != QMessageBox::Yes) {
+        if (self.isNull() || ans != QMessageBox::Yes) {
             return;
         }
     }
@@ -1601,12 +1608,13 @@ void DoiCrossRefDialog::apply_metadata_update() {
     if (!replacements.isEmpty()) {
         const QString src = fetched_work_->source_name.isEmpty() ? QStringLiteral("fetched")
                                                                  : fetched_work_->source_name;
+        const QPointer<DoiCrossRefDialog> self(this);
         const auto ans = QMessageBox::question(
             this, QStringLiteral("Replace Existing Identifier & Metadata?"),
             QStringLiteral("Replace existing %1 and apply %2 metadata?")
                 .arg(replacements.join(QStringLiteral(" and ")), src),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (ans != QMessageBox::Yes) {
+        if (self.isNull() || ans != QMessageBox::Yes || !fetched_work_.has_value()) {
             return;
         }
     }

@@ -17,6 +17,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -337,10 +338,14 @@ QWidget* SettingsDialog::build_api_keys_page() {
 }
 
 void SettingsDialog::browse_dir(QLineEdit* target, const QString& title) {
+    if (target == nullptr) {
+        return;
+    }
+    const QPointer<QLineEdit> target_guard(target);
     const QString initial = expand_tilde_qstring(target->text().trimmed());
     const QString chosen = QFileDialog::getExistingDirectory(this, title, initial);
-    if (!chosen.isEmpty()) {
-        target->setText(chosen);
+    if (!chosen.isEmpty() && !target_guard.isNull()) {
+        target_guard->setText(chosen);
     }
 }
 
