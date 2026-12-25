@@ -32,6 +32,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QRunnable>
 #include <QScreen>
 #include <QScrollArea>
@@ -360,6 +361,9 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
 
     mupdf_view_ = new MuPdfView(this);
     mupdf_view_->set_color_mode(resolve_pdf_color_mode(color_mode_));
+    if (mupdf_view_->viewport() != nullptr) {
+        mupdf_view_->viewport()->installEventFilter(this);
+    }
 
     connect(mupdf_view_, &MuPdfView::status_message, this,
             &PdfViewerTab::status_message);
@@ -1081,6 +1085,25 @@ void PdfViewerTab::refresh_icons() {
 }
 
 bool PdfViewerTab::eventFilter(QObject* watched, QEvent* event) {
+#if defined(MOUSE_HAS_MUPDF)
+    if (event->type() == QEvent::Resize && mupdf_view_ != nullptr &&
+        watched == mupdf_view_->viewport()) {
+        if (doc_ready_ && isVisible() && zoom_mode_ == PdfZoomMode::FitContent &&
+            !applying_fit_content_ && mupdf_view_->viewport()->width() >= 160) {
+            apply_fit_content(false);
+        }
+        return false;
+    }
+#elif defined(MOUSE_HAS_QT_PDF)
+    if (event->type() == QEvent::Resize && pdf_view_ != nullptr &&
+        watched == pdf_view_->viewport()) {
+        if (doc_ready_ && isVisible() && zoom_mode_ == PdfZoomMode::FitContent &&
+            !applying_fit_content_ && pdf_view_->viewport()->width() >= 160) {
+            apply_fit_content(false);
+        }
+        return false;
+    }
+#endif
 #if !defined(MOUSE_HAS_MUPDF)
     if (event->type() == QEvent::Wheel) {
 #ifdef MOUSE_HAS_QT_PDF
@@ -1883,8 +1906,12 @@ PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_pa
         return {};
     }
 
+    const int vp_w = mupdf_view_->viewport()->width();
+    if (vp_w < 160) {
+        return {};
+    }
     const ContentBounds bounds = effective_content_bounds(clamped_page);
-    const int avail_w = std::max(120, mupdf_view_->viewport()->width() - 32);
+    const int avail_w = std::max(120, vp_w - 32);
     const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
     const double dpi_x = scr ? std::max<double>(72.0, scr->logicalDotsPerInch()) : 96.0;
     const double page_w_at_1 = page_pt.width() * (dpi_x / 72.0);
@@ -1896,8 +1923,9 @@ PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_pa
 }
 
 void PdfViewerTab::update_fit_content_on_scroll() {
-    if (!doc_ready_ || zoom_mode_ != PdfZoomMode::FitContent || applying_fit_content_ ||
-        mupdf_view_ == nullptr) {
+    if (!doc_ready_ || !isVisible() || zoom_mode_ != PdfZoomMode::FitContent ||
+        applying_fit_content_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
+        mupdf_view_->viewport()->width() < 160) {
         return;
     }
 
@@ -2252,6 +2280,10 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
         update_zoom_label();
         return;
     }
+    if (!isVisible() || mupdf_view_->viewport()->width() < 160) {
+        update_zoom_label();
+        return;
+    }
 
     const MuPdfView::ScrollTransition tr = mupdf_view_->vertical_scroll_transition();
     ContentFitTarget target;
@@ -2295,6 +2327,11 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
     update_zoom_label();
 #elif defined(MOUSE_HAS_QT_PDF)
     if (pdf_doc_ == nullptr || pdf_view_ == nullptr || !doc_ready_) {
+        update_zoom_label();
+        return;
+    }
+    if (pdf_view_->viewport() == nullptr || !isVisible() ||
+        pdf_view_->viewport()->width() < 160) {
         update_zoom_label();
         return;
     }
@@ -2541,6 +2578,19 @@ void PdfViewerTab::resizeEvent(QResizeEvent* event) {
 #else
     if (zoom_mode_ == PdfZoomMode::FitWidth || zoom_mode_ == PdfZoomMode::FitContent) {
         update_fallback_pixmap();
+    }
+#endif
+}
+
+void PdfViewerTab::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
+    if (zoom_mode_ == PdfZoomMode::FitContent && doc_ready_) {
+        QTimer::singleShot(0, this, [this]() {
+            if (doc_ready_ && isVisible() && zoom_mode_ == PdfZoomMode::FitContent) {
+                apply_fit_content(false);
+            }
+        });
     }
 #endif
 }

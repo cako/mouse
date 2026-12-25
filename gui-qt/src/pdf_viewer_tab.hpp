@@ -26,6 +26,7 @@ class QLineEdit;
 class QProcess;
 class QPushButton;
 class QResizeEvent;
+class QShowEvent;
 class QScrollArea;
 class QSpinBox;
 class QSplitter;
@@ -126,6 +127,7 @@ signals:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
 private:
     void setup_toolbar(QWidget* parent_bar);
