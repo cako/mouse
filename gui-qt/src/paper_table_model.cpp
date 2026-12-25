@@ -407,13 +407,17 @@ void PaperItemDelegate::ensure_font_cache(double pt) const {
     cached_ui_fam_ = t.font_ui;
     cached_mono_fam_ = t.font_mono;
 
-    cached_base_font_ = ThemeManager::instance().ui_font(pt > 0.0 ? pt : -1.0, QFont::Normal);
-    cached_title_font_ = ThemeManager::instance().ui_font(pt > 0.0 ? pt : -1.0, QFont::Medium);
-    cached_mono_font_ = ThemeManager::instance().mono_font(pt > 0.0 ? pt : -1.0);
+    const double base_pt = pt > 0.0 ? pt : -1.0;
+    const double mono_small_pt = base_pt > 0.0 ? std::max(7.0, base_pt * 0.90) : -1.0;
+    cached_base_font_ = ThemeManager::instance().ui_font(base_pt, QFont::Normal);
+    cached_title_font_ = ThemeManager::instance().ui_font(base_pt, QFont::Medium);
+    cached_mono_font_ = ThemeManager::instance().mono_font(base_pt);
+    cached_mono_small_font_ = ThemeManager::instance().mono_font(mono_small_pt);
 
     cached_base_fm_ = QFontMetrics(cached_base_font_);
     cached_title_fm_ = QFontMetrics(cached_title_font_);
     cached_mono_fm_ = QFontMetrics(cached_mono_font_);
+    cached_mono_small_fm_ = QFontMetrics(cached_mono_small_font_);
 }
 
 void PaperItemDelegate::initStyleOption(QStyleOptionViewItem* option,
@@ -456,14 +460,21 @@ void PaperItemDelegate::paint(QPainter* painter,
     }
     painter->fillRect(option.rect, bg);
 
-    painter->setPen(t.border_subtle);
-    painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+    if (!selected && !hovered) {
+        painter->setPen(t.border_subtle);
+        painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+    }
 
     const int col = index.column();
     if (selected && is_first_visible_col(option.widget, col)) {
-        const QRect accent_bar(option.rect.left(), option.rect.top() + 3, 2,
-                               std::max(4, option.rect.height() - 6));
-        painter->fillRect(accent_bar, t.accent);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(t.accent);
+        const QRectF accent_bar(option.rect.left() + 1.0, option.rect.top() + 7.0, 2.5,
+                                std::max(6.0, option.rect.height() - 14.0));
+        painter->drawRoundedRect(accent_bar, 1.25, 1.25);
+        painter->restore();
     }
 
     const auto* model = qobject_cast<const PaperTableModel*>(index.model());
@@ -473,24 +484,26 @@ void PaperItemDelegate::paint(QPainter* painter,
     }
 
     ensure_font_cache(option.font.pointSizeF());
-    QRect content = option.rect.adjusted(8, 0, -8, 0);
+    QRect content = option.rect.adjusted(12, 0, -12, 0);
     if (content.width() <= 0) {
         return;
     }
 
     if (col == PaperTableModel::ColTitle) {
-        if (paper->enrichment_status == EnrichmentStatus::Unresolved) {
-            constexpr int kIconSz = 14;
-            const int iy = content.top() + (content.height() - kIconSz) / 2;
-            icon(IconId::AlertTriangle, t.status_warning, kIconSz)
-                .paint(painter, content.left(), iy, kIconSz, kIconSz);
-            content.setLeft(content.left() + kIconSz + 6);
-        } else if (paper->enrichment_status == EnrichmentStatus::Pending) {
-            constexpr int kIconSz = 14;
-            const int iy = content.top() + (content.height() - kIconSz) / 2;
-            icon(IconId::CircleDot, t.status_neutral, kIconSz)
-                .paint(painter, content.left(), iy, kIconSz, kIconSz);
-            content.setLeft(content.left() + kIconSz + 6);
+        if (paper->enrichment_status == EnrichmentStatus::Unresolved ||
+            paper->enrichment_status == EnrichmentStatus::Pending) {
+            constexpr int kDotSz = 7;
+            const int dy = content.top() + (content.height() - kDotSz) / 2;
+            const QColor dot_color = (paper->enrichment_status == EnrichmentStatus::Unresolved)
+                                         ? t.status_warning
+                                         : t.text_muted;
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(dot_color);
+            painter->drawEllipse(content.left() + 1, dy, kDotSz, kDotSz);
+            painter->restore();
+            content.setLeft(content.left() + kDotSz + 9);
         }
     }
 
@@ -502,8 +515,8 @@ void PaperItemDelegate::paint(QPainter* painter,
     const QFontMetrics* cell_fm = &cached_base_fm_;
     if (col == PaperTableModel::ColYear || col == PaperTableModel::ColSimilarity ||
         col == PaperTableModel::ColAdded) {
-        cell_font = &cached_mono_font_;
-        cell_fm = &cached_mono_fm_;
+        cell_font = &cached_mono_small_font_;
+        cell_fm = &cached_mono_small_fm_;
     } else if (col == PaperTableModel::ColTitle) {
         cell_font = &cached_title_font_;
         cell_fm = &cached_title_fm_;
@@ -604,7 +617,8 @@ void SimilarityDelegate::ensure_mono_cache(double pt) const {
     }
     cached_pt_ = pt;
     cached_mono_fam_ = t.font_mono;
-    cached_mono_font_ = ThemeManager::instance().mono_font(pt > 0.0 ? pt : -1.0);
+    const double mono_pt = pt > 0.0 ? std::max(7.0, pt * 0.90) : -1.0;
+    cached_mono_font_ = ThemeManager::instance().mono_font(mono_pt);
     cached_mono_fm_ = QFontMetrics(cached_mono_font_);
 }
 
@@ -636,13 +650,17 @@ void SimilarityDelegate::paint(QPainter* painter,
     }
     painter->fillRect(option.rect, bg);
 
-    painter->setPen(t.border_subtle);
-    painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+    if (!selected && !hovered) {
+        painter->setPen(t.border_subtle);
+        painter->drawLine(option.rect.bottomLeft(), option.rect.bottomRight());
+    }
 
     if (selected && is_first_visible_col(option.widget, index.column())) {
-        const QRect accent_bar(option.rect.left(), option.rect.top() + 3, 2,
-                               std::max(4, option.rect.height() - 6));
-        painter->fillRect(accent_bar, t.accent);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(t.accent);
+        const QRectF accent_bar(option.rect.left() + 1.0, option.rect.top() + 7.0, 2.5,
+                                std::max(6.0, option.rect.height() - 14.0));
+        painter->drawRoundedRect(accent_bar, 1.25, 1.25);
     }
 
     ensure_mono_cache(option.font.pointSizeF());

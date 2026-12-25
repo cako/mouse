@@ -11,6 +11,8 @@
 
 class QApplication;
 class QByteArray;
+class QDialog;
+class QWidget;
 
 namespace mouse {
 
@@ -143,5 +145,9 @@ void init_theme_system(QApplication& app);
 
 /// Applies a theme by explicit ID (or legacy ThemeMode when theme_id is empty).
 void apply_mouse_theme(QApplication& app, ThemeMode mode, const QString& theme_id = {});
+
+/// Converts a top-level QDialog to frameless mode and returns a sleek draggable
+/// dark/light title bar with a close button (matching the active theme).
+[[nodiscard]] QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title);
 
 }  // namespace mouse

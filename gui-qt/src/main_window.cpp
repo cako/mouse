@@ -68,6 +68,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
+#include <QWindow>
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -475,6 +476,8 @@ MainWindow::MainWindow(std::filesystem::path db_path,
       settings_(std::move(settings)),
       search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)),
       ai_search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)) {
+    setWindowFlags(windowFlags() | Qt::FramelessWindowHint);
+    setMouseTracking(true);
     setup_ui();
     setup_menu_bar();
     setup_shortcuts();
@@ -506,6 +509,18 @@ MainWindow::~MainWindow() {
     if (layout_save_timer_ != nullptr) {
         layout_save_timer_->stop();
     }
+    if (import_activity_ != nullptr) {
+        disconnect(import_activity_, nullptr, this, nullptr);
+    }
+    if (details_widget_ != nullptr) {
+        disconnect(details_widget_, nullptr, this, nullptr);
+    }
+    if (references_widget_ != nullptr) {
+        disconnect(references_widget_, nullptr, this, nullptr);
+    }
+    if (thumbnail_widget_ != nullptr) {
+        disconnect(thumbnail_widget_, nullptr, this, nullptr);
+    }
     if (workspace_tabs_ != nullptr) {
         disconnect(workspace_tabs_, nullptr, this, nullptr);
         for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
@@ -528,11 +543,13 @@ void MainWindow::setup_ui() {
     library_page_ = new QWidget(workspace_tabs_);
     library_page_->setObjectName(QStringLiteral("libraryPage"));
     auto* layout = new QVBoxLayout(library_page_);
-    layout->setContentsMargins(12, 10, 12, 8);
-    layout->setSpacing(8);
+    layout->setContentsMargins(0, 8, 0, 0);
+    layout->setSpacing(6);
 
-    auto* search_row = new QHBoxLayout();
-    search_row->setSpacing(8);
+    auto* search_row_wrap = new QWidget(library_page_);
+    auto* search_row = new QHBoxLayout(search_row_wrap);
+    search_row->setContentsMargins(12, 0, 12, 2);
+    search_row->setSpacing(6);
 
     search_edit_ = new QLineEdit(library_page_);
     search_edit_->setObjectName(QStringLiteral("searchInput"));
@@ -575,6 +592,7 @@ void MainWindow::setup_ui() {
     search_row->addWidget(add_filter_btn_);
 
     chip_bar_ = new SearchChipBar(library_page_);
+    chip_bar_->setContentsMargins(12, 0, 12, 0);
     connect(chip_bar_, &SearchChipBar::remove_chip_requested, this,
             &MainWindow::on_remove_chip_requested);
     connect(chip_bar_, &SearchChipBar::edit_chip_requested, this,
@@ -771,7 +789,7 @@ void MainWindow::setup_ui() {
         right_handle->installEventFilter(this);
     }
 
-    layout->addLayout(search_row);
+    layout->addWidget(search_row_wrap);
     layout->addWidget(chip_bar_);
     layout->addWidget(relation_banner_);
     layout->addWidget(main_splitter_, 1);
@@ -852,6 +870,61 @@ void MainWindow::setup_ui() {
             &MainWindow::select_paper_by_id);
 
     connect(workspace_tabs_, &WorkspaceTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
+    if (QTabBar* pdf_bar = workspace_tabs_->pdf_tab_bar()) {
+        pdf_bar->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(pdf_bar, &QTabBar::customContextMenuRequested, this, [this, pdf_bar](const QPoint& pos) {
+            const int pdf_idx = pdf_bar->tabAt(pos);
+            if (pdf_idx < 0) {
+                return;
+            }
+            const int ws_idx = pdf_idx + workspace_tabs_->pdf_tab_offset();
+            auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(ws_idx));
+            if (pdf_tab == nullptr) {
+                return;
+            }
+            QString base_id = pdf_tab->doc_id();
+            const qsizetype sep = base_id.indexOf(QStringLiteral("::"));
+            if (sep >= 0) {
+                base_id = base_id.left(sep);
+            }
+
+            QMenu menu(this);
+            QAction* reveal_lib_act = menu.addAction(QStringLiteral("Reveal in Library"));
+            QAction* show_map_act = menu.addAction(QStringLiteral("Show on Topic Map"));
+            menu.addSeparator();
+            QAction* close_act = menu.addAction(QStringLiteral("Close Tab"));
+            QAction* close_others_act = nullptr;
+            if (pdf_bar->count() > 1) {
+                close_others_act = menu.addAction(QStringLiteral("Close Other Tabs"));
+            }
+
+            QAction* chosen = menu.exec(pdf_bar->mapToGlobal(pos));
+            if (chosen == nullptr) {
+                return;
+            }
+            if (chosen == reveal_lib_act) {
+                workspace_tabs_->setCurrentIndex(0);
+                select_paper_by_id(base_id);
+            } else if (chosen == show_map_act) {
+                if (map_tab_ != nullptr) {
+                    const int map_idx = workspace_tabs_->indexOf(map_tab_);
+                    if (map_idx >= 0) {
+                        workspace_tabs_->setCurrentIndex(map_idx);
+                    }
+                    map_tab_->select_doc_id(base_id);
+                }
+            } else if (chosen == close_act) {
+                close_tab(ws_idx);
+            } else if (chosen == close_others_act) {
+                const int offset = workspace_tabs_->pdf_tab_offset();
+                for (int i = workspace_tabs_->count() - 1; i >= offset; --i) {
+                    if (i != ws_idx) {
+                        close_tab(i);
+                    }
+                }
+            }
+        });
+    }
     connect(workspace_tabs_, &WorkspaceTabWidget::currentChanged, this, [this](int idx) {
         if (map_tab_ != nullptr && workspace_tabs_->widget(idx) == map_tab_) {
             map_tab_->ensure_loaded();
@@ -1130,6 +1203,159 @@ void MainWindow::setup_menu_bar() {
             update_checker_->check_for_updates(/*manual=*/true);
         }
     });
+
+    settings_menu_->addSeparator();
+    fullscreen_act_ = settings_menu_->addAction(QStringLiteral("Toggle Fullscreen\tF11"));
+    fullscreen_act_->setCheckable(true);
+    connect(fullscreen_act_, &QAction::triggered, this, &MainWindow::toggle_fullscreen);
+
+    auto* win_controls = new QWidget(menuBar());
+    win_controls->setObjectName(QStringLiteral("windowControls"));
+    auto* ctrl_layout = new QHBoxLayout(win_controls);
+    ctrl_layout->setContentsMargins(0, 0, 0, 0);
+    ctrl_layout->setSpacing(0);
+
+    auto make_ctrl_btn = [&](const char* obj_name, const QString& glyph, const QString& tip) {
+        auto* btn = new QToolButton(win_controls);
+        btn->setObjectName(QString::fromLatin1(obj_name));
+        btn->setText(glyph);
+        btn->setToolTip(tip);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setAutoRaise(true);
+        ctrl_layout->addWidget(btn);
+        return btn;
+    };
+
+    auto* min_btn = make_ctrl_btn("winMinBtn", QStringLiteral("\u2014"), QStringLiteral("Minimize"));
+    win_max_btn_ = make_ctrl_btn("winMaxBtn", QStringLiteral("\u25A1"), QStringLiteral("Maximize"));
+    auto* close_btn = make_ctrl_btn("winCloseBtn", QStringLiteral("\u2715"), QStringLiteral("Close"));
+
+    connect(min_btn, &QToolButton::clicked, this, &QWidget::showMinimized);
+    connect(win_max_btn_, &QToolButton::clicked, this, [this]() {
+        if (isMaximized()) {
+            showNormal();
+        } else {
+            showMaximized();
+        }
+    });
+    connect(close_btn, &QToolButton::clicked, this, &QWidget::close);
+
+    menuBar()->setCornerWidget(win_controls, Qt::TopRightCorner);
+
+    title_brand_ = new QWidget(menuBar());
+    title_brand_->setObjectName(QStringLiteral("titleBrand"));
+    title_brand_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    auto* brand_layout = new QHBoxLayout(title_brand_);
+    brand_layout->setContentsMargins(0, 0, 0, 0);
+    brand_layout->setSpacing(6);
+    title_brand_icon_ = new QLabel(title_brand_);
+    title_brand_icon_->setFixedSize(14, 14);
+    title_brand_icon_->setPixmap(app_icon().pixmap(14, 14));
+    auto* brand_label = new QLabel(QStringLiteral("Mouse"), title_brand_);
+    brand_label->setObjectName(QStringLiteral("titleBrandLabel"));
+    brand_layout->addWidget(title_brand_icon_);
+    brand_layout->addWidget(brand_label);
+    title_brand_->adjustSize();
+
+    menuBar()->installEventFilter(this);
+    update_window_controls();
+    update_title_brand_geometry();
+}
+
+void MainWindow::update_title_brand_geometry() {
+    if (title_brand_ == nullptr || menuBar() == nullptr) {
+        return;
+    }
+    title_brand_->adjustSize();
+    const int bw = title_brand_->sizeHint().width();
+    const int bh = title_brand_->sizeHint().height();
+    const int mw = menuBar()->width();
+    const int mh = menuBar()->height();
+    const int x = (mw - bw) / 2;
+    const int y = (mh - bh) / 2;
+    const int left_clear =
+        (settings_menu_ != nullptr)
+            ? menuBar()->actionGeometry(settings_menu_->menuAction()).right() + 12
+            : 120;
+    const QWidget* corner = menuBar()->cornerWidget(Qt::TopRightCorner);
+    const int right_clear = (corner != nullptr) ? (mw - corner->width() - 12) : (mw - 120);
+    const bool fits = (x >= left_clear) && (x + bw <= right_clear);
+    title_brand_->setVisible(fits && !isFullScreen());
+    if (fits) {
+        title_brand_->move(x, y);
+    }
+}
+
+void MainWindow::update_window_controls() {
+    const bool full = isFullScreen();
+    if (menuBar() != nullptr) {
+        menuBar()->setVisible(!full);
+    }
+    if (win_max_btn_ != nullptr) {
+        win_max_btn_->setText(isMaximized() ? QStringLiteral("\u2750") : QStringLiteral("\u25A1"));
+        win_max_btn_->setToolTip(isMaximized() ? QStringLiteral("Restore")
+                                               : QStringLiteral("Maximize"));
+    }
+    if (fullscreen_act_ != nullptr) {
+        const QSignalBlocker blocker(fullscreen_act_);
+        fullscreen_act_->setChecked(full);
+    }
+    update_title_brand_geometry();
+}
+
+void MainWindow::toggle_fullscreen() {
+    setWindowState(windowState() ^ Qt::WindowFullScreen);
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event != nullptr && event->type() == QEvent::WindowStateChange) {
+        update_window_controls();
+    }
+}
+
+void MainWindow::mousePressEvent(QMouseEvent* event) {
+    if (event != nullptr && event->button() == Qt::LeftButton && !isMaximized() &&
+        !isFullScreen()) {
+        constexpr int kBorder = 5;
+        const QPoint pos = event->position().toPoint();
+        Qt::Edges edges;
+        if (pos.x() <= kBorder) edges |= Qt::LeftEdge;
+        if (pos.x() >= width() - kBorder) edges |= Qt::RightEdge;
+        if (pos.y() <= kBorder) edges |= Qt::TopEdge;
+        if (pos.y() >= height() - kBorder) edges |= Qt::BottomEdge;
+        if (edges != Qt::Edges{} && windowHandle() != nullptr) {
+            windowHandle()->startSystemResize(edges);
+            event->accept();
+            return;
+        }
+    }
+    QMainWindow::mousePressEvent(event);
+}
+
+void MainWindow::mouseMoveEvent(QMouseEvent* event) {
+    if (event != nullptr && !isMaximized() && !isFullScreen()) {
+        constexpr int kBorder = 5;
+        const QPoint pos = event->position().toPoint();
+        const bool left = pos.x() <= kBorder;
+        const bool right = pos.x() >= width() - kBorder;
+        const bool top = pos.y() <= kBorder;
+        const bool bottom = pos.y() >= height() - kBorder;
+        if ((left && top) || (right && bottom)) {
+            setCursor(Qt::SizeFDiagCursor);
+        } else if ((right && top) || (left && bottom)) {
+            setCursor(Qt::SizeBDiagCursor);
+        } else if (left || right) {
+            setCursor(Qt::SizeHorCursor);
+        } else if (top || bottom) {
+            setCursor(Qt::SizeVerCursor);
+        } else {
+            unsetCursor();
+        }
+    } else {
+        unsetCursor();
+    }
+    QMainWindow::mouseMoveEvent(event);
 }
 
 void MainWindow::setup_shortcuts() {
@@ -1220,6 +1446,9 @@ void MainWindow::setup_shortcuts() {
             settings_menu_->popup(menuBar()->mapToGlobal(rect.bottomLeft()));
         }
     });
+
+    auto* fullscreen_shortcut = new QShortcut(QKeySequence(Qt::Key_F11), this);
+    connect(fullscreen_shortcut, &QShortcut::activated, this, &MainWindow::toggle_fullscreen);
 }
 
 void MainWindow::set_theme_id(const QString& theme_id) {
@@ -1263,6 +1492,9 @@ void MainWindow::sync_theme_menu_checks() {
 
 void MainWindow::refresh_theme_icons() {
     const ThemeTokens& t = ThemeManager::instance().tokens();
+    if (title_brand_icon_ != nullptr) {
+        title_brand_icon_->setPixmap(app_icon().pixmap(14, 14));
+    }
     const QIcon win_icon = app_icon();
     setWindowIcon(win_icon);
     if (qApp != nullptr) {
@@ -1286,7 +1518,9 @@ void MainWindow::refresh_theme_icons() {
         filter_popover_->refresh_theme_icons();
     }
     if (unresolved_btn_ != nullptr) {
-        unresolved_btn_->setIcon(icon(IconId::AlertTriangle, t.status_warning, 14));
+        const bool has_any = unresolved_btn_->isEnabled();
+        unresolved_btn_->setIcon(
+            icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
     }
     if (relation_clear_btn_ != nullptr) {
         relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
@@ -2206,6 +2440,30 @@ void MainWindow::clear_relation_mode() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == menuBar() && menuBar() != nullptr) {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
+            update_title_brand_geometry();
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+            if (mouse_ev->button() == Qt::LeftButton &&
+                menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr &&
+                windowHandle() != nullptr) {
+                windowHandle()->startSystemMove();
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonDblClick) {
+            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+            if (mouse_ev->button() == Qt::LeftButton &&
+                menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr) {
+                if (isMaximized()) {
+                    showNormal();
+                } else {
+                    showMaximized();
+                }
+                return true;
+            }
+        }
+    }
     if (event->type() == QEvent::MouseButtonPress && filter_popover_ != nullptr &&
         filter_popover_->isVisible()) {
         QWidget* w = qobject_cast<QWidget*>(watched);
@@ -2361,11 +2619,16 @@ void MainWindow::refresh_unresolved_badge_count() {
             ++pending_count;
         }
     }
+    const bool has_any = (unresolved_count > 0 || pending_count > 0);
     if (unresolved_count > 0) {
         unresolved_btn_->setText(QStringLiteral("Unresolved (%1)").arg(unresolved_count));
     } else {
         unresolved_btn_->setText(QStringLiteral("Unresolved"));
     }
+    unresolved_btn_->setEnabled(has_any || unresolved_btn_->isChecked());
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    unresolved_btn_->setIcon(
+        icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
     unresolved_btn_->setToolTip(
         QStringLiteral("Filter to unresolved (%1) and pending (%2) papers — press F5 to refresh")
             .arg(unresolved_count)
@@ -2868,7 +3131,7 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
     };
     if (const auto it = settings_.pdf_positions.find(doc_id.toUtf8().toStdString());
         it != settings_.pdf_positions.end()) {
-        saved_state = it->second;
+        saved_state.page = it->second.page;
     }
 
     auto* tab = new PdfViewerTab(doc_id, title, file_path, saved_state, settings_.pdf_color_mode,

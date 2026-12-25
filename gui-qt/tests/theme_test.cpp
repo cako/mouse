@@ -42,7 +42,7 @@ void test_builtin_themes_and_qss_substitution(QApplication& app) {
     auto& mgr = mouse::ThemeManager::instance();
 
     const auto themes = mgr.available_themes();
-    MOUSE_CHECK(themes.size() >= 4);
+    MOUSE_CHECK(themes.size() >= 13);
 
     QFile qss_file(QStringLiteral(":/themes/base.qss"));
     MOUSE_CHECK(qss_file.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -51,7 +51,10 @@ void test_builtin_themes_and_qss_substitution(QApplication& app) {
     // Must omit font-size: rules so Ctrl++ / Ctrl+- zoom scaling works cleanly.
     MOUSE_CHECK(!raw_qss.contains(QStringLiteral("font-size:")));
 
-    for (const char* id : {"slate_dark", "slate_light", "warm_dark", "warm_light"}) {
+    for (const char* id : {"monokai_pro", "obsidian_ember", "midnight_jade", "tokyo_graphite",
+                           "gruvbox_modern", "studio_alabaster", "nordic_mist", "linear_dark",
+                           "linear_light", "slate_dark", "slate_light", "warm_dark",
+                           "warm_light"}) {
         mgr.apply(app, QString::fromLatin1(id), mouse::ThemeMode::System);
         const mouse::ThemeTokens& t = mgr.tokens();
         MOUSE_CHECK(t.id == QString::fromLatin1(id));
@@ -132,8 +135,8 @@ void test_auto_native_and_icons(QApplication& app) {
     auto& mgr = mouse::ThemeManager::instance();
     mgr.apply(app, QStringLiteral("auto"), mouse::ThemeMode::System);
     MOUSE_CHECK(mgr.active_theme_id() == QStringLiteral("auto"));
-    MOUSE_CHECK(mgr.resolved_theme_id() == QStringLiteral("slate_dark") ||
-                mgr.resolved_theme_id() == QStringLiteral("slate_light"));
+    MOUSE_CHECK(mgr.resolved_theme_id() == QStringLiteral("linear_dark") ||
+                mgr.resolved_theme_id() == QStringLiteral("linear_light"));
 
     mgr.apply(app, QStringLiteral("native"), mouse::ThemeMode::System);
     MOUSE_CHECK(mgr.active_theme_id() == QStringLiteral("native"));

@@ -1,4 +1,5 @@
 #include "merge_papers_dialog.hpp"
+#include "theme.hpp"
 
 #include <QAbstractItemView>
 #include <QButtonGroup>
@@ -119,8 +120,14 @@ MergePapersDialog::MergePapersDialog(std::vector<Candidate> candidates, QWidget*
 }
 
 void MergePapersDialog::setup_ui() {
-    auto* root = new QVBoxLayout(this);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    outer->addWidget(make_dialog_title_bar(this, QStringLiteral("Merge Papers")));
+
+    auto* root = new QVBoxLayout();
     root->setContentsMargins(16, 14, 16, 14);
+    outer->addLayout(root, 1);
     root->setSpacing(12);
 
     auto* header_label = new QLabel(

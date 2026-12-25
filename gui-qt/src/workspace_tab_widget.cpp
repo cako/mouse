@@ -38,8 +38,8 @@ public:
         QFont bold_font = font();
         bold_font.setWeight(QFont::DemiBold);
         const QFontMetrics fm(bold_font);
-        fixed_tab_width_ = std::clamp(fm.averageCharWidth() * 22 + 76, 170, 320);
-        fixed_tab_height_ = std::max(34, fm.height() + 16);
+        fixed_tab_width_ = std::clamp(fm.averageCharWidth() * 34 + 84, 220, 440);
+        fixed_tab_height_ = std::max(38, fm.height() + 22);
         updateGeometry();
     }
 
@@ -100,7 +100,7 @@ WorkspaceTabWidget::WorkspaceTabWidget(QWidget* parent) : QWidget(parent) {
     tab_strip_->setObjectName(QStringLiteral("workspaceTabStrip"));
     auto* strip_layout = new QHBoxLayout(tab_strip_);
     strip_layout->setContentsMargins(0, 0, 0, 0);
-    strip_layout->setSpacing(0);
+    strip_layout->setSpacing(2);
 
     library_btn_ = new QToolButton(tab_strip_);
     library_btn_->setObjectName(QStringLiteral("pinnedLibraryTab"));
@@ -456,7 +456,7 @@ void WorkspaceTabWidget::update_pinned_tab_metrics() {
         const int text_w = bold_fm.horizontalAdvance(btn->text());
         const int icon_w = btn->iconSize().width();
         btn->setMinimumWidth(text_w + icon_w + 36);
-        btn->setMinimumHeight(std::max(34, bold_fm.height() + 16));
+        btn->setMinimumHeight(std::max(38, bold_fm.height() + 22));
     };
     update_btn(library_btn_);
     update_btn(map_btn_);

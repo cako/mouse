@@ -64,12 +64,29 @@ ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidge
 }
 
 ImportActivityWidget::~ImportActivityWidget() {
-    auto stop_proc = [](QProcess* p) {
-        if (p != nullptr && p->state() != QProcess::NotRunning) {
-            p->terminate();
-            if (!p->waitForFinished(1500)) {
-                p->kill();
-                p->waitForFinished(500);
+    // Disconnect app signals and block notifications before stopping timers/child processes
+    // so QProcess::errorOccurred or finished cannot emit into partially destroyed widgets.
+    blockSignals(true);
+    if (inbox_debounce_timer_ != nullptr) {
+        inbox_debounce_timer_->stop();
+        inbox_debounce_timer_->blockSignals(true);
+        disconnect(inbox_debounce_timer_, nullptr, this, nullptr);
+    }
+    if (bg_poll_timer_ != nullptr) {
+        bg_poll_timer_->stop();
+        bg_poll_timer_->blockSignals(true);
+        disconnect(bg_poll_timer_, nullptr, this, nullptr);
+    }
+    auto stop_proc = [this](QProcess* p) {
+        if (p != nullptr) {
+            p->blockSignals(true);
+            disconnect(p, nullptr, this, nullptr);
+            if (p->state() != QProcess::NotRunning) {
+                p->terminate();
+                if (!p->waitForFinished(1500)) {
+                    p->kill();
+                    p->waitForFinished(500);
+                }
             }
         }
     };

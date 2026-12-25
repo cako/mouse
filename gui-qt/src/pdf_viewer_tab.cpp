@@ -437,10 +437,10 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         if (zoom_mode_ == PdfZoomMode::Custom) {
             mupdf_view_->set_zoom_factor(zoom_factor_);
         } else if (zoom_mode_ == PdfZoomMode::FitContent) {
-            apply_fit_content(false);
+            apply_fit_content(true);
             QTimer::singleShot(0, this, [this]() {
                 if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
-                    apply_fit_content(false);
+                    apply_fit_content(true);
                     if (search_result_idx_ >= 0) {
                         jump_to_search_result(search_result_idx_);
                     }
@@ -616,9 +616,6 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             if (next_page != current_page_) {
                 current_page_ = next_page;
                 update_nav_state();
-                if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
-                    apply_fit_content(false);
-                }
                 schedule_state_emit();
             }
         });
@@ -853,6 +850,7 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     page_spin_->setRange(1, 1);
     page_spin_->setValue(1);
     page_spin_->setFixedWidth(44);
+    page_spin_->setFocusPolicy(Qt::ClickFocus);
     page_spin_->setToolTip(QStringLiteral("Jump to page number"));
 
     page_total_label_ = new QLabel(QStringLiteral("/ 1"), page_group);
@@ -880,6 +878,7 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     zoom_edit_->setObjectName(QStringLiteral("pdfZoomInput"));
     zoom_edit_->setAlignment(Qt::AlignCenter);
     zoom_edit_->setFixedWidth(58);
+    zoom_edit_->setFocusPolicy(Qt::ClickFocus);
     zoom_edit_->setToolTip(QStringLiteral("Type zoom percentage (25%–400%) and press Enter"));
     zoom_edit_->installEventFilter(this);
 
@@ -1645,11 +1644,15 @@ QString normalize_margin_key(const QString& text) {
 }
 
 bool is_left_margin_strip(const PageHorizontalBox& b) {
-    return b.left_frac < 0.16 && b.right_frac <= 0.22 && (b.right_frac - b.left_frac) <= 0.14;
+    const double w = b.right_frac - b.left_frac;
+    return (b.left_frac < 0.16 && b.right_frac <= 0.22 && w <= 0.14) ||
+           (b.left_frac < 0.08 && w <= 0.50);
 }
 
 bool is_right_margin_strip(const PageHorizontalBox& b) {
-    return b.right_frac > 0.84 && b.left_frac >= 0.78 && (b.right_frac - b.left_frac) <= 0.14;
+    const double w = b.right_frac - b.left_frac;
+    return (b.right_frac > 0.84 && b.left_frac >= 0.78 && w <= 0.14) ||
+           (b.right_frac > 0.92 && w <= 0.50);
 }
 
 }  // namespace
@@ -1670,7 +1673,7 @@ PdfViewerTab::ContentBounds PdfViewerTab::compute_structured_content_bounds(
                 continue;
             }
             const QString key = normalize_margin_key(b.text);
-            if (key.size() < 4) {
+            if (key.size() < 2) {
                 continue;
             }
             if (is_left_margin_strip(b)) {
@@ -1712,7 +1715,7 @@ PdfViewerTab::ContentBounds PdfViewerTab::compute_structured_content_bounds(
                 continue;
             }
             const QString key = normalize_margin_key(b.text);
-            if (key.size() >= 4) {
+            if (key.size() >= 2) {
                 if (is_left_margin_strip(b) && repeated_left.contains(key)) {
                     continue;
                 }
@@ -1754,23 +1757,37 @@ PdfViewerTab::ContentBounds PdfViewerTab::probe_page_bounds(int zero_page) {
     }
 
     // 1. Prefer MuPDF structured text/image boxes (filters rotated stamps and repeated margins).
+    //    For sparse figure/diagram pages (< 12 non-rotated text lines with no block images),
+    //    fall through to pixel ink projection so vector graphics aren't cropped off.
     const std::vector<PageHorizontalBox> primary_boxes = mupdf_doc_->page_horizontal_boxes(zero_page);
     if (!primary_boxes.empty()) {
-        std::vector<std::vector<PageHorizontalBox>> neighbor_boxes;
-        const std::array<int, 3> cand_pages{{zero_page - 1, zero_page + 1, zero_page + 2}};
-        for (int cand : cand_pages) {
-            if (cand >= 0 && cand < page_count_ && cand != zero_page) {
-                auto nb = mupdf_doc_->page_horizontal_boxes(cand);
-                if (!nb.empty()) {
-                    neighbor_boxes.push_back(std::move(nb));
-                }
+        int body_text_lines = 0;
+        bool has_image_box = false;
+        for (const PageHorizontalBox& b : primary_boxes) {
+            if (b.is_image) {
+                has_image_box = true;
+            } else if (!b.is_rotated && !b.text.isEmpty()) {
+                ++body_text_lines;
             }
         }
-        const ContentBounds structured =
-            compute_structured_content_bounds(primary_boxes, neighbor_boxes);
-        if (structured.valid) {
-            content_bounds_cache_.emplace(zero_page, structured);
-            return structured;
+        const bool likely_vector_figure_page = (body_text_lines < 12 && !has_image_box);
+        if (!likely_vector_figure_page) {
+            std::vector<std::vector<PageHorizontalBox>> neighbor_boxes;
+            const std::array<int, 3> cand_pages{{zero_page - 1, zero_page + 1, zero_page + 2}};
+            for (int cand : cand_pages) {
+                if (cand >= 0 && cand < page_count_ && cand != zero_page) {
+                    auto nb = mupdf_doc_->page_horizontal_boxes(cand);
+                    if (!nb.empty()) {
+                        neighbor_boxes.push_back(std::move(nb));
+                    }
+                }
+            }
+            const ContentBounds structured =
+                compute_structured_content_bounds(primary_boxes, neighbor_boxes);
+            if (structured.valid) {
+                content_bounds_cache_.emplace(zero_page, structured);
+                return structured;
+            }
         }
     }
 
