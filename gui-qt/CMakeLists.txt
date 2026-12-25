@@ -61,6 +61,8 @@ add_library(mouse_qt_core STATIC
     src/settings.cpp
     src/topic_map.hpp
     src/topic_map.cpp
+    src/update_checker.hpp
+    src/update_checker.cpp
 )
 target_include_directories(mouse_qt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mouse_qt_core PUBLIC Qt6::Core Qt6::Network SQLite::SQLite3)

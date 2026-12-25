@@ -14,6 +14,7 @@
 #include "search_filter_popover.hpp"
 #include "theme.hpp"
 #include "topic_map_widget.hpp"
+#include "update_checker.hpp"
 #include "workspace_tab_widget.hpp"
 
 #include <QActionGroup>
@@ -797,6 +798,60 @@ void MainWindow::setup_ui() {
         }
     });
 
+    update_checker_ = new UpdateChecker(this);
+    connect(update_checker_, &UpdateChecker::update_available, this,
+            [this](const UpdateInfo& info) {
+                QMessageBox box(this);
+                box.setWindowTitle(QStringLiteral("Update Available"));
+                box.setText(QStringLiteral("Mouse %1 is available (you have %2).")
+                                .arg(info.tag_name, QCoreApplication::applicationVersion()));
+#ifdef Q_OS_WIN
+                QPushButton* install_btn =
+                    box.addButton(QStringLiteral("Download && Install"), QMessageBox::AcceptRole);
+#else
+                QPushButton* install_btn = nullptr;
+                QPushButton* copy_cmd_btn =
+                    box.addButton(QStringLiteral("Copy Update Command"), QMessageBox::ActionRole);
+#endif
+                QPushButton* open_btn =
+                    box.addButton(QStringLiteral("Open Release Page"), QMessageBox::ActionRole);
+                box.addButton(QStringLiteral("Later"), QMessageBox::RejectRole);
+                box.exec();
+
+                if (install_btn != nullptr && box.clickedButton() == install_btn) {
+                    update_checker_->download_and_install_windows(info);
+                } else if (box.clickedButton() == open_btn && !info.html_url.isEmpty()) {
+                    QDesktopServices::openUrl(QUrl(info.html_url));
+                }
+#ifndef Q_OS_WIN
+                else if (box.clickedButton() == copy_cmd_btn) {
+                    QApplication::clipboard()->setText(QStringLiteral(
+                        "curl -fsSL https://raw.githubusercontent.com/cako/mouse/main/install.sh | sh"));
+                    statusBar()->showMessage(QStringLiteral("Copied update command to clipboard."),
+                                             3500);
+                }
+#endif
+            });
+    connect(update_checker_, &UpdateChecker::no_update_available, this,
+            [this](const QString& cur) {
+                QMessageBox::information(this, QStringLiteral("Up to Date"),
+                                         QStringLiteral("Mouse %1 is the latest version.").arg(cur));
+            });
+    connect(update_checker_, &UpdateChecker::check_failed, this, [this](const QString& err) {
+        statusBar()->showMessage(QStringLiteral("Update check failed: %1").arg(err), 5000);
+    });
+    connect(update_checker_, &UpdateChecker::install_status, this,
+            [this](const QString& msg) { statusBar()->showMessage(msg, 10000); });
+    connect(update_checker_, &UpdateChecker::install_failed, this, [this](const QString& err) {
+        QMessageBox::warning(this, QStringLiteral("Update Failed"), err);
+    });
+    connect(update_checker_, &UpdateChecker::ready_to_restart, qApp, &QCoreApplication::quit);
+    QTimer::singleShot(4000, this, [this]() {
+        if (update_checker_ != nullptr) {
+            update_checker_->check_for_updates(/*manual=*/false);
+        }
+    });
+
     workspace_tabs_->set_library_page(library_page_, QStringLiteral("Library"));
     map_tab_ = new TopicMapTab(db_path_, workspace_tabs_);
     workspace_tabs_->set_map_page(map_tab_, QStringLiteral("Map"));
@@ -1077,6 +1132,13 @@ void MainWindow::setup_menu_bar() {
     QAction* prefs_act = settings_menu_->addAction(QStringLiteral("Preferences..."));
     prefs_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
     connect(prefs_act, &QAction::triggered, this, &MainWindow::open_settings_dialog);
+
+    QAction* update_act = settings_menu_->addAction(QStringLiteral("Check for Updates..."));
+    connect(update_act, &QAction::triggered, this, [this]() {
+        if (update_checker_ != nullptr) {
+            update_checker_->check_for_updates(/*manual=*/true);
+        }
+    });
 }
 
 void MainWindow::setup_shortcuts() {

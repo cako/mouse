@@ -51,6 +51,7 @@ class PdfViewerTab;
 class SearchChipBar;
 class SearchFilterPopover;
 class TopicMapTab;
+class UpdateChecker;
 class WorkspaceTabWidget;
 
 /// Bare-bones paper search and launcher window backed by SQLite FTS5.
@@ -277,6 +278,7 @@ private:
     QTimer* layout_save_timer_ = nullptr;
     QTimer* import_reload_timer_ = nullptr;
     ImportActivityWidget* import_activity_ = nullptr;
+    UpdateChecker* update_checker_ = nullptr;
     QHash<QWidget*, QPointer<QWidget>> pdf_tab_return_target_;
 };
 

@@ -1,4 +1,5 @@
 #include "settings.hpp"
+#include "update_checker.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -176,6 +177,25 @@ void test_window_geometry_and_layout() {
     assert(!min_loaded.window.width.has_value());
 }
 
+void test_update_checker_helpers() {
+    assert(mouse::UpdateChecker::is_newer_version(QStringLiteral("0.1.0"),
+                                                  QStringLiteral("v0.1.1")));
+    assert(mouse::UpdateChecker::is_newer_version(QStringLiteral("v0.1.0"),
+                                                  QStringLiteral("0.2.0")));
+    assert(!mouse::UpdateChecker::is_newer_version(QStringLiteral("0.1.0"),
+                                                   QStringLiteral("v0.1.0")));
+    assert(!mouse::UpdateChecker::is_newer_version(QStringLiteral("0.2.0"),
+                                                   QStringLiteral("v0.1.9")));
+    const QByteArray sums =
+        "122bdfb2eb5a094feb9148cf781a767711d5a843ce8a8cfd9ecd89ccd744ff43  mouse-0.1.0-linux-x86_64.tar.gz\n"
+        "c1f4632a870545b2f4dd78f0bfa1bbc314af1c63d4c3108eddf138bb0f79d303  mouse-0.1.0-windows-x86_64-setup.exe\n";
+    assert(mouse::UpdateChecker::extract_sha256_for_asset(
+               sums, QStringLiteral("mouse-0.1.0-windows-x86_64-setup.exe")) ==
+           QStringLiteral("c1f4632a870545b2f4dd78f0bfa1bbc314af1c63d4c3108eddf138bb0f79d303"));
+    assert(mouse::UpdateChecker::extract_sha256_for_asset(sums, QStringLiteral("missing.exe"))
+               .isEmpty());
+}
+
 }  // namespace
 
 int main() {
@@ -184,6 +204,7 @@ int main() {
     test_round_trip_and_clamping();
     test_corrupt_json_falls_back_to_defaults();
     test_window_geometry_and_layout();
+    test_update_checker_helpers();
     std::cout << "All mouse_qt_settings_tests passed.\n";
     return 0;
 }

@@ -1,0 +1,20 @@
+PackageIdentifier: cako.Mouse
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Mouse Contributors
+PublisherUrl: https://github.com/cako/mouse
+PublisherSupportUrl: https://github.com/cako/mouse/issues
+PackageName: Mouse
+PackageUrl: https://github.com/cako/mouse
+License: AGPL-3.0-or-later
+LicenseUrl: https://github.com/cako/mouse/blob/main/LICENSE
+ShortDescription: Local-first research paper manager, PDF reader, and citation graph built in Rust and Qt6.
+Tags:
+  - academic
+  - pdf
+  - research
+  - citations
+  - bibtex
+  - arxiv
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

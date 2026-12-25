@@ -1,0 +1,19 @@
+PackageIdentifier: cako.Mouse
+PackageVersion: 0.1.0
+InstallerLocale: en-US
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+InstallerSwitches:
+  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/cako/mouse/releases/download/v0.1.0/mouse-0.1.0-windows-x86_64-setup.exe
+    InstallerSha256: C1F4632A870545B2F4DD78F0BFA1BBC314AF1C63D4C3108EDDF138BB0F79D303
+ManifestType: installer
+ManifestVersion: 1.6.0

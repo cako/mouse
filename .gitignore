@@ -36,10 +36,12 @@
 !/artifacts/**/
 !/artifacts/**/*.md
 
-# Explicitly allow Windows installer scripts
+# Explicitly allow Windows installer scripts and WinGet manifests
 !/installer/
 /installer/**
+!/installer/**/
 !/installer/**/*.iss
+!/installer/**/*.yaml
 
 # Explicitly allow documentation assets (screenshots)
 !/docs/
