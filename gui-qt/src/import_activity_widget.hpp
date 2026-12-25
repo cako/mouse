@@ -15,6 +15,7 @@ class QPushButton;
 class QTableWidget;
 class QTimer;
 class QToolButton;
+struct sqlite3;
 
 namespace mouse {
 
@@ -95,6 +96,7 @@ private:
                     const QString& source_file = {});
     void update_summary_pill();
     void update_action_buttons();
+    void sync_row_stages_from_db(sqlite3* raw_db);
     void clean_inbox_duplicates();
     void toggle_drawer();
     void clear_finished();
@@ -120,6 +122,7 @@ private:
     QFileSystemWatcher* inbox_watcher_ = nullptr;
     QTimer* inbox_debounce_timer_ = nullptr;
     QTimer* stats_tick_timer_ = nullptr;
+    QTimer* bg_poll_timer_ = nullptr;
     QElapsedTimer run_timer_;
     QString watched_inbox_dir_;
     QString bg_task_label_;

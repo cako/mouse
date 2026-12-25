@@ -49,6 +49,16 @@ ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidge
     stats_tick_timer_ = new QTimer(this);
     stats_tick_timer_->setInterval(1000);
     connect(stats_tick_timer_, &QTimer::timeout, this, &ImportActivityWidget::update_summary_pill);
+    bg_poll_timer_ = new QTimer(this);
+    bg_poll_timer_->setInterval(2000);
+    connect(bg_poll_timer_, &QTimer::timeout, this, [this]() {
+        if (!bg_running_) {
+            bg_poll_timer_->stop();
+            return;
+        }
+        refresh_action_states();
+        update_summary_pill();
+    });
     refresh_action_states();
     setVisible(false);
 }
@@ -490,6 +500,9 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
 
     bg_running_ = true;
     bg_task_label_ = task_label;
+    if (bg_poll_timer_ != nullptr) {
+        bg_poll_timer_->start();
+    }
     update_action_buttons();
     update_summary_pill();
 
@@ -535,6 +548,9 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
 void ImportActivityWidget::finish_bg_cli() {
     bg_running_ = false;
     bg_task_label_.clear();
+    if (bg_poll_timer_ != nullptr) {
+        bg_poll_timer_->stop();
+    }
     refresh_action_states();
     update_summary_pill();
 }
@@ -875,6 +891,7 @@ void ImportActivityWidget::refresh_action_states() {
                 sqlite3_finalize(stmt);
                 stmt = nullptr;
             }
+            sync_row_stages_from_db(raw_db);
             sqlite3_close(raw_db);
         } else if (raw_db != nullptr) {
             sqlite3_close(raw_db);
@@ -884,6 +901,75 @@ void ImportActivityWidget::refresh_action_states() {
     const bool has_key = !SecretStore::resolve_gemini_api_key().value.isEmpty() ||
                          !SecretStore::resolve_openrouter_api_key().value.isEmpty();
     set_action_states(pending_enrich, pending_embed, has_key);
+}
+
+void ImportActivityWidget::sync_row_stages_from_db(sqlite3* raw_db) {
+    if (raw_db == nullptr || doc_id_to_key_.isEmpty()) {
+        return;
+    }
+    const char* row_sql =
+        "SELECT d.processing_status, COALESCE(d.tags, ''), "
+        "       EXISTS(SELECT 1 FROM document_chunks c "
+        "              WHERE c.document_id = d.id AND c.model = 'gemini-embedding-2') "
+        "FROM documents d WHERE d.id = ?1 LIMIT 1";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(raw_db, row_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return;
+    }
+
+    bool changed = false;
+    for (auto it = doc_id_to_key_.cbegin(); it != doc_id_to_key_.cend(); ++it) {
+        auto row_it = rows_.find(it.value());
+        if (row_it == rows_.end()) {
+            continue;
+        }
+        if (row_it->stage == Stage::Duplicate || row_it->stage == Stage::NeedsReview ||
+            row_it->stage == Stage::Embedded) {
+            continue;
+        }
+
+        const QByteArray id_utf8 = it.key().toUtf8();
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+        sqlite3_bind_text(stmt, 1, id_utf8.constData(), static_cast<int>(id_utf8.size()),
+                          SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            continue;
+        }
+
+        const char* status_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        const char* tags_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const bool has_embed = sqlite3_column_int(stmt, 2) != 0;
+        const QString status = status_c ? QString::fromUtf8(status_c) : QString();
+        const QString tags = tags_c ? QString::fromUtf8(tags_c) : QString();
+
+        const bool is_enriched =
+            (status == QLatin1String("Enriched")) ||
+            tags.contains(QLatin1String("\"enriched_by:api\"")) ||
+            tags.contains(QLatin1String("\"enriched_by:gemini\"")) ||
+            tags.contains(QLatin1String("\"stage2:api\"")) ||
+            tags.contains(QLatin1String("\"stage2:gemini\""));
+
+        Stage next = row_it->stage;
+        if (has_embed) {
+            next = Stage::Embedded;
+        } else if (is_enriched && (row_it->stage == Stage::Queued || row_it->stage == Stage::Added)) {
+            next = Stage::Enriched;
+        }
+
+        if (next != row_it->stage) {
+            row_it->stage = next;
+            if (auto* item1 = table_->item(row_it->row, 1)) {
+                item1->setText(stage_label(next));
+            }
+            changed = true;
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (changed) {
+        update_summary_pill();
+    }
 }
 
 void ImportActivityWidget::set_action_states(int pending_enrich_count,
