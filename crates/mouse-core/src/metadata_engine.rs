@@ -686,7 +686,26 @@ impl MetadataEngine {
         }
 
         // Branch C: Bibliographic search across CrossRef -> OpenAlex -> Semantic Scholar
-        if !resolved_via_api {
+        // Guard against hijacking consortium/annual reports (e.g. Annual WIT Report, SEP Report)
+        // with a parallel conference/journal paper sharing the same title.
+        let consortium_report = if !resolved_via_api {
+            crate::publisher::detect_consortium_report(&header_text)
+        } else {
+            None
+        };
+        if let Some(ref report) = consortium_report {
+            tracing::info!(
+                "Detected consortium report '{}'; skipping bibliographic API overwrite",
+                report.venue
+            );
+            enriched_venue = Some(report.venue.clone());
+            enriched_publisher = Some(report.publisher.clone());
+            if report.year.is_some() {
+                enriched_year = report.year;
+                enriched_pub_date = report.year.map(|y| y.to_string());
+            }
+        }
+        if !resolved_via_api && consortium_report.is_none() {
             if let Some(ref t) = enriched_title.clone() {
                 if crate::text_utils::is_plausible_title(t) {
                     let author_last = enriched_authors
@@ -1410,8 +1429,34 @@ impl MetadataEngine {
             }
         }
 
-        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef -> OpenAlex -> Semantic Scholar search
+        // 3. Fallback: If neither DOI nor arXiv ID resolved, try CrossRef -> OpenAlex -> Semantic Scholar search.
+        // Skip bibliographic title search for consortium/annual reports so they are not overwritten
+        // by a parallel conference/journal paper sharing the same title.
         if !resolved {
+            let report_text = updated
+                .pdftotext_content
+                .as_deref()
+                .or(updated.fulltext_content.as_deref())
+                .unwrap_or("");
+            if let Some(report) = crate::publisher::detect_consortium_report(report_text) {
+                updated.venue = Some(report.venue);
+                if report.venue_short.is_some() {
+                    updated.venue_short = report.venue_short;
+                }
+                updated.publisher = Some(report.publisher);
+                if report.year.is_some() {
+                    updated.year = report.year;
+                    if updated.publication_date.is_none() {
+                        updated.publication_date = report.year.map(|y| y.to_string());
+                    }
+                }
+                updated.document_type = DocumentType::Report;
+                sources.push("Consortium report (local)".to_string());
+                resolved = true;
+            }
+        }
+
+        if !resolved && updated.document_type != DocumentType::Report {
             let author_last = updated
                 .authors
                 .first()

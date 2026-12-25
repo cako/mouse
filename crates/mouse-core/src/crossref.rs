@@ -295,7 +295,7 @@ impl CrossRefClient {
                     let is_valid = if books_only && has_author && !author_matched {
                         false
                     } else if exact_title {
-                        true
+                        !has_author || author_matched
                     } else if has_author {
                         if !author_matched {
                             false

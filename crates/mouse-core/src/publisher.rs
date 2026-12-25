@@ -85,6 +85,132 @@ pub fn detect_publisher_in_text(text: &str) -> Option<String> {
     }
 }
 
+/// Structured metadata extracted from a known academic consortium / technical report header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsortiumReportInfo {
+    pub venue: String,
+    pub venue_short: Option<String>,
+    pub publisher: String,
+    pub year: Option<i32>,
+}
+
+fn extract_year_from_line(line: &str) -> Option<i32> {
+    for tok in line.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4 {
+            if let Ok(y) = tok.parse::<i32>() {
+                if (1950..=2035).contains(&y) {
+                    return Some(y);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Detects known geophysical/scientific consortium annual reports from header or body text.
+///
+/// To avoid false positives when a journal or conference paper merely cites a report in its
+/// References section, this checks only the front matter (first 150 lines) or repeated running
+/// headers (≥2 occurrences outside a standalone "References" section).
+pub fn detect_consortium_report(text: &str) -> Option<ConsortiumReportInfo> {
+    struct Spec {
+        needle: &'static str,
+        venue: &'static str,
+        venue_short: Option<&'static str>,
+        publisher: &'static str,
+    }
+
+    const SPECS: &[Spec] = &[
+        Spec {
+            needle: "annual wit report",
+            venue: "Annual WIT Report",
+            venue_short: Some("WIT Report"),
+            publisher: "Wave Inversion Technology (WIT) Consortium",
+        },
+        Spec {
+            needle: "crewes research report",
+            venue: "CREWES Research Report",
+            venue_short: Some("CREWES"),
+            publisher: "Consortium for Research in Elastic Wave Exploration Seismology (CREWES)",
+        },
+        Spec {
+            needle: "sep report",
+            venue: "SEP Report",
+            venue_short: Some("SEP"),
+            publisher: "Stanford Exploration Project",
+        },
+        Spec {
+            needle: "the rice inversion project",
+            venue: "The Rice Inversion Project, Rice University",
+            venue_short: Some("TRIP"),
+            publisher: "The Rice Inversion Project, Rice University",
+        },
+        Spec {
+            needle: "trip annual report",
+            venue: "The Rice Inversion Project, Rice University",
+            venue_short: Some("TRIP"),
+            publisher: "The Rice Inversion Project, Rice University",
+        },
+        Spec {
+            needle: "center for wave phenomena",
+            venue: "Center for Wave Phenomena, Colorado School of Mines",
+            venue_short: Some("CWP"),
+            publisher: "Center for Wave Phenomena, Colorado School of Mines",
+        },
+    ];
+
+    let mut counts = [0usize; SPECS.len()];
+    let mut years: [Option<i32>; SPECS.len()] = [None; SPECS.len()];
+    let mut in_refs = false;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if idx > 150 && (lower == "references" || lower == "bibliography" || lower == "works cited")
+        {
+            in_refs = true;
+            continue;
+        }
+        if in_refs {
+            continue;
+        }
+
+        for (si, spec) in SPECS.iter().enumerate() {
+            if lower.contains(spec.needle) {
+                counts[si] += 1;
+                if years[si].is_none() {
+                    years[si] = extract_year_from_line(trimmed);
+                }
+                // Running headers in pages 1-2 (first 150 lines) are strong enough immediately.
+                if idx < 150 {
+                    return Some(ConsortiumReportInfo {
+                        venue: spec.venue.to_string(),
+                        venue_short: spec.venue_short.map(str::to_string),
+                        publisher: spec.publisher.to_string(),
+                        year: years[si],
+                    });
+                }
+            }
+        }
+    }
+
+    for (si, spec) in SPECS.iter().enumerate() {
+        if counts[si] >= 2 {
+            return Some(ConsortiumReportInfo {
+                venue: spec.venue.to_string(),
+                venue_short: spec.venue_short.map(str::to_string),
+                publisher: spec.publisher.to_string(),
+                year: years[si],
+            });
+        }
+    }
+
+    None
+}
+
 /// Heuristically extracts academic venue / conference from header text if present
 pub fn detect_venue_in_text(text: &str) -> Option<String> {
     for line in text.lines().take(60) {
@@ -93,6 +219,11 @@ pub fn detect_venue_in_text(text: &str) -> Option<String> {
             continue;
         }
         let lower = trimmed.to_lowercase();
+
+        // Annual WIT Report
+        if lower.contains("annual wit report") {
+            return Some("Annual WIT Report".to_string());
+        }
 
         // The Rice Inversion Project (TRIP) / Rice University
         if lower.contains("the rice inversion project")
@@ -287,5 +418,33 @@ mod tests {
             "Sociedade Brasileira de Geofísica (SBGf)"
         );
         assert_eq!(normalize_publisher("arXiv"), "arXiv");
+    }
+
+    #[test]
+    fn test_detect_consortium_report_wit_and_references_guard() {
+        let wit_header =
+            "247\nSCATTERING-BASED DECOMPOSITION\n\n248 Annual WIT report 2011\nBody text";
+        let info = detect_consortium_report(wit_header).expect("should detect WIT 2011 report");
+        assert_eq!(info.venue, "Annual WIT Report");
+        assert_eq!(info.venue_short.as_deref(), Some("WIT Report"));
+        assert_eq!(info.publisher, "Wave Inversion Technology (WIT) Consortium");
+        assert_eq!(info.year, Some(2011));
+        assert_eq!(
+            detect_venue_in_text(wit_header),
+            Some("Annual WIT Report".to_string())
+        );
+
+        let wit_2010 = "42\nDIFFRACTION IMAGING\n\nAnnual WIT report 2010 43\nBody text";
+        let info_2010 = detect_consortium_report(wit_2010).expect("should detect WIT 2010 report");
+        assert_eq!(info_2010.year, Some(2010));
+
+        // A journal paper citing a WIT report once in References must NOT be flagged.
+        let mut citing_paper = String::new();
+        for i in 0..200 {
+            citing_paper.push_str(&format!("Paragraph line {i}\n"));
+        }
+        citing_paper.push_str("REFERENCES\n");
+        citing_paper.push_str("Macedo et al., 2011, Annual WIT report 2011, 247-260.\n");
+        assert_eq!(detect_consortium_report(&citing_paper), None);
     }
 }
