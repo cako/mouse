@@ -47,7 +47,7 @@
 - **Opt-in Embeddings**: `auto_enrich` is on by default; `auto_embed` is off by default to avoid unexpected API spend.
 - **Safe Duplicate Cleanup**: Move flagged Inbox duplicates to OS Trash with one click (**Clean Duplicates**).
 - **One-Click Citations**: Copy BibTeX, APA, or IEEE citations from any paper.
-- **Built-in Reader**: View PDFs in-app on Linux and Windows (Normal, Sepia, Dark) or in your system viewer. DjVu support is currently Linux-only.
+- **Built-in Reader**: View PDFs in-app on Linux and Windows (Auto, Normal, Sepia, Dark) or in your system viewer. DjVu support is currently Linux-only.
 
 ---
 
