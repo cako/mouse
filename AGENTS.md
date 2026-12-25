@@ -53,6 +53,12 @@ Specialized rules are defined in `.agents/rules/`:
    - **Managed Library Layout**: Explicit imports **copy** into `library_dir` (`~/Mouseion` default); Inbox watching **moves** and renames files; existing files in `~/Articles` are never modified by default.
    - **CLI Installation**: Remember to reinstall `/home/cdacosta/.cargo/bin/mouse` (`cargo install --path crates/mouse-cli --force --locked`) when testing `mouse-cli` changes from `mouse-qt`.
 
+5. **[C++ / Qt6 Memory Management & Performance](file:///.agents/rules/cpp-memory-and-performance.md)** (`.agents/rules/cpp-memory-and-performance.md`):
+   - **RAII & Pointer Discipline**: Wrap all C-library handles (`fz_*`, `ddjvu_*`, `sqlite3*`, `CFTypeRef`, `PCREDENTIALW`) in RAII; use `QPointer<T>` for nullable/transient/cross-widget `QObject*`s; avoid defensive `nullptr` checks on unconditionally constructed children; delete dead pointers immediately.
+   - **Lifetime Safety**: Snapshot data by value before any nested modal (`QMenu::exec()`, `QDialog::exec()`, `QFileDialog`, `QMessageBox`) or `reload_database()`; never use `QPointer` as a cross-thread keep-alive (dispatch via `QCoreApplication::instance()`); always pass `this` as `connect()` context when capturing `[this]`; drain `QThreadPool`s on `aboutToQuit`.
+   - **C-FFI Safety**: Never run MuPDF operations on shared `base_ctx_` after `open()` (clone per-call `FzContextPtr`); keep C++ allocations/exceptions out of `fz_try` and C callbacks; evaluate `sqlite3_column_blob()` before `sqlite3_column_bytes()`.
+   - **Latency & Memory Footprint**: Keep GUI-thread work under ~8–16 ms (no blocking I/O or per-cell `QObject`/font allocations in `paint()`); bound every `QPixmap`/`QImage`/elide cache with explicit eviction; separate `doc_epoch_` from `render_epoch_`; verify ownership/threading changes with `-DMOUSE_ENABLE_SANITIZERS=ON` (ASan + UBSan).
+
 ---
 
 ## 3. Historical Design Artifacts
