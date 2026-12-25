@@ -2,6 +2,8 @@
 
 #include <QString>
 #include <QStringList>
+#include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -90,5 +92,23 @@ struct TopicMapData {
 [[nodiscard]] TopicMapData compute_topic_map(
     const std::vector<TopicMapInputDoc>& inputs,
     const TopicGroupingParams& params = {});
+
+/// Returns `~/.mouse/cache/topic_map_cache.json`.
+[[nodiscard]] std::filesystem::path default_topic_map_cache_path();
+
+/// Computes a deterministic fingerprint covering doc IDs, projections, and grouping params.
+[[nodiscard]] std::uint64_t topic_map_inputs_fingerprint(
+    const std::vector<TopicMapInputDoc>& inputs,
+    const TopicGroupingParams& params);
+
+/// Loads cached TopicMapData if the file exists, parses cleanly, and matches `expected_fingerprint`.
+[[nodiscard]] std::optional<TopicMapData> load_topic_map_cache(
+    const std::filesystem::path& path,
+    std::uint64_t expected_fingerprint);
+
+/// Persists TopicMapData atomically alongside its fingerprint.
+bool save_topic_map_cache(const std::filesystem::path& path,
+                          std::uint64_t fingerprint,
+                          const TopicMapData& data);
 
 }  // namespace mouse

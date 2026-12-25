@@ -26,6 +26,15 @@
     </qresource>
     <qresource prefix="/themes">
         <file alias="base.qss">themes/base.qss</file>
+        <file alias="monokai_pro.json">themes/monokai_pro.json</file>
+        <file alias="obsidian_ember.json">themes/obsidian_ember.json</file>
+        <file alias="midnight_jade.json">themes/midnight_jade.json</file>
+        <file alias="tokyo_graphite.json">themes/tokyo_graphite.json</file>
+        <file alias="gruvbox_modern.json">themes/gruvbox_modern.json</file>
+        <file alias="studio_alabaster.json">themes/studio_alabaster.json</file>
+        <file alias="nordic_mist.json">themes/nordic_mist.json</file>
+        <file alias="linear_dark.json">themes/linear_dark.json</file>
+        <file alias="linear_light.json">themes/linear_light.json</file>
         <file alias="slate_dark.json">themes/slate_dark.json</file>
         <file alias="slate_light.json">themes/slate_light.json</file>
         <file alias="warm_dark.json">themes/warm_dark.json</file>

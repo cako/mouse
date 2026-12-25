@@ -4,16 +4,24 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDialog>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QMouseEvent>
 #include <QPalette>
 #include <QStyle>
 #include <QStyleFactory>
 #include <QStyleHints>
+#include <QToolButton>
+#include <QWidget>
+#include <QWindow>
 #include <algorithm>
 #include <array>
 #include <map>
@@ -582,7 +590,16 @@ std::vector<ThemeDescriptor> ThemeManager::available_themes() const {
         }
     }
 
-    static constexpr std::array<const char*, 4> kPreferredOrder{{
+    static constexpr std::array<const char*, 13> kPreferredOrder{{
+        "monokai_pro",
+        "obsidian_ember",
+        "midnight_jade",
+        "tokyo_graphite",
+        "gruvbox_modern",
+        "studio_alabaster",
+        "nordic_mist",
+        "linear_dark",
+        "linear_light",
         "slate_dark",
         "slate_light",
         "warm_dark",
@@ -723,6 +740,11 @@ void ThemeManager::apply(QApplication& app, const QString& theme_id_or_auto, The
             app.setPalette(snap.palette);
         }
         tokens_ = tokens_from_native_palette(app.palette());
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        if (QStyleHints* hints = QGuiApplication::styleHints()) {
+            hints->unsetColorScheme();
+        }
+#endif
         clear_icon_cache();
         emit theme_changed();
         return;
@@ -730,8 +752,13 @@ void ThemeManager::apply(QApplication& app, const QString& theme_id_or_auto, The
 
     QString concrete_id = active_theme_id_;
     if (concrete_id.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0) {
-        concrete_id = system_prefers_dark() ? QStringLiteral("slate_dark")
-                                            : QStringLiteral("slate_light");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        if (QStyleHints* hints = QGuiApplication::styleHints()) {
+            hints->unsetColorScheme();
+        }
+#endif
+        concrete_id = system_prefers_dark() ? QStringLiteral("linear_dark")
+                                            : QStringLiteral("linear_light");
     }
 
     if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
@@ -739,6 +766,15 @@ void ThemeManager::apply(QApplication& app, const QString& theme_id_or_auto, The
     }
 
     tokens_ = resolve_tokens_for_id(concrete_id);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    if (QStyleHints* hints = QGuiApplication::styleHints()) {
+        const Qt::ColorScheme desired =
+            tokens_.is_dark ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light;
+        if (hints->colorScheme() != desired) {
+            hints->setColorScheme(desired);
+        }
+    }
+#endif
     app.setPalette(build_palette(tokens_));
     app.setStyleSheet(load_base_qss(tokens_));
 
@@ -770,6 +806,55 @@ void init_theme_system(QApplication& app) {
 
 void apply_mouse_theme(QApplication& app, ThemeMode mode, const QString& theme_id) {
     ThemeManager::instance().apply(app, theme_id, mode);
+}
+
+QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
+    if (dialog == nullptr) {
+        return nullptr;
+    }
+    dialog->setWindowFlags(dialog->windowFlags() | Qt::FramelessWindowHint);
+
+    class DragBar final : public QWidget {
+    public:
+        explicit DragBar(QDialog* dlg, QWidget* parent = nullptr) : QWidget(parent), dlg_(dlg) {}
+
+    protected:
+        void mousePressEvent(QMouseEvent* event) override {
+            if (event != nullptr && event->button() == Qt::LeftButton && dlg_ != nullptr &&
+                dlg_->windowHandle() != nullptr) {
+                dlg_->windowHandle()->startSystemMove();
+                event->accept();
+                return;
+            }
+            QWidget::mousePressEvent(event);
+        }
+
+    private:
+        QDialog* dlg_ = nullptr;
+    };
+
+    auto* bar = new DragBar(dialog, dialog);
+    bar->setObjectName(QStringLiteral("dialogTitleBar"));
+    bar->setFixedHeight(32);
+
+    auto* lay = new QHBoxLayout(bar);
+    lay->setContentsMargins(12, 0, 4, 0);
+    lay->setSpacing(8);
+
+    auto* title_lbl = new QLabel(title, bar);
+    title_lbl->setObjectName(QStringLiteral("dialogTitleLabel"));
+    lay->addWidget(title_lbl, 1);
+
+    auto* close_btn = new QToolButton(bar);
+    close_btn->setObjectName(QStringLiteral("winCloseBtn"));
+    close_btn->setText(QStringLiteral("\u2715"));
+    close_btn->setToolTip(QStringLiteral("Close"));
+    close_btn->setFocusPolicy(Qt::NoFocus);
+    close_btn->setAutoRaise(true);
+    QObject::connect(close_btn, &QToolButton::clicked, dialog, &QDialog::reject);
+    lay->addWidget(close_btn);
+
+    return bar;
 }
 
 }  // namespace mouse

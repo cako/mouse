@@ -1,5 +1,12 @@
 #include "topic_map.hpp"
 
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -947,6 +954,193 @@ TopicMapData compute_topic_map(const std::vector<TopicMapInputDoc>& inputs,
     }
 
     return out;
+}
+
+namespace {
+
+inline void fnv1a_mix(std::uint64_t& h, std::uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+inline void fnv1a_mix_bytes(std::uint64_t& h, const QByteArray& bytes) {
+    for (unsigned char b : bytes) {
+        fnv1a_mix(h, static_cast<std::uint64_t>(b));
+    }
+}
+
+}  // namespace
+
+std::filesystem::path default_topic_map_cache_path() {
+    return std::filesystem::path(QDir::homePath().toStdString()) / ".mouse" / "cache" /
+           "topic_map_cache.json";
+}
+
+std::uint64_t topic_map_inputs_fingerprint(const std::vector<TopicMapInputDoc>& inputs,
+                                           const TopicGroupingParams& params) {
+    // Combine per-document hashes via commutative XOR+sum so DB row ordering doesn't matter.
+    std::uint64_t xor_acc = 0;
+    std::uint64_t sum_acc = 0;
+    for (const TopicMapInputDoc& doc : inputs) {
+        std::uint64_t dh = 14695981039346656037ULL;
+        fnv1a_mix_bytes(dh, doc.id.toUtf8());
+        fnv1a_mix(dh, doc.has_projection ? 1ULL : 0ULL);
+        fnv1a_mix(dh, static_cast<std::uint64_t>(std::llround(doc.x * 1e4)));
+        fnv1a_mix(dh, static_cast<std::uint64_t>(std::llround(doc.y * 1e4)));
+        fnv1a_mix(dh, static_cast<std::uint64_t>(doc.chunk_embeddings.size()));
+        xor_acc ^= dh;
+        sum_acc += dh;
+    }
+
+    std::uint64_t h = 14695981039346656037ULL;
+    fnv1a_mix(h, 2ULL);  // cache schema version
+    fnv1a_mix(h, static_cast<std::uint64_t>(inputs.size()));
+    fnv1a_mix(h, xor_acc);
+    fnv1a_mix(h, sum_acc);
+    fnv1a_mix(h, params.auto_num_groups ? 1ULL : 0ULL);
+    if (!params.auto_num_groups) {
+        fnv1a_mix(h, static_cast<std::uint64_t>(params.num_groups));
+    }
+    fnv1a_mix(h, static_cast<std::uint64_t>(std::llround(params.overlap_ratio * 1000.0)));
+    fnv1a_mix(h, static_cast<std::uint64_t>(params.max_groups_per_doc));
+    return h;
+}
+
+std::optional<TopicMapData> load_topic_map_cache(const std::filesystem::path& path,
+                                                 std::uint64_t expected_fingerprint) {
+    QFile f(QString::fromStdString(path.string()));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return std::nullopt;
+    }
+    QJsonParseError perr{};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &perr);
+    if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+        return std::nullopt;
+    }
+    const QJsonObject root = doc.object();
+    const QString fp_str = root.value(QStringLiteral("fingerprint")).toString();
+    bool ok = false;
+    const std::uint64_t stored_fp = fp_str.toULongLong(&ok, 16);
+    if (!ok || stored_fp != expected_fingerprint) {
+        return std::nullopt;
+    }
+
+    TopicMapData data;
+    data.chosen_num_groups = root.value(QStringLiteral("chosen_num_groups")).toInt();
+    data.multi_group_doc_count = root.value(QStringLiteral("multi_group_doc_count")).toInt();
+    data.unembedded_count = root.value(QStringLiteral("unembedded_count")).toInt();
+    data.used_db_projections = root.value(QStringLiteral("used_db_projections")).toBool();
+    data.min_x = root.value(QStringLiteral("min_x")).toDouble(-1.0);
+    data.max_x = root.value(QStringLiteral("max_x")).toDouble(1.0);
+    data.min_y = root.value(QStringLiteral("min_y")).toDouble(-1.0);
+    data.max_y = root.value(QStringLiteral("max_y")).toDouble(1.0);
+
+    for (const QJsonValue& gv : root.value(QStringLiteral("groups")).toArray()) {
+        const QJsonObject go = gv.toObject();
+        TopicGroup g;
+        g.id = go.value(QStringLiteral("id")).toInt();
+        g.label = go.value(QStringLiteral("label")).toString();
+        for (const QJsonValue& tv : go.value(QStringLiteral("top_terms")).toArray()) {
+            g.top_terms.append(tv.toString());
+        }
+        g.primary_count = go.value(QStringLiteral("primary_count")).toInt();
+        g.total_count = go.value(QStringLiteral("total_count")).toInt();
+        g.centroid_x = go.value(QStringLiteral("centroid_x")).toDouble();
+        g.centroid_y = go.value(QStringLiteral("centroid_y")).toDouble();
+        data.groups.push_back(std::move(g));
+    }
+
+    for (const QJsonValue& pv : root.value(QStringLiteral("points")).toArray()) {
+        const QJsonObject po = pv.toObject();
+        TopicMapPoint pt;
+        pt.doc_id = po.value(QStringLiteral("doc_id")).toString();
+        pt.title = po.value(QStringLiteral("title")).toString();
+        pt.authors = po.value(QStringLiteral("authors")).toString();
+        if (po.contains(QStringLiteral("year")) && po.value(QStringLiteral("year")).isDouble()) {
+            pt.year = po.value(QStringLiteral("year")).toInt();
+        }
+        pt.venue = po.value(QStringLiteral("venue")).toString();
+        pt.file_path = po.value(QStringLiteral("file_path")).toString();
+        pt.x = po.value(QStringLiteral("x")).toDouble();
+        pt.y = po.value(QStringLiteral("y")).toDouble();
+        for (const QJsonValue& pair_v : po.value(QStringLiteral("groups")).toArray()) {
+            const QJsonArray pair_a = pair_v.toArray();
+            if (pair_a.size() == 2) {
+                pt.groups.emplace_back(pair_a.at(0).toInt(),
+                                       static_cast<float>(pair_a.at(1).toDouble()));
+            }
+        }
+        data.points.push_back(std::move(pt));
+    }
+    return data;
+}
+
+bool save_topic_map_cache(const std::filesystem::path& path,
+                          std::uint64_t fingerprint,
+                          const TopicMapData& data) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+
+    QJsonObject root;
+    root.insert(QStringLiteral("fingerprint"), QString::number(fingerprint, 16));
+    root.insert(QStringLiteral("chosen_num_groups"), data.chosen_num_groups);
+    root.insert(QStringLiteral("multi_group_doc_count"), data.multi_group_doc_count);
+    root.insert(QStringLiteral("unembedded_count"), data.unembedded_count);
+    root.insert(QStringLiteral("used_db_projections"), data.used_db_projections);
+    root.insert(QStringLiteral("min_x"), data.min_x);
+    root.insert(QStringLiteral("max_x"), data.max_x);
+    root.insert(QStringLiteral("min_y"), data.min_y);
+    root.insert(QStringLiteral("max_y"), data.max_y);
+
+    QJsonArray groups_arr;
+    for (const TopicGroup& g : data.groups) {
+        QJsonObject go;
+        go.insert(QStringLiteral("id"), g.id);
+        go.insert(QStringLiteral("label"), g.label);
+        QJsonArray terms;
+        for (const QString& term : g.top_terms) {
+            terms.append(term);
+        }
+        go.insert(QStringLiteral("top_terms"), terms);
+        go.insert(QStringLiteral("primary_count"), g.primary_count);
+        go.insert(QStringLiteral("total_count"), g.total_count);
+        go.insert(QStringLiteral("centroid_x"), g.centroid_x);
+        go.insert(QStringLiteral("centroid_y"), g.centroid_y);
+        groups_arr.append(go);
+    }
+    root.insert(QStringLiteral("groups"), groups_arr);
+
+    QJsonArray points_arr;
+    for (const TopicMapPoint& pt : data.points) {
+        QJsonObject po;
+        po.insert(QStringLiteral("doc_id"), pt.doc_id);
+        po.insert(QStringLiteral("title"), pt.title);
+        po.insert(QStringLiteral("authors"), pt.authors);
+        if (pt.year.has_value()) {
+            po.insert(QStringLiteral("year"), *pt.year);
+        }
+        po.insert(QStringLiteral("venue"), pt.venue);
+        po.insert(QStringLiteral("file_path"), pt.file_path);
+        po.insert(QStringLiteral("x"), pt.x);
+        po.insert(QStringLiteral("y"), pt.y);
+        QJsonArray ga;
+        for (const auto& [gid, score] : pt.groups) {
+            QJsonArray pair;
+            pair.append(gid);
+            pair.append(static_cast<double>(score));
+            ga.append(pair);
+        }
+        po.insert(QStringLiteral("groups"), ga);
+        points_arr.append(po);
+    }
+    root.insert(QStringLiteral("points"), points_arr);
+
+    QSaveFile out(QString::fromStdString(path.string()));
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    return out.commit();
 }
 
 }  // namespace mouse

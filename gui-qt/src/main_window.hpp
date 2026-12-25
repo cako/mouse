@@ -72,6 +72,9 @@ protected:
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void moveEvent(QMoveEvent* event) override;
+    void changeEvent(QEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
 
 private slots:
     void run_query(bool immediate_sync = false);
@@ -102,6 +105,9 @@ private:
     void setup_menu_bar();
     void setup_shortcuts();
     void refresh_unresolved_badge_count();
+    void update_window_controls();
+    void update_title_brand_geometry();
+    void toggle_fullscreen();
     void set_theme_id(const QString& theme_id);
     void sync_theme_menu_checks();
     void refresh_theme_icons();
@@ -256,6 +262,10 @@ private:
     QPushButton* relation_clear_btn_ = nullptr;
     QMenu* file_menu_ = nullptr;
     QMenu* settings_menu_ = nullptr;
+    QWidget* title_brand_ = nullptr;
+    QLabel* title_brand_icon_ = nullptr;
+    QToolButton* win_max_btn_ = nullptr;
+    QAction* fullscreen_act_ = nullptr;
     QMenu* theme_menu_ = nullptr;
     QAction* theme_auto_action_ = nullptr;
     QAction* theme_native_action_ = nullptr;

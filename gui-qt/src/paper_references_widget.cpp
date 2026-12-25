@@ -112,6 +112,32 @@ public:
     return out.simplified();
 }
 
+[[nodiscard]] QString effective_ref_doi(const PaperReference& ref) {
+    QString doi = normalize_doi(ref.doi);
+    if (!doi.isEmpty()) {
+        return doi;
+    }
+    static const QRegularExpression embedded_doi_re(
+        QStringLiteral(R"((10\.\d{4,9}/[^\s<>\]"']+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    for (const QString* field : {&ref.raw_citation, &ref.title}) {
+        const auto m = embedded_doi_re.match(*field);
+        if (m.hasMatch()) {
+            QString candidate = m.captured(1);
+            while (!candidate.isEmpty() &&
+                   (candidate.endsWith(QLatin1Char('.')) || candidate.endsWith(QLatin1Char(',')) ||
+                    candidate.endsWith(QLatin1Char(';')) || candidate.endsWith(QLatin1Char(')')))) {
+                candidate.chop(1);
+            }
+            doi = normalize_doi(candidate);
+            if (!doi.isEmpty()) {
+                return doi;
+            }
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] bool is_bare_doi_text(const QString& raw, const QString& doi) {
     const QString trimmed = raw.trimmed();
     if (trimmed.isEmpty()) {
@@ -453,9 +479,10 @@ void PaperReferencesWidget::rebuild_tree() {
         item->setTextAlignment(0, Qt::AlignHCenter | Qt::AlignTop);
         item->setText(1, display);
 
+        const QString ref_doi = effective_ref_doi(ref);
         if (in_lib) {
             item->setToolTip(1, QStringLiteral("In Library — double-click to select paper"));
-        } else if (!ref.doi.isEmpty() || !ref.arxiv_id.isEmpty()) {
+        } else if (!ref_doi.isEmpty() || !ref.arxiv_id.isEmpty()) {
             item->setToolTip(1, QStringLiteral("Double-click to open link in browser"));
         }
         ++shown_count;
@@ -499,11 +526,9 @@ void PaperReferencesWidget::activate_item(QTreeWidgetItem* item) {
         emit select_paper_requested(ref->resolved_document_id);
         return;
     }
-    if (!ref->doi.isEmpty()) {
-        const QString url = ref->doi.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
-                                ? ref->doi
-                                : (QStringLiteral("https://doi.org/") + ref->doi);
-        QDesktopServices::openUrl(QUrl(url));
+    const QString ref_doi = effective_ref_doi(*ref);
+    if (!ref_doi.isEmpty()) {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://doi.org/") + ref_doi));
         return;
     }
     if (!ref->arxiv_id.isEmpty()) {
@@ -533,9 +558,10 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
         menu.addSeparator();
     }
 
+    const QString ref_doi = effective_ref_doi(*ref);
     QAction* open_doi_act = nullptr;
     QAction* copy_doi_act = nullptr;
-    if (!ref->doi.isEmpty()) {
+    if (!ref_doi.isEmpty()) {
         open_doi_act = menu.addAction(QStringLiteral("Open DOI in Browser"));
         copy_doi_act = menu.addAction(QStringLiteral("Copy DOI"));
     }
@@ -568,12 +594,9 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
     } else if (chosen == open_ext_act) {
         emit open_paper_external_requested(ref->resolved_document_id);
     } else if (chosen == open_doi_act) {
-        const QString url = ref->doi.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)
-                                ? ref->doi
-                                : (QStringLiteral("https://doi.org/") + ref->doi);
-        QDesktopServices::openUrl(QUrl(url));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://doi.org/") + ref_doi));
     } else if (chosen == copy_doi_act) {
-        QApplication::clipboard()->setText(ref->doi);
+        QApplication::clipboard()->setText(ref_doi);
         emit status_message(QStringLiteral("Copied DOI"));
     } else if (chosen == open_arxiv_act) {
         QDesktopServices::openUrl(QUrl(QStringLiteral("https://arxiv.org/abs/") + ref->arxiv_id));

@@ -1,4 +1,5 @@
 #include "api_keys_dialog.hpp"
+#include "theme.hpp"
 
 #include "gemini_client.hpp"
 
@@ -58,13 +59,18 @@ ApiKeysDialog::~ApiKeysDialog() {
 }
 
 void ApiKeysDialog::setup_ui() {
-    auto* root = new QVBoxLayout(this);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    auto* root = new QVBoxLayout();
     if (embedded_) {
         root->setContentsMargins(0, 0, 0, 0);
     } else {
+        outer->addWidget(make_dialog_title_bar(this, QStringLiteral("API Keys")));
         root->setContentsMargins(16, 16, 16, 16);
     }
     root->setSpacing(10);
+    outer->addLayout(root, 1);
 
     auto* intro = new QLabel(
         QStringLiteral("Configure one or more API keys per service. If a key hits an HTTP 429 "

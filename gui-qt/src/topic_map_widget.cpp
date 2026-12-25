@@ -6,6 +6,7 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QDockWidget>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QFrame>
@@ -14,6 +15,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMainWindow>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
@@ -214,7 +216,26 @@ void TopicMapCanvas::set_selected_doc_id(const QString& doc_id) {
                 break;
             }
         }
+    } else {
+        isolate_selected_ = false;
     }
+    update();
+}
+
+void TopicMapCanvas::set_isolate_selected(bool enabled) {
+    if (isolate_selected_ == enabled) {
+        return;
+    }
+    isolate_selected_ = enabled;
+    update();
+}
+
+void TopicMapCanvas::clear_box_selection() {
+    if (box_selected_ids_.isEmpty() && !box_selecting_) {
+        return;
+    }
+    box_selected_ids_.clear();
+    box_selecting_ = false;
     update();
 }
 
@@ -907,6 +928,9 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
 
     // 3. Paper dots (dimmed background first, active foreground next)
     const double rel_zoom = zoom_ / std::max(1e-4, fit_zoom_);
+    // Group labels live in the side panel so the map stays unobstructed.
+    group_pill_boxes_.clear();
+
     const double base_radius = std::clamp(4.4 * std::pow(rel_zoom, 0.28), 3.4, 10.0);
     const QColor outline_base = t.is_dark ? QColor(15, 23, 42, 210) : QColor(255, 255, 255, 230);
     const QColor multi_ring_col = t.is_dark ? QColor(248, 250, 252, 220) : QColor(15, 23, 42, 200);
@@ -927,22 +951,26 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
         }
 
         const bool is_selected = (static_cast<int>(idx) == selected_point_idx_);
+        const bool is_box_sel = box_selected_ids_.contains(pt.doc_id);
         const bool is_hovered = (static_cast<int>(idx) == hovered_point_idx_);
         const bool is_multi = pt.groups.size() > 1;
+        const bool is_isolated_other =
+            (isolate_selected_ && selected_point_idx_ >= 0 && !is_selected) ||
+            (!box_selected_ids_.isEmpty() && !is_box_sel);
 
         double r = base_radius + (is_multi ? 0.9 : 0.0);
-        if (is_selected) {
+        if (is_selected || is_box_sel) {
             r += 2.2;
         } else if (is_hovered) {
             r += 1.8;
         }
 
-        const double alpha = is_active ? 0.96 : 0.16;
+        const double alpha = is_isolated_other ? 0.10 : (is_active ? 0.96 : 0.16);
         p.save();
         p.setOpacity(alpha);
 
-        if (is_selected || is_hovered) {
-            QColor halo = is_selected ? t.accent : t.text_primary;
+        if (is_selected || is_box_sel || is_hovered) {
+            QColor halo = (is_selected || is_box_sel) ? t.accent : t.text_primary;
             halo.setAlpha(95);
             p.setPen(QPen(halo, 3.2));
             p.setBrush(Qt::NoBrush);
@@ -993,63 +1021,18 @@ void TopicMapCanvas::paintEvent(QPaintEvent* /*event*/) {
         draw_point(i, true);
     }
 
-    // 4. Interactive group label pills
-    group_pill_boxes_.clear();
-    if (!data_.groups.empty() && rel_zoom < 6.0) {
-        QFont pill_font = ThemeManager::instance().ui_font(9.5, QFont::DemiBold);
-        QFontMetrics fm(pill_font);
-        p.setFont(pill_font);
-
-        for (const TopicGroup& grp : data_.groups) {
-            if (grp.total_count <= 0) {
-                continue;
-            }
-            if (active_group_filter_ >= 0 && grp.id != active_group_filter_) {
-                continue;
-            }
-            const QPointF c_screen = world_to_screen(grp.centroid_x, grp.centroid_y);
-            if (c_screen.x() < -160.0 || c_screen.x() > static_cast<double>(w) + 160.0 ||
-                c_screen.y() < -80.0 || c_screen.y() > static_cast<double>(h) + 80.0) {
-                continue;
-            }
-
-            const QString text =
-                QStringLiteral("%1 (%2)").arg(grp.label).arg(grp.total_count);
-            const int tw = fm.horizontalAdvance(text);
-            const double pill_w = static_cast<double>(tw) + 28.0;
-            const double pill_h = static_cast<double>(fm.height()) + 10.0;
-            const QRectF pill_rect(c_screen.x() - 0.5 * pill_w, c_screen.y() - 0.5 * pill_h,
-                                   pill_w, pill_h);
-
-            group_pill_boxes_.push_back(GroupPillBox{grp.id, pill_rect});
-
-            const bool is_filtered = (active_group_filter_ == grp.id);
-            const bool is_hov_pill = (hovered_group_pill_ == grp.id);
-            const QColor gcol = group_color(grp.id, t.is_dark);
-
-            QColor bg = is_filtered ? t.bg_selected : t.bg_elevated;
-            bg.setAlpha(is_filtered || is_hov_pill ? 242 : (t.is_dark ? 210 : 225));
-
-            QColor border = (is_filtered || is_hov_pill) ? gcol : t.border;
-            border.setAlpha(is_filtered || is_hov_pill ? 245 : 190);
-
-            p.setPen(QPen(border, is_filtered || is_hov_pill ? 1.8 : 1.1));
-            p.setBrush(bg);
-            p.drawRoundedRect(pill_rect, 6.0, 6.0);
-
-            // Colored dot swatch
-            const double dot_x = pill_rect.left() + 10.0;
-            const double dot_y = pill_rect.center().y();
-            p.setPen(Qt::NoPen);
-            p.setBrush(gcol);
-            p.drawEllipse(QPointF(dot_x, dot_y), 4.0, 4.0);
-
-            // Label text
-            p.setPen(t.text_primary);
-            const QRectF text_rect(pill_rect.left() + 18.0, pill_rect.top(),
-                                   pill_rect.width() - 24.0, pill_rect.height());
-            p.drawText(text_rect, Qt::AlignVCenter | Qt::AlignLeft, text);
-        }
+    // Translucent right-click drag box selection marquee
+    if (box_selecting_) {
+        const QRectF sel_rect = QRectF(box_start_, box_current_).normalized();
+        QColor fill = t.accent;
+        fill.setAlpha(38);
+        QColor border = t.accent;
+        border.setAlpha(210);
+        p.save();
+        p.setBrush(fill);
+        p.setPen(QPen(border, 1.4, Qt::DashLine));
+        p.drawRoundedRect(sel_rect, 3.0, 3.0);
+        p.restore();
     }
 
     // 5. Rich hover tooltip card
@@ -1260,11 +1243,25 @@ void TopicMapCanvas::mousePressEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
+    if (event != nullptr && event->button() == Qt::RightButton) {
+        box_selecting_ = true;
+        box_start_ = event->position();
+        box_current_ = event->position();
+        setCursor(Qt::CrossCursor);
+        event->accept();
+        return;
+    }
     QWidget::mousePressEvent(event);
 }
 
 void TopicMapCanvas::mouseMoveEvent(QMouseEvent* event) {
     if (event == nullptr) {
+        return;
+    }
+    if (box_selecting_) {
+        box_current_ = event->position();
+        update();
+        event->accept();
         return;
     }
     const QPointF pos = event->position();
@@ -1278,8 +1275,8 @@ void TopicMapCanvas::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
 
-    const int next_pill = hit_test_group_pill(pos);
-    const int next_pt = (next_pill >= 0) ? -1 : hit_test_point(pos);
+    const int next_pt = hit_test_point(pos);
+    const int next_pill = (next_pt >= 0) ? -1 : hit_test_group_pill(pos);
     if (next_pill != hovered_group_pill_ || next_pt != hovered_point_idx_) {
         hovered_group_pill_ = next_pill;
         hovered_point_idx_ = next_pt;
@@ -1294,34 +1291,67 @@ void TopicMapCanvas::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void TopicMapCanvas::mouseReleaseEvent(QMouseEvent* event) {
+    if (event != nullptr && event->button() == Qt::RightButton && box_selecting_) {
+        box_selecting_ = false;
+        box_current_ = event->position();
+        unsetCursor();
+        const QRectF sel_rect = QRectF(box_start_, box_current_).normalized();
+        box_selected_ids_.clear();
+        QStringList chosen;
+        if (sel_rect.width() >= 6.0 || sel_rect.height() >= 6.0) {
+            for (std::size_t i = 0; i < data_.points.size(); ++i) {
+                const TopicMapPoint& pt = data_.points[i];
+                const bool matches_search =
+                    (i >= search_matches_.size()) || search_matches_[i];
+                if (!point_matches_filters(pt) || !matches_search) {
+                    continue;
+                }
+                if (sel_rect.contains(world_to_screen(pt.x, pt.y))) {
+                    box_selected_ids_.insert(pt.doc_id);
+                    chosen.append(pt.doc_id);
+                }
+            }
+            isolate_selected_ = false;
+        }
+        emit papers_box_selected(chosen);
+        update();
+        event->accept();
+        return;
+    }
     if (event != nullptr && event->button() == Qt::LeftButton && dragging_) {
         dragging_ = false;
         const bool was_click = (drag_distance_ < 5.0);
         const QPointF pos = event->position();
 
         if (was_click) {
-            const int pill_gid = hit_test_group_pill(pos);
-            if (pill_gid >= 0) {
-                const int next_filter = (active_group_filter_ == pill_gid) ? -1 : pill_gid;
-                emit group_filter_changed(next_filter);
-            } else {
-                const int hit_idx = hit_test_point(pos);
+            const int hit_idx = hit_test_point(pos);
                 if (hit_idx >= 0 && static_cast<std::size_t>(hit_idx) < data_.points.size()) {
+                    isolate_selected_ = false;
                     selected_point_idx_ = hit_idx;
                     selected_doc_id_ = data_.points[static_cast<std::size_t>(hit_idx)].doc_id;
                     emit paper_selected(selected_doc_id_);
                     update();
-                } else if (!selected_doc_id_.isEmpty()) {
-                    selected_point_idx_ = -1;
-                    selected_doc_id_.clear();
-                    emit paper_selected(QString());
-                    update();
+                } else {
+                    const int pill_gid = hit_test_group_pill(pos);
+                    if (pill_gid >= 0) {
+                        isolate_selected_ = false;
+                        const int next_filter = (active_group_filter_ == pill_gid) ? -1 : pill_gid;
+                        emit group_filter_changed(next_filter);
+                    } else if (!selected_doc_id_.isEmpty() || isolate_selected_ ||
+                               !box_selected_ids_.isEmpty()) {
+                        isolate_selected_ = false;
+                        box_selected_ids_.clear();
+                        selected_point_idx_ = -1;
+                        selected_doc_id_.clear();
+                        emit papers_box_selected({});
+                        emit paper_selected(QString());
+                        update();
+                    }
                 }
-            }
         }
 
-        const int pill_now = hit_test_group_pill(pos);
-        const int pt_now = (pill_now >= 0) ? -1 : hit_test_point(pos);
+        const int pt_now = hit_test_point(pos);
+        const int pill_now = (pt_now >= 0) ? -1 : hit_test_group_pill(pos);
         if (pill_now >= 0 || pt_now >= 0) {
             setCursor(Qt::PointingHandCursor);
         } else {
@@ -1508,39 +1538,31 @@ void TopicMapTab::setup_ui() {
     tb_layout->addStretch(1);
     tb_layout->addWidget(status_label_);
 
-    // Main splitter: canvas on left, sidebar (groups + papers) on right
-    body_splitter_ = new QSplitter(Qt::Horizontal, this);
-    body_splitter_->setChildrenCollapsible(false);
+    // Dockable map workspace: canvas in center, movable/floatable/tabbable side docks on right
+    auto* dock_host = new QMainWindow(this);
+    dock_host->setWindowFlags(Qt::Widget);
+    dock_host->setDockNestingEnabled(true);
+    dock_host->setObjectName(QStringLiteral("topicMapDockHost"));
 
-    canvas_ = new TopicMapCanvas(body_splitter_);
+    canvas_ = new TopicMapCanvas(dock_host);
+    dock_host->setCentralWidget(canvas_);
 
-    sidebar_ = new QWidget(body_splitter_);
-    sidebar_->setObjectName(QStringLiteral("topicMapSidebar"));
-    sidebar_->setMinimumWidth(220);
-    auto* side_layout = new QVBoxLayout(sidebar_);
-    side_layout->setContentsMargins(8, 8, 8, 8);
-    side_layout->setSpacing(6);
-
-    auto* side_splitter = new QSplitter(Qt::Vertical, sidebar_);
-    side_splitter->setChildrenCollapsible(false);
-
-    auto* groups_panel = new QWidget(side_splitter);
-    auto* grp_layout = new QVBoxLayout(groups_panel);
-    grp_layout->setContentsMargins(0, 0, 0, 0);
-    grp_layout->setSpacing(4);
-    auto* grp_hdr = new QLabel(QStringLiteral("Topic Groups"), groups_panel);
-    grp_hdr->setObjectName(QStringLiteral("sectionTitle"));
-    groups_list_ = new QListWidget(groups_panel);
+    auto* groups_dock = new QDockWidget(QStringLiteral("Topic Groups"), dock_host);
+    groups_dock->setObjectName(QStringLiteral("topicGroupsDock"));
+    groups_dock->setAllowedAreas(Qt::AllDockWidgetAreas);
+    groups_dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+    groups_list_ = new QListWidget(groups_dock);
     groups_list_->setSelectionMode(QAbstractItemView::SingleSelection);
-    grp_layout->addWidget(grp_hdr);
-    grp_layout->addWidget(groups_list_, 1);
+    groups_dock->setWidget(groups_list_);
 
-    auto* papers_panel = new QWidget(side_splitter);
+    auto* papers_dock = new QDockWidget(QStringLiteral("Papers in View"), dock_host);
+    papers_dock->setObjectName(QStringLiteral("topicPapersDock"));
+    papers_dock->setAllowedAreas(Qt::AllDockWidgetAreas);
+    papers_dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+    auto* papers_panel = new QWidget(papers_dock);
     auto* pap_layout = new QVBoxLayout(papers_panel);
-    pap_layout->setContentsMargins(0, 0, 0, 0);
-    pap_layout->setSpacing(4);
-    auto* pap_hdr = new QLabel(QStringLiteral("Papers in View"), papers_panel);
-    pap_hdr->setObjectName(QStringLiteral("sectionTitle"));
+    pap_layout->setContentsMargins(6, 6, 6, 6);
+    pap_layout->setSpacing(6);
     papers_list_ = new QListWidget(papers_panel);
     papers_list_->setSelectionMode(QAbstractItemView::SingleSelection);
 
@@ -1554,25 +1576,17 @@ void TopicMapTab::setup_ui() {
     btn_row->addWidget(open_pdf_btn_);
     btn_row->addWidget(show_in_library_btn_);
 
-    pap_layout->addWidget(pap_hdr);
     pap_layout->addWidget(papers_list_, 1);
     pap_layout->addLayout(btn_row);
+    papers_dock->setWidget(papers_panel);
 
-    side_splitter->addWidget(groups_panel);
-    side_splitter->addWidget(papers_panel);
-    side_splitter->setStretchFactor(0, 2);
-    side_splitter->setStretchFactor(1, 3);
-
-    side_layout->addWidget(side_splitter, 1);
-
-    body_splitter_->addWidget(canvas_);
-    body_splitter_->addWidget(sidebar_);
-    body_splitter_->setStretchFactor(0, 1);
-    body_splitter_->setStretchFactor(1, 0);
-    body_splitter_->setSizes({920, 290});
+    dock_host->addDockWidget(Qt::RightDockWidgetArea, groups_dock);
+    dock_host->splitDockWidget(groups_dock, papers_dock, Qt::Vertical);
+    dock_host->resizeDocks({groups_dock, papers_dock}, {240, 360}, Qt::Vertical);
+    dock_host->resizeDocks({groups_dock}, {290}, Qt::Horizontal);
 
     root_layout->addWidget(toolbar);
-    root_layout->addWidget(body_splitter_, 1);
+    root_layout->addWidget(dock_host, 1);
 
     // Control connections
     connect(groups_spin_, qOverload<int>(&QSpinBox::valueChanged), this,
@@ -1623,6 +1637,18 @@ void TopicMapTab::setup_ui() {
             }
         }
         populate_papers_list();
+    });
+
+    connect(canvas_, &TopicMapCanvas::papers_box_selected, this, [this](const QStringList& ids) {
+        box_selected_ids_.clear();
+        for (const QString& id : ids) {
+            box_selected_ids_.insert(id);
+        }
+        populate_papers_list();
+        if (!ids.isEmpty() && status_label_ != nullptr) {
+            status_label_->setText(
+                QStringLiteral("%1 papers selected (click empty space to clear)").arg(ids.size()));
+        }
     });
 
     connect(canvas_, &TopicMapCanvas::paper_selected, this, [this](const QString& doc_id) {
@@ -1715,8 +1741,61 @@ void TopicMapTab::ensure_loaded() {
     }
 }
 
+void TopicMapTab::select_doc_id(const QString& doc_id) {
+    ensure_loaded();
+
+    // Clear all active filters so only the requested paper is highlighted.
+    const bool had_filters =
+        (active_group_filter_ != -1) ||
+        (multi_group_btn_ != nullptr && multi_group_btn_->isChecked()) ||
+        (filter_edit_ != nullptr && !filter_edit_->text().isEmpty());
+    active_group_filter_ = -1;
+    if (multi_group_btn_ != nullptr) {
+        const QSignalBlocker b(multi_group_btn_);
+        multi_group_btn_->setChecked(false);
+    }
+    if (filter_edit_ != nullptr) {
+        const QSignalBlocker b(filter_edit_);
+        filter_edit_->clear();
+    }
+    if (groups_list_ != nullptr) {
+        const QSignalBlocker b(groups_list_);
+        groups_list_->clearSelection();
+        if (groups_list_->count() > 0) {
+            groups_list_->setCurrentRow(0);
+        }
+    }
+    if (canvas_ != nullptr) {
+        canvas_->set_active_group_filter(-1);
+        canvas_->set_multi_group_only(false);
+        canvas_->set_search_filter({});
+    }
+    if (had_filters) {
+        populate_papers_list();
+    }
+
+    selected_doc_id_ = doc_id;
+    if (canvas_ != nullptr) {
+        canvas_->set_selected_doc_id(selected_doc_id_);
+        canvas_->set_isolate_selected(!doc_id.isEmpty());
+    }
+    if (papers_list_ != nullptr) {
+        const QSignalBlocker blocker(papers_list_);
+        papers_list_->clearSelection();
+        for (int i = 0; i < papers_list_->count(); ++i) {
+            if (QListWidgetItem* item = papers_list_->item(i);
+                item != nullptr && item->data(Qt::UserRole).toString() == doc_id) {
+                papers_list_->setCurrentRow(i);
+                papers_list_->scrollToItem(item);
+                break;
+            }
+        }
+    }
+    update_action_buttons();
+}
+
 void TopicMapTab::reload_from_database() {
-    launch_load_and_cluster(true);
+    launch_load_and_cluster(true, /*auto_groups=*/false, /*force_recompute=*/true);
 }
 
 void TopicMapTab::invalidate_and_reload_if_visible(const std::filesystem::path& db_path) {
@@ -1735,7 +1814,8 @@ void TopicMapTab::schedule_recluster() {
     }
 }
 
-void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
+void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups,
+                                          bool force_recompute) {
     if (worker_pool_ == nullptr) {
         return;
     }
@@ -1774,6 +1854,7 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
     public:
         InlineComputeRunnable(std::filesystem::path path,
                               bool do_reload,
+                              bool force_recompute,
                               std::vector<TopicMapInputDoc> cached,
                               TopicGroupingParams p,
                               std::shared_ptr<std::atomic<std::uint64_t>> g,
@@ -1781,6 +1862,7 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
                               QPointer<TopicMapTab> tgt)
             : path_(std::move(path)),
               do_reload_(do_reload),
+              force_recompute_(force_recompute),
               cached_(std::move(cached)),
               params_(p),
               gen_(std::move(g)),
@@ -1817,7 +1899,17 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
 
             TopicMapData computed;
             if (err.isEmpty()) {
-                computed = compute_topic_map(inputs, params_);
+                const std::filesystem::path cache_path = default_topic_map_cache_path();
+                const std::uint64_t fp = topic_map_inputs_fingerprint(inputs, params_);
+                if (!force_recompute_) {
+                    if (auto cached_data = load_topic_map_cache(cache_path, fp)) {
+                        computed = std::move(*cached_data);
+                    }
+                }
+                if (computed.points.empty() && !inputs.empty()) {
+                    computed = compute_topic_map(inputs, params_);
+                    save_topic_map_cache(cache_path, fp, computed);
+                }
             }
             const auto t1 = std::chrono::steady_clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1867,6 +1959,7 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
     private:
         std::filesystem::path path_;
         bool do_reload_ = true;
+        bool force_recompute_ = false;
         std::vector<TopicMapInputDoc> cached_;
         TopicGroupingParams params_;
         std::shared_ptr<std::atomic<std::uint64_t>> gen_;
@@ -1874,8 +1967,9 @@ void TopicMapTab::launch_load_and_cluster(bool reload_db, bool auto_groups) {
         QPointer<TopicMapTab> target_;
     };
 
-    worker_pool_->start(new InlineComputeRunnable(db_path_copy, reload_db, std::move(inputs_copy),
-                                                  params, std::move(gen_ptr), next_gen, guard));
+    worker_pool_->start(new InlineComputeRunnable(db_path_copy, reload_db, force_recompute,
+                                                  std::move(inputs_copy), params,
+                                                  std::move(gen_ptr), next_gen, guard));
 }
 
 void TopicMapTab::set_data_for_test(std::vector<TopicMapInputDoc> inputs) {
@@ -1965,6 +2059,9 @@ void TopicMapTab::populate_papers_list() {
     int row_to_select = -1;
 
     for (const TopicMapPoint& pt : current_data_.points) {
+        if (!box_selected_ids_.isEmpty() && !box_selected_ids_.contains(pt.doc_id)) {
+            continue;
+        }
         if (active_group_filter_ >= 0 && !pt.belongs_to_group(active_group_filter_)) {
             continue;
         }

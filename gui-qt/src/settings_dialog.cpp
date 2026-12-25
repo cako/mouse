@@ -57,9 +57,15 @@ std::filesystem::path SettingsDialog::default_config_path() {
 }
 
 void SettingsDialog::setup_ui(const AppSettings& current_settings) {
-    auto* root = new QVBoxLayout(this);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    outer->addWidget(make_dialog_title_bar(this, QStringLiteral("Settings")));
+
+    auto* root = new QVBoxLayout();
     root->setContentsMargins(12, 12, 12, 12);
     root->setSpacing(12);
+    outer->addLayout(root, 1);
 
     auto* body = new QHBoxLayout();
     body->setSpacing(16);

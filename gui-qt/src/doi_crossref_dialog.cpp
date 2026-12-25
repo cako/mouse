@@ -314,7 +314,14 @@ DoiCrossRefDialog::~DoiCrossRefDialog() {
 }
 
 void DoiCrossRefDialog::setup_ui() {
-    auto* root = new QVBoxLayout(this);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    outer->addWidget(
+        make_dialog_title_bar(this, QStringLiteral("Resolve Metadata (DOI / arXiv / ISBN)")));
+
+    auto* root = new QVBoxLayout();
+    outer->addLayout(root, 1);
     root->setContentsMargins(18, 16, 18, 16);
     root->setSpacing(12);
 

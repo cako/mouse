@@ -8,7 +8,9 @@
 #include <QPainterPath>
 #include <QPointF>
 #include <QRectF>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 #include <atomic>
 #include <cstdint>
@@ -49,6 +51,8 @@ public:
     void set_show_regions(bool enabled);
     void set_search_filter(const QString& query);
     void set_selected_doc_id(const QString& doc_id);
+    void set_isolate_selected(bool enabled);
+    void clear_box_selection();
 
     void fit_to_view();
     void apply_theme();
@@ -63,6 +67,7 @@ public:
 
 signals:
     void paper_selected(const QString& doc_id);
+    void papers_box_selected(const QStringList& doc_ids);
     void paper_activated(const QString& doc_id);
     void group_filter_changed(int group_id);
 
@@ -123,6 +128,7 @@ private:
 
     int active_group_filter_ = -1;
     bool multi_group_only_ = false;
+    bool isolate_selected_ = false;
     bool show_regions_ = true;
     QString search_query_;
     QString selected_doc_id_;
@@ -134,6 +140,10 @@ private:
     QString loading_message_;
 
     bool dragging_ = false;
+    bool box_selecting_ = false;
+    QPointF box_start_;
+    QPointF box_current_;
+    QSet<QString> box_selected_ids_;
     QPointF press_pos_;
     QPointF last_mouse_pos_;
     double drag_distance_ = 0.0;
@@ -150,6 +160,7 @@ public:
     ~TopicMapTab() override;
 
     void ensure_loaded();
+    void select_doc_id(const QString& doc_id);
     void reload_from_database();
     void invalidate_and_reload_if_visible(const std::filesystem::path& db_path);
 
@@ -168,7 +179,8 @@ signals:
 private:
     void setup_ui();
     void schedule_recluster();
-    void launch_load_and_cluster(bool reload_db, bool auto_groups = false);
+    void launch_load_and_cluster(bool reload_db, bool auto_groups = false,
+                                 bool force_recompute = false);
     void apply_computed_data(TopicMapData map_data, double elapsed_ms, bool fit_view,
                              bool sync_groups_spin = false);
     void populate_groups_list();
@@ -187,6 +199,7 @@ private:
 
     int active_group_filter_ = -1;
     QString selected_doc_id_;
+    QSet<QString> box_selected_ids_;
 
     std::shared_ptr<std::atomic<std::uint64_t>> compute_gen_;
     QThreadPool* worker_pool_ = nullptr;
