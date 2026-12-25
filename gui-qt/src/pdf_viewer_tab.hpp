@@ -76,7 +76,17 @@ public:
         bool valid = false;
     };
 
+    struct ContentFitTarget {
+        double zoom = 1.0;
+        double center_frac = 0.5;
+        bool valid = false;
+    };
+
     [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
+    [[nodiscard]] static ContentFitTarget interpolate_content_fit(
+        const ContentFitTarget& a,
+        const ContentFitTarget& b,
+        double linear_t);
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
     [[nodiscard]] static ContentBounds compute_structured_content_bounds(
         const std::vector<PageHorizontalBox>& primary,
@@ -181,6 +191,8 @@ private:
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
     [[nodiscard]] ContentBounds probe_page_bounds(int zero_page);
     [[nodiscard]] ContentBounds effective_content_bounds(int zero_page);
+    [[nodiscard]] ContentFitTarget compute_page_fit_target(int zero_page);
+    void update_fit_content_on_scroll();
     void populate_outline();
     void jump_to_search_result(int idx);
     void apply_anchored_zoom(double multiplier, QPointF anchor);

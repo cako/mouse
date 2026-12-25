@@ -374,6 +374,8 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             schedule_state_emit();
         }
     });
+    connect(mupdf_view_, &MuPdfView::vertical_scroll_changed, this,
+            &PdfViewerTab::update_fit_content_on_scroll);
 
     outline_model_ = new QStandardItemModel(this);
     outline_panel_ = new QWidget(this);
@@ -616,6 +618,9 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             if (next_page != current_page_) {
                 current_page_ = next_page;
                 update_nav_state();
+                if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
+                    apply_fit_content(false);
+                }
                 schedule_state_emit();
             }
         });
@@ -1740,6 +1745,33 @@ PdfViewerTab::ContentBounds PdfViewerTab::compute_structured_content_bounds(
 }
 #endif
 
+PdfViewerTab::ContentFitTarget PdfViewerTab::interpolate_content_fit(
+    const ContentFitTarget& a,
+    const ContentFitTarget& b,
+    double linear_t) {
+    if (!a.valid && !b.valid) {
+        return ContentFitTarget{1.0, 0.5, false};
+    }
+    if (!a.valid) {
+        return b;
+    }
+    if (!b.valid) {
+        return a;
+    }
+
+    constexpr double kEdgeLow = 0.15;
+    constexpr double kEdgeHigh = 0.85;
+    const double t = std::clamp(linear_t, 0.0, 1.0);
+    const double s = std::clamp((t - kEdgeLow) / (kEdgeHigh - kEdgeLow), 0.0, 1.0);
+    const double w = s * s * (3.0 - 2.0 * s);
+
+    const double za = std::clamp(a.zoom, 0.25, 4.0);
+    const double zb = std::clamp(b.zoom, 0.25, 4.0);
+    const double zoom = std::clamp(za * std::pow(zb / za, w), 0.25, 4.0);
+    const double center = std::clamp(a.center_frac + (b.center_frac - a.center_frac) * w, 0.0, 1.0);
+    return ContentFitTarget{zoom, center, true};
+}
+
 #ifdef MOUSE_HAS_MUPDF
 PdfViewerTab::ContentBounds PdfViewerTab::probe_page_bounds(int zero_page) {
     if (!mupdf_doc_ || !doc_ready_ || zero_page < 0 || zero_page >= page_count_) {
@@ -1832,6 +1864,55 @@ PdfViewerTab::ContentBounds PdfViewerTab::effective_content_bounds(int zero_page
         return merged;
     }
     return ContentBounds{0.0, 1.0, false};
+}
+
+PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_page) {
+    if (!mupdf_doc_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
+        !doc_ready_) {
+        return {};
+    }
+    const int clamped_page = std::clamp(zero_page, 0, std::max(0, page_count_ - 1));
+    const QSizeF page_pt = mupdf_doc_->page_point_size(clamped_page);
+    if (!page_pt.isValid() || page_pt.width() <= 1.0) {
+        return {};
+    }
+
+    const ContentBounds bounds = effective_content_bounds(clamped_page);
+    const int avail_w = std::max(120, mupdf_view_->viewport()->width() - 32);
+    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    const double dpi_x = scr ? std::max<double>(72.0, scr->logicalDotsPerInch()) : 96.0;
+    const double page_w_at_1 = page_pt.width() * (dpi_x / 72.0);
+    const double span = std::clamp(bounds.right_frac - bounds.left_frac, 0.35, 1.0);
+    const double target_zoom =
+        std::clamp(static_cast<double>(avail_w) / (page_w_at_1 * span), 0.25, 4.0);
+    const double center = std::clamp(0.5 * (bounds.left_frac + bounds.right_frac), 0.0, 1.0);
+    return ContentFitTarget{target_zoom, center, true};
+}
+
+void PdfViewerTab::update_fit_content_on_scroll() {
+    if (!doc_ready_ || zoom_mode_ != PdfZoomMode::FitContent || applying_fit_content_ ||
+        mupdf_view_ == nullptr) {
+        return;
+    }
+
+    const MuPdfView::ScrollTransition tr = mupdf_view_->vertical_scroll_transition();
+    if (!tr.valid) {
+        return;
+    }
+
+    const ContentFitTarget target_a = compute_page_fit_target(tr.page_a);
+    const ContentFitTarget target_b =
+        (tr.page_b == tr.page_a) ? target_a : compute_page_fit_target(tr.page_b);
+    const ContentFitTarget interp = interpolate_content_fit(target_a, target_b, tr.linear_t);
+    if (!interp.valid) {
+        return;
+    }
+
+    zoom_factor_ = interp.zoom;
+    last_content_center_ = interp.center_frac;
+    mupdf_view_->apply_live_content_frame(
+        interp.zoom, interp.center_frac, tr.page_a, tr.page_b, tr.linear_t);
+    update_zoom_label();
 }
 
 void PdfViewerTab::populate_outline() {
@@ -1948,7 +2029,7 @@ void PdfViewerTab::apply_anchored_zoom(double multiplier, QPointF anchor) {
     if (mupdf_view_ == nullptr) {
         return;
     }
-    if (zoom_mode_ == PdfZoomMode::FitWidth) {
+    if (zoom_mode_ == PdfZoomMode::FitWidth || zoom_mode_ == PdfZoomMode::FitContent) {
         zoom_factor_ = mupdf_view_->effective_zoom_factor();
     }
     zoom_mode_ = PdfZoomMode::Custom;
@@ -2166,26 +2247,34 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
         return;
     }
 
-    const int zero_page = std::clamp(current_page_ - 1, 0, std::max(0, page_count_ - 1));
-    const QSizeF page_pt = mupdf_doc_->page_point_size(zero_page);
-    if (!page_pt.isValid() || page_pt.width() <= 1.0) {
+    const MuPdfView::ScrollTransition tr = mupdf_view_->vertical_scroll_transition();
+    ContentFitTarget target;
+    int ref_page_a = std::clamp(current_page_ - 1, 0, std::max(0, page_count_ - 1));
+    int ref_page_b = ref_page_a;
+    double ref_weight = 0.0;
+    if (tr.valid) {
+        ref_page_a = tr.page_a;
+        ref_page_b = tr.page_b;
+        ref_weight = tr.linear_t;
+        const ContentFitTarget ta = compute_page_fit_target(tr.page_a);
+        const ContentFitTarget tb =
+            (tr.page_b == tr.page_a) ? ta : compute_page_fit_target(tr.page_b);
+        target = interpolate_content_fit(ta, tb, tr.linear_t);
+    } else {
+        target = compute_page_fit_target(ref_page_a);
+    }
+
+    if (!target.valid) {
         mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
         update_zoom_label();
         return;
     }
 
-    const ContentBounds bounds = effective_content_bounds(zero_page);
-    const int avail_w = std::max(120, mupdf_view_->viewport()->width() - 32);
-    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
-    const double dpi_x = scr ? std::max<double>(72.0, scr->logicalDotsPerInch()) : 96.0;
-    const double page_w_at_1 = page_pt.width() * (dpi_x / 72.0);
-    const double span = std::clamp(bounds.right_frac - bounds.left_frac, 0.35, 1.0);
-    const double target_zoom =
-        std::clamp(static_cast<double>(avail_w) / (page_w_at_1 * span), 0.25, 4.0);
-    const double center = 0.5 * (bounds.left_frac + bounds.right_frac);
+    const double target_zoom = target.zoom;
+    const double center = target.center_frac;
 
-    const bool zoom_changed = std::abs(target_zoom - zoom_factor_) > 0.03;
-    const bool center_changed = std::abs(center - last_content_center_) > 0.02;
+    const bool zoom_changed = std::abs(target_zoom - zoom_factor_) > 0.01;
+    const bool center_changed = std::abs(center - last_content_center_) > 0.005;
 
     if (user_initiated || zoom_changed || mupdf_view_->zoom_mode() != PdfZoomMode::Custom) {
         zoom_factor_ = target_zoom;
@@ -2194,25 +2283,8 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
 
     if (user_initiated || zoom_changed || center_changed) {
         last_content_center_ = center;
-        QTimer::singleShot(0, this, [this, center]() {
-            if (mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr) {
-                return;
-            }
-            if (auto* hbar = mupdf_view_->horizontalScrollBar()) {
-                const int min_v = hbar->minimum();
-                const int max_v = hbar->maximum();
-                if (max_v > min_v) {
-                    const double total_w =
-                        static_cast<double>(mupdf_view_->viewport()->width()) +
-                        static_cast<double>(max_v - min_v);
-                    const double desired =
-                        center * total_w -
-                        0.5 * static_cast<double>(mupdf_view_->viewport()->width());
-                    hbar->setValue(
-                        std::clamp(static_cast<int>(std::lround(desired)), min_v, max_v));
-                }
-            }
-        });
+        mupdf_view_->apply_live_content_frame(
+            target_zoom, center, ref_page_a, ref_page_b, ref_weight);
     }
     update_zoom_label();
 #elif defined(MOUSE_HAS_QT_PDF)

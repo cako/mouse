@@ -44,6 +44,7 @@ constexpr double kSmoothWheelStepPx = 120.0;
 constexpr double kSmoothScrollRate = 18.0;
 constexpr int kLinkHoverDelayMs = 110;
 constexpr int kLinkHideGraceMs = 380;
+constexpr int kFitContentSettleMs = 120;
 constexpr double kPreviewMaxHeightPt = 75.0;
 constexpr std::size_t kMaxPreviewPageCache = 4;
 
@@ -357,6 +358,12 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
     smooth_scroll_timer_->setInterval(8);
     connect(smooth_scroll_timer_, &QTimer::timeout, this, &MuPdfView::on_smooth_scroll_tick);
 
+    fit_content_settle_timer_ = new QTimer(this);
+    fit_content_settle_timer_->setSingleShot(true);
+    fit_content_settle_timer_->setInterval(kFitContentSettleMs);
+    connect(fit_content_settle_timer_, &QTimer::timeout, this,
+            &MuPdfView::commit_pending_content_zoom);
+
     link_preview_popup_ = new LinkPreviewPopup(this);
     link_preview_popup_->set_callbacks(
         [this](int dest_page, QPointF dest_pt, QPointF clicked_pt) {
@@ -418,6 +425,7 @@ MuPdfView::~MuPdfView() {
 void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     hide_link_preview();
     stop_smooth_scroll();
+    cancel_live_content_zoom();
     doc_ = std::move(doc);
     current_page_ = 0;
     selections_.clear();
@@ -447,6 +455,7 @@ void MuPdfView::set_zoom_mode(PdfZoomMode mode) {
     if (zoom_mode_ == mode) {
         return;
     }
+    cancel_live_content_zoom();
     zoom_mode_ = mode;
     invalidate_renders();
     rebuild_layout();
@@ -457,7 +466,12 @@ void MuPdfView::set_zoom_mode(PdfZoomMode mode) {
 
 void MuPdfView::set_zoom_factor(double factor) {
     const double clamped = std::clamp(factor, 0.25, 4.0);
+    const bool had_visual = std::abs(visual_zoom_scale_ - 1.0) > 1e-4;
+    cancel_live_content_zoom();
     if (zoom_mode_ == PdfZoomMode::Custom && std::abs(zoom_factor_ - clamped) < 1e-4) {
+        if (had_visual && viewport() != nullptr) {
+            viewport()->update();
+        }
         return;
     }
     last_jump_page_ = -1;
@@ -475,7 +489,7 @@ void MuPdfView::set_zoom_factor(double factor) {
 double MuPdfView::effective_zoom_factor() const {
     if (zoom_mode_ != PdfZoomMode::FitWidth || !doc_ || doc_->page_count() <= 0 ||
         viewport() == nullptr) {
-        return zoom_factor_;
+        return std::clamp(zoom_factor_ * visual_zoom_scale_, 0.25, 4.0);
     }
     const int page = std::clamp(current_page_, 0, doc_->page_count() - 1);
     const QSizeF pt = doc_->page_point_size(page);
@@ -491,6 +505,7 @@ double MuPdfView::effective_zoom_factor() const {
 
 void MuPdfView::set_zoom_anchored(double new_factor, const QPointF& viewport_anchor) {
     const double clamped = std::clamp(new_factor, 0.25, 4.0);
+    cancel_live_content_zoom();
     if (layout_.empty() || viewport() == nullptr) {
         set_zoom_factor(clamped);
         return;
@@ -531,6 +546,10 @@ void MuPdfView::set_zoom_anchored(double new_factor, const QPointF& viewport_anc
         }
     }
     update_current_page();
+    if (dy != 0 && !applying_content_frame_ &&
+        !(programmatic_scroll_ && last_jump_pt_.x() > 1.0)) {
+        emit vertical_scroll_changed();
+    }
     if (viewport() != nullptr) {
         viewport()->update();
     }
@@ -875,8 +894,14 @@ std::pair<int, int> MuPdfView::visible_page_range() const {
         return {0, -1};
     }
     const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
-    const double vp_top = sy;
-    const double vp_bot = sy + static_cast<double>(viewport()->height());
+    const double vp_h = static_cast<double>(viewport()->height());
+    double vp_top = sy;
+    double vp_bot = sy + vp_h;
+    if (visual_zoom_scale_ > 0.01 && visual_zoom_scale_ < 0.999) {
+        const double extra = 0.5 * vp_h * ((1.0 / visual_zoom_scale_) - 1.0);
+        vp_top -= extra;
+        vp_bot += extra;
+    }
 
     auto it = std::lower_bound(
         layout_.begin(), layout_.end(), vp_top,
@@ -1040,6 +1065,212 @@ void MuPdfView::update_current_page() {
         current_page_ = next_page;
         emit current_page_changed(current_page_);
     }
+}
+
+MuPdfView::ScrollTransition MuPdfView::compute_scroll_transition(
+    const std::vector<std::pair<double, double>>& page_y_spans,
+    double viewport_mid_y) {
+    ScrollTransition out;
+    if (page_y_spans.empty()) {
+        return out;
+    }
+    out.valid = true;
+    const int n = static_cast<int>(page_y_spans.size());
+    if (n == 1) {
+        out.page_a = 0;
+        out.page_b = 0;
+        out.linear_t = 0.0;
+        return out;
+    }
+
+    auto mid_y = [&](int idx) -> double {
+        const auto& span = page_y_spans[static_cast<std::size_t>(idx)];
+        return 0.5 * (span.first + span.second);
+    };
+
+    if (viewport_mid_y <= mid_y(0)) {
+        out.page_a = 0;
+        out.page_b = 0;
+        out.linear_t = 0.0;
+        return out;
+    }
+    if (viewport_mid_y >= mid_y(n - 1)) {
+        out.page_a = n - 1;
+        out.page_b = n - 1;
+        out.linear_t = 0.0;
+        return out;
+    }
+
+    int lo = 0;
+    int hi = n - 1;
+    while (lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (mid_y(mid) <= viewport_mid_y) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    const double y0 = mid_y(lo);
+    const double y1 = mid_y(lo + 1);
+    const double denom = std::max(1.0, y1 - y0);
+    out.page_a = lo;
+    out.page_b = lo + 1;
+    out.linear_t = std::clamp((viewport_mid_y - y0) / denom, 0.0, 1.0);
+    return out;
+}
+
+MuPdfView::ScrollTransition MuPdfView::vertical_scroll_transition() const {
+    if (layout_.empty() || viewport() == nullptr) {
+        return {};
+    }
+    std::vector<std::pair<double, double>> spans;
+    spans.reserve(layout_.size());
+    for (const PageGeometry& g : layout_) {
+        spans.emplace_back(g.doc_rect.top(), g.doc_rect.bottom());
+    }
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const double vp_mid = sy + 0.5 * static_cast<double>(viewport()->height());
+    return compute_scroll_transition(spans, vp_mid);
+}
+
+void MuPdfView::cancel_live_content_zoom() {
+    if (fit_content_settle_timer_ != nullptr && fit_content_settle_timer_->isActive()) {
+        fit_content_settle_timer_->stop();
+    }
+    visual_zoom_scale_ = 1.0;
+    pending_fit_zoom_ = zoom_factor_;
+}
+
+void MuPdfView::apply_live_content_frame(double target_zoom,
+                                         double content_center_frac,
+                                         int page_a,
+                                         int page_b,
+                                         double weight) {
+    if (layout_.empty() || viewport() == nullptr) {
+        return;
+    }
+    const int max_idx = static_cast<int>(layout_.size()) - 1;
+    const int idx_a = std::clamp(page_a, 0, max_idx);
+    const int idx_b = std::clamp(page_b, 0, max_idx);
+    const double w = std::clamp(weight, 0.0, 1.0);
+
+    const QRectF& ra = layout_[static_cast<std::size_t>(idx_a)].doc_rect;
+    const QRectF& rb = layout_[static_cast<std::size_t>(idx_b)].doc_rect;
+    const double page_left = ra.left() + (rb.left() - ra.left()) * w;
+    const double page_width = ra.width() + (rb.width() - ra.width()) * w;
+
+    const double clamped_center = std::clamp(content_center_frac, 0.0, 1.0);
+    const double target_doc_x = page_left + clamped_center * page_width;
+    const double vp_w = static_cast<double>(viewport()->width());
+
+    if (auto* hbar = horizontalScrollBar()) {
+        const int min_v = hbar->minimum();
+        const int max_v = hbar->maximum();
+        if (max_v > min_v) {
+            const int desired = std::clamp(
+                static_cast<int>(std::lround(target_doc_x - 0.5 * vp_w)), min_v, max_v);
+            if (hbar->value() != desired) {
+                ScopedFlag content_guard(applying_content_frame_);
+                hbar->setValue(desired);
+            }
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+    }
+
+    const double clamped_zoom = std::clamp(target_zoom, 0.25, 4.0);
+    pending_fit_zoom_ = clamped_zoom;
+    pending_fit_center_frac_ = clamped_center;
+    pending_fit_page_a_ = idx_a;
+    pending_fit_page_b_ = idx_b;
+    pending_fit_weight_ = w;
+
+    if (zoom_mode_ == PdfZoomMode::Custom && zoom_factor_ > 0.01 &&
+        std::abs(clamped_zoom - zoom_factor_) > 0.004) {
+        visual_zoom_scale_ = std::clamp(clamped_zoom / zoom_factor_, 0.5, 2.0);
+        if (fit_content_settle_timer_ != nullptr) {
+            fit_content_settle_timer_->start();
+        }
+    } else {
+        visual_zoom_scale_ = 1.0;
+        if (fit_content_settle_timer_ != nullptr && fit_content_settle_timer_->isActive()) {
+            fit_content_settle_timer_->stop();
+        }
+    }
+
+    viewport()->update();
+}
+
+void MuPdfView::commit_pending_content_zoom() {
+    if (layout_.empty() || viewport() == nullptr) {
+        visual_zoom_scale_ = 1.0;
+        return;
+    }
+    if (smooth_scroll_timer_ != nullptr && smooth_scroll_timer_->isActive()) {
+        if (fit_content_settle_timer_ != nullptr) {
+            fit_content_settle_timer_->start();
+        }
+        return;
+    }
+    const double target_zoom = std::clamp(pending_fit_zoom_, 0.25, 4.0);
+    if (zoom_mode_ != PdfZoomMode::Custom || std::abs(target_zoom - zoom_factor_) <= 0.004) {
+        visual_zoom_scale_ = 1.0;
+        viewport()->update();
+        return;
+    }
+
+    const QPointF vp_center(viewport()->width() * 0.5, viewport()->height() * 0.5);
+    PageHit hit;
+    int anchor_page = current_page_;
+    double anchor_rel_y = 0.0;
+    if (hit_test(vp_center, true, hit) && hit.page >= 0 &&
+        hit.page < static_cast<int>(layout_.size())) {
+        const PageGeometry& g = layout_[static_cast<std::size_t>(hit.page)];
+        anchor_page = hit.page;
+        anchor_rel_y = std::clamp(hit.page_pt.y() / std::max(1.0, g.pt_size.height()), 0.0, 1.0);
+    }
+
+    last_jump_page_ = -1;
+    last_jump_pt_ = QPointF{};
+    zoom_factor_ = target_zoom;
+    visual_zoom_scale_ = 1.0;
+    invalidate_renders();
+
+    {
+        ScopedFlag content_guard(applying_content_frame_);
+        ScopedFlag prog_guard(programmatic_scroll_);
+        rebuild_layout();
+
+        if (anchor_page >= 0 && anchor_page < static_cast<int>(layout_.size())) {
+            const PageGeometry& ng = layout_[static_cast<std::size_t>(anchor_page)];
+            const double target_doc_y = ng.doc_rect.top() + anchor_rel_y * ng.doc_rect.height();
+            if (auto* vbar = verticalScrollBar()) {
+                vbar->setValue(std::clamp(
+                    static_cast<int>(std::lround(target_doc_y - vp_center.y())),
+                    vbar->minimum(), vbar->maximum()));
+                smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+            }
+        }
+
+        const int max_idx = static_cast<int>(layout_.size()) - 1;
+        const int idx_a = std::clamp(pending_fit_page_a_, 0, max_idx);
+        const int idx_b = std::clamp(pending_fit_page_b_, 0, max_idx);
+        const QRectF& ra = layout_[static_cast<std::size_t>(idx_a)].doc_rect;
+        const QRectF& rb = layout_[static_cast<std::size_t>(idx_b)].doc_rect;
+        const double page_left = ra.left() + (rb.left() - ra.left()) * pending_fit_weight_;
+        const double page_width = ra.width() + (rb.width() - ra.width()) * pending_fit_weight_;
+        const double target_doc_x = page_left + pending_fit_center_frac_ * page_width;
+        if (auto* hbar = horizontalScrollBar(); hbar != nullptr && hbar->maximum() > hbar->minimum()) {
+            hbar->setValue(std::clamp(
+                static_cast<int>(std::lround(target_doc_x - vp_center.x())),
+                hbar->minimum(), hbar->maximum()));
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+    }
+
+    update_current_page();
+    viewport()->update();
 }
 
 void MuPdfView::stop_smooth_scroll() {
@@ -1230,10 +1461,20 @@ void MuPdfView::paintEvent(QPaintEvent* event) {
     QColor active_hit_fill(255, 120, 0, 135);
     QColor active_hit_border(230, 81, 0, 220);
 
+    const bool has_visual_scale = std::abs(visual_zoom_scale_ - 1.0) > 1e-4;
+    if (has_visual_scale) {
+        const QPointF vp_center(viewport()->width() * 0.5, viewport()->height() * 0.5);
+        painter.save();
+        painter.translate(vp_center);
+        painter.scale(visual_zoom_scale_, visual_zoom_scale_);
+        painter.translate(-vp_center);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    }
+
     for (int p = first_vis; p <= last_vis; ++p) {
         const PageGeometry& geom = layout_[static_cast<std::size_t>(p)];
         const QRectF vp_rect = geom.doc_rect.translated(-sx, -sy);
-        if (!vp_rect.intersects(QRectF(update_rect))) {
+        if (!has_visual_scale && !vp_rect.intersects(QRectF(update_rect))) {
             continue;
         }
 
@@ -1300,6 +1541,10 @@ void MuPdfView::paintEvent(QPaintEvent* event) {
             painter.restore();
         }
     }
+
+    if (has_visual_scale) {
+        painter.restore();
+    }
 }
 
 void MuPdfView::resizeEvent(QResizeEvent* event) {
@@ -1309,6 +1554,10 @@ void MuPdfView::resizeEvent(QResizeEvent* event) {
     }
     rebuild_layout();
     update_current_page();
+    if (dy != 0 && !applying_content_frame_ &&
+        !(programmatic_scroll_ && last_jump_pt_.x() > 1.0)) {
+        emit vertical_scroll_changed();
+    }
     if (viewport() != nullptr) {
         viewport()->update();
     }
@@ -1334,6 +1583,10 @@ void MuPdfView::scrollContentsBy(int dx, int dy) {
         }
     }
     update_current_page();
+    if (dy != 0 && !applying_content_frame_ &&
+        !(programmatic_scroll_ && last_jump_pt_.x() > 1.0)) {
+        emit vertical_scroll_changed();
+    }
     if (viewport() != nullptr) {
         viewport()->update();
     }

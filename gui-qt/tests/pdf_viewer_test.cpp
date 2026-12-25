@@ -410,6 +410,133 @@ bool test_select_best_search_hit() {
 }
 #endif
 
+bool test_interpolate_content_fit() {
+    using Target = mouse::PdfViewerTab::ContentFitTarget;
+    const Target a{1.67, 0.44, true};
+    const Target b{1.71, 0.56, true};
+
+    // Deadzone plateau near page A keeps page A steady.
+    {
+        const Target r0 = mouse::PdfViewerTab::interpolate_content_fit(a, b, 0.0);
+        const Target r1 = mouse::PdfViewerTab::interpolate_content_fit(a, b, 0.15);
+        if (!r0.valid || std::abs(r0.zoom - a.zoom) > 1e-6 ||
+            std::abs(r0.center_frac - a.center_frac) > 1e-6 ||
+            std::abs(r1.zoom - a.zoom) > 1e-6 ||
+            std::abs(r1.center_frac - a.center_frac) > 1e-6) {
+            std::cerr << "Interpolate plateau A failed\n";
+            return false;
+        }
+    }
+
+    // Deadzone plateau near page B locks onto page B.
+    {
+        const Target r0 = mouse::PdfViewerTab::interpolate_content_fit(a, b, 0.85);
+        const Target r1 = mouse::PdfViewerTab::interpolate_content_fit(a, b, 1.0);
+        if (!r0.valid || std::abs(r0.zoom - b.zoom) > 1e-6 ||
+            std::abs(r0.center_frac - b.center_frac) > 1e-6 ||
+            std::abs(r1.zoom - b.zoom) > 1e-6 ||
+            std::abs(r1.center_frac - b.center_frac) > 1e-6) {
+            std::cerr << "Interpolate plateau B failed\n";
+            return false;
+        }
+    }
+
+    // Midpoint is exact geometric zoom mean and arithmetic center midpoint.
+    {
+        const Target mid = mouse::PdfViewerTab::interpolate_content_fit(a, b, 0.5);
+        const double expected_zoom = std::sqrt(a.zoom * b.zoom);
+        if (!mid.valid || std::abs(mid.zoom - expected_zoom) > 1e-6 ||
+            std::abs(mid.center_frac - 0.50) > 1e-6) {
+            std::cerr << "Interpolate midpoint failed: zoom=" << mid.zoom
+                      << " center=" << mid.center_frac << "\n";
+            return false;
+        }
+    }
+
+    // Monotonicity across [0, 1].
+    {
+        double prev_zoom = a.zoom;
+        double prev_center = a.center_frac;
+        for (int i = 1; i <= 20; ++i) {
+            const double t = static_cast<double>(i) / 20.0;
+            const Target cur = mouse::PdfViewerTab::interpolate_content_fit(a, b, t);
+            if (!cur.valid || cur.zoom + 1e-9 < prev_zoom || cur.center_frac + 1e-9 < prev_center) {
+                std::cerr << "Interpolate monotonicity failed at t=" << t << "\n";
+                return false;
+            }
+            prev_zoom = cur.zoom;
+            prev_center = cur.center_frac;
+        }
+    }
+
+    // Invalid side falls back to valid side.
+    {
+        const Target invalid{};
+        const Target only_a = mouse::PdfViewerTab::interpolate_content_fit(a, invalid, 0.6);
+        const Target only_b = mouse::PdfViewerTab::interpolate_content_fit(invalid, b, 0.4);
+        const Target none = mouse::PdfViewerTab::interpolate_content_fit(invalid, invalid, 0.5);
+        if (!only_a.valid || std::abs(only_a.center_frac - a.center_frac) > 1e-6 ||
+            !only_b.valid || std::abs(only_b.center_frac - b.center_frac) > 1e-6 || none.valid) {
+            std::cerr << "Interpolate invalid fallback failed\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+bool test_compute_scroll_transition() {
+    using mouse::MuPdfView;
+
+    // Empty spans.
+    if (MuPdfView::compute_scroll_transition({}, 100.0).valid) {
+        std::cerr << "Empty scroll transition should be invalid\n";
+        return false;
+    }
+
+    // Single page.
+    {
+        const auto tr = MuPdfView::compute_scroll_transition({{0.0, 1000.0}}, 300.0);
+        if (!tr.valid || tr.page_a != 0 || tr.page_b != 0 || tr.linear_t != 0.0) {
+            std::cerr << "Single page scroll transition failed\n";
+            return false;
+        }
+    }
+
+    // Three pages: mids at 500, 1512, 2524.
+    const std::vector<std::pair<double, double>> spans = {
+        {0.0, 1000.0},
+        {1012.0, 2012.0},
+        {2024.0, 3024.0},
+    };
+    {
+        const auto top = MuPdfView::compute_scroll_transition(spans, 200.0);
+        if (!top.valid || top.page_a != 0 || top.page_b != 0 || top.linear_t != 0.0) {
+            std::cerr << "Top clamp scroll transition failed\n";
+            return false;
+        }
+        const auto mid01 = MuPdfView::compute_scroll_transition(spans, 1006.0);
+        if (!mid01.valid || mid01.page_a != 0 || mid01.page_b != 1 ||
+            std::abs(mid01.linear_t - 0.5) > 1e-6) {
+            std::cerr << "Mid 0->1 scroll transition failed\n";
+            return false;
+        }
+        const auto q12 = MuPdfView::compute_scroll_transition(spans, 1512.0 + 253.0);
+        if (!q12.valid || q12.page_a != 1 || q12.page_b != 2 ||
+            std::abs(q12.linear_t - 0.25) > 1e-6) {
+            std::cerr << "Quarter 1->2 scroll transition failed\n";
+            return false;
+        }
+        const auto bot = MuPdfView::compute_scroll_transition(spans, 2900.0);
+        if (!bot.valid || bot.page_a != 2 || bot.page_b != 2 || bot.linear_t != 0.0) {
+            std::cerr << "Bottom clamp scroll transition failed\n";
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -417,8 +544,10 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
 
     MOUSE_REQUIRE(test_compute_content_bounds());
+    MOUSE_REQUIRE(test_interpolate_content_fit());
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
     MOUSE_REQUIRE(test_compute_structured_content_bounds());
+    MOUSE_REQUIRE(test_compute_scroll_transition());
 #endif
 #ifdef MOUSE_HAS_MUPDF
     MOUSE_REQUIRE(test_select_best_search_hit());

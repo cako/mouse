@@ -48,6 +48,24 @@ public:
     void set_document(std::shared_ptr<DocumentBackend> doc);
     [[nodiscard]] std::shared_ptr<DocumentBackend> document() const noexcept { return doc_; }
 
+    struct ScrollTransition {
+        int page_a = 0;
+        int page_b = 0;
+        double linear_t = 0.0;
+        bool valid = false;
+    };
+
+    [[nodiscard]] static ScrollTransition compute_scroll_transition(
+        const std::vector<std::pair<double, double>>& page_y_spans,
+        double viewport_mid_y);
+    [[nodiscard]] ScrollTransition vertical_scroll_transition() const;
+    void apply_live_content_frame(double target_zoom,
+                                  double content_center_frac,
+                                  int page_a,
+                                  int page_b,
+                                  double weight);
+    void cancel_live_content_zoom();
+
     void set_zoom_mode(PdfZoomMode mode);
     [[nodiscard]] PdfZoomMode zoom_mode() const noexcept { return zoom_mode_; }
 
@@ -76,6 +94,7 @@ public:
 
 signals:
     void current_page_changed(int zero_page);
+    void vertical_scroll_changed();
     void zoom_by_wheel_requested(double factor_multiplier, QPointF viewport_anchor);
     void status_message(const QString& msg);
     void find_in_pdf_requested(const QString& text);
@@ -148,6 +167,7 @@ private:
                           const QImage& image);
     void evict_cache_if_needed(int first_vis, int last_vis);
     void update_current_page();
+    void commit_pending_content_zoom();
     void stop_smooth_scroll();
     void on_smooth_scroll_tick();
 
@@ -208,6 +228,15 @@ private:
     QPointF last_jump_pt_;
     bool programmatic_scroll_ = false;
     bool rebuilding_layout_ = false;
+    bool applying_content_frame_ = false;
+
+    double visual_zoom_scale_ = 1.0;
+    double pending_fit_zoom_ = 1.0;
+    double pending_fit_center_frac_ = 0.5;
+    int pending_fit_page_a_ = 0;
+    int pending_fit_page_b_ = 0;
+    double pending_fit_weight_ = 0.0;
+    QTimer* fit_content_settle_timer_ = nullptr;
 
     LinkPreviewPopup* link_preview_popup_ = nullptr;
     QTimer* link_hover_timer_ = nullptr;
