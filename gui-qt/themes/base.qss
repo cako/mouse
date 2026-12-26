@@ -7,7 +7,7 @@ QMainWindow, QDialog, QWidget#libraryPage, QWidget#pdfViewerTab {
     color: @text_primary@;
 }
 QDialog {
-    border: 1px solid @border@;
+    border: none;
 }
 QDialog#embeddedApiKeys {
     border: none;
