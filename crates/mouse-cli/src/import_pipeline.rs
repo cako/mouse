@@ -169,6 +169,68 @@ fn build_dest_path(
     resolve_collision_safe_path(library_dir, &desired_name, Some(src))
 }
 
+/// After online enrichment resolves DOI/ISBN/arXiv on a newly imported PDF,
+/// merge and remove any matching metadata-only record (preserving its tags/keywords/abstract/refs).
+fn merge_matching_metadata_only(database: &Database, doc_id: &str) {
+    let Ok(Some(mut doc)) = database.get_document(doc_id) else {
+        return;
+    };
+    if doc.is_metadata_only() {
+        return;
+    }
+    let Ok(all_docs) = database.get_all_documents() else {
+        return;
+    };
+    let doc_isbn = doc
+        .isbn
+        .as_deref()
+        .map(|s| s.replace('-', "").trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut merged_any = false;
+    for other in all_docs {
+        if other.id == doc.id || !other.is_metadata_only() {
+            continue;
+        }
+        let isbn_match = doc_isbn.is_some()
+            && doc_isbn
+                == other
+                    .isbn
+                    .as_deref()
+                    .map(|s| s.replace('-', "").trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+        if !isbn_match && !doc.is_same_article(&other) {
+            continue;
+        }
+
+        if doc.abstract_text.is_none() && other.abstract_text.is_some() {
+            doc.abstract_text = other.abstract_text;
+        }
+        for tag in other.tags {
+            if !doc.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                doc.tags.push(tag);
+            }
+        }
+        for kw in other.author_keywords {
+            if !doc
+                .author_keywords
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&kw))
+            {
+                doc.author_keywords.push(kw);
+            }
+        }
+        if doc.references.is_empty() && !other.references.is_empty() {
+            doc.references = other.references;
+        }
+        let _ = database.delete_document(&other.id);
+        merged_any = true;
+    }
+    if merged_any {
+        let _ = database.upsert_document(&doc);
+    }
+}
+
 /// Options controlling `import_files`.
 pub struct ImportOptions {
     pub mode: ImportMode,
@@ -431,6 +493,7 @@ pub async fn import_files(
             }
             let _ =
                 crate::run_enrich_step(database, engine, true, false, Some(1), Some(doc_id)).await;
+            merge_matching_metadata_only(database, doc_id);
 
             // Refine filename in place if enrichment recovered better metadata (preserving doc_id).
             if opts.rename {
