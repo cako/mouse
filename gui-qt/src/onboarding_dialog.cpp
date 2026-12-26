@@ -199,17 +199,11 @@ public:
 
         ken_burns_anim_->setStartValue(0.0);
         ken_burns_anim_->setEndValue(1.0);
-        ken_burns_anim_->setDuration(8500);
-        ken_burns_anim_->setEasingCurve(QEasingCurve::InOutSine);
+        ken_burns_anim_->setDuration(7500);
+        ken_burns_anim_->setEasingCurve(QEasingCurve::OutCubic);
         connect(ken_burns_anim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
             kb_t_ = v.toDouble();
             update();
-        });
-        connect(ken_burns_anim_, &QVariantAnimation::finished, this, [this]() {
-            kb_forward_ = !kb_forward_;
-            ken_burns_anim_->setStartValue(kb_forward_ ? 0.0 : 1.0);
-            ken_burns_anim_->setEndValue(kb_forward_ ? 1.0 : 0.0);
-            ken_burns_anim_->start();
         });
 
         crossfade_anim_->setDuration(420);
@@ -232,7 +226,6 @@ public:
 
     [[nodiscard]] int current_slide() const noexcept { return current_slide_; }
     [[nodiscard]] bool is_zoomed() const noexcept { return zoomed_; }
-    [[nodiscard]] bool is_hovered() const noexcept { return hovered_; }
 
     void set_slide(int index, bool animate = true) {
         const int next = std::clamp(index, 0, 2);
@@ -265,12 +258,26 @@ public:
         update();
     }
 
+    void restart_pan_out() {
+        if (zoomed_) {
+            return;
+        }
+        ken_burns_anim_->stop();
+        kb_t_ = 0.0;
+        ken_burns_anim_->setStartValue(0.0);
+        ken_burns_anim_->setEndValue(1.0);
+        ken_burns_anim_->start();
+    }
+
     void toggle_zoom(const QPointF& norm_focus, bool zoomed) {
         zoomed_ = zoomed;
         if (zoomed_) {
-            // Ensure any in-flight slide crossfade completes immediately when zooming in.
+            // Ensure any in-flight slide crossfade completes immediately and pause Ken Burns.
             crossfade_anim_->stop();
             fade_t_ = 1.0;
+            ken_burns_anim_->pause();
+        } else {
+            ken_burns_anim_->resume();
         }
         focus_ = QPointF(std::clamp(norm_focus.x(), 0.15, 0.85),
                          std::clamp(norm_focus.y(), 0.15, 0.85));
@@ -279,22 +286,13 @@ public:
         zoom_anim_->setEndValue(zoomed_ ? 1.65 : 1.0);
         zoom_anim_->start();
         setCursor(zoomed_ ? Qt::ClosedHandCursor : Qt::PointingHandCursor);
+        update();
     }
 
 signals:
     void slide_changed(int index);
 
 protected:
-    void enterEvent(QEnterEvent*) override {
-        hovered_ = true;
-        update();
-    }
-
-    void leaveEvent(QEvent*) override {
-        hovered_ = false;
-        update();
-    }
-
     void mouseMoveEvent(QMouseEvent* event) override {
         if (zoomed_ && width() > 0 && height() > 0) {
             const QPointF pos = event->position();
@@ -333,15 +331,15 @@ protected:
                 return;
             }
 
-            // Combine subtle Ken Burns motion with interactive click-to-zoom.
-            const double kb_zoom = 1.0 + 0.08 * kb_t_;
+            // Slow cinematic pan-out (1.12x -> 1.00x) combined with interactive click-to-zoom.
+            const double kb_zoom = 1.12 - 0.12 * kb_t_;
             const double total_zoom = kb_zoom * user_zoom_;
             const QSizeF base = QSizeF(pm.size()).scaled(bounds.size(), Qt::KeepAspectRatioByExpanding);
             const QSizeF drawn(base.width() * total_zoom, base.height() * total_zoom);
 
-            // Pan gently during Ken Burns, or track pointer focal point when zoomed.
-            const double pan_x = (idx == 1 ? 0.50 : 0.42 + 0.14 * kb_t_);
-            const double pan_y = (idx == 2 ? 0.48 : 0.42 + 0.10 * kb_t_);
+            // Settle gently toward center as the pan-out completes.
+            const double pan_x = (idx == 1 ? 0.50 : 0.44 + 0.06 * kb_t_);
+            const double pan_y = (idx == 2 ? 0.46 + 0.04 * kb_t_ : 0.42 + 0.08 * kb_t_);
             const double fx = (user_zoom_ > 1.05) ? focus_.x() : pan_x;
             const double fy = (user_zoom_ > 1.05) ? focus_.y() : pan_y;
 
@@ -360,25 +358,6 @@ protected:
         }
 
         p.setOpacity(1.0);
-
-        // Subtle zoom hint badge in the bottom-right corner on hover or while zoomed.
-        if (hovered_ || zoomed_) {
-            const QString badge_text =
-                zoomed_ ? QStringLiteral("Click to reset zoom") : QStringLiteral("Click to zoom");
-            QFont f = p.font();
-            f.setPointSizeF(std::max(8.5, f.pointSizeF() - 1.0));
-            p.setFont(f);
-            const QFontMetrics fm(f);
-            const int bw = fm.horizontalAdvance(badge_text) + 18;
-            const int bh = fm.height() + 8;
-            const QRectF badge_rect(bounds.right() - bw - 10, bounds.bottom() - bh - 10, bw, bh);
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(15, 18, 24, 185));
-            p.drawRoundedRect(badge_rect, bh * 0.5, bh * 0.5);
-            p.setPen(QColor(240, 243, 248));
-            p.drawText(badge_rect, Qt::AlignCenter, badge_text);
-        }
-
         p.setClipping(false);
         p.setPen(QPen(t.border_subtle, 1.0));
         p.drawRoundedRect(bounds.adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0);
@@ -392,11 +371,9 @@ private:
     int prev_slide_ = 0;
     int current_slide_ = 0;
     double kb_t_ = 0.0;
-    bool kb_forward_ = true;
     double fade_t_ = 1.0;
     double user_zoom_ = 1.0;
     bool zoomed_ = false;
-    bool hovered_ = false;
     QPointF focus_{0.5, 0.5};
 };
 
@@ -637,10 +614,14 @@ QWidget* OnboardingDialog::build_showcase_page(int slide_index) {
 
     auto* desc_card = new QFrame(page);
     desc_card->setObjectName(QStringLiteral("inspectorCard"));
+    desc_card->setFixedHeight(142);
     auto* desc_lay = new QVBoxLayout(desc_card);
     desc_lay->setContentsMargins(18, 14, 18, 14);
     desc_lay->setSpacing(8);
+    desc_lay->setAlignment(Qt::AlignTop);
 
+    auto* headline_row = new QHBoxLayout();
+    headline_row->setSpacing(10);
     auto* headline = new QLabel(
         QString::fromUtf8(kSlideHeadlines[static_cast<std::size_t>(clamped)]), desc_card);
     headline->setObjectName(QStringLiteral("onboardingShowcaseHeadline%1").arg(clamped));
@@ -648,7 +629,17 @@ QWidget* OnboardingDialog::build_showcase_page(int slide_index) {
     hl_font.setPointSizeF(std::max(13.0, hl_font.pointSizeF() + 3.0));
     hl_font.setWeight(QFont::DemiBold);
     headline->setFont(hl_font);
-    desc_lay->addWidget(headline);
+    headline_row->addWidget(headline);
+    headline_row->addStretch(1);
+
+    auto* zoom_hint = new QLabel(QStringLiteral("Click image to zoom"), desc_card);
+    QFont zh_font = zoom_hint->font();
+    zh_font.setPointSizeF(std::max(9.5, zh_font.pointSizeF()));
+    zoom_hint->setFont(zh_font);
+    zoom_hint->setStyleSheet(
+        QStringLiteral("color: %1;").arg(ThemeManager::instance().tokens().text_muted.name()));
+    headline_row->addWidget(zoom_hint);
+    desc_lay->addLayout(headline_row);
 
     auto* caption = new QLabel(
         QString::fromUtf8(kSlideDescriptions[static_cast<std::size_t>(clamped)]), desc_card);
@@ -904,6 +895,10 @@ void OnboardingDialog::set_step(int step, bool animate) {
     stack_->setCurrentIndex(clamped);
     update_preview_banners();
     update_step_ui(animate);
+    if (animate && clamped >= 0 && clamped < 3 &&
+        showcases_[static_cast<std::size_t>(clamped)] != nullptr) {
+        showcases_[static_cast<std::size_t>(clamped)]->restart_pan_out();
+    }
     if (clamped == ReadyStep) {
         update_ready_summary();
         if (animate && ready_badge_ != nullptr) {
@@ -926,9 +921,9 @@ void OnboardingDialog::update_step_ui(bool animate) {
         pill->setChecked(active);
         const QColor color = active ? t.accent : (done ? t.text_primary : t.text_muted);
         pill->setStyleSheet(
-            QStringLiteral("QPushButton { color: %1; font-weight: %2; border: none; "
-                           "padding: 4px 8px; background: transparent; }")
-                .arg(color.name(), active ? QStringLiteral("600") : QStringLiteral("400")));
+            QStringLiteral("QPushButton { color: %1; font-weight: 600; border: none; "
+                           "padding: 4px 10px; background: transparent; }")
+                .arg(color.name()));
     }
 
     if (progress_bar_ != nullptr) {
