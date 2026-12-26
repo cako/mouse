@@ -737,7 +737,7 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
     const int max_gutter_occ = std::max(1, static_cast<int>(min_col_peak * 0.35));
     constexpr int kSearchStart = (kBins * 35) / 100;
     constexpr int kSearchEnd = (kBins * 65) / 100;
-    constexpr int kMinGutterBins = 3;  // >= 1.5% of page width
+    constexpr int kMinGutterBins = 2;  // >= 1.0% of page width (handles tight scanned IEEE gutters)
 
     int best_start = -1;
     int best_end = -1;
@@ -778,9 +778,9 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
         if (is_margin_page_num) {
             continue;
         }
-        if (b->right_frac <= gutter_left + 0.005) {
+        if (b->right_frac <= gutter_right + 0.005 && b->right_frac <= gutter_center + 0.01) {
             left_lines.push_back(b);
-        } else if (b->left_frac >= gutter_right - 0.005) {
+        } else if (b->left_frac >= gutter_left - 0.005 && b->left_frac >= gutter_center - 0.01) {
             right_lines.push_back(b);
         } else if (b->left_frac < gutter_right && b->right_frac > gutter_left) {
             spanning_lines.push_back(b);
@@ -791,7 +791,7 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
         return full_page();
     }
 
-    constexpr double kPadX = 0.015;
+    constexpr double kPadX = 0.025;
     constexpr double kPadY = 0.015;
 
     auto compute_bounds = [](const std::vector<const PageHorizontalBox*>& items) {
@@ -900,8 +900,16 @@ void MuPdfView::set_column_mode(bool enabled) {
     }
     if (column_mode_ && doc_) {
         const int cur = std::clamp(current_page_, 0, std::max(0, doc_->page_count() - 1));
-        schedule_segment_probes(cur, cur);
-        snap_horizontal_to_active_column();
+        if (segments_by_page_.contains(cur)) {
+            active_column_index_ = best_column_index_for_viewport(cur);
+            pending_column_snap_ = false;
+            snap_horizontal_to_active_column();
+        } else {
+            pending_column_snap_ = true;
+            schedule_segment_probes(cur, cur);
+        }
+    } else {
+        pending_column_snap_ = false;
     }
     if (viewport() != nullptr) {
         viewport()->update();
@@ -948,6 +956,48 @@ MuPdfView::ReadingSegment MuPdfView::column_segment_at(int page, int seg_idx) co
         return it->second[static_cast<std::size_t>(clamped)];
     }
     return ReadingSegment{page, 0.0, 1.0, 0.0, 1.0, 0, 1};
+}
+
+int MuPdfView::best_column_index_for_viewport(int page) const {
+    const auto it = segments_by_page_.find(page);
+    if (it == segments_by_page_.end() || it->second.size() <= 1 ||
+        layout_.empty() || viewport() == nullptr ||
+        page < 0 || page >= static_cast<int>(layout_.size())) {
+        return 0;
+    }
+    const auto& segs = it->second;
+    const PageGeometry& g = layout_[static_cast<std::size_t>(page)];
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const double sx = horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
+    const double vp_w = static_cast<double>(viewport()->width());
+    const double vp_h = static_cast<double>(viewport()->height());
+    const double probe_y_frac = std::clamp(
+        (sy + vp_h * 0.30 - g.doc_rect.top()) / std::max(1.0, g.doc_rect.height()), 0.0, 1.0);
+    const double probe_x_frac = std::clamp(
+        (sx + vp_w * 0.50 - g.doc_rect.left()) / std::max(1.0, g.doc_rect.width()), 0.0, 1.0);
+
+    // If the user is clearly above the two-column region on a title/header segment, keep it.
+    if (segs[0].column_count == 1 && probe_y_frac < segs[0].bottom_frac) {
+        return 0;
+    }
+
+    // Prefer the column segment whose horizontal center is closest to the viewport center
+    // (biasing slightly toward the left column when the full page is centered).
+    int best_idx = (segs[0].column_count == 1) ? 1 : 0;
+    double best_dist = 1e9;
+    for (int i = 0; i < static_cast<int>(segs.size()); ++i) {
+        const ReadingSegment& s = segs[static_cast<std::size_t>(i)];
+        if (s.column_count < 2) {
+            continue;
+        }
+        const double cx = 0.5 * (s.left_frac + s.right_frac);
+        const double d = std::abs(probe_x_frac - cx) + (i == best_idx ? 0.0 : 0.06);
+        if (d < best_dist) {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    return best_idx;
 }
 
 bool MuPdfView::try_advance_column(int direction) {
@@ -1610,9 +1660,19 @@ void MuPdfView::on_page_segments_probed(uint64_t doc_epoch,
             invalidate_renders();
             ScopedFlag guard(programmatic_scroll_);
             rebuild_layout();
+            if (page == current_page_ && pending_column_snap_) {
+                active_column_page_ = page;
+                active_column_index_ = best_column_index_for_viewport(page);
+                pending_column_snap_ = false;
+                snap_horizontal_to_active_column();
+            } else if (page == current_page_) {
+                snap_horizontal_to_active_column();
+            }
             if (viewport() != nullptr) {
                 viewport()->update();
             }
+        } else if (page == current_page_) {
+            pending_column_snap_ = false;
         }
     }
 }

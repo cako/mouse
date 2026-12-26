@@ -180,6 +180,7 @@ private:
     void rebuild_layout();
     void apply_jump_scroll(int target, const QPointF& page_pt);
     [[nodiscard]] ReadingSegment column_segment_at(int page, int seg_idx) const;
+    [[nodiscard]] int best_column_index_for_viewport(int page) const;
     [[nodiscard]] bool try_advance_column(int direction);
     void animate_to_column(int page, int col_idx, bool align_bottom);
     void pan_horizontal_to_active_column();
@@ -228,6 +229,7 @@ private:
     int active_column_page_ = 0;
     int active_column_index_ = 0;
     bool column_pan_active_ = false;
+    bool pending_column_snap_ = false;
     QElapsedTimer column_pan_cooldown_;
     std::unordered_map<int, std::vector<ReadingSegment>> segments_by_page_;
     std::unordered_set<int> segment_probes_in_flight_;

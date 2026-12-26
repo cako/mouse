@@ -4138,14 +4138,18 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         settings_.pdf_zoom_mode,
         std::clamp(settings_.pdf_zoom_factor, 0.25, 4.0),
         settings_.pdf_content_centering,
+        false,
     };
+    bool auto_detect_columns = true;
     if (const auto it = settings_.pdf_positions.find(doc_id.toUtf8().toStdString());
         it != settings_.pdf_positions.end()) {
         saved_state.page = it->second.page;
+        saved_state.column_mode = it->second.column_mode;
+        auto_detect_columns = false;
     }
 
     auto* tab = new PdfViewerTab(doc_id, title, file_path, saved_state, settings_.pdf_color_mode,
-                                 settings_.pdf_outline_visible, workspace_tabs_);
+                                 settings_.pdf_outline_visible, auto_detect_columns, workspace_tabs_);
     tab->apply_ui_font(font());
     connect(tab, &PdfViewerTab::open_external_requested, this, &MainWindow::open_path_external);
     connect(tab, &PdfViewerTab::status_message, this,

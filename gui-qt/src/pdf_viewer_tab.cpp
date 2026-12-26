@@ -471,6 +471,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
                            PdfReadingState initial_state,
                            PdfColorMode initial_color_mode,
                            bool initial_outline_visible,
+                           bool auto_detect_columns,
                            QWidget* parent)
     : QWidget(parent),
       doc_id_(std::move(doc_id)),
@@ -481,6 +482,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
       zoom_factor_(std::clamp(initial_state.zoom_factor, 0.25, 4.0)),
       content_centering_(initial_state.content_centering),
       column_mode_(initial_state.column_mode),
+      auto_detect_columns_(auto_detect_columns),
       color_mode_(initial_color_mode),
       outline_visible_(initial_outline_visible),
       pending_initial_state_(initial_state) {
@@ -632,6 +634,90 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
                         }
                     }
                 });
+            }
+            if (auto_detect_columns_ && mupdf_doc_) {
+                struct AutoColDetectTask final : public QRunnable {
+                    QPointer<PdfViewerTab> owner;
+                    std::shared_ptr<DocumentBackend> doc;
+                    std::shared_ptr<std::atomic<uint64_t>> gen_counter;
+                    uint64_t gen = 0;
+
+                    AutoColDetectTask(QPointer<PdfViewerTab> o,
+                                      std::shared_ptr<DocumentBackend> d,
+                                      std::shared_ptr<std::atomic<uint64_t>> g,
+                                      uint64_t gv)
+                        : owner(std::move(o)), doc(std::move(d)), gen_counter(std::move(g)), gen(gv) {
+                        setAutoDelete(true);
+                    }
+
+                    void run() override {
+                        if (!doc || !gen_counter ||
+                            gen_counter->load(std::memory_order_relaxed) != gen) {
+                            return;
+                        }
+                        const int pages = doc->page_count();
+                        if (pages <= 0) {
+                            return;
+                        }
+                        std::vector<int> sample_pages;
+                        if (pages == 1) {
+                            sample_pages.push_back(0);
+                        } else if (pages == 2) {
+                            sample_pages.push_back(1);
+                        } else {
+                            sample_pages.push_back(1);
+                            sample_pages.push_back(2);
+                        }
+                        std::vector<std::pair<int, std::vector<MuPdfView::ReadingSegment>>> results;
+                        bool all_two_col = true;
+                        for (int p : sample_pages) {
+                            if (gen_counter->load(std::memory_order_relaxed) != gen) {
+                                return;
+                            }
+                            const auto boxes = doc->page_horizontal_boxes(p);
+                            auto segs = MuPdfView::detect_page_segments(p, boxes);
+                            const bool has_two_col = std::any_of(
+                                segs.begin(), segs.end(),
+                                [](const MuPdfView::ReadingSegment& s) {
+                                    return s.column_count == 2;
+                                });
+                            if (!has_two_col) {
+                                all_two_col = false;
+                            }
+                            results.emplace_back(p, std::move(segs));
+                        }
+                        if (!all_two_col ||
+                            gen_counter->load(std::memory_order_relaxed) != gen) {
+                            return;
+                        }
+                        auto* app = QCoreApplication::instance();
+                        if (app == nullptr) {
+                            return;
+                        }
+                        QPointer<PdfViewerTab> target = owner;
+                        auto g = gen_counter;
+                        const uint64_t gv = gen;
+                        QMetaObject::invokeMethod(
+                            app,
+                            [target, g, gv, results = std::move(results)]() mutable {
+                                if (target.isNull() || !g ||
+                                    g->load(std::memory_order_relaxed) != gv ||
+                                    target->user_toggled_columns_ || target->column_mode_) {
+                                    return;
+                                }
+                                if (target->mupdf_view_ != nullptr) {
+                                    for (auto& [p, segs] : results) {
+                                        target->mupdf_view_->set_page_segments(p, std::move(segs));
+                                    }
+                                }
+                                target->set_column_mode(true);
+                            },
+                            Qt::QueuedConnection);
+                    }
+                };
+                const uint64_t gen = bounds_probe_generation_->load(std::memory_order_relaxed);
+                QThreadPool::globalInstance()->start(new AutoColDetectTask(
+                    QPointer<PdfViewerTab>(this), mupdf_doc_, bounds_probe_generation_, gen));
             }
         }
 
@@ -2547,6 +2633,7 @@ void PdfViewerTab::set_column_mode(bool enabled) {
 }
 
 void PdfViewerTab::toggle_column_mode() {
+    user_toggled_columns_ = true;
     set_column_mode(!column_mode_);
 }
 

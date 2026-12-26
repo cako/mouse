@@ -58,6 +58,7 @@ public:
                           PdfReadingState initial_state = {},
                           PdfColorMode initial_color_mode = PdfColorMode::Normal,
                           bool initial_outline_visible = false,
+                          bool auto_detect_columns = false,
                           QWidget* parent = nullptr);
     ~PdfViewerTab() override;
 
@@ -190,6 +191,8 @@ private:
     double zoom_factor_ = 1.0;
     bool content_centering_ = true;
     bool column_mode_ = false;
+    bool auto_detect_columns_ = false;
+    bool user_toggled_columns_ = false;
     double last_content_center_ = 0.5;
     PdfColorMode color_mode_ = PdfColorMode::Normal;
     bool outline_visible_ = false;
