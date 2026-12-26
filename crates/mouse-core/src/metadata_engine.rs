@@ -2596,72 +2596,12 @@ pub fn is_usable_extracted_text(text: &str) -> bool {
     }
 }
 
-/// Pipe an image stdout stream into `tesseract stdin stdout` and return recognized text.
-fn run_tesseract_on_stream(image_stdout: std::process::ChildStdout) -> Option<String> {
-    let tess_child = std::process::Command::new("tesseract")
-        .arg("stdin")
-        .arg("stdout")
-        .stdin(image_stdout)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let tess_out = tess_child.wait_with_output().ok()?;
-    if tess_out.status.success() {
-        let text = String::from_utf8_lossy(&tess_out.stdout).to_string();
-        if !text.trim().is_empty() {
-            return Some(text);
-        }
-    }
-    None
-}
-
-/// Fallback OCR for an inclusive 1-based page range using pdftoppm (or ddjvu for DjVu)
-/// piped directly into tesseract stdin/stdout (zero temp files).
+/// Fallback OCR for an inclusive 1-based page range.
+/// Uses `pdftoppm`/`ddjvu` + `tesseract stdin stdout tsv` on Linux (or when present on `PATH`),
+/// and native WinRT OCR (`Windows.Data.Pdf` + `Windows.Media.Ocr`) on Windows.
 pub fn extract_pdf_pages_ocr(path: &Path, start_page: usize, end_page: usize) -> Option<String> {
-    let start = start_page.max(1);
-    if end_page < start {
-        return None;
-    }
-    let mut combined = String::new();
-    for page in start..=end_page {
-        let mut img_child = if crate::scanner::is_djvu_path(path) {
-            std::process::Command::new("ddjvu")
-                .arg("-format=ppm")
-                .arg("-scale=150")
-                .arg(format!("-page={page}"))
-                .arg(path)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?
-        } else {
-            std::process::Command::new("pdftoppm")
-                .arg("-png")
-                .arg("-r")
-                .arg("150")
-                .arg("-f")
-                .arg(page.to_string())
-                .arg("-l")
-                .arg(page.to_string())
-                .arg(path)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?
-        };
-
-        let img_out = img_child.stdout.take()?;
-        let ocr_text = run_tesseract_on_stream(img_out);
-        let _ = img_child.wait();
-        if let Some(t) = ocr_text {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&t);
-        }
-    }
+    let pages = crate::ocr::recognize_pdf_pages(path, start_page, end_page)?;
+    let combined = crate::ocr::ocr_pages_to_plain_text(&pages);
     (!combined.trim().is_empty()).then_some(combined)
 }
 

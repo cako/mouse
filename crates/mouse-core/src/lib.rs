@@ -14,6 +14,7 @@ pub mod keyring;
 pub mod llm_extractor;
 pub mod metadata_engine;
 pub mod model;
+pub mod ocr;
 pub mod openalex;
 pub mod projection;
 pub mod publisher;
@@ -71,6 +72,10 @@ pub use model::{
     DocumentChunkProjection, DocumentFile, DocumentProjection, DocumentType, ExternalLandmarkNode,
     FileRole, FulltextFormat, MetadataHealth, ProcessingStatus, ReferenceNode, ReferenceProjection,
     Venue,
+};
+pub use ocr::{
+    inject_ocr_text_layer, ocr_pages_to_plain_text, ocr_pdf_in_place_atomic, parse_tesseract_tsv,
+    recognize_pdf_pages, OcrPage, OcrRunResult, OcrWord,
 };
 pub use openalex::{OpenAlexClient, OpenAlexError, OpenAlexMetadata};
 pub use projection::{

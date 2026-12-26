@@ -63,8 +63,20 @@ curl -fsSL https://raw.githubusercontent.com/cako/mouse/main/install.sh | sh
 ```
 Installs `mouse-qt`, `mouse`, `mouse-mcp`, icon, and `.desktop` launcher into `~/.local/` (verifies SHA-256 checksums, no `sudo` required).
 
+For local OCR (searchable text layers on scanned PDFs) and DjVu text extraction, optionally install:
+```bash
+# Debian / Ubuntu
+sudo apt install poppler-utils tesseract-ocr djvulibre-bin
+
+# Fedora
+sudo dnf install poppler-utils tesseract djvulibre
+
+# Arch Linux
+sudo pacman -S poppler tesseract tesseract-data-eng djvulibre
+```
+
 ### Windows (`x86_64`)
-Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cako/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration.
+Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cako/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration. Local OCR uses the built-in Windows OCR API (`Windows.Media.Ocr` + `Windows.Data.Pdf`) with no extra installs.
 
 ### Build from Source
 
@@ -73,7 +85,7 @@ Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](
 - **Qt 6.8+** (with `Qt6::Pdf` / `Qt6::Network` / `Qt6::Widgets`)
 - **CMake** 3.24+ and **Ninja**
 - **SQLite3** development headers
-- *(Optional on Linux)* `libmupdf-dev`, `libdjvulibre-dev`, `libdbus-1-dev`, `poppler-utils`
+- *(Optional on Linux)* `libmupdf-dev`, `libdjvulibre-dev`, `libdbus-1-dev`
 
 #### Build & Install CLI / MCP
 ```bash

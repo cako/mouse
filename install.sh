@@ -88,3 +88,14 @@ case ":$PATH:" in
         echo "  export PATH=\"$BIN_DIR:\$PATH\""
         ;;
 esac
+
+MISSING_APT=""
+command -v pdftoppm >/dev/null 2>&1 || MISSING_APT="$MISSING_APT poppler-utils"
+command -v tesseract >/dev/null 2>&1 || MISSING_APT="$MISSING_APT tesseract-ocr"
+command -v ddjvu >/dev/null 2>&1 || MISSING_APT="$MISSING_APT djvulibre-bin"
+if [ -n "$MISSING_APT" ]; then
+    echo ""
+    echo "Optional tools missing (for local OCR, scanned PDFs, and DjVu text):"
+    echo "  Debian/Ubuntu: sudo apt install$MISSING_APT"
+    echo "  (Or install the equivalents via your distro package manager.)"
+fi
