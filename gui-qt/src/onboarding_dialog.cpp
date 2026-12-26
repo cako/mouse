@@ -36,10 +36,11 @@ constexpr auto kDefaultLibraryDir = "~/Mouseion";
 constexpr auto kDefaultInboxDir = "~/Mouseion/Inbox";
 constexpr auto kDefaultTemplate = "{author} - {year} - {title}";
 
-constexpr std::array<const char*, 3> kSlideKeys = {
+constexpr std::array<const char*, 4> kSlideKeys = {
     "library",
     "reader",
     "map",
+    "import",
 };
 
 constexpr std::array<const char*, 3> kSlideHeadlines = {
@@ -77,7 +78,7 @@ QString expand_tilde_qstring(const QString& raw) {
 }
 
 QString onboarding_asset_path(int slide_index, bool is_dark) {
-    const int clamped = std::clamp(slide_index, 0, 2);
+    const int clamped = std::clamp(slide_index, 0, 3);
     return QStringLiteral(":/onboarding/%1-%2.jpg")
         .arg(QLatin1String(kSlideKeys[static_cast<std::size_t>(clamped)]),
              is_dark ? QStringLiteral("dark") : QStringLiteral("light"));
@@ -972,7 +973,7 @@ void OnboardingDialog::update_preview_banners() {
     const bool is_dark = ThemeManager::instance().tokens().is_dark;
     const int content_w = std::max(width() - 40, 740);
     const int thumb_w = std::max((content_w - 20) / 3, 200);
-    apply_cropped_banner(folders_banner_, 0, is_dark, QRectF(0.0, 0.04, 1.0, 0.34), content_w);
+    apply_cropped_banner(folders_banner_, 3, is_dark, QRectF(0.0, 0.0, 1.0, 0.56), content_w);
     apply_cropped_banner(keys_banner_, 2, is_dark, QRectF(0.0, 0.10, 1.0, 0.62), content_w);
     for (int i = 0; i < 3; ++i) {
         apply_cropped_banner(ready_thumbs_[static_cast<std::size_t>(i)], i, is_dark,

@@ -47,5 +47,7 @@
         <file alias="reader-light.jpg">resources/onboarding/reader-light.jpg</file>
         <file alias="map-dark.jpg">resources/onboarding/map-dark.jpg</file>
         <file alias="map-light.jpg">resources/onboarding/map-light.jpg</file>
+        <file alias="import-dark.jpg">resources/onboarding/import-dark.jpg</file>
+        <file alias="import-light.jpg">resources/onboarding/import-light.jpg</file>
     </qresource>
 </RCC>
