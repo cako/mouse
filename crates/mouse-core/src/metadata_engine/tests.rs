@@ -145,7 +145,7 @@ Alexey Dosovitskiy∗,† , Lucas Beyer∗
     assert_eq!(
         title,
         Some(
-            "AN IMAGE IS WORTH 16 X 16 WORDS : TRANSFORMERS FOR IMAGE RECOGNITION AT SCALE"
+            "An image is worth 16 X 16 Words : Transformers for image recognition at scale"
                 .to_string()
         )
     );
