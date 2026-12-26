@@ -971,7 +971,11 @@ void MainWindow::setup_ui() {
             return;
         }
         update_pill_->setEnabled(false);
-        update_pill_->setText(QStringLiteral("Updating…"));
+        update_pill_->setText(QStringLiteral("Downloading…"));
+        if (update_act_ != nullptr) {
+            update_act_->setEnabled(false);
+            update_act_->setText(QStringLiteral("Downloading Update…"));
+        }
 #ifdef Q_OS_WIN
         update_checker_->download_and_install_windows(*pending_update_);
 #else
@@ -997,6 +1001,13 @@ void MainWindow::setup_ui() {
                                   .arg(info.tag_name, QCoreApplication::applicationVersion()));
                     update_pill_->show();
                 }
+                if (update_act_ != nullptr) {
+                    update_act_->setText(
+                        is_dev_build
+                            ? QStringLiteral("Restart to Update (disabled in dev)")
+                            : QStringLiteral("Restart to Update (%1)").arg(info.tag_name));
+                    update_act_->setEnabled(!is_dev_build);
+                }
                 statusBar()->showMessage(
                     is_dev_build
                         ? QStringLiteral("Update available: Mouse %1 (disabled in dev build).")
@@ -1020,6 +1031,11 @@ void MainWindow::setup_ui() {
         if (update_pill_ != nullptr && pending_update_.has_value()) {
             update_pill_->setEnabled(true);
             update_pill_->setText(QStringLiteral("Restart to Update"));
+        }
+        if (update_act_ != nullptr && pending_update_.has_value()) {
+            update_act_->setEnabled(true);
+            update_act_->setText(
+                QStringLiteral("Restart to Update (%1)").arg(pending_update_->tag_name));
         }
         statusBar()->showMessage(QStringLiteral("Update failed: %1").arg(err), 8000);
     });
@@ -1471,9 +1487,11 @@ void MainWindow::setup_menu_bar() {
     QAction* setup_wizard_act = settings_menu_->addAction(QStringLiteral("Setup Wizard..."));
     connect(setup_wizard_act, &QAction::triggered, this, &MainWindow::open_onboarding_dialog);
 
-    QAction* update_act = settings_menu_->addAction(QStringLiteral("Check for Updates..."));
-    connect(update_act, &QAction::triggered, this, [this]() {
-        if (update_checker_ != nullptr) {
+    update_act_ = settings_menu_->addAction(QStringLiteral("Check for Updates..."));
+    connect(update_act_, &QAction::triggered, this, [this]() {
+        if (pending_update_.has_value() && update_pill_ != nullptr && update_pill_->isEnabled()) {
+            update_pill_->click();
+        } else if (update_checker_ != nullptr) {
             update_checker_->check_for_updates(/*manual=*/true);
         }
     });
