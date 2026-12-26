@@ -519,6 +519,7 @@ void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     hide_link_preview();
     stop_smooth_scroll();
     content_shift_x_ = 0.0;
+    smooth_target_shift_x_ = 0.0;
     ++doc_epoch_;
     doc_ = std::move(doc);
     current_page_ = 0;
@@ -2234,6 +2235,7 @@ MuPdfView::ScrollTransition MuPdfView::vertical_scroll_transition() const {
 }
 
 void MuPdfView::clear_content_centering() {
+    smooth_target_shift_x_ = 0.0;
     if (std::abs(content_shift_x_) <= 1e-4) {
         content_shift_x_ = 0.0;
         return;
@@ -2271,6 +2273,7 @@ void MuPdfView::apply_content_center(double content_center_frac,
     auto* hbar = horizontalScrollBar();
     const bool scrollable = (hbar != nullptr && hbar->maximum() > hbar->minimum());
     if (scrollable) {
+        smooth_target_shift_x_ = 0.0;
         if (std::abs(content_shift_x_) > 1e-4) {
             content_shift_x_ = 0.0;
             for (PageGeometry& g : layout_) {
@@ -2294,10 +2297,13 @@ void MuPdfView::apply_content_center(double content_center_frac,
     const double new_shift = std::clamp(raw_shift, -0.45 * page_width, 0.45 * page_width);
     if (std::abs(new_shift - content_shift_x_) > 0.25) {
         content_shift_x_ = new_shift;
+        smooth_target_shift_x_ = content_shift_x_;
         for (PageGeometry& g : layout_) {
             g.doc_rect.moveLeft(g.base_x + content_shift_x_);
         }
         viewport()->update();
+    } else {
+        smooth_target_shift_x_ = content_shift_x_;
     }
 }
 
@@ -2758,6 +2764,7 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
             horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
         smooth_pos_y_ = smooth_target_y_ =
             verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+        smooth_target_shift_x_ = content_shift_x_;
         smooth_clock_.start();
     }
 
