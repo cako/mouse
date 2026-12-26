@@ -993,6 +993,142 @@ int main(int argc, char* argv[]) {
         delete link_view;
         QCoreApplication::processEvents();
     }
+
+    // Double-column detection and sequential column strip layout.
+    {
+        using mouse::MuPdfView;
+        using mouse::PageHorizontalBox;
+
+        // 1. Standard two-column academic page (with a rotated margin stamp).
+        std::vector<PageHorizontalBox> two_col;
+        two_col.push_back(PageHorizontalBox{
+            0.02, 0.05, true, false, QStringLiteral("arXiv:2501.00001v1"), 0.20, 0.80});
+        for (int i = 0; i < 8; ++i) {
+            const double top = 0.12 + i * 0.06;
+            two_col.push_back(PageHorizontalBox{
+                0.08, 0.46, false, false, QStringLiteral("Left column line"), top, top + 0.02});
+            two_col.push_back(PageHorizontalBox{
+                0.54, 0.92, false, false, QStringLiteral("Right column line"), top, top + 0.02});
+        }
+        const auto segs_two = MuPdfView::detect_page_segments(0, two_col);
+        MOUSE_REQUIRE(segs_two.size() == 2);
+        MOUSE_REQUIRE(segs_two[0].column_count == 2 && segs_two[0].column_index == 0);
+        MOUSE_REQUIRE(segs_two[1].column_count == 2 && segs_two[1].column_index == 1);
+        MOUSE_REQUIRE(segs_two[0].right_frac < 0.52);
+        MOUSE_REQUIRE(segs_two[1].left_frac > 0.48);
+
+        // 2. Title + abstract above two columns.
+        std::vector<PageHorizontalBox> title_two_col = two_col;
+        title_two_col.push_back(PageHorizontalBox{
+            0.12, 0.88, false, false, QStringLiteral("Paper Title"), 0.04, 0.065});
+        title_two_col.push_back(PageHorizontalBox{
+            0.14, 0.86, false, false, QStringLiteral("Abstract text"), 0.07, 0.09});
+        const auto segs_hdr = MuPdfView::detect_page_segments(0, title_two_col);
+        MOUSE_REQUIRE(segs_hdr.size() == 3);
+        MOUSE_REQUIRE(segs_hdr[0].column_count == 1);
+        MOUSE_REQUIRE(segs_hdr[1].column_count == 2 && segs_hdr[1].column_index == 0);
+        MOUSE_REQUIRE(segs_hdr[2].column_count == 2 && segs_hdr[2].column_index == 1);
+
+        // 3. Single-column page stays a single full-page segment.
+        std::vector<PageHorizontalBox> single_col;
+        for (int i = 0; i < 10; ++i) {
+            const double top = 0.10 + i * 0.06;
+            single_col.push_back(PageHorizontalBox{
+                0.14, 0.86, false, false, QStringLiteral("Full width line"), top, top + 0.02});
+        }
+        const auto segs_one = MuPdfView::detect_page_segments(0, single_col);
+        MOUSE_REQUIRE(segs_one.size() == 1);
+        MOUSE_REQUIRE(segs_one[0].column_count == 1);
+
+        // 3b. Two-column page with tiny centered plot/axis labels in the gutter still detects two columns.
+        std::vector<PageHorizontalBox> two_col_fig = two_col;
+        two_col_fig.push_back(PageHorizontalBox{
+            0.490, 0.509, false, false, QStringLiteral("500"), 0.169, 0.174});
+        two_col_fig.push_back(PageHorizontalBox{
+            0.488, 0.510, false, false, QStringLiteral("x (m)"), 0.181, 0.186});
+        two_col_fig.push_back(PageHorizontalBox{
+            0.491, 0.503, false, false, QStringLiteral("(b)"), 0.200, 0.207});
+        two_col_fig.push_back(PageHorizontalBox{
+            0.490, 0.509, false, false, QStringLiteral("500"), 0.299, 0.304});
+        two_col_fig.push_back(PageHorizontalBox{
+            0.488, 0.510, false, false, QStringLiteral("x (m)"), 0.310, 0.316});
+        two_col_fig.push_back(PageHorizontalBox{
+            0.492, 0.502, false, false, QStringLiteral("(e)"), 0.336, 0.342});
+        const auto segs_fig = MuPdfView::detect_page_segments(0, two_col_fig);
+        MOUSE_REQUIRE(segs_fig.size() == 2);
+        MOUSE_REQUIRE(segs_fig[0].column_count == 2 && segs_fig[0].column_index == 0);
+        MOUSE_REQUIRE(segs_fig[1].column_count == 2 && segs_fig[1].column_index == 1);
+
+        // 3c. Elsevier-style page 1 with centered masthead/header lines crossing the gutter.
+        std::vector<PageHorizontalBox> elsevier_p1;
+        elsevier_p1.push_back(PageHorizontalBox{
+            0.382, 0.620, false, false, QStringLiteral("Contents lists"), 0.079, 0.087});
+        elsevier_p1.push_back(PageHorizontalBox{
+            0.360, 0.643, false, false, QStringLiteral("Journal Name"), 0.110, 0.126});
+        elsevier_p1.push_back(PageHorizontalBox{
+            0.338, 0.664, false, false, QStringLiteral("journal homepage"), 0.149, 0.158});
+        elsevier_p1.push_back(PageHorizontalBox{
+            0.339, 0.940, false, false, QStringLiteral("Abstract line 1"), 0.338, 0.347});
+        elsevier_p1.push_back(PageHorizontalBox{
+            0.339, 0.681, false, false, QStringLiteral("Abstract last line"), 0.531, 0.540});
+        for (int i = 0; i < 16; ++i) {
+            const double top = 0.57 + i * 0.015;
+            elsevier_p1.push_back(PageHorizontalBox{
+                0.063, 0.491, false, false, QStringLiteral("Left column prose"), top, top + 0.01});
+            elsevier_p1.push_back(PageHorizontalBox{
+                0.515, 0.942, false, false, QStringLiteral("Right column prose"), top, top + 0.01});
+        }
+        const auto segs_els = MuPdfView::detect_page_segments(0, elsevier_p1);
+        MOUSE_REQUIRE(segs_els.size() == 3);
+        MOUSE_REQUIRE(segs_els[0].column_count == 1);
+        MOUSE_REQUIRE(segs_els[1].column_count == 2 && segs_els[1].column_index == 0);
+        MOUSE_REQUIRE(segs_els[2].column_count == 2 && segs_els[2].column_index == 1);
+
+        // 4. Enabling column mode keeps intact pages and pans diagonally across columns.
+        const auto col_pdf = dir.path / "col_layout.pdf";
+        write_minimal_pdf(col_pdf, "Column layout test");
+        QString err;
+        auto backend = mouse::open_document_backend(QString::fromStdString(col_pdf.string()), &err);
+        MOUSE_REQUIRE(backend != nullptr);
+
+        auto* col_view = new MuPdfView();
+        col_view->resize(800, 600);
+        col_view->set_document(backend);
+        col_view->show();
+        QCoreApplication::processEvents();
+        const int normal_max_y = col_view->verticalScrollBar()->maximum();
+
+        col_view->set_page_segments(0, segs_two);
+        col_view->set_column_mode(true);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(col_view->column_mode());
+        MOUSE_REQUIRE(col_view->active_column_index() == 0);
+        MOUSE_REQUIRE(col_view->verticalScrollBar()->maximum() > normal_max_y);
+        MOUSE_REQUIRE(col_view->horizontalScrollBar()->maximum() > 0);
+
+        // Scroll to the bottom of column 0, then send a wheel-down event to pan to column 1.
+        col_view->verticalScrollBar()->setValue(col_view->verticalScrollBar()->maximum());
+        QCoreApplication::processEvents();
+        const QPointF vp_center(col_view->viewport()->width() * 0.5,
+                                col_view->viewport()->height() * 0.5);
+        QWheelEvent wheel_down(vp_center,
+                               col_view->viewport()->mapToGlobal(vp_center.toPoint()),
+                               QPoint(0, 0),
+                               QPoint(0, -120),
+                               Qt::NoButton,
+                               Qt::NoModifier,
+                               Qt::NoScrollPhase,
+                               false);
+        QApplication::sendEvent(col_view->viewport(), &wheel_down);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(col_view->active_column_index() == 1);
+
+        col_view->set_column_mode(false);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(!col_view->column_mode());
+        delete col_view;
+        QCoreApplication::processEvents();
+    }
 #endif
 
     std::cout << "All mouse_qt_pdf_viewer_tests passed.\n";

@@ -41,6 +41,7 @@ struct PdfReadingState {
     PdfZoomMode zoom_mode = PdfZoomMode::FitWidth;
     double zoom_factor = 1.0;
     bool content_centering = true;
+    bool column_mode = false;
 };
 
 struct SavedPdfTab {

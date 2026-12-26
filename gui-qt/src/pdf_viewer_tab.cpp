@@ -480,6 +480,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
       zoom_mode_(initial_state.zoom_mode),
       zoom_factor_(std::clamp(initial_state.zoom_factor, 0.25, 4.0)),
       content_centering_(initial_state.content_centering),
+      column_mode_(initial_state.column_mode),
       color_mode_(initial_color_mode),
       outline_visible_(initial_outline_visible),
       pending_initial_state_(initial_state) {
@@ -602,25 +603,36 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         zoom_mode_ = pending_initial_state_.zoom_mode;
         zoom_factor_ = pending_initial_state_.zoom_factor;
         content_centering_ = pending_initial_state_.content_centering;
+        column_mode_ = pending_initial_state_.column_mode;
 
         mupdf_view_->set_document(mupdf_doc_);
+        mupdf_view_->set_column_context_visible(content_centering_);
         populate_outline();
 
-        if (zoom_mode_ == PdfZoomMode::Custom) {
-            mupdf_view_->set_zoom_factor(zoom_factor_);
+        if (column_mode_) {
+            if (zoom_mode_ == PdfZoomMode::Custom) {
+                mupdf_view_->set_zoom_factor(zoom_factor_);
+            } else {
+                mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+            }
+            mupdf_view_->set_column_mode(true);
         } else {
-            mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
-        }
-        if (content_centering_) {
-            apply_content_centering(true);
-            QTimer::singleShot(0, this, [this]() {
-                if (doc_ready_ && content_centering_) {
-                    apply_content_centering(true);
-                    if (search_result_idx_ >= 0) {
-                        jump_to_search_result(search_result_idx_);
+            if (zoom_mode_ == PdfZoomMode::Custom) {
+                mupdf_view_->set_zoom_factor(zoom_factor_);
+            } else {
+                mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+            }
+            if (content_centering_) {
+                apply_content_centering(true);
+                QTimer::singleShot(0, this, [this]() {
+                    if (doc_ready_ && content_centering_ && !column_mode_) {
+                        apply_content_centering(true);
+                        if (search_result_idx_ >= 0) {
+                            jump_to_search_result(search_result_idx_);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         if (current_page_ > 1) {
@@ -974,6 +986,7 @@ PdfReadingState PdfViewerTab::reading_state() const noexcept {
         zoom_mode_,
         std::clamp(zoom_factor_, 0.25, 4.0),
         content_centering_,
+        column_mode_,
     };
 }
 
@@ -1072,7 +1085,7 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     zoom_grp_layout->addWidget(zoom_edit_);
     zoom_grp_layout->addWidget(zoom_in_btn_);
 
-    // Independent toggles: [ Width | Center ]
+    // Independent toggles: [ Width | Center | Columns ]
     QHBoxLayout* fit_grp_layout = nullptr;
     QFrame* fit_group = make_group(fit_grp_layout);
 
@@ -1087,8 +1100,19 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     fit_content_btn_->setToolTip(
         QStringLiteral("Center text content horizontally (independent of zoom)"));
 
+    columns_btn_ = new QToolButton(fit_group);
+    columns_btn_->setText(QStringLiteral("Columns"));
+    configure_tool_btn(columns_btn_, "pdfSegmentBtn", Qt::ToolButtonTextBesideIcon, true);
+    columns_btn_->setToolTip(
+        QStringLiteral("Double-column reading mode: zoom each column and scroll sequentially"));
+#if !defined(MOUSE_HAS_MUPDF) && !defined(MOUSE_HAS_DJVU)
+    columns_btn_->setEnabled(false);
+    columns_btn_->setToolTip(QStringLiteral("Double-column reading mode requires MuPDF"));
+#endif
+
     fit_grp_layout->addWidget(fit_width_btn_);
     fit_grp_layout->addWidget(fit_content_btn_);
+    fit_grp_layout->addWidget(columns_btn_);
 
     // Right-side reading tools
     tone_btn_ = new QToolButton(parent_bar);
@@ -1142,6 +1166,7 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     });
     connect(fit_width_btn_, &QToolButton::clicked, this, &PdfViewerTab::toggle_fit_width);
     connect(fit_content_btn_, &QToolButton::clicked, this, &PdfViewerTab::toggle_content_centering);
+    connect(columns_btn_, &QToolButton::clicked, this, &PdfViewerTab::toggle_column_mode);
     connect(tone_btn_, &QToolButton::clicked, this, [this]() {
         PdfColorMode next = PdfColorMode::Auto;
         if (color_mode_ == PdfColorMode::Auto) {
@@ -1235,6 +1260,9 @@ void PdfViewerTab::refresh_icons() {
     }
     if (fit_content_btn_ != nullptr) {
         fit_content_btn_->setIcon(icon(IconId::FitContent, t.text_secondary, 14));
+    }
+    if (columns_btn_ != nullptr) {
+        columns_btn_->setIcon(icon(IconId::Columns, t.text_secondary, 14));
     }
     if (tone_btn_ != nullptr) {
         tone_btn_->setIcon(icon(IconId::Tone, t.text_secondary, 14));
@@ -2110,7 +2138,7 @@ void PdfViewerTab::dispatch_next_content_bounds_probe() {
 }
 
 void PdfViewerTab::update_content_centering_on_scroll() {
-    if (!doc_ready_ || !isVisible() || !content_centering_ ||
+    if (!doc_ready_ || !isVisible() || !content_centering_ || column_mode_ ||
         applying_fit_content_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
         mupdf_view_->viewport()->width() < 160) {
         return;
@@ -2472,28 +2500,54 @@ void PdfViewerTab::toggle_fit_width() {
 
 void PdfViewerTab::set_content_centering(bool enabled) {
     if (content_centering_ == enabled) {
-        if (enabled && doc_ready_) {
+        if (enabled && doc_ready_ && !column_mode_) {
             apply_content_centering(true);
         }
         return;
     }
     content_centering_ = enabled;
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->set_column_context_visible(content_centering_);
+    }
+#endif
     if (content_centering_) {
-        apply_content_centering(true);
+        if (!column_mode_) {
+            apply_content_centering(true);
+        }
     } else {
 #ifdef MOUSE_HAS_MUPDF
         if (mupdf_view_ != nullptr) {
             mupdf_view_->clear_content_centering();
         }
 #endif
-        update_zoom_label();
     }
+    update_zoom_label();
     emit content_centering_changed(content_centering_);
     schedule_state_emit();
 }
 
 void PdfViewerTab::toggle_content_centering() {
     set_content_centering(!content_centering_);
+}
+
+void PdfViewerTab::set_column_mode(bool enabled) {
+    if (column_mode_ == enabled) {
+        return;
+    }
+    column_mode_ = enabled;
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->set_column_context_visible(content_centering_);
+        mupdf_view_->set_column_mode(column_mode_);
+    }
+#endif
+    update_zoom_label();
+    schedule_state_emit();
+}
+
+void PdfViewerTab::toggle_column_mode() {
+    set_column_mode(!column_mode_);
 }
 
 void PdfViewerTab::fit_to_content() {
@@ -2510,7 +2564,7 @@ void PdfViewerTab::apply_content_centering(bool user_initiated) {
         ~Guard() { flag = false; }
     } guard(applying_fit_content_);
 
-    if (!content_centering_) {
+    if (!content_centering_ || column_mode_) {
         update_zoom_label();
         return;
     }
@@ -2743,6 +2797,10 @@ void PdfViewerTab::update_zoom_label() {
     if (fit_content_btn_ != nullptr) {
         const QSignalBlocker b(fit_content_btn_);
         fit_content_btn_->setChecked(content_centering_);
+    }
+    if (columns_btn_ != nullptr) {
+        const QSignalBlocker b(columns_btn_);
+        columns_btn_->setChecked(column_mode_);
     }
     if (zoom_edit_ == nullptr || zoom_edit_->hasFocus()) {
         return;

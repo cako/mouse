@@ -411,6 +411,9 @@ AppSettings load_settings(const std::filesystem::path& path) {
             if (st_obj.value(QStringLiteral("content_centering")).isBool()) {
                 state.content_centering = st_obj.value(QStringLiteral("content_centering")).toBool();
             }
+            if (st_obj.value(QStringLiteral("column_mode")).isBool()) {
+                state.column_mode = st_obj.value(QStringLiteral("column_mode")).toBool();
+            }
             if (st_obj.value(QStringLiteral("zoom_factor")).isDouble()) {
                 state.zoom_factor = std::clamp(
                     st_obj.value(QStringLiteral("zoom_factor")).toDouble(1.0),
@@ -532,6 +535,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
             st_obj.insert(QStringLiteral("page"), std::max(1, st.page));
             st_obj.insert(QStringLiteral("zoom_mode"), pdf_zoom_mode_to_string(st.zoom_mode));
             st_obj.insert(QStringLiteral("content_centering"), st.content_centering);
+            st_obj.insert(QStringLiteral("column_mode"), st.column_mode);
             st_obj.insert(QStringLiteral("zoom_factor"),
                           std::clamp(st.zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
             pos_obj.insert(QString::fromUtf8(doc_id.data(), static_cast<int>(doc_id.size())),

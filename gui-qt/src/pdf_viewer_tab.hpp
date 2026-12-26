@@ -106,6 +106,9 @@ public:
     void set_content_centering(bool enabled);
     void toggle_content_centering();
     [[nodiscard]] bool content_centering() const noexcept { return content_centering_; }
+    void set_column_mode(bool enabled);
+    void toggle_column_mode();
+    [[nodiscard]] bool column_mode() const noexcept { return column_mode_; }
     void fit_to_content();
     void open_find_bar();
     void close_find_bar();
@@ -166,6 +169,7 @@ private:
     QToolButton* zoom_in_btn_ = nullptr;
     QToolButton* fit_width_btn_ = nullptr;
     QToolButton* fit_content_btn_ = nullptr;
+    QToolButton* columns_btn_ = nullptr;
     QToolButton* tone_btn_ = nullptr;
     QToolButton* find_btn_ = nullptr;
     QToolButton* open_external_btn_ = nullptr;
@@ -185,6 +189,7 @@ private:
     PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
     double zoom_factor_ = 1.0;
     bool content_centering_ = true;
+    bool column_mode_ = false;
     double last_content_center_ = 0.5;
     PdfColorMode color_mode_ = PdfColorMode::Normal;
     bool outline_visible_ = false;

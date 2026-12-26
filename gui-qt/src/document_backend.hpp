@@ -42,13 +42,15 @@ struct PdfSearchHit {
     QString context;
 };
 
-/// Normalized horizontal extent of a text line or image block on a page.
+/// Normalized horizontal (and optional vertical) extent of a text line or image block on a page.
 struct PageHorizontalBox {
     double left_frac = 0.0;
     double right_frac = 1.0;
     bool is_rotated = false;
     bool is_image = false;
     QString text;
+    double top_frac = 0.0;
+    double bottom_frac = 1.0;
 };
 
 /// Applies a reading tone (Sepia or hue-preserving Dark inversion) in-place on ARGB32 images.

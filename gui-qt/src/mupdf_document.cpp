@@ -967,7 +967,8 @@ std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) co
 
     const fz_rect pb = page_bounds_[static_cast<std::size_t>(page)];
     const double page_w = static_cast<double>(pb.x1 - pb.x0);
-    if (page_w <= 1.0) {
+    const double page_h = static_cast<double>(pb.y1 - pb.y0);
+    if (page_w <= 1.0 || page_h <= 1.0) {
         return boxes;
     }
 
@@ -985,8 +986,10 @@ std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) co
         if (blk->type == FZ_STEXT_BLOCK_IMAGE) {
             const double lf = std::clamp((static_cast<double>(blk->bbox.x0) - pb.x0) / page_w, 0.0, 1.0);
             const double rf = std::clamp((static_cast<double>(blk->bbox.x1) - pb.x0) / page_w, 0.0, 1.0);
+            const double tf = std::clamp((static_cast<double>(blk->bbox.y0) - pb.y0) / page_h, 0.0, 1.0);
+            const double bf = std::clamp((static_cast<double>(blk->bbox.y1) - pb.y0) / page_h, 0.0, 1.0);
             if (rf > lf) {
-                boxes.push_back(PageHorizontalBox{lf, rf, false, true, {}});
+                boxes.push_back(PageHorizontalBox{lf, rf, false, true, {}, tf, bf});
             }
             continue;
         }
@@ -1013,6 +1016,8 @@ std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) co
             }
             double x0 = static_cast<double>(ln->bbox.x0);
             double x1 = static_cast<double>(ln->bbox.x1);
+            double y0 = static_cast<double>(ln->bbox.y0);
+            double y1 = static_cast<double>(ln->bbox.y1);
             if (x1 <= x0 && ln->first_char != nullptr) {
                 x0 = static_cast<double>(ln->first_char->origin.x);
                 x1 = x0;
@@ -1023,11 +1028,13 @@ std::vector<PageHorizontalBox> MuPdfDocument::page_horizontal_boxes(int page) co
             }
             const double lf = std::clamp((x0 - pb.x0) / page_w, 0.0, 1.0);
             const double rf = std::clamp((x1 - pb.x0) / page_w, 0.0, 1.0);
+            const double tf = std::clamp((y0 - pb.y0) / page_h, 0.0, 1.0);
+            const double bf = std::clamp((y1 - pb.y0) / page_h, 0.0, 1.0);
             if (rf <= lf) {
                 continue;
             }
             const bool is_rotated = std::abs(ln->dir.y) > std::abs(ln->dir.x);
-            boxes.push_back(PageHorizontalBox{lf, rf, is_rotated, false, simplified});
+            boxes.push_back(PageHorizontalBox{lf, rf, is_rotated, false, simplified, tf, bf});
         }
     }
 

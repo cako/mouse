@@ -29,6 +29,7 @@ enum class IconId {
     Plus,
     FitWidth,
     FitContent,
+    Columns,
     Tone,
     ExternalLink,
     Close,

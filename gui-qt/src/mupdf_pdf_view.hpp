@@ -77,6 +77,27 @@ public:
     void set_color_mode(PdfColorMode mode);
     [[nodiscard]] PdfColorMode color_mode() const noexcept { return color_mode_; }
 
+    struct ReadingSegment {
+        int page = 0;
+        double left_frac = 0.0;
+        double right_frac = 1.0;
+        double top_frac = 0.0;
+        double bottom_frac = 1.0;
+        int column_index = 0;
+        int column_count = 1;
+    };
+
+    [[nodiscard]] static std::vector<ReadingSegment> detect_page_segments(
+        int page,
+        const std::vector<PageHorizontalBox>& boxes);
+
+    void set_column_mode(bool enabled);
+    [[nodiscard]] bool column_mode() const noexcept { return column_mode_; }
+    void set_column_context_visible(bool enabled);
+    [[nodiscard]] bool column_context_visible() const noexcept { return column_context_visible_; }
+    [[nodiscard]] int active_column_index() const noexcept { return active_column_index_; }
+    void set_page_segments(int page, std::vector<ReadingSegment> segments);
+
     [[nodiscard]] int current_page() const noexcept { return current_page_; }
     void jump_to(int zero_page, const QPointF& page_pt = {}, bool record_history = true);
     void navigate_back();
@@ -116,8 +137,11 @@ protected:
 private:
     struct PageGeometry {
         int page = 0;
+        int column_index = 0;
+        int column_count = 1;
         double base_x = 0.0;
         QRectF doc_rect;
+        QRectF crop_pt;
         QSizeF pt_size;
         double scale_x = 1.0;
         double scale_y = 1.0;
@@ -155,10 +179,20 @@ private:
 
     void rebuild_layout();
     void apply_jump_scroll(int target, const QPointF& page_pt);
+    [[nodiscard]] ReadingSegment column_segment_at(int page, int seg_idx) const;
+    [[nodiscard]] bool try_advance_column(int direction);
+    void animate_to_column(int page, int col_idx, bool align_bottom);
+    void pan_horizontal_to_active_column();
+    void snap_horizontal_to_active_column();
     void invalidate_renders();
     [[nodiscard]] std::pair<int, int> visible_page_range() const;
     [[nodiscard]] QSize target_render_size(const PageGeometry& geom, qreal dpr) const;
+    [[nodiscard]] QSize target_render_size_for_page(int page, qreal dpr) const;
     void schedule_renders(int first_vis, int last_vis);
+    void schedule_segment_probes(int first_vis, int last_vis);
+    void on_page_segments_probed(uint64_t doc_epoch,
+                                 int page,
+                                 std::vector<ReadingSegment> segments);
     void enqueue_render(int page, const QSize& phys_size, qreal dpr, int priority);
     void on_page_rendered(uint64_t doc_epoch,
                           uint64_t epoch,
@@ -189,6 +223,14 @@ private:
     PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
     double zoom_factor_ = 1.0;
     PdfColorMode color_mode_ = PdfColorMode::Normal;
+    bool column_mode_ = false;
+    bool column_context_visible_ = false;
+    int active_column_page_ = 0;
+    int active_column_index_ = 0;
+    bool column_pan_active_ = false;
+    QElapsedTimer column_pan_cooldown_;
+    std::unordered_map<int, std::vector<ReadingSegment>> segments_by_page_;
+    std::unordered_set<int> segment_probes_in_flight_;
 
     std::vector<PageGeometry> layout_;
     int total_doc_w_ = 0;
@@ -211,6 +253,7 @@ private:
     double smooth_pos_y_ = 0.0;
     double smooth_target_x_ = 0.0;
     double smooth_target_y_ = 0.0;
+    double smooth_target_shift_x_ = 0.0;
     bool applying_smooth_scroll_ = false;
 
     bool panning_ = false;

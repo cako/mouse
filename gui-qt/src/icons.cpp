@@ -257,6 +257,17 @@ void draw_icon_paths(QPainter& p, IconId id, const QColor& color) {
             p.drawRoundedRect(QRectF(5.2, 5.2, 5.6, 5.6), 1.0, 1.0);
             break;
         }
+        case IconId::Columns: {
+            p.drawRoundedRect(QRectF(2.2, 2.8, 4.8, 10.4), 1.0, 1.0);
+            p.drawRoundedRect(QRectF(9.0, 2.8, 4.8, 10.4), 1.0, 1.0);
+            p.drawLine(QPointF(3.6, 5.6), QPointF(5.6, 5.6));
+            p.drawLine(QPointF(3.6, 8.0), QPointF(5.6, 8.0));
+            p.drawLine(QPointF(3.6, 10.4), QPointF(5.6, 10.4));
+            p.drawLine(QPointF(10.4, 5.6), QPointF(12.4, 5.6));
+            p.drawLine(QPointF(10.4, 8.0), QPointF(12.4, 8.0));
+            p.drawLine(QPointF(10.4, 10.4), QPointF(12.4, 10.4));
+            break;
+        }
         case IconId::Tone: {
             p.drawEllipse(QPointF(8.0, 8.0), 5.2, 5.2);
             QPainterPath half;
