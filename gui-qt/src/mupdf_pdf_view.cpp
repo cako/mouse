@@ -529,6 +529,7 @@ void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     nav_history_.clear();
     last_jump_page_ = -1;
     last_jump_pt_ = QPointF{};
+    pending_restore_anchor_.reset();
     segments_by_page_.clear();
     segment_probes_in_flight_.clear();
     fallback_cache_.clear();
@@ -566,6 +567,7 @@ void MuPdfView::set_zoom_factor(double factor) {
     }
     last_jump_page_ = -1;
     last_jump_pt_ = QPointF{};
+    pending_restore_anchor_.reset();
     zoom_mode_ = PdfZoomMode::Custom;
     zoom_factor_ = clamped;
     invalidate_renders();
@@ -623,6 +625,7 @@ void MuPdfView::set_zoom_anchored(double new_factor, const QPointF& viewport_anc
 
     last_jump_page_ = -1;
     last_jump_pt_ = QPointF{};
+    pending_restore_anchor_.reset();
     zoom_mode_ = PdfZoomMode::Custom;
     zoom_factor_ = clamped;
     invalidate_renders();
@@ -1394,6 +1397,83 @@ void MuPdfView::snap_horizontal_to_active_column() {
     }
 }
 
+std::optional<MuPdfView::ScrollAnchor> MuPdfView::scroll_anchor(int zero_page) const {
+    if (layout_.empty() || viewport() == nullptr) {
+        return std::nullopt;
+    }
+    const int target =
+        (zero_page >= 0) ? std::clamp(zero_page, 0, static_cast<int>(layout_.size()) - 1)
+                         : std::clamp(current_page_, 0, static_cast<int>(layout_.size()) - 1);
+    const PageGeometry& g = layout_[static_cast<std::size_t>(target)];
+    const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const double y_frac =
+        std::clamp((sy - g.doc_rect.top()) / std::max(1.0, g.doc_rect.height()), -2.0, 2.0);
+
+    std::optional<double> x_frac;
+    if (const auto* hbar = horizontalScrollBar(); hbar != nullptr && hbar->maximum() > 0) {
+        const double sx = static_cast<double>(hbar->value());
+        x_frac = std::clamp((sx - g.doc_rect.left()) / std::max(1.0, g.doc_rect.width()),
+                            -0.5, 1.5);
+    }
+    return ScrollAnchor{g.page, y_frac, x_frac};
+}
+
+void MuPdfView::restore_scroll_anchor(int zero_page,
+                                      double y_frac,
+                                      std::optional<double> x_frac) {
+    if (layout_.empty()) {
+        return;
+    }
+    const int target = std::clamp(zero_page, 0, static_cast<int>(layout_.size()) - 1);
+    ScrollAnchor anchor;
+    anchor.page = target;
+    anchor.y_frac = std::clamp(y_frac, -2.0, 2.0);
+    if (x_frac && std::isfinite(*x_frac)) {
+        anchor.x_frac = std::clamp(*x_frac, -0.5, 1.5);
+    }
+
+    stop_smooth_scroll();
+    last_jump_page_ = -1;
+    last_jump_pt_ = QPointF{};
+    pending_restore_anchor_ = anchor;
+    {
+        ScopedFlag guard(programmatic_scroll_);
+        apply_scroll_anchor(anchor);
+    }
+
+    if (current_page_ != target) {
+        current_page_ = target;
+        emit current_page_changed(current_page_);
+    } else {
+        update_current_page();
+    }
+    if (viewport() != nullptr) {
+        viewport()->update();
+    }
+}
+
+void MuPdfView::apply_scroll_anchor(const ScrollAnchor& anchor) {
+    if (layout_.empty()) {
+        return;
+    }
+    const int target = std::clamp(anchor.page, 0, static_cast<int>(layout_.size()) - 1);
+    const PageGeometry& g = layout_[static_cast<std::size_t>(target)];
+    if (auto* vbar = verticalScrollBar()) {
+        const int sy = static_cast<int>(
+            std::lround(g.doc_rect.top() + anchor.y_frac * g.doc_rect.height()));
+        vbar->setValue(std::clamp(sy, vbar->minimum(), vbar->maximum()));
+        smooth_pos_y_ = smooth_target_y_ = static_cast<double>(vbar->value());
+    }
+    if (anchor.x_frac.has_value()) {
+        if (auto* hbar = horizontalScrollBar(); hbar != nullptr && hbar->maximum() > 0) {
+            const int sx = static_cast<int>(
+                std::lround(g.doc_rect.left() + *anchor.x_frac * g.doc_rect.width()));
+            hbar->setValue(std::clamp(sx, hbar->minimum(), hbar->maximum()));
+            smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
+        }
+    }
+}
+
 void MuPdfView::jump_to(int zero_page, const QPointF& page_pt, bool record_history) {
     if (layout_.empty()) {
         return;
@@ -1414,6 +1494,7 @@ void MuPdfView::jump_to(int zero_page, const QPointF& page_pt, bool record_histo
     }
 
     stop_smooth_scroll();
+    pending_restore_anchor_.reset();
     last_jump_page_ = target;
     last_jump_pt_ = page_pt;
     {
@@ -1702,7 +1783,9 @@ void MuPdfView::rebuild_layout() {
         vbar->setRange(0, max_y);
         vbar->setPageStep(vp_size.height());
         vbar->setSingleStep(48);
-        if (last_jump_page_ >= 0 && last_jump_page_ < count) {
+        if (pending_restore_anchor_.has_value()) {
+            apply_scroll_anchor(*pending_restore_anchor_);
+        } else if (last_jump_page_ >= 0 && last_jump_page_ < count) {
             apply_jump_scroll(last_jump_page_, last_jump_pt_);
         } else {
             int restored_y = -1;
@@ -2053,9 +2136,9 @@ void MuPdfView::update_current_page() {
                         ? static_cast<int>(it_seg->second.size()) - 1
                         : 0;
             }
-            if (!column_pan_active_) {
-                pan_horizontal_to_active_column();
-            }
+            // Crossing a page boundary supersedes any in-flight pan from the previous page.
+            column_pan_active_ = false;
+            pan_horizontal_to_active_column();
         }
         emit current_page_changed(current_page_);
     }
@@ -2559,6 +2642,7 @@ void MuPdfView::scrollContentsBy(int dx, int dy) {
     if (!programmatic_scroll_) {
         last_jump_page_ = -1;
         last_jump_pt_ = QPointF{};
+        pending_restore_anchor_.reset();
     }
     if (!applying_smooth_scroll_ &&
         (smooth_scroll_timer_ == nullptr || !smooth_scroll_timer_->isActive())) {
@@ -2573,6 +2657,9 @@ void MuPdfView::scrollContentsBy(int dx, int dy) {
     if (dy != 0 && !applying_content_frame_ &&
         !(programmatic_scroll_ && last_jump_pt_.x() > 1.0)) {
         emit vertical_scroll_changed();
+    }
+    if ((dx != 0 || dy != 0) && !programmatic_scroll_ && !applying_content_frame_) {
+        emit scroll_position_changed();
     }
     if (viewport() != nullptr) {
         viewport()->update();
