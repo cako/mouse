@@ -2133,6 +2133,10 @@ void MuPdfView::update_current_page() {
         const int prev_page = current_page_;
         current_page_ = next_page;
         if (column_mode_ && !programmatic_scroll_ && !rebuilding_layout_) {
+            const bool vbar_dragging =
+                (verticalScrollBar() != nullptr && verticalScrollBar()->isSliderDown());
+            const bool hbar_dragging =
+                (horizontalScrollBar() != nullptr && horizontalScrollBar()->isSliderDown());
             active_column_page_ = next_page;
             if (next_page > prev_page) {
                 active_column_index_ = 0;
@@ -2143,7 +2147,9 @@ void MuPdfView::update_current_page() {
                         ? static_cast<int>(it_seg->second.size()) - 1
                         : 0;
             }
-            if (!column_pan_active_) {
+            // Don't hijack scrolling while the user is dragging a scrollbar thumb.
+            column_pan_active_ = false;
+            if (!vbar_dragging && !hbar_dragging) {
                 pan_horizontal_to_active_column();
             }
         }
