@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12] - 2026-12-26
+
+### Added
+- **Auto-column detection setting (`gui-qt`)**: Added **Auto-detect multi-column layout when opening PDFs** in **Settings → Reading** (enabled by default) to disable automatic column mode switching for newly opened PDFs.
+- **Cross-platform OCR & invisible PDF text-layer injector (`mouse-core`, `mouse-cli`)**: Added WinRT/Tesseract TSV OCR and invisible PDF text-layer injection.
+- **Standalone file open with live reload (`gui-qt`)**: Added standalone PDF/file opening with live reload and portrait maximize fix.
+
+### Fixed
+- **Fulltext extraction (`mouse-core`)**: Reject garbled Type-3 CMap text in fulltext extraction.
+
 ## [0.1.11] - 2026-12-26
 
 ### Added
