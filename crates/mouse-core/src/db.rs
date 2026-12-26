@@ -2869,6 +2869,16 @@ impl Database {
         Ok(published)
     }
 
+    /// Updates a document's `created_at` timestamp (e.g. to preserve the original "Added" date when merging records).
+    pub fn set_created_at(&self, id: &str, created_at: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE documents SET created_at = ?1 WHERE id = ?2",
+            params![created_at, id],
+        )?;
+        Ok(())
+    }
+
     /// Deletes a document by ID and removes its entry from the FTS5 fulltext index.
     pub fn delete_document(&self, id: &str) -> Result<bool, DbError> {
         let mut conn = self.conn.lock().unwrap();

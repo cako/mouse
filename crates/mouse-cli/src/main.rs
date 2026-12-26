@@ -2044,11 +2044,20 @@ async fn run_enrich_step(
                     &cfg,
                     database,
                 );
+                let merged_meta =
+                    import_pipeline::merge_matching_metadata_only(database, &enriched_doc.id);
                 print_enrich_outcome(&pb, &doc.file_name, &report.sources, &changes);
                 if let Some(new_path) = renamed_to {
                     if let Some(new_name) = new_path.file_name().and_then(|s| s.to_str()) {
                         pb.println(format!("    {} renamed → {}", "↳".dimmed(), new_name));
                     }
+                }
+                if merged_meta > 0 {
+                    pb.println(format!(
+                        "    {} merged {} matching metadata-only record(s)",
+                        "↳".dimmed(),
+                        merged_meta
+                    ));
                 }
                 if used_llm {
                     tokio::time::sleep(tokio::time::Duration::from_millis(1200)).await;

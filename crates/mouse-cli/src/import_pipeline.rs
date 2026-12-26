@@ -170,16 +170,17 @@ fn build_dest_path(
 }
 
 /// After online enrichment resolves DOI/ISBN/arXiv on a newly imported PDF,
-/// merge and remove any matching metadata-only record (preserving its tags/keywords/abstract/refs).
-fn merge_matching_metadata_only(database: &Database, doc_id: &str) {
+/// merge and remove any matching metadata-only record (preserving its tags/keywords/abstract/refs
+/// and its earlier `created_at` "Added" date).
+pub(crate) fn merge_matching_metadata_only(database: &Database, doc_id: &str) -> usize {
     let Ok(Some(mut doc)) = database.get_document(doc_id) else {
-        return;
+        return 0;
     };
     if doc.is_metadata_only() {
-        return;
+        return 0;
     }
     let Ok(all_docs) = database.get_all_documents() else {
-        return;
+        return 0;
     };
     let doc_isbn = doc
         .isbn
@@ -187,7 +188,8 @@ fn merge_matching_metadata_only(database: &Database, doc_id: &str) {
         .map(|s| s.replace('-', "").trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut merged_any = false;
+    let mut merged_count = 0usize;
+    let mut earliest_created_at = doc.created_at.clone();
     for other in all_docs {
         if other.id == doc.id || !other.is_metadata_only() {
             continue;
@@ -203,8 +205,40 @@ fn merge_matching_metadata_only(database: &Database, doc_id: &str) {
             continue;
         }
 
+        if let Some(ref other_created) = other.created_at {
+            if !other_created.trim().is_empty() {
+                let is_earlier = match &earliest_created_at {
+                    Some(cur) if !cur.trim().is_empty() => other_created < cur,
+                    _ => true,
+                };
+                if is_earlier {
+                    earliest_created_at = Some(other_created.clone());
+                }
+            }
+        }
+
         if doc.abstract_text.is_none() && other.abstract_text.is_some() {
             doc.abstract_text = other.abstract_text;
+        }
+        if doc.journal.is_none() && other.journal.is_some() {
+            doc.journal = other.journal;
+        }
+        if doc.venue.is_none() && other.venue.is_some() {
+            doc.venue = other.venue;
+        }
+        if doc.volume.is_none() && other.volume.is_some() {
+            doc.volume = other.volume;
+        }
+        if doc.pages.is_none() && other.pages.is_some() {
+            doc.pages = other.pages;
+        }
+        if doc.publisher.is_none() && other.publisher.is_some() {
+            doc.publisher = other.publisher;
+        }
+        if doc.document_type == mouse_core::DocumentType::Book
+            && other.document_type == mouse_core::DocumentType::JournalArticle
+        {
+            doc.document_type = mouse_core::DocumentType::JournalArticle;
         }
         for tag in other.tags {
             if !doc.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
@@ -224,11 +258,17 @@ fn merge_matching_metadata_only(database: &Database, doc_id: &str) {
             doc.references = other.references;
         }
         let _ = database.delete_document(&other.id);
-        merged_any = true;
+        merged_count += 1;
     }
-    if merged_any {
+    if merged_count > 0 {
         let _ = database.upsert_document(&doc);
+        if let Some(ref ts) = earliest_created_at {
+            if earliest_created_at != doc.created_at {
+                let _ = database.set_created_at(&doc.id, ts);
+            }
+        }
     }
+    merged_count
 }
 
 /// Options controlling `import_files`.
@@ -954,5 +994,65 @@ mod tests {
         assert!(ext_src.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_merge_matching_metadata_only_preserves_earliest_created_at() {
+        let db = Database::open_in_memory().unwrap();
+
+        let mut meta = mock_document(
+            "meta_1",
+            "Linearized inversion: a significant step beyond pre-stack migration",
+        );
+        meta.file_path = PathBuf::new();
+        meta.file_name.clear();
+        meta.files.clear();
+        meta.doi = Some("10.1111/j.1365-246x.1989.tb01700.x".to_string());
+        meta.year = Some(1989);
+        meta.journal = Some("Geophysical Journal International".to_string());
+        meta.volume = Some("99".to_string());
+        meta.pages = Some("435-445".to_string());
+        meta.document_type = mouse_core::DocumentType::JournalArticle;
+        meta.tags = vec!["kept-tag".to_string()];
+        db.upsert_document(&meta).unwrap();
+        db.set_created_at("meta_1", "2026-12-26 02:21:30").unwrap();
+
+        let mut pdf = mock_document(
+            "pdf_1",
+            "Linearized inversion: a significant step beyond pre-stack migration",
+        );
+        pdf.file_path = PathBuf::from("/tmp/bourgeois_1989.pdf");
+        pdf.file_name = "bourgeois_1989.pdf".to_string();
+        pdf.files = vec![mock_file(
+            pdf.file_path.clone(),
+            mouse_core::FileRole::Canonical,
+            4057939,
+        )];
+        pdf.doi = Some("10.1111/j.1365-246x.1989.tb01700.x".to_string());
+        pdf.year = Some(1989);
+        pdf.journal = None;
+        pdf.volume = None;
+        pdf.pages = None;
+        pdf.document_type = mouse_core::DocumentType::Book;
+        db.upsert_document(&pdf).unwrap();
+        db.set_created_at("pdf_1", "2026-12-26 08:02:03").unwrap();
+
+        let merged = merge_matching_metadata_only(&db, "pdf_1");
+        assert_eq!(merged, 1);
+        assert!(db.get_document("meta_1").unwrap().is_none());
+
+        let saved = db.get_document("pdf_1").unwrap().unwrap();
+        assert_eq!(saved.created_at.as_deref(), Some("2026-12-26 02:21:30"));
+        assert_eq!(
+            saved.journal.as_deref(),
+            Some("Geophysical Journal International")
+        );
+        assert_eq!(saved.volume.as_deref(), Some("99"));
+        assert_eq!(saved.pages.as_deref(), Some("435-445"));
+        assert_eq!(
+            saved.document_type,
+            mouse_core::DocumentType::JournalArticle
+        );
+        assert!(saved.tags.iter().any(|t| t == "kept-tag"));
     }
 }
