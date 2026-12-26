@@ -1510,7 +1510,7 @@ void test_onboarding_dialog(QApplication& app) {
     MOUSE_CHECK(skip_btn != nullptr && back_btn != nullptr && next_btn != nullptr &&
                 start_btn != nullptr);
     MOUSE_CHECK(cap0 != nullptr && cap1 != nullptr && cap2 != nullptr && summary != nullptr);
-    MOUSE_CHECK(cap0->text().contains(QStringLiteral("FTS5 search")));
+    MOUSE_CHECK(cap0->text().contains(QStringLiteral("Instant full-text search")));
     MOUSE_CHECK(!back_btn->isVisible());
 
     // Steps 1 -> 2 -> 3: Linear tour pages

@@ -50,7 +50,7 @@ constexpr std::array<const char*, 3> kSlideHeadlines = {
 
 constexpr std::array<const char*, 3> kSlideDescriptions = {
     "<div style='line-height:150%;'>"
-    "• <b>Instant FTS5 search</b> across titles, authors, abstracts, and full PDF/DjVu text.<br/>"
+    "• <b>Instant full-text search</b> across titles, authors, abstracts, and full PDF/DjVu text.<br/>"
     "• <b>Auto-metadata &amp; citations:</b> fetch DOIs, arXiv IDs, ISBNs, and reference graphs automatically.<br/>"
     "• <b>AI Free-Text Search:</b> ask natural-language questions grounded directly in your own papers."
     "</div>",
@@ -595,8 +595,8 @@ void OnboardingDialog::setup_ui() {
         update_step_ui(false);
     });
 
-    setMinimumSize(780, 600);
-    resize(840, 650);
+    setMinimumSize(780, 640);
+    resize(840, 700);
 }
 
 QWidget* OnboardingDialog::build_showcase_page(int slide_index) {
@@ -745,7 +745,7 @@ QWidget* OnboardingDialog::build_keys_page() {
     lay->setSpacing(16);
 
     keys_banner_ = new QLabel(page);
-    keys_banner_->setFixedHeight(112);
+    keys_banner_->setFixedHeight(88);
     keys_banner_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     keys_banner_->setAlignment(Qt::AlignCenter);
     keys_banner_->setScaledContents(false);
@@ -762,10 +762,10 @@ QWidget* OnboardingDialog::build_keys_page() {
     auto* intro = new QLabel(
         QStringLiteral("<div style='line-height:150%;'>"
                        "<b>Map empty? You need embeddings.</b> Embeddings capture the semantic "
-                       "meaning of your documents — grouping related papers on the Topic Map and "
+                       "meaning of your documents, grouping related papers on the Topic Map and "
                        "powering natural-language AI search.<br/><br/>"
                        "Mouse uses <b>Gemini Embedding 2</b>, available via a <b>Gemini</b> key "
-                       "(Google AI Studio) or an <b>OpenRouter</b> key. This is optional — you "
+                       "(Google AI Studio) or an <b>OpenRouter</b> key. This is optional. You "
                        "can skip and add a key anytime in Settings."
                        "</div>"),
         page);
@@ -803,6 +803,7 @@ QWidget* OnboardingDialog::build_keys_page() {
     api_key_edit_->setObjectName(QStringLiteral("onboardingApiKeyInput"));
     api_key_edit_->setEchoMode(QLineEdit::Password);
     api_key_edit_->setClearButtonEnabled(true);
+    api_key_edit_->setMinimumHeight(32);
     api_key_edit_->setPlaceholderText(QStringLiteral("Paste GEMINI_API_KEY (AIza...)"));
 
     visibility_btn_ = new QToolButton(ai_card);
@@ -835,6 +836,20 @@ QWidget* OnboardingDialog::build_keys_page() {
     optional_keys_label_->setTextInteractionFlags(Qt::TextBrowserInteraction);
     optional_keys_label_->setOpenExternalLinks(true);
     ai_lay->addWidget(optional_keys_label_);
+
+    auto* security_note = new QLabel(
+        QStringLiteral("Stored securely in your OS keyring. Write-only after saving "
+                       "(falls back to 0600 ~/.mouse/.env)."),
+        ai_card);
+    security_note->setObjectName(QStringLiteral("onboardingKeySecurityNote"));
+    security_note->setWordWrap(true);
+    security_note->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    QFont sn_font = security_note->font();
+    sn_font.setPointSizeF(std::max(9.5, sn_font.pointSizeF()));
+    security_note->setFont(sn_font);
+    security_note->setStyleSheet(
+        QStringLiteral("color: %1;").arg(ThemeManager::instance().tokens().text_muted.name()));
+    ai_lay->addWidget(security_note);
 
     lay->addWidget(ai_card);
     lay->addStretch(1);
@@ -976,7 +991,7 @@ void OnboardingDialog::update_ready_summary() {
     const QString key_note =
         has_key ? QStringLiteral("%1 API key will be saved securely for Gemini Embedding 2 &amp; AI search.")
                       .arg(provider.toHtmlEscaped())
-                : QStringLiteral("No API key entered yet — add a Gemini or OpenRouter key in "
+                : QStringLiteral("No API key entered yet. Add a Gemini or OpenRouter key in "
                                  "Settings anytime to enable Gemini Embedding 2 (Topic Map &amp; AI search).");
 
     ready_summary_label_->setText(

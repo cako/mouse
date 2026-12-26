@@ -76,7 +76,9 @@ void ApiKeysDialog::setup_ui() {
 
     auto* intro = new QLabel(
         QStringLiteral("Configure one or more API keys per service. If a key hits an HTTP 429 "
-                       "rate limit or quota limit, Mouse automatically rotates to the next key."),
+                       "rate limit or quota limit, Mouse automatically rotates to the next key. "
+                       "Keys are stored securely in your OS keyring (or a 0600 ~/.mouse/.env "
+                       "fallback) and can never be viewed in full again after saving."),
         this);
     intro->setWordWrap(true);
     root->addWidget(intro);
