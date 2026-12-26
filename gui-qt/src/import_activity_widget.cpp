@@ -386,6 +386,7 @@ void ImportActivityWidget::import_bibtex(const QString& bib_path, bool groups_as
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
     args << trimmed;
+    kick_bg_after_import_ = true;
     start_cli(args,
               QStringLiteral("Importing from BibTeX (%1)…").arg(QFileInfo(trimmed).fileName()),
               /*quiet=*/false);

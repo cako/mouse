@@ -169,9 +169,8 @@ pub fn parse_bibtex_str(
         }
         doc.tags = tags;
 
-        if doc.doi.is_none() && doc.year.is_none() && doc.authors.is_empty() {
-            doc.processing_status = ProcessingStatus::Unprocessed;
-        }
+        // Mark Unprocessed so `enrich --references` automatically fetches references/missing fields.
+        doc.processing_status = ProcessingStatus::Unprocessed;
 
         stats.selected += 1;
         records.push(BibtexRecord {
