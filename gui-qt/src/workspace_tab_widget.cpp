@@ -6,6 +6,7 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QKeyEvent>
+#include <QResizeEvent>
 #include <QSignalBlocker>
 #include <QSize>
 #include <QSizePolicy>
@@ -38,9 +39,34 @@ public:
         QFont bold_font = font();
         bold_font.setWeight(QFont::DemiBold);
         const QFontMetrics fm(bold_font);
-        fixed_tab_width_ = std::clamp(fm.averageCharWidth() * 34 + 84, 220, 440);
-        fixed_tab_height_ = std::max(38, fm.height() + 22);
-        updateGeometry();
+        min_tab_width_ = std::clamp(fm.averageCharWidth() * 8 + 64, 108, 180);
+        max_tab_width_ = std::clamp(fm.averageCharWidth() * 28 + 84, 200, 340);
+        tab_height_ = std::max(38, fm.height() + 22);
+        unlock_and_recompute_width();
+    }
+
+    void lock_tab_width() {
+        if (!width_locked_) {
+            current_tab_width_ = std::clamp(current_tab_width_, min_tab_width_, max_tab_width_);
+            width_locked_ = true;
+        }
+    }
+
+    void unlock_and_recompute_width() {
+        width_locked_ = false;
+        recompute_tab_width();
+    }
+
+    void recompute_tab_width() {
+        if (width_locked_) {
+            return;
+        }
+        const int target = compute_target_tab_width();
+        if (target == current_tab_width_) {
+            return;
+        }
+        current_tab_width_ = target;
+        relayout_tabs();
     }
 
     void set_selection_active(bool active) {
@@ -68,11 +94,35 @@ public:
 
 protected:
     [[nodiscard]] QSize tabSizeHint(int /*index*/) const override {
-        return QSize(fixed_tab_width_, fixed_tab_height_);
+        return QSize(current_tab_width_, tab_height_);
     }
 
     [[nodiscard]] QSize minimumTabSizeHint(int /*index*/) const override {
-        return QSize(fixed_tab_width_, fixed_tab_height_);
+        return QSize(current_tab_width_, tab_height_);
+    }
+
+    void tabInserted(int index) override {
+        QTabBar::tabInserted(index);
+        // Opening a new tab unlocks any close-locked width so tabs fit dynamically.
+        width_locked_ = false;
+        const int target = compute_target_tab_width();
+        if (target != current_tab_width_) {
+            current_tab_width_ = target;
+            relayout_tabs();
+        }
+    }
+
+    void resizeEvent(QResizeEvent* event) override {
+        width_locked_ = false;
+        current_tab_width_ = compute_target_tab_width();
+        QTabBar::resizeEvent(event);
+    }
+
+    void leaveEvent(QEvent* event) override {
+        QTabBar::leaveEvent(event);
+        if (width_locked_) {
+            unlock_and_recompute_width();
+        }
     }
 
     void initStyleOption(QStyleOptionTab* option, int tab_index) const override {
@@ -84,8 +134,28 @@ protected:
     }
 
 private:
-    int fixed_tab_width_ = 208;
-    int fixed_tab_height_ = 34;
+    [[nodiscard]] int compute_target_tab_width() const {
+        const int n = count();
+        if (n <= 0 || width() <= 0) {
+            return max_tab_width_;
+        }
+        const int per_tab = width() / n;
+        return std::clamp(per_tab, min_tab_width_, max_tab_width_);
+    }
+
+    void relayout_tabs() {
+        updateGeometry();
+        // Force QTabBar to invalidate its cached tab rects immediately.
+        setElideMode(Qt::ElideNone);
+        setElideMode(Qt::ElideRight);
+        update();
+    }
+
+    int min_tab_width_ = 120;
+    int max_tab_width_ = 260;
+    int current_tab_width_ = 260;
+    int tab_height_ = 38;
+    bool width_locked_ = false;
     bool selection_active_ = false;
 };
 
@@ -237,6 +307,7 @@ void WorkspaceTabWidget::removeTab(int index) {
     }
 
     const int pdf_idx = index - offset;
+    pdf_tab_bar_->lock_tab_width();
     {
         const QSignalBlocker blocker(pdf_tab_bar_);
         pdf_tab_bar_->removeTab(pdf_idx);

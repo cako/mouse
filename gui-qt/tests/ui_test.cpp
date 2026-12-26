@@ -934,6 +934,54 @@ void test_workspace_tabs_stationary_close_button(QApplication& app) {
         }
         MOUSE_CHECK(prev_btn->geometry() == expected_right_geom);
     }
+
+    // Case D: Dynamic shrinking as tabs fill the bar, locked width during rapid close,
+    // and expansion once the pointer leaves the tab bar.
+    {
+        mouse::WorkspaceTabWidget tabs;
+        tabs.resize(900, 400);
+        auto* lib_page = new QWidget(&tabs);
+        tabs.set_library_page(lib_page, QStringLiteral("Library"));
+
+        std::vector<QToolButton*> close_btns;
+        for (int i = 0; i < 6; ++i) {
+            auto* page = new QWidget(&tabs);
+            const int idx =
+                tabs.add_pdf_tab(page, doc_icon, QStringLiteral("Research Paper #%1").arg(i));
+            close_btns.push_back(attach_close_btn(tabs, idx));
+        }
+
+        tabs.setCurrentIndex(1);
+        tabs.show();
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+
+        QTabBar* pdf_tab_bar = tabs.pdf_tab_bar();
+        const int shrunk_w = pdf_tab_bar->tabRect(0).width();
+        MOUSE_CHECK(shrunk_w > 0);
+        MOUSE_CHECK(shrunk_w * pdf_tab_bar->count() <= pdf_tab_bar->width());
+
+        const QRect expected_close_geom = close_btns[0]->geometry();
+        for (int step = 1; step <= 3; ++step) {
+            QWidget* page = tabs.widget(1);
+            tabs.removeTab(1);
+            delete page;
+            for (int i = 0; i < 4; ++i) {
+                QCoreApplication::processEvents();
+            }
+            MOUSE_CHECK(pdf_tab_bar->tabRect(0).width() == shrunk_w);
+            MOUSE_CHECK(close_btns[step]->geometry() == expected_close_geom);
+        }
+
+        // Pointer leaves the tab bar -> remaining tabs expand to reclaim space.
+        QEvent leave_ev(QEvent::Leave);
+        QCoreApplication::sendEvent(pdf_tab_bar, &leave_ev);
+        for (int i = 0; i < 4; ++i) {
+            QCoreApplication::processEvents();
+        }
+        MOUSE_CHECK(pdf_tab_bar->tabRect(0).width() > shrunk_w);
+    }
 }
 
 void test_search_chip_bar_and_completer(QApplication& app) {
