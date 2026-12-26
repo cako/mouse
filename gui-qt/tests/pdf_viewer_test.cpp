@@ -1138,6 +1138,20 @@ int main(int argc, char* argv[]) {
         MOUSE_REQUIRE(segs_sub[1].column_count == 2 && segs_sub[1].column_index == 0);
         MOUSE_REQUIRE(segs_sub[2].column_count == 2 && segs_sub[2].column_index == 1);
 
+        // 3g. Ultra-tight IEEE Transactions gutter (0.8% wide: 0.496..0.504).
+        std::vector<PageHorizontalBox> tight_ieee;
+        for (int i = 0; i < 20; ++i) {
+            const double top = 0.08 + i * 0.04;
+            tight_ieee.push_back(PageHorizontalBox{
+                0.078, 0.496, false, false, QStringLiteral("Left IEEE line"), top, top + 0.02});
+            tight_ieee.push_back(PageHorizontalBox{
+                0.504, 0.922, false, false, QStringLiteral("Right IEEE line"), top, top + 0.02});
+        }
+        const auto segs_ieee = MuPdfView::detect_page_segments(0, tight_ieee);
+        MOUSE_REQUIRE(segs_ieee.size() == 2);
+        MOUSE_REQUIRE(segs_ieee[0].column_count == 2 && segs_ieee[0].column_index == 0);
+        MOUSE_REQUIRE(segs_ieee[1].column_count == 2 && segs_ieee[1].column_index == 1);
+
         // 4. Enabling column mode keeps intact pages and pans diagonally across columns.
         const auto col_pdf = dir.path / "col_layout.pdf";
         write_minimal_pdf(col_pdf, "Column layout test");

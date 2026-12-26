@@ -702,7 +702,7 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
         return full_page();
     }
 
-    constexpr int kBins = 200;
+    constexpr int kBins = 400;
     struct Valley {
         double left = 0.0;
         double right = 0.0;
@@ -824,7 +824,7 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
 
         // 1. Try 3-column split first (Science/Nature/PNAS/cheat sheets).
         const std::vector<Valley> all_valleys =
-            find_valleys((kBins * 24) / 100, (kBins * 76) / 100, 2, 14);
+            find_valleys((kBins * 24) / 100, (kBins * 76) / 100, 2, 28);
         bool found_3 = false;
         double best_3_score = 1e9;
         Valley best_va, best_vb;
@@ -923,7 +923,7 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
 
         // 2. Try 2-column split (best balanced valley inside [0.36, 0.64]).
         const std::vector<Valley> mid_valleys =
-            find_valleys((kBins * 36) / 100, (kBins * 64) / 100, 2, 20);
+            find_valleys((kBins * 36) / 100, (kBins * 64) / 100, 2, 40);
         bool found_2 = false;
         double best_2_score = 1e9;
         Valley best_v;
