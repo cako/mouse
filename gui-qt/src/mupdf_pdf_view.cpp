@@ -1252,17 +1252,25 @@ bool MuPdfView::try_advance_column(int direction) {
     const double seg_top_y = g.doc_rect.top() + seg.top_frac * g.doc_rect.height();
     const double seg_bot_y = g.doc_rect.top() + seg.bottom_frac * g.doc_rect.height();
     const double sy = verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    const double min_y =
+        verticalScrollBar() ? static_cast<double>(verticalScrollBar()->minimum()) : 0.0;
+    const double max_y =
+        verticalScrollBar() ? static_cast<double>(verticalScrollBar()->maximum()) : sy;
     const double vp_h = static_cast<double>(viewport()->height());
+    // Allow ~28% viewport leeway so the last/first line moves closer to mid-screen before switching.
+    const double leeway_y = std::min(vp_h * 0.28, std::max(24.0, (seg_bot_y - seg_top_y) * 0.25));
 
     if (direction > 0) {
-        if (sy + vp_h >= seg_bot_y - 12.0 &&
+        const double down_trigger = std::min(max_y - 12.0, seg_bot_y - (vp_h - leeway_y));
+        if (sy >= down_trigger &&
             active_column_index_ + 1 < static_cast<int>(segs.size())) {
             ++active_column_index_;
             animate_to_column(p, active_column_index_, false);
             return true;
         }
     } else {
-        if (sy <= seg_top_y + 12.0 && active_column_index_ > 0) {
+        const double up_trigger = std::max(min_y + 12.0, seg_top_y - leeway_y);
+        if (sy <= up_trigger && active_column_index_ > 0) {
             const ReadingSegment& prev_seg = segs[static_cast<std::size_t>(active_column_index_ - 1)];
             // Avoid snapping right to center (0.5) for a short title/header strip when
             // scrolling up to the top of page 1 from the left column.
