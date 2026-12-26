@@ -46,11 +46,17 @@ public:
     /// Add a metadata-only entry (no PDF required) by resolving a DOI or ISBN via `mouse lookup --add`.
     void add_by_identifier(const QString& query);
 
-    /// Run `mouse enrich --references` in the background for pending documents.
-    void enrich_pending();
+    /// Run `mouse enrich --references` in the background for pending documents (or all with `force`).
+    void enrich_pending(bool force = false);
 
-    /// Run `mouse embed` in the background for unembedded documents.
-    void embed_pending();
+    /// Run `mouse enrich --references` in the background for a single document ID.
+    void enrich_document(const QString& doc_id, bool force = true);
+
+    /// Run `mouse embed` in the background for unembedded documents (or all with `force`).
+    void embed_pending(bool force = false);
+
+    /// Ensure the Import Activity drawer and its status-bar pill are visible.
+    void show_drawer();
 
     /// Re-query DB pending counts and embedding API key availability to update button states.
     void refresh_action_states();

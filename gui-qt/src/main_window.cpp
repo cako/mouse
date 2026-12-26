@@ -54,6 +54,7 @@
 #include <QRunnable>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
@@ -72,9 +73,19 @@
 #include <QWindow>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <unordered_set>
 #include <utility>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <dwmapi.h>
+#include <windows.h>
+#include <windowsx.h>
+#endif
 
 namespace mouse {
 
@@ -628,7 +639,7 @@ void MainWindow::setup_ui() {
     }
 
     unresolved_btn_ = new QToolButton(search_row_wrap);
-    unresolved_btn_->setText(QStringLiteral("Unresolved"));
+    unresolved_btn_->setText(QStringLiteral("Needs Review"));
     unresolved_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     unresolved_btn_->setIconSize(QSize(14, 14));
     unresolved_btn_->setToolTip(
@@ -643,6 +654,23 @@ void MainWindow::setup_ui() {
         refresh_active_search();
     });
     search_row->addWidget(unresolved_btn_);
+
+    unembedded_btn_ = new QToolButton(search_row_wrap);
+    unembedded_btn_->setText(QStringLiteral("Needs Embed"));
+    unembedded_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    unembedded_btn_->setIconSize(QSize(14, 14));
+    unembedded_btn_->setToolTip(
+        QStringLiteral("Filter to documents without embeddings — press F5 to refresh"));
+    unembedded_btn_->setCheckable(true);
+    unembedded_btn_->setAutoRaise(false);
+    unembedded_btn_->setFocusPolicy(Qt::NoFocus);
+    unembedded_btn_->setObjectName(QStringLiteral("unresolvedButton"));
+    connect(unembedded_btn_, &QToolButton::toggled, this, [this](bool) {
+        focus_table_on_search_done_ = false;
+        search_timer_->stop();
+        refresh_active_search();
+    });
+    search_row->addWidget(unembedded_btn_);
 
     relation_banner_ = new QFrame(central_host);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
@@ -901,6 +929,10 @@ void MainWindow::setup_ui() {
         if (unresolved_btn_ != nullptr) {
             const QSignalBlocker blocker(unresolved_btn_);
             unresolved_btn_->setChecked(false);
+        }
+        if (unembedded_btn_ != nullptr) {
+            const QSignalBlocker blocker(unembedded_btn_);
+            unembedded_btn_->setChecked(false);
         }
         clear_relation_mode();
     });
@@ -1203,40 +1235,112 @@ void MainWindow::setup_menu_bar() {
     connect(open_ext_act, &QAction::triggered, this,
             [this]() { open_paper_external(selected_row()); });
 
-    QAction* copy_bib_act = file_menu_->addAction(QStringLiteral("Copy BibTeX Citation"));
-    copy_bib_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
-    connect(copy_bib_act, &QAction::triggered, this,
-            [this]() { copy_citation_for_current(CitationFormat::BibTeX); });
-
-    QAction* edit_doi_act =
-        file_menu_->addAction(QStringLiteral("Lookup Metadata (DOI / arXiv)..."));
-    connect(edit_doi_act, &QAction::triggered, this,
-            [this]() { edit_doi_for_row(selected_row()); });
-
-    merge_menu_act_ = file_menu_->addAction(QStringLiteral("Merge Selected Documents..."));
-    merge_menu_act_->setEnabled(false);
-    connect(merge_menu_act_, &QAction::triggered, this, &MainWindow::merge_selected_papers);
-
-    delete_menu_act_ = file_menu_->addAction(QStringLiteral("Remove Selected from Database..."));
-    delete_menu_act_->setEnabled(false);
-    connect(delete_menu_act_, &QAction::triggered, this, &MainWindow::delete_selected_papers);
-
     QAction* close_tab_act = file_menu_->addAction(QStringLiteral("Close Current Tab"));
     close_tab_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
     connect(close_tab_act, &QAction::triggered, this, &MainWindow::close_current_tab);
 
     file_menu_->addSeparator();
 
-    QAction* reload_act = file_menu_->addAction(QStringLiteral("Reload Database"));
-    reload_act->setShortcuts(
-        {QKeySequence(QStringLiteral("Ctrl+R")), QKeySequence(Qt::Key_F5)});
-    connect(reload_act, &QAction::triggered, this, &MainWindow::reload_database);
-
-    file_menu_->addSeparator();
-
     QAction* quit_act = file_menu_->addAction(QStringLiteral("Quit"));
     quit_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quit_act, &QAction::triggered, this, &QWidget::close);
+
+    QMenu* library_menu = menuBar()->addMenu(QStringLiteral("&Library"));
+
+    QAction* import_activity_act = library_menu->addAction(QStringLiteral("Show Import Activity"));
+    import_activity_act->setToolTip(
+        QStringLiteral("Open the Import Activity drawer to view progress, enrich, or embed documents"));
+    connect(import_activity_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(0);
+        if (import_activity_ != nullptr) {
+            import_activity_->show_drawer();
+        }
+    });
+
+    library_menu->addSeparator();
+
+    QAction* enrich_pending_act = library_menu->addAction(QStringLiteral("Enrich Pending Documents"));
+    enrich_pending_act->setToolTip(
+        QStringLiteral("Run online metadata + reference enrichment on pending documents"));
+    connect(enrich_pending_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(0);
+        if (import_activity_ != nullptr) {
+            import_activity_->enrich_pending(false);
+        }
+    });
+
+    QAction* embed_pending_act = library_menu->addAction(QStringLiteral("Embed Pending Documents"));
+    embed_pending_act->setToolTip(
+        QStringLiteral("Generate embeddings for unembedded documents (uses paid API)"));
+    connect(embed_pending_act, &QAction::triggered, this, [this]() {
+        workspace_tabs_->setCurrentIndex(0);
+        if (import_activity_ != nullptr) {
+            import_activity_->embed_pending(false);
+        }
+    });
+
+    QAction* re_enrich_all_act = library_menu->addAction(QStringLiteral("Re-Enrich All Documents..."));
+    re_enrich_all_act->setToolTip(
+        QStringLiteral("Force re-enrichment of all documents (including already enriched)"));
+    connect(re_enrich_all_act, &QAction::triggered, this, [this]() {
+        if (import_activity_ == nullptr) {
+            return;
+        }
+        const auto choice = QMessageBox::question(
+            this, QStringLiteral("Re-Enrich All Documents"),
+            QStringLiteral("Re-run online metadata and reference enrichment on all documents in the "
+                           "library, including ones already enriched?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (choice == QMessageBox::Yes) {
+            workspace_tabs_->setCurrentIndex(0);
+            import_activity_->enrich_pending(true);
+        }
+    });
+
+    QAction* re_embed_all_act = library_menu->addAction(QStringLiteral("Re-Embed All Documents..."));
+    re_embed_all_act->setToolTip(
+        QStringLiteral("Force regenerating embeddings for all documents (uses paid API)"));
+    connect(re_embed_all_act, &QAction::triggered, this, [this]() {
+        if (import_activity_ == nullptr) {
+            return;
+        }
+        const auto choice = QMessageBox::question(
+            this, QStringLiteral("Re-Embed All Documents"),
+            QStringLiteral("Regenerate embeddings for all documents in the library?\n\n"
+                           "This calls your configured embedding API and incurs usage charges."),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (choice == QMessageBox::Yes) {
+            workspace_tabs_->setCurrentIndex(0);
+            import_activity_->embed_pending(true);
+        }
+    });
+
+    library_menu->addSeparator();
+
+    QAction* edit_doi_act =
+        library_menu->addAction(QStringLiteral("Lookup Metadata (DOI / arXiv)..."));
+    connect(edit_doi_act, &QAction::triggered, this,
+            [this]() { edit_doi_for_row(selected_row()); });
+
+    QAction* copy_bib_act = library_menu->addAction(QStringLiteral("Copy BibTeX Citation"));
+    copy_bib_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
+    connect(copy_bib_act, &QAction::triggered, this,
+            [this]() { copy_citation_for_current(CitationFormat::BibTeX); });
+
+    merge_menu_act_ = library_menu->addAction(QStringLiteral("Merge Selected Documents..."));
+    merge_menu_act_->setEnabled(false);
+    connect(merge_menu_act_, &QAction::triggered, this, &MainWindow::merge_selected_papers);
+
+    delete_menu_act_ = library_menu->addAction(QStringLiteral("Remove Selected from Database..."));
+    delete_menu_act_->setEnabled(false);
+    connect(delete_menu_act_, &QAction::triggered, this, &MainWindow::delete_selected_papers);
+
+    library_menu->addSeparator();
+
+    QAction* reload_act = library_menu->addAction(QStringLiteral("Reload Database"));
+    reload_act->setShortcuts(
+        {QKeySequence(QStringLiteral("Ctrl+R")), QKeySequence(Qt::Key_F5)});
+    connect(reload_act, &QAction::triggered, this, &MainWindow::reload_database);
 
     settings_menu_ = menuBar()->addMenu(QStringLiteral("&Settings"));
 
@@ -1363,6 +1467,131 @@ void MainWindow::changeEvent(QEvent* event) {
         update_window_controls();
     }
 }
+
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+#ifdef Q_OS_WIN
+    if (!win_frame_initialized_) {
+        win_frame_initialized_ = true;
+        apply_windows_frameless_style();
+    }
+#endif
+}
+
+#ifdef Q_OS_WIN
+void MainWindow::apply_windows_frameless_style() {
+    auto* hwnd = reinterpret_cast<HWND>(winId());
+    if (hwnd == nullptr) {
+        return;
+    }
+    LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU | WS_CAPTION;
+    ::SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    const MARGINS margins{0, 0, 1, 0};
+    ::DwmExtendFrameIntoClientArea(hwnd, &margins);
+    ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
+bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result) {
+    if (eventType == "windows_generic_MSG" && message != nullptr && result != nullptr) {
+        auto* msg = static_cast<MSG*>(message);
+        if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE) {
+            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam);
+            if (::IsZoomed(msg->hwnd) && !isFullScreen()) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                HMONITOR mon = ::MonitorFromWindow(msg->hwnd, MONITOR_DEFAULTTONEAREST);
+                if (mon != nullptr && ::GetMonitorInfoW(mon, &mi)) {
+                    params->rgrc[0] = mi.rcWork;
+                }
+            }
+            *result = 0;
+            return true;
+        }
+        if (msg->message == WM_GETMINMAXINFO) {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(msg->lParam);
+            if (!isFullScreen()) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                HMONITOR mon = ::MonitorFromWindow(msg->hwnd, MONITOR_DEFAULTTONEAREST);
+                if (mon != nullptr && ::GetMonitorInfoW(mon, &mi)) {
+                    mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                    mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                    mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                    mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                    *result = 0;
+                    return true;
+                }
+            }
+        }
+        if (msg->message == WM_NCHITTEST && !isFullScreen()) {
+            const int sx = GET_X_LPARAM(msg->lParam);
+            const int sy = GET_Y_LPARAM(msg->lParam);
+            RECT wr{};
+            if (::GetWindowRect(msg->hwnd, &wr)) {
+                const double dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
+                const int border = std::max(5, static_cast<int>(std::lround(6.0 * dpr)));
+                if (!::IsZoomed(msg->hwnd)) {
+                    const bool left = sx >= wr.left && sx < wr.left + border;
+                    const bool right = sx <= wr.right && sx > wr.right - border;
+                    const bool top = sy >= wr.top && sy < wr.top + border;
+                    const bool bottom = sy <= wr.bottom && sy > wr.bottom - border;
+                    if (top && left) {
+                        *result = HTTOPLEFT;
+                        return true;
+                    }
+                    if (top && right) {
+                        *result = HTTOPRIGHT;
+                        return true;
+                    }
+                    if (bottom && left) {
+                        *result = HTBOTTOMLEFT;
+                        return true;
+                    }
+                    if (bottom && right) {
+                        *result = HTBOTTOMRIGHT;
+                        return true;
+                    }
+                    if (left) {
+                        *result = HTLEFT;
+                        return true;
+                    }
+                    if (right) {
+                        *result = HTRIGHT;
+                        return true;
+                    }
+                    if (top) {
+                        *result = HTTOP;
+                        return true;
+                    }
+                    if (bottom) {
+                        *result = HTBOTTOM;
+                        return true;
+                    }
+                }
+                if (menuBar() != nullptr && menuBar()->isVisible()) {
+                    const QPoint win_local(static_cast<int>(std::lround((sx - wr.left) / dpr)),
+                                           static_cast<int>(std::lround((sy - wr.top) / dpr)));
+                    const QPoint mb_local = menuBar()->mapFrom(this, win_local);
+                    if (menuBar()->rect().contains(mb_local) &&
+                        menuBar()->actionAt(mb_local) == nullptr) {
+                        const QWidget* corner = menuBar()->cornerWidget(Qt::TopRightCorner);
+                        const bool in_corner =
+                            corner != nullptr && corner->isVisible() &&
+                            corner->geometry().contains(mb_local);
+                        if (!in_corner) {
+                            *result = HTCAPTION;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+#endif
 
 void MainWindow::mousePressEvent(QMouseEvent* event) {
     if (event != nullptr && event->button() == Qt::LeftButton && !isMaximized() &&
@@ -1554,6 +1783,11 @@ void MainWindow::refresh_theme_icons() {
         unresolved_btn_->setIcon(
             icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
     }
+    if (unembedded_btn_ != nullptr) {
+        const bool has_any = unembedded_btn_->isEnabled();
+        unembedded_btn_->setIcon(
+            icon(IconId::Sparkles, has_any ? t.accent : t.text_disabled, 14));
+    }
     if (relation_clear_btn_ != nullptr) {
         relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
     }
@@ -1695,6 +1929,9 @@ void MainWindow::apply_zoom(bool show_status) {
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setFont(zoomed);
     }
+    if (unembedded_btn_ != nullptr) {
+        unembedded_btn_->setFont(zoomed);
+    }
 
     const QFontMetrics fm(zoomed);
     const int ctrl_h = std::max(30, fm.height() + 14);
@@ -1707,6 +1944,9 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (unresolved_btn_ != nullptr) {
         unresolved_btn_->setFixedHeight(ctrl_h);
+    }
+    if (unembedded_btn_ != nullptr) {
+        unembedded_btn_->setFixedHeight(ctrl_h);
     }
     const int min_row_h = ThemeManager::instance().tokens().table_row_height;
     table_view_->verticalHeader()->setDefaultSectionSize(std::max(min_row_h, fm.height() + 14));
@@ -2700,8 +2940,10 @@ void MainWindow::sync_library_filter_to_map() {
     }
     const QString query = (search_edit_ != nullptr) ? search_edit_->text().trimmed() : QString();
     const bool unresolved_only = (unresolved_btn_ != nullptr) && unresolved_btn_->isChecked();
+    const bool unembedded_only = (unembedded_btn_ != nullptr) && unembedded_btn_->isChecked();
     const bool has_relation = (relation_mode_ != RelationMode::None);
-    const bool active = !query.isEmpty() || unresolved_only || has_relation || ai_search_mode_;
+    const bool active =
+        !query.isEmpty() || unresolved_only || unembedded_only || has_relation || ai_search_mode_;
     if (!active) {
         map_tab_->set_library_filter(false, {}, {});
         return;
@@ -2724,7 +2966,10 @@ void MainWindow::sync_library_filter_to_map() {
         parts.push_back(query);
     }
     if (unresolved_only) {
-        parts.push_back(QStringLiteral("Unresolved"));
+        parts.push_back(QStringLiteral("Needs Review"));
+    }
+    if (unembedded_only) {
+        parts.push_back(QStringLiteral("Needs Embed"));
     }
     map_tab_->set_library_filter(true, ids, parts.join(QStringLiteral(" · ")));
 }
@@ -2749,14 +2994,48 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             update_title_brand_geometry();
         } else if (event->type() == QEvent::MouseButtonPress) {
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
-            if (mouse_ev->button() == Qt::LeftButton &&
-                menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr) {
-                title_drag_pending_ = true;
-                title_drag_press_pos_ = mouse_ev->globalPosition().toPoint();
+            if (mouse_ev->button() == Qt::LeftButton) {
+                if (!isMaximized() && !isFullScreen()) {
+                    constexpr int kBorder = 5;
+                    const QPoint win_pos = menuBar()->mapTo(this, mouse_ev->position().toPoint());
+                    Qt::Edges edges;
+                    if (win_pos.x() <= kBorder) edges |= Qt::LeftEdge;
+                    if (win_pos.x() >= width() - kBorder) edges |= Qt::RightEdge;
+                    if (win_pos.y() <= kBorder) edges |= Qt::TopEdge;
+                    if (edges != Qt::Edges{} && windowHandle() != nullptr) {
+                        title_drag_pending_ = false;
+                        windowHandle()->startSystemResize(edges);
+                        return true;
+                    }
+                }
+                if (menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr) {
+                    title_drag_pending_ = true;
+                    title_drag_press_pos_ = mouse_ev->globalPosition().toPoint();
+                }
             }
         } else if (event->type() == QEvent::MouseMove) {
+            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+            if (!title_drag_pending_ && !isMaximized() && !isFullScreen()) {
+                constexpr int kBorder = 5;
+                const QPoint win_pos = menuBar()->mapTo(this, mouse_ev->position().toPoint());
+                const bool left = win_pos.x() <= kBorder;
+                const bool right = win_pos.x() >= width() - kBorder;
+                const bool top = win_pos.y() <= kBorder;
+                if (left && top) {
+                    menuBar()->setCursor(Qt::SizeFDiagCursor);
+                } else if (right && top) {
+                    menuBar()->setCursor(Qt::SizeBDiagCursor);
+                } else if (left || right) {
+                    menuBar()->setCursor(Qt::SizeHorCursor);
+                } else if (top) {
+                    menuBar()->setCursor(Qt::SizeVerCursor);
+                } else {
+                    menuBar()->unsetCursor();
+                }
+            } else if (!title_drag_pending_) {
+                menuBar()->unsetCursor();
+            }
             if (title_drag_pending_) {
-                const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
                 if ((mouse_ev->buttons() & Qt::LeftButton) == 0) {
                     title_drag_pending_ = false;
                 } else if ((mouse_ev->globalPosition().toPoint() - title_drag_press_pos_)
@@ -2919,20 +3198,37 @@ void MainWindow::refresh_unresolved_badge_count() {
             ++pending_count;
         }
     }
-    const bool has_any = (unresolved_count > 0 || pending_count > 0);
-    if (unresolved_count > 0) {
-        unresolved_btn_->setText(QStringLiteral("Unresolved (%1)").arg(unresolved_count));
+    const int total_review = unresolved_count + pending_count;
+    const bool has_any = (total_review > 0);
+    if (total_review > 0) {
+        unresolved_btn_->setText(QStringLiteral("Needs Review (%1)").arg(total_review));
     } else {
-        unresolved_btn_->setText(QStringLiteral("Unresolved"));
+        unresolved_btn_->setText(QStringLiteral("Needs Review"));
     }
     unresolved_btn_->setEnabled(has_any || unresolved_btn_->isChecked());
     const ThemeTokens& t = ThemeManager::instance().tokens();
     unresolved_btn_->setIcon(
         icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
     unresolved_btn_->setToolTip(
-        QStringLiteral("Filter to unresolved (%1) and pending (%2) documents — press F5 to refresh")
+        QStringLiteral("Filter to documents needing review: %1 unresolved, %2 pending enrichment — press F5 to refresh")
             .arg(unresolved_count)
             .arg(pending_count));
+
+    if (unembedded_btn_ != nullptr) {
+        const int unembedded_count = db_->count_unembedded_documents();
+        const bool has_unembedded = (unembedded_count > 0);
+        if (has_unembedded) {
+            unembedded_btn_->setText(QStringLiteral("Needs Embed (%1)").arg(unembedded_count));
+        } else {
+            unembedded_btn_->setText(QStringLiteral("Needs Embed"));
+        }
+        unembedded_btn_->setEnabled(has_unembedded || unembedded_btn_->isChecked());
+        unembedded_btn_->setIcon(
+            icon(IconId::Sparkles, has_unembedded ? t.accent : t.text_disabled, 14));
+        unembedded_btn_->setToolTip(
+            QStringLiteral("Filter to %1 document(s) without embeddings — press F5 to refresh")
+                .arg(unembedded_count));
+    }
 }
 
 void MainWindow::run_query(bool immediate_sync) {
@@ -2941,7 +3237,14 @@ void MainWindow::run_query(bool immediate_sync) {
     }
 
     const QString query_text = search_edit_->text();
-    const std::string query_utf8 = query_text.toUtf8().toStdString();
+    std::string query_utf8 = query_text.toUtf8().toStdString();
+    if (unembedded_btn_ != nullptr && unembedded_btn_->isChecked()) {
+        if (!query_utf8.empty()) {
+            query_utf8 = "(" + query_utf8 + ") is:unembedded";
+        } else {
+            query_utf8 = "is:unembedded";
+        }
+    }
     const std::uint64_t gen =
         search_gen_->fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -4555,9 +4858,16 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     QAction* cited_by_action =
         menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
+    QAction* enrich_doc_action = nullptr;
     QAction* mark_resolved_action = nullptr;
+    menu.addSeparator();
+    if (import_activity_ != nullptr) {
+        enrich_doc_action = menu.addAction(
+            paper_enrichment == EnrichmentStatus::Enriched
+                ? QStringLiteral("Re-Enrich Metadata && References")
+                : QStringLiteral("Enrich Metadata && References"));
+    }
     if (paper_enrichment != EnrichmentStatus::Enriched) {
-        menu.addSeparator();
         mark_resolved_action = menu.addAction(QStringLiteral("Mark as Resolved"));
     }
     menu.addSeparator();
@@ -4596,6 +4906,10 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         show_references_for_row(row);
     } else if (chosen == cited_by_action) {
         show_cited_by_for_row(row);
+    } else if (enrich_doc_action != nullptr && chosen == enrich_doc_action) {
+        if (import_activity_ != nullptr) {
+            import_activity_->enrich_document(paper_id, true);
+        }
     } else if (mark_resolved_action != nullptr && chosen == mark_resolved_action) {
         mark_documents_resolved({paper_id.toUtf8().toStdString()}, paper_id);
     } else if (chosen == delete_action) {

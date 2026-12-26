@@ -1126,26 +1126,26 @@ QCheckBox:disabled {
 /* Scrollbars */
 QScrollBar:vertical {
     background: transparent;
-    width: 6px;
-    margin: 2px 1px;
+    width: 12px;
+    margin: 2px 2px;
 }
 QScrollBar::handle:vertical {
     background: @scrollbar_handle@;
-    min-height: 28px;
-    border-radius: 3px;
+    min-height: 36px;
+    border-radius: 4px;
 }
 QScrollBar::handle:vertical:hover {
     background: @scrollbar_handle_hover@;
 }
 QScrollBar:horizontal {
     background: transparent;
-    height: 6px;
-    margin: 1px 2px;
+    height: 12px;
+    margin: 2px 2px;
 }
 QScrollBar::handle:horizontal {
     background: @scrollbar_handle@;
-    min-width: 28px;
-    border-radius: 3px;
+    min-width: 36px;
+    border-radius: 4px;
 }
 QScrollBar::handle:horizontal:hover {
     background: @scrollbar_handle_hover@;

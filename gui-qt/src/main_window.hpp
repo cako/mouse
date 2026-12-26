@@ -71,11 +71,15 @@ protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void moveEvent(QMoveEvent* event) override;
     void changeEvent(QEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
+#endif
 
 private slots:
     void run_query(bool immediate_sync = false);
@@ -109,6 +113,9 @@ private:
     void refresh_unresolved_badge_count();
     void update_window_controls();
     void update_title_brand_geometry();
+#ifdef Q_OS_WIN
+    void apply_windows_frameless_style();
+#endif
     void toggle_maximize();
     void toggle_fullscreen();
     void set_theme_id(const QString& theme_id);
@@ -260,6 +267,7 @@ private:
     SearchFilterPopover* filter_popover_ = nullptr;
     CompletionContext active_completion_ctx_;
     QToolButton* unresolved_btn_ = nullptr;
+    QToolButton* unembedded_btn_ = nullptr;
     QAction* merge_menu_act_ = nullptr;
     QAction* delete_menu_act_ = nullptr;
     QFrame* relation_banner_ = nullptr;
@@ -274,6 +282,9 @@ private:
     QToolButton* win_max_btn_ = nullptr;
     bool title_drag_pending_ = false;
     QPoint title_drag_press_pos_;
+#ifdef Q_OS_WIN
+    bool win_frame_initialized_ = false;
+#endif
     QAction* fullscreen_act_ = nullptr;
     QAction* search_icon_action_ = nullptr;
     QMainWindow* library_dock_host_ = nullptr;

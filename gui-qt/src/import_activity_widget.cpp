@@ -119,11 +119,11 @@ void ImportActivityWidget::setup_ui() {
 
     enrich_btn_ = new QPushButton(QStringLiteral("Enrich Pending"), this);
     enrich_btn_->setToolTip(QStringLiteral("Run online metadata + reference enrichment on pending documents"));
-    connect(enrich_btn_, &QPushButton::clicked, this, &ImportActivityWidget::enrich_pending);
+    connect(enrich_btn_, &QPushButton::clicked, this, [this]() { enrich_pending(false); });
 
     embed_btn_ = new QPushButton(QStringLiteral("Embed Pending"), this);
     embed_btn_->setToolTip(QStringLiteral("Generate embeddings for unembedded documents (uses paid API)"));
-    connect(embed_btn_, &QPushButton::clicked, this, &ImportActivityWidget::embed_pending);
+    connect(embed_btn_, &QPushButton::clicked, this, [this]() { embed_pending(false); });
 
     clean_dups_btn_ = new QPushButton(QStringLiteral("Clean Duplicates"), this);
     clean_dups_btn_->setToolTip(
@@ -342,25 +342,68 @@ void ImportActivityWidget::add_by_identifier(const QString& query) {
     start_cli(args, QStringLiteral("Looking up %1…").arg(trimmed), /*quiet=*/false);
 }
 
-void ImportActivityWidget::enrich_pending() {
+void ImportActivityWidget::enrich_pending(bool force) {
     QStringList args = {
         QStringLiteral("enrich"),
         QStringLiteral("--references"),
     };
+    if (force) {
+        args << QStringLiteral("--force");
+    }
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args, QStringLiteral("Enriching"), QStringLiteral("Enriching pending documents…"));
+    start_bg_cli(args,
+                 force ? QStringLiteral("Re-enriching") : QStringLiteral("Enriching"),
+                 force ? QStringLiteral("Re-enriching all documents…")
+                       : QStringLiteral("Enriching pending documents…"));
 }
 
-void ImportActivityWidget::embed_pending() {
+void ImportActivityWidget::enrich_document(const QString& doc_id, bool force) {
+    const QString trimmed = doc_id.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QStringList args = {
+        QStringLiteral("enrich"),
+        QStringLiteral("--references"),
+        QStringLiteral("--id"),
+        trimmed,
+    };
+    if (force) {
+        args << QStringLiteral("--force");
+    }
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    start_bg_cli(args,
+                 force ? QStringLiteral("Re-enriching document")
+                       : QStringLiteral("Enriching document"),
+                 QStringLiteral("Enriching document metadata and references…"));
+}
+
+void ImportActivityWidget::embed_pending(bool force) {
     QStringList args = {
         QStringLiteral("embed"),
     };
+    if (force) {
+        args << QStringLiteral("--force");
+    }
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args, QStringLiteral("Embedding"), QStringLiteral("Embedding pending documents…"));
+    start_bg_cli(args,
+                 force ? QStringLiteral("Re-embedding") : QStringLiteral("Embedding"),
+                 force ? QStringLiteral("Re-embedding all documents…")
+                       : QStringLiteral("Embedding pending documents…"));
+}
+
+void ImportActivityWidget::show_drawer() {
+    refresh_action_states();
+    if (status_pill_ != nullptr) {
+        status_pill_->setVisible(true);
+    }
+    setVisible(true);
 }
 
 void ImportActivityWidget::reload_inbox_watcher() {
@@ -878,9 +921,33 @@ void ImportActivityWidget::update_summary_pill() {
             header_label_->setText(QStringLiteral("Import Activity — %1").arg(bg_text));
             return;
         }
+        if (running_) {
+            if (status_pill_ != nullptr) {
+                status_pill_->setVisible(true);
+                status_pill_->setText(QStringLiteral("Working…"));
+            }
+            header_label_->setText(QStringLiteral("Import Activity"));
+            return;
+        }
+        QStringList pending_parts;
+        if (pending_enrich_count_ > 0) {
+            pending_parts << QStringLiteral("%1 to enrich").arg(pending_enrich_count_);
+        }
+        if (pending_embed_count_ > 0 && has_embedding_key_) {
+            pending_parts << QStringLiteral("%1 to embed").arg(pending_embed_count_);
+        }
+        if (!pending_parts.isEmpty()) {
+            const QString pending_text = pending_parts.join(QStringLiteral(" · "));
+            if (status_pill_ != nullptr) {
+                status_pill_->setVisible(true);
+                status_pill_->setText(pending_text);
+            }
+            header_label_->setText(QStringLiteral("Import Activity — %1").arg(pending_text));
+            return;
+        }
         if (status_pill_ != nullptr) {
-            status_pill_->setVisible(running_);
-            status_pill_->setText(running_ ? QStringLiteral("Working…") : QString{});
+            status_pill_->setVisible(isVisible());
+            status_pill_->setText(QStringLiteral("Import Activity"));
         }
         header_label_->setText(QStringLiteral("Import Activity"));
         return;
@@ -1061,6 +1128,7 @@ void ImportActivityWidget::set_action_states(int pending_enrich_count,
     pending_embed_count_ = std::max(0, pending_embed_count);
     has_embedding_key_ = has_embedding_key;
     update_action_buttons();
+    update_summary_pill();
 }
 
 void ImportActivityWidget::update_action_buttons() {
@@ -1097,6 +1165,9 @@ void ImportActivityWidget::update_action_buttons() {
 }
 
 void ImportActivityWidget::toggle_drawer() {
+    if (!isVisible()) {
+        refresh_action_states();
+    }
     setVisible(!isVisible());
 }
 

@@ -188,6 +188,9 @@ public:
     /// Attaches cached enrichment statuses to `papers` if the cache is populated.
     void attach_enrichment_status(std::vector<Paper>& papers) const;
 
+    /// Returns the number of documents lacking any embedding vector.
+    [[nodiscard]] int count_unembedded_documents() const;
+
     /// Parses optional inline prefixes (`author:`, `title:`, `abstract:`, `abs:`, `text:`).
     [[nodiscard]] static ParsedSearch parse_search_input(std::string_view raw_input,
                                                          SearchField default_fields) noexcept;

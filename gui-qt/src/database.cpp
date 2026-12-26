@@ -853,6 +853,38 @@ void Database::attach_enrichment_status(std::vector<Paper>& papers) const {
     }
 }
 
+int Database::count_unembedded_documents() const {
+    if (!db_) {
+        return 0;
+    }
+    std::string sql = "SELECT COUNT(*) FROM documents d";
+    if (caps_.has_document_chunks || caps_.has_document_embeddings) {
+        sql.append(" WHERE NOT (");
+        bool added = false;
+        if (caps_.has_document_chunks) {
+            sql.append("EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)");
+            added = true;
+        }
+        if (caps_.has_document_embeddings) {
+            if (added) {
+                sql.append(" OR ");
+            }
+            sql.append(
+                "EXISTS (SELECT 1 FROM document_embeddings e WHERE e.document_id = d.id)");
+        }
+        sql.push_back(')');
+    }
+    sqlite3_stmt* raw_stmt = nullptr;
+    if (sqlite3_prepare_v2(db_.get(), sql.c_str(), -1, &raw_stmt, nullptr) != SQLITE_OK) {
+        return 0;
+    }
+    StmtPtr stmt(raw_stmt);
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        return sqlite3_column_int(stmt.get(), 0);
+    }
+    return 0;
+}
+
 ParsedSearch Database::parse_search_input(std::string_view raw_input,
                                           SearchField default_fields) noexcept {
     const std::string_view trimmed = trim_leading_ascii_space(raw_input);
@@ -1435,7 +1467,7 @@ void compile_predicate_sql(const QueryPredicate& pred,
                 } else {
                     sql.push_back('0');
                 }
-            } else if (v == "embeddings" || v == "emb") {
+            } else if (v == "embedding" || v == "embeddings" || v == "emb") {
                 if (!caps.has_document_chunks && !caps.has_document_embeddings) {
                     sql.push_back('0');
                 } else {
@@ -1477,6 +1509,31 @@ void compile_predicate_sql(const QueryPredicate& pred,
 
         case QualifierKind::Is: {
             const std::string v = to_lower_ascii(pred.value);
+            if (v == "embedded" || v == "unembedded") {
+                if (!caps.has_document_chunks && !caps.has_document_embeddings) {
+                    sql.push_back(v == "unembedded" ? '1' : '0');
+                    return;
+                }
+                if (v == "unembedded") {
+                    sql.append("NOT ");
+                }
+                sql.push_back('(');
+                bool added = false;
+                if (caps.has_document_chunks) {
+                    sql.append(
+                        "EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)");
+                    added = true;
+                }
+                if (caps.has_document_embeddings) {
+                    if (added) {
+                        sql.append(" OR ");
+                    }
+                    sql.append(
+                        "EXISTS (SELECT 1 FROM document_embeddings e WHERE e.document_id = d.id)");
+                }
+                sql.push_back(')');
+                return;
+            }
             if (!caps.has_enrichment_cols) {
                 sql.push_back(v == "enriched" ? '1' : '0');
                 return;

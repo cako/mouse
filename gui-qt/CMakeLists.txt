@@ -160,6 +160,7 @@ add_executable(mouse-qt
 )
 if(WIN32)
     target_sources(mouse-qt PRIVATE resources/mouse.rc)
+    target_link_libraries(mouse-qt PRIVATE user32 dwmapi)
 endif()
 target_link_libraries(mouse-qt PRIVATE mouse_qt_style Qt6::Network)
 if(MOUSE_FOUND_MUPDF)

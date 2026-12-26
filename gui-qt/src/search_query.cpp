@@ -95,17 +95,18 @@ constexpr std::array<QualifierAlias, 27> kQualifierAliases{{
 
 [[nodiscard]] bool is_valid_has_value(std::string_view val) {
     const std::string lower = to_ascii_lower(trim_ascii(val));
-    static constexpr std::array<std::string_view, 14> kAllowed{{
+    static constexpr std::array<std::string_view, 15> kAllowed{{
         "pdf", "abstract", "abs", "text", "fulltext", "tex", "doi", "arxiv",
-        "embeddings", "emb", "refs", "references", "citations", "cited",
+        "embedding", "embeddings", "emb", "refs", "references", "citations", "cited",
     }};
     return std::ranges::find(kAllowed, lower) != kAllowed.end();
 }
 
 [[nodiscard]] bool is_valid_is_value(std::string_view val) {
     const std::string lower = to_ascii_lower(trim_ascii(val));
-    static constexpr std::array<std::string_view, 5> kAllowed{{
+    static constexpr std::array<std::string_view, 7> kAllowed{{
         "enriched", "unresolved", "pending", "needs-review", "review",
+        "embedded", "unembedded",
     }};
     return std::ranges::find(kAllowed, lower) != kAllowed.end();
 }
