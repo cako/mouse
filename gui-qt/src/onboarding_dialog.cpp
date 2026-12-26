@@ -56,8 +56,8 @@ constexpr std::array<const char*, 3> kSlideDescriptions = {
     "• <b>AI Free-Text Search:</b> ask natural-language questions grounded directly in your own papers."
     "</div>",
     "<div style='line-height:150%;'>"
-    "• <b>Native PDF &amp; DjVu viewer</b> with multi-tab reading and automatic reading-position sync.<br/>"
-    "• <b>Smart theming:</b> Normal, Sepia, Dark, and Dark Sepia reading modes plus collapsible document outlines.<br/>"
+    "• <b>Native PDF &amp; DjVu viewer</b> with multi-tab reading, exact scroll-position sync, and multi-column mode.<br/>"
+    "• <b>Smart theming:</b> Normal, Sepia, Dark, Dark Sepia, and Duotone modes plus collapsible document outlines.<br/>"
     "• <b>Fast navigation:</b> smooth high-DPI rendering, zoom presets, and click-to-jump references."
     "</div>",
     "<div style='line-height:150%;'>"
