@@ -79,6 +79,10 @@ QString SettingsDialog::search_resolver() const {
                : QString::fromLatin1(AppSettings::kDefaultSearchResolver);
 }
 
+bool SettingsDialog::resolve_non_pdf_on_double_click() const {
+    return resolve_non_pdf_check_ == nullptr || resolve_non_pdf_check_->isChecked();
+}
+
 void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -314,6 +318,17 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
         }
     });
     form->addRow(QStringLiteral("PDF Reading Tone:"), color_mode_combo_);
+
+    resolve_non_pdf_check_ = new QCheckBox(
+        QStringLiteral("Open non-PDF items in browser on double-click"), page);
+    resolve_non_pdf_check_->setChecked(current_settings.resolve_non_pdf_on_double_click);
+    resolve_non_pdf_check_->setToolTip(
+        QStringLiteral("When double-clicking a metadata-only paper or unresolved reference "
+                       "without a local file, resolve it in your browser "
+                       "(DOI, arXiv, ISBN, or fallback search)."));
+    connect(resolve_non_pdf_check_, &QCheckBox::toggled, this,
+            &SettingsDialog::resolve_non_pdf_on_double_click_changed);
+    form->addRow(QString(), resolve_non_pdf_check_);
 
     auto* resolver_row = new QHBoxLayout();
     doi_resolver_edit_ = new QLineEdit(page);

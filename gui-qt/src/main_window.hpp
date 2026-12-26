@@ -130,6 +130,7 @@ private:
     void set_doi_resolver(const QString& resolver);
     void set_isbn_resolver(const QString& resolver);
     void set_search_resolver(const QString& resolver);
+    void set_resolve_non_pdf_on_double_click(bool enabled);
     void set_zoom_level(int level, bool show_status);
     void adjust_zoom(int delta_steps);
     void reset_zoom();

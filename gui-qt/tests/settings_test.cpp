@@ -33,6 +33,7 @@ void test_factory_defaults() {
     const mouse::AppSettings defaults;
     assert(defaults.theme == mouse::ThemeMode::System);
     assert(defaults.doi_resolver == QStringLiteral("https://dx.doi.org/"));
+    assert(defaults.resolve_non_pdf_on_double_click);
     assert(defaults.pdf_open_mode == mouse::PdfOpenMode::InApp);
     assert(defaults.pdf_color_mode == mouse::PdfColorMode::Auto);
     assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
@@ -58,6 +59,7 @@ void test_round_trip_and_clamping() {
     s.theme = mouse::ThemeMode::Dark;
     s.theme_id = QStringLiteral("warm_dark");
     s.doi_resolver = QStringLiteral("doi.org");
+    s.resolve_non_pdf_on_double_click = false;
     s.pdf_open_mode = mouse::PdfOpenMode::External;
     s.pdf_color_mode = mouse::PdfColorMode::Sepia;
     s.pdf_outline_visible = true;
@@ -79,6 +81,7 @@ void test_round_trip_and_clamping() {
     assert(loaded.theme == mouse::ThemeMode::Dark);
     assert(loaded.theme_id == QStringLiteral("warm_dark"));
     assert(loaded.doi_resolver == QStringLiteral("https://doi.org/"));
+    assert(!loaded.resolve_non_pdf_on_double_click);
     assert(loaded.pdf_open_mode == mouse::PdfOpenMode::External);
     assert(loaded.pdf_color_mode == mouse::PdfColorMode::Sepia);
     assert(loaded.pdf_outline_visible);
@@ -123,6 +126,7 @@ void test_round_trip_and_clamping() {
     assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitWidth);
 
     s.theme = mouse::ThemeMode::Light;
+    s.resolve_non_pdf_on_double_click = true;
     s.pdf_open_mode = mouse::PdfOpenMode::InApp;
     s.pdf_zoom_mode = mouse::PdfZoomMode::FitWidth;
     s.pdf_content_centering = true;
@@ -131,6 +135,7 @@ void test_round_trip_and_clamping() {
     assert(mouse::save_settings(cfg_path, s));
     const auto clamped_high = mouse::load_settings(cfg_path);
     assert(clamped_high.theme == mouse::ThemeMode::Light);
+    assert(clamped_high.resolve_non_pdf_on_double_click);
     assert(clamped_high.pdf_open_mode == mouse::PdfOpenMode::InApp);
     assert(clamped_high.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
     assert(clamped_high.pdf_content_centering);

@@ -525,6 +525,11 @@ void PaperReferencesWidget::activate_item(QTreeWidgetItem* item) {
         emit select_paper_requested(ref->resolved_document_id);
         return;
     }
+    if (!resolve_non_pdf_on_double_click_) {
+        emit status_message(
+            QStringLiteral("Reference is not in library (double-click lookup disabled)."));
+        return;
+    }
     const QString ref_doi = effective_ref_doi(*ref);
     if (!ref_doi.isEmpty()) {
         QDesktopServices::openUrl(QUrl(resolve_doi_url(ref_doi, doi_resolver_)));
@@ -641,6 +646,10 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
 
 void PaperReferencesWidget::set_doi_resolver(const QString& resolver) {
     doi_resolver_ = normalize_doi_resolver(resolver);
+}
+
+void PaperReferencesWidget::set_resolve_non_pdf_on_double_click(bool enabled) {
+    resolve_non_pdf_on_double_click_ = enabled;
 }
 
 void PaperReferencesWidget::apply_font(const QFont& base_font) {

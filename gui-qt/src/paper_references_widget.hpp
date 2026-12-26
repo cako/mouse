@@ -35,6 +35,7 @@ public:
 
     void set_database_path(std::filesystem::path db_path);
     void set_doi_resolver(const QString& resolver);
+    void set_resolve_non_pdf_on_double_click(bool enabled);
     void set_references(std::vector<PaperReference> refs);
     void clear();
     void apply_font(const QFont& base_font);
@@ -78,6 +79,7 @@ private:
 
     std::filesystem::path db_path_;
     QString doi_resolver_;
+    bool resolve_non_pdf_on_double_click_ = true;
     std::vector<PaperReference> references_;
     std::vector<QString> pending_crossref_dois_;
     QSet<QString> attempted_dois_;

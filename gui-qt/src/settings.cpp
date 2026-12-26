@@ -320,6 +320,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
         settings.search_resolver =
             normalize_search_resolver(obj.value(QStringLiteral("search_resolver")).toString());
     }
+    if (obj.value(QStringLiteral("resolve_non_pdf_on_double_click")).isBool()) {
+        settings.resolve_non_pdf_on_double_click =
+            obj.value(QStringLiteral("resolve_non_pdf_on_double_click")).toBool();
+    }
     if (obj.contains(QStringLiteral("pdf_open_mode")) &&
         obj.value(QStringLiteral("pdf_open_mode")).isString()) {
         settings.pdf_open_mode =
@@ -503,6 +507,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     obj.insert(QStringLiteral("isbn_resolver"), normalize_isbn_resolver(settings.isbn_resolver));
     obj.insert(QStringLiteral("search_resolver"),
                normalize_search_resolver(settings.search_resolver));
+    obj.insert(QStringLiteral("resolve_non_pdf_on_double_click"),
+               settings.resolve_non_pdf_on_double_click);
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
     obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);

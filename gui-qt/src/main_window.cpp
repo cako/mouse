@@ -869,6 +869,8 @@ void MainWindow::setup_ui() {
     references_widget_ = new PaperReferencesWidget(inspector_tabs_);
     references_widget_->set_database_path(db_path_);
     references_widget_->set_doi_resolver(settings_.doi_resolver);
+    references_widget_->set_resolve_non_pdf_on_double_click(
+        settings_.resolve_non_pdf_on_double_click);
     inspector_tabs_->addTab(details_widget_, QStringLiteral("Details"));
     inspector_tabs_->addTab(references_widget_, QStringLiteral("References"));
     inspector_dock_->setWidget(inspector_tabs_);
@@ -4154,6 +4156,12 @@ void MainWindow::open_paper_row(int row) {
     }
     const QString resolved = expand_home_path(paper->file_path);
     if (resolved.isEmpty()) {
+        if (!settings_.resolve_non_pdf_on_double_click) {
+            statusBar()->showMessage(
+                QStringLiteral("No PDF attached (opening non-PDF items on double-click is disabled)."),
+                4000);
+            return;
+        }
         // Metadata-only entry: fall back to DOI -> arXiv -> ISBN in browser, matching References.
         QString doi;
         QString arxiv_id;
@@ -5235,6 +5243,14 @@ void MainWindow::set_search_resolver(const QString& resolver) {
     persist_settings();
 }
 
+void MainWindow::set_resolve_non_pdf_on_double_click(bool enabled) {
+    settings_.resolve_non_pdf_on_double_click = enabled;
+    if (references_widget_ != nullptr) {
+        references_widget_->set_resolve_non_pdf_on_double_click(enabled);
+    }
+    persist_settings();
+}
+
 void MainWindow::open_settings_dialog() {
     const QString prev_theme_id = settings_.theme_id;
     const int prev_zoom_level = settings_.zoom_level;
@@ -5243,6 +5259,7 @@ void MainWindow::open_settings_dialog() {
     const QString prev_doi_resolver = settings_.doi_resolver;
     const QString prev_isbn_resolver = settings_.isbn_resolver;
     const QString prev_search_resolver = settings_.search_resolver;
+    const bool prev_resolve_non_pdf_on_double_click = settings_.resolve_non_pdf_on_double_click;
 
     SettingsDialog dialog(settings_, this);
     dialog.apply_ui_font(font());
@@ -5266,10 +5283,13 @@ void MainWindow::open_settings_dialog() {
     connect(&dialog, &SettingsDialog::isbn_resolver_changed, this, &MainWindow::set_isbn_resolver);
     connect(&dialog, &SettingsDialog::search_resolver_changed, this,
             &MainWindow::set_search_resolver);
+    connect(&dialog, &SettingsDialog::resolve_non_pdf_on_double_click_changed, this,
+            &MainWindow::set_resolve_non_pdf_on_double_click);
     if (dialog.exec() == QDialog::Accepted) {
         set_doi_resolver(dialog.doi_resolver());
         set_isbn_resolver(dialog.isbn_resolver());
         set_search_resolver(dialog.search_resolver());
+        set_resolve_non_pdf_on_double_click(dialog.resolve_non_pdf_on_double_click());
         if (import_activity_ != nullptr) {
             import_activity_->reload_inbox_watcher();
             import_activity_->refresh_action_states();
@@ -5296,6 +5316,9 @@ void MainWindow::open_settings_dialog() {
         }
         if (settings_.search_resolver != prev_search_resolver) {
             set_search_resolver(prev_search_resolver);
+        }
+        if (settings_.resolve_non_pdf_on_double_click != prev_resolve_non_pdf_on_double_click) {
+            set_resolve_non_pdf_on_double_click(prev_resolve_non_pdf_on_double_click);
         }
     }
 }

@@ -35,6 +35,7 @@ public:
     [[nodiscard]] QString doi_resolver() const;
     [[nodiscard]] QString isbn_resolver() const;
     [[nodiscard]] QString search_resolver() const;
+    [[nodiscard]] bool resolve_non_pdf_on_double_click() const;
     void apply_ui_font(const QFont& base_font);
 
 signals:
@@ -46,6 +47,7 @@ signals:
     void doi_resolver_changed(const QString& resolver);
     void isbn_resolver_changed(const QString& resolver);
     void search_resolver_changed(const QString& resolver);
+    void resolve_non_pdf_on_double_click_changed(bool enabled);
 
 private:
     void setup_ui(const AppSettings& current_settings);
@@ -78,6 +80,7 @@ private:
     QLineEdit* doi_resolver_edit_ = nullptr;
     QLineEdit* isbn_resolver_edit_ = nullptr;
     QLineEdit* search_resolver_edit_ = nullptr;
+    QCheckBox* resolve_non_pdf_check_ = nullptr;
     ApiKeysDialog* api_keys_widget_ = nullptr;
 };
 

@@ -76,6 +76,7 @@ struct AppSettings {
     QString doi_resolver = QString::fromLatin1(kDefaultDoiResolver);
     QString isbn_resolver = QString::fromLatin1(kDefaultIsbnResolver);
     QString search_resolver = QString::fromLatin1(kDefaultSearchResolver);
+    bool resolve_non_pdf_on_double_click = true;
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Auto;
     bool pdf_outline_visible = false;
