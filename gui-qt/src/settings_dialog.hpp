@@ -36,6 +36,7 @@ public:
     [[nodiscard]] QString isbn_resolver() const;
     [[nodiscard]] QString search_resolver() const;
     [[nodiscard]] bool resolve_non_pdf_on_double_click() const;
+    [[nodiscard]] bool pdf_auto_detect_columns() const;
     void apply_ui_font(const QFont& base_font);
 
 signals:
@@ -44,6 +45,7 @@ signals:
     void zoom_level_changed(int level);
     void pdf_open_mode_changed(PdfOpenMode mode);
     void pdf_color_mode_changed(PdfColorMode mode);
+    void pdf_auto_detect_columns_changed(bool enabled);
     void doi_resolver_changed(const QString& resolver);
     void isbn_resolver_changed(const QString& resolver);
     void search_resolver_changed(const QString& resolver);
@@ -77,6 +79,7 @@ private:
     QSpinBox* zoom_spin_ = nullptr;
     QComboBox* open_mode_combo_ = nullptr;
     QComboBox* color_mode_combo_ = nullptr;
+    QCheckBox* auto_detect_columns_check_ = nullptr;
     QLineEdit* doi_resolver_edit_ = nullptr;
     QLineEdit* isbn_resolver_edit_ = nullptr;
     QLineEdit* search_resolver_edit_ = nullptr;

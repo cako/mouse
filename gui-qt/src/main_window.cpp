@@ -2739,7 +2739,7 @@ void MainWindow::dropEvent(QDropEvent* event) {
 
 void MainWindow::open_file_dialog() {
     const QStringList files = QFileDialog::getOpenFileNames(
-        this, QStringLiteral("Open File (Without Importing)"), QString(),
+        nullptr, QStringLiteral("Open File (Without Importing)"), QString(),
         QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
     for (int i = 0; i < files.size(); ++i) {
         open_standalone_file(files.at(i), /*switch_to_tab=*/(i == 0));
@@ -2762,7 +2762,7 @@ void MainWindow::open_standalone_file(const QString& file_path, bool switch_to_t
 
 void MainWindow::import_pdfs_dialog() {
     const QStringList files = QFileDialog::getOpenFileNames(
-        this, QStringLiteral("Import File(s) (Copy to Library)"), QString(),
+        nullptr, QStringLiteral("Import File(s) (Copy to Library)"), QString(),
         QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
     if (!files.isEmpty() && import_activity_ != nullptr) {
         import_activity_->import_paths(files, /*move_files=*/false);
@@ -2771,7 +2771,7 @@ void MainWindow::import_pdfs_dialog() {
 
 void MainWindow::import_folder_dialog() {
     const QString dir = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Import Folder (Copy to Library)"));
+        nullptr, QStringLiteral("Import Folder (Copy to Library)"));
     if (!dir.isEmpty() && import_activity_ != nullptr) {
         import_activity_->import_paths({dir}, /*move_files=*/false);
     }
@@ -2840,7 +2840,7 @@ void MainWindow::import_bibtex_dialog() {
                                       ? QDir::homePath()
                                       : QFileInfo(path_edit->text()).absolutePath();
         const QString chosen = QFileDialog::getOpenFileName(
-            &dialog, QStringLiteral("Select BibTeX File"), start_dir,
+            nullptr, QStringLiteral("Select BibTeX File"), start_dir,
             QStringLiteral("BibTeX Files (*.bib);;All Files (*)"));
         if (!chosen.isEmpty()) {
             path_edit->setText(chosen);
@@ -2886,7 +2886,7 @@ void MainWindow::attach_or_relocate_file_for_row(int row, bool relocate_mode) {
     const QString title = relocate_mode ? QStringLiteral("Relocate Missing File")
                                         : QStringLiteral("Attach PDF / DjVu");
     const QString chosen = QFileDialog::getOpenFileName(
-        this, title, QString(), QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
+        nullptr, title, QString(), QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
     if (chosen.isEmpty()) {
         return;
     }
@@ -4283,7 +4283,7 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         std::nullopt,
         std::nullopt,
     };
-    bool auto_detect_columns = true;
+    bool auto_detect_columns = settings_.pdf_auto_detect_columns;
     if (const auto it = settings_.pdf_positions.find(doc_id.toUtf8().toStdString());
         it != settings_.pdf_positions.end()) {
         saved_state.page = it->second.page;
@@ -5284,11 +5284,17 @@ void MainWindow::set_resolve_non_pdf_on_double_click(bool enabled) {
     persist_settings();
 }
 
+void MainWindow::set_pdf_auto_detect_columns(bool enabled) {
+    settings_.pdf_auto_detect_columns = enabled;
+    persist_settings();
+}
+
 void MainWindow::open_settings_dialog() {
     const QString prev_theme_id = settings_.theme_id;
     const int prev_zoom_level = settings_.zoom_level;
     const PdfOpenMode prev_pdf_open_mode = settings_.pdf_open_mode;
     const PdfColorMode prev_pdf_color_mode = settings_.pdf_color_mode;
+    const bool prev_pdf_auto_detect_columns = settings_.pdf_auto_detect_columns;
     const QString prev_doi_resolver = settings_.doi_resolver;
     const QString prev_isbn_resolver = settings_.isbn_resolver;
     const QString prev_search_resolver = settings_.search_resolver;
@@ -5312,6 +5318,8 @@ void MainWindow::open_settings_dialog() {
     connect(&dialog, &SettingsDialog::pdf_open_mode_changed, this, &MainWindow::set_pdf_open_mode);
     connect(&dialog, &SettingsDialog::pdf_color_mode_changed, this,
             [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });
+    connect(&dialog, &SettingsDialog::pdf_auto_detect_columns_changed, this,
+            &MainWindow::set_pdf_auto_detect_columns);
     connect(&dialog, &SettingsDialog::doi_resolver_changed, this, &MainWindow::set_doi_resolver);
     connect(&dialog, &SettingsDialog::isbn_resolver_changed, this, &MainWindow::set_isbn_resolver);
     connect(&dialog, &SettingsDialog::search_resolver_changed, this,
@@ -5323,6 +5331,7 @@ void MainWindow::open_settings_dialog() {
         set_isbn_resolver(dialog.isbn_resolver());
         set_search_resolver(dialog.search_resolver());
         set_resolve_non_pdf_on_double_click(dialog.resolve_non_pdf_on_double_click());
+        set_pdf_auto_detect_columns(dialog.pdf_auto_detect_columns());
         if (import_activity_ != nullptr) {
             import_activity_->reload_inbox_watcher();
             import_activity_->refresh_action_states();
@@ -5340,6 +5349,9 @@ void MainWindow::open_settings_dialog() {
         }
         if (settings_.pdf_color_mode != prev_pdf_color_mode) {
             set_pdf_color_mode(prev_pdf_color_mode, false);
+        }
+        if (settings_.pdf_auto_detect_columns != prev_pdf_auto_detect_columns) {
+            set_pdf_auto_detect_columns(prev_pdf_auto_detect_columns);
         }
         if (settings_.doi_resolver != prev_doi_resolver) {
             set_doi_resolver(prev_doi_resolver);

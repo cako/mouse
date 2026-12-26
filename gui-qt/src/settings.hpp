@@ -83,6 +83,7 @@ struct AppSettings {
     PdfZoomMode pdf_zoom_mode = PdfZoomMode::FitWidth;
     double pdf_zoom_factor = 1.0;
     bool pdf_content_centering = true;
+    bool pdf_auto_detect_columns = true;
     int zoom_level = kFactoryZoomLevel;
     WindowGeometry window;
     std::vector<int> column_widths;

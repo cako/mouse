@@ -39,6 +39,7 @@ void test_factory_defaults() {
     assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
     assert(defaults.pdf_zoom_factor == 1.0);
     assert(defaults.pdf_content_centering);
+    assert(defaults.pdf_auto_detect_columns);
     assert(defaults.zoom_level == 0);
     assert(mouse::AppSettings::kFactoryZoomLevel == 0);
 }
@@ -66,6 +67,7 @@ void test_round_trip_and_clamping() {
     s.pdf_zoom_mode = mouse::PdfZoomMode::Custom;
     s.pdf_zoom_factor = 1.65;
     s.pdf_content_centering = false;
+    s.pdf_auto_detect_columns = false;
     s.zoom_level = 3;
     s.pdf_positions["doc_a"] = mouse::PdfReadingState{
         12, mouse::PdfZoomMode::FitWidth, 1.45, true, false, 0.375, 0.125};
@@ -88,6 +90,7 @@ void test_round_trip_and_clamping() {
     assert(loaded.pdf_zoom_mode == mouse::PdfZoomMode::Custom);
     assert(loaded.pdf_zoom_factor > 1.64 && loaded.pdf_zoom_factor < 1.66);
     assert(!loaded.pdf_content_centering);
+    assert(!loaded.pdf_auto_detect_columns);
     assert(loaded.zoom_level == 3);
     assert(loaded.pdf_positions.at("doc_a").page == 12);
     assert(loaded.pdf_positions.at("doc_a").zoom_mode == mouse::PdfZoomMode::FitWidth);
@@ -130,6 +133,7 @@ void test_round_trip_and_clamping() {
     s.pdf_open_mode = mouse::PdfOpenMode::InApp;
     s.pdf_zoom_mode = mouse::PdfZoomMode::FitWidth;
     s.pdf_content_centering = true;
+    s.pdf_auto_detect_columns = true;
     s.pdf_zoom_factor = 9.5;
     s.zoom_level = 999;
     assert(mouse::save_settings(cfg_path, s));
@@ -139,6 +143,7 @@ void test_round_trip_and_clamping() {
     assert(clamped_high.pdf_open_mode == mouse::PdfOpenMode::InApp);
     assert(clamped_high.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
     assert(clamped_high.pdf_content_centering);
+    assert(clamped_high.pdf_auto_detect_columns);
     assert(clamped_high.pdf_zoom_factor == 4.0);
     assert(clamped_high.zoom_level == mouse::AppSettings::kMaxZoomLevel);
 

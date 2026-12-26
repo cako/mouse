@@ -348,6 +348,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
     if (obj.value(QStringLiteral("pdf_content_centering")).isBool()) {
         settings.pdf_content_centering = obj.value(QStringLiteral("pdf_content_centering")).toBool();
     }
+    if (obj.value(QStringLiteral("pdf_auto_detect_columns")).isBool()) {
+        settings.pdf_auto_detect_columns =
+            obj.value(QStringLiteral("pdf_auto_detect_columns")).toBool();
+    }
     if (obj.value(QStringLiteral("pdf_zoom_factor")).isDouble()) {
         settings.pdf_zoom_factor =
             std::clamp(obj.value(QStringLiteral("pdf_zoom_factor")).toDouble(1.0),
@@ -514,6 +518,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);
     obj.insert(QStringLiteral("pdf_zoom_mode"), pdf_zoom_mode_to_string(settings.pdf_zoom_mode));
     obj.insert(QStringLiteral("pdf_content_centering"), settings.pdf_content_centering);
+    obj.insert(QStringLiteral("pdf_auto_detect_columns"), settings.pdf_auto_detect_columns);
     obj.insert(QStringLiteral("pdf_zoom_factor"),
                std::clamp(settings.pdf_zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
     obj.insert(QStringLiteral("zoom_level"),

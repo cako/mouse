@@ -83,6 +83,10 @@ bool SettingsDialog::resolve_non_pdf_on_double_click() const {
     return resolve_non_pdf_check_ == nullptr || resolve_non_pdf_check_->isChecked();
 }
 
+bool SettingsDialog::pdf_auto_detect_columns() const {
+    return auto_detect_columns_check_ == nullptr || auto_detect_columns_check_->isChecked();
+}
+
 void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -319,6 +323,16 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     });
     form->addRow(QStringLiteral("PDF Reading Tone:"), color_mode_combo_);
 
+    auto_detect_columns_check_ = new QCheckBox(
+        QStringLiteral("Auto-detect multi-column layout when opening PDFs"), page);
+    auto_detect_columns_check_->setChecked(current_settings.pdf_auto_detect_columns);
+    auto_detect_columns_check_->setToolTip(
+        QStringLiteral("When opening a PDF for the first time, automatically detect "
+                       "multi-column academic layouts and switch to column reading mode."));
+    connect(auto_detect_columns_check_, &QCheckBox::toggled, this,
+            &SettingsDialog::pdf_auto_detect_columns_changed);
+    form->addRow(QString(), auto_detect_columns_check_);
+
     resolve_non_pdf_check_ = new QCheckBox(
         QStringLiteral("Open non-PDF items in browser on double-click"), page);
     resolve_non_pdf_check_->setChecked(current_settings.resolve_non_pdf_on_double_click);
@@ -482,7 +496,7 @@ void SettingsDialog::browse_dir(QLineEdit* target, const QString& title) {
     }
     const QPointer<QLineEdit> target_guard(target);
     const QString initial = expand_tilde_qstring(target->text().trimmed());
-    const QString chosen = QFileDialog::getExistingDirectory(this, title, initial);
+    const QString chosen = QFileDialog::getExistingDirectory(nullptr, title, initial);
     if (!chosen.isEmpty() && !target_guard.isNull()) {
         target_guard->setText(chosen);
     }
