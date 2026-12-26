@@ -718,6 +718,7 @@ impl MetadataEngine {
                         t,
                         author_last
                     );
+                    let mut resolved_via_non_crossref = false;
                     if let Ok(Some(cr_meta)) = self.crossref.search_bibliographic(t, &author_last) {
                         enriched_title = Some(clean_title(&cr_meta.title));
                         enriched_authors = cr_meta.authors;
@@ -760,6 +761,7 @@ impl MetadataEngine {
                             abstract_text = oa_meta.abstract_text;
                         }
                         resolved_via_api = true;
+                        resolved_via_non_crossref = true;
                     } else if let Ok(Some(s2_meta)) =
                         self.semantic_scholar.search_bibliographic(t, &author_last)
                     {
@@ -783,6 +785,24 @@ impl MetadataEngine {
                             abstract_text = s2_meta.abstract_text;
                         }
                         resolved_via_api = true;
+                        resolved_via_non_crossref = true;
+                    }
+
+                    // OpenAlex does not return reference lists; if fallback resolved a DOI
+                    // with empty references, follow up with CrossRef to populate them.
+                    if resolved_via_non_crossref && references.is_empty() {
+                        if let Some(ref d) = enriched_doi.clone() {
+                            if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
+                                if enriched_title
+                                    .as_deref()
+                                    .map(|local_t| titles_compatible(local_t, &cr_meta.title))
+                                    .unwrap_or(true)
+                                    && !cr_meta.references.is_empty()
+                                {
+                                    references = cr_meta.references;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1511,6 +1531,7 @@ impl MetadataEngine {
                     sources.push("CrossRef (search)".to_string());
                     resolved = true;
                 } else if updated.document_type != DocumentType::Book {
+                    let mut resolved_via_non_crossref = false;
                     if let Ok(Some(oa_meta)) = self
                         .openalex
                         .search_bibliographic(&updated.title, &author_last)
@@ -1518,6 +1539,7 @@ impl MetadataEngine {
                         apply_openalex_metadata_to_doc(&mut updated, oa_meta, false);
                         sources.push("OpenAlex (search)".to_string());
                         resolved = true;
+                        resolved_via_non_crossref = true;
                     } else if let Ok(Some(s2_meta)) = self
                         .semantic_scholar
                         .search_bibliographic(&updated.title, &author_last)
@@ -1525,6 +1547,22 @@ impl MetadataEngine {
                         apply_s2_metadata_to_doc(&mut updated, s2_meta, false);
                         sources.push("Semantic Scholar (search)".to_string());
                         resolved = true;
+                        resolved_via_non_crossref = true;
+                    }
+
+                    // OpenAlex does not return reference lists; if fallback resolved a DOI
+                    // with empty references, follow up with CrossRef to populate them.
+                    if resolved_via_non_crossref && updated.references.is_empty() {
+                        if let Some(ref d) = updated.doi.clone() {
+                            if let Ok(cr_meta) = self.crossref.fetch_by_doi(d) {
+                                if titles_compatible(&updated.title, &cr_meta.title)
+                                    && !cr_meta.references.is_empty()
+                                {
+                                    updated.references = cr_meta.references;
+                                    sources.push("CrossRef (references)".to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }

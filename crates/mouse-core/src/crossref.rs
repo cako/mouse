@@ -153,208 +153,44 @@ impl CrossRefClient {
             let has_author = !author_trimmed.is_empty()
                 && crate::text_utils::is_plausible_author_name(author_trimmed);
 
-            let body_val = if has_author {
-                match search_with_author(Some(author_trimmed))? {
-                    Some(b) => {
-                        let has_items = b
-                            .pointer("/message/items")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| !arr.is_empty())
-                            .unwrap_or(false);
-                        if has_items {
-                            Some(b)
-                        } else {
-                            search_with_author(None)?
-                        }
-                    }
-                    None => search_with_author(None)?,
-                }
-            } else {
-                search_with_author(None)?
-            };
-
-            let Some(body_val) = body_val else {
-                return Ok(None);
-            };
-
-            if let Some(items) = body_val
-                .pointer("/message/items")
-                .and_then(|v| v.as_array())
-            {
-                let norm_orig: String = title_s
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .flat_map(|c| c.to_lowercase())
-                    .collect();
-                let words_orig: std::collections::HashSet<String> = title_s
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|w| w.len() > 2)
-                    .map(|w| w.to_lowercase())
-                    .collect();
-
-                struct Candidate<'a> {
-                    item: &'a Value,
-                    exact_title: bool,
-                    valid_substring: bool,
-                    dice: f64,
-                    score: f64,
-                    author_matched: bool,
-                    is_journal: bool,
-                    book_rank: u8,
-                }
-
-                let mut candidates = Vec::new();
-
-                for item in items {
-                    let cand_title = match item
-                        .get("title")
-                        .and_then(|t| t.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|s| s.as_str())
+            if has_author {
+                if let Some(body_val) = search_with_author(Some(author_trimmed))? {
+                    if let Some(items) = body_val
+                        .pointer("/message/items")
+                        .and_then(|v| v.as_array())
                     {
-                        Some(t) => t,
-                        None => continue,
-                    };
-
-                    let work_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    let book_rank = book_work_rank(work_type);
-                    if books_only && (book_rank == 0 || is_generic_book_part_title(cand_title)) {
-                        continue;
-                    }
-
-                    let score = item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
-                    let norm_cand: String = cand_title
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(|c| c.to_lowercase())
-                        .collect();
-
-                    let words_cand: std::collections::HashSet<String> = cand_title
-                        .split(|c: char| !c.is_alphanumeric())
-                        .filter(|w| w.len() > 2)
-                        .map(|w| w.to_lowercase())
-                        .collect();
-                    let matches = words_orig.intersection(&words_cand).count();
-                    let total_words = words_orig.len() + words_cand.len();
-                    let dice = if total_words > 0 {
-                        (2.0 * matches as f64) / (total_words as f64)
-                    } else {
-                        0.0
-                    };
-
-                    let len_ratio = if !norm_cand.is_empty() && !norm_orig.is_empty() {
-                        (norm_cand.len().min(norm_orig.len()) as f64)
-                            / (norm_cand.len().max(norm_orig.len()) as f64)
-                    } else {
-                        0.0
-                    };
-                    let substring_title = (norm_cand.contains(&norm_orig)
-                        || norm_orig.contains(&norm_cand))
-                        && !norm_orig.is_empty();
-
-                    let author_matched = if has_author {
-                        item.get("author")
-                            .and_then(|a| a.as_array())
-                            .map(|arr| {
-                                arr.iter().any(|author_val| {
-                                    let fam = author_val
-                                        .get("family")
-                                        .and_then(|f| f.as_str())
-                                        .unwrap_or("");
-                                    let full = author_val
-                                        .get("name")
-                                        .and_then(|n| n.as_str())
-                                        .unwrap_or("");
-                                    if fam.is_empty() && full.is_empty() {
-                                        return false;
-                                    }
-                                    fam.eq_ignore_ascii_case(author_trimmed)
-                                        || (!fam.is_empty()
-                                            && author_trimmed
-                                                .split(|c: char| !c.is_alphanumeric())
-                                                .any(|w| w.eq_ignore_ascii_case(fam)))
-                                        || (!full.is_empty()
-                                            && (full.eq_ignore_ascii_case(author_trimmed)
-                                                || full
-                                                    .to_lowercase()
-                                                    .contains(&author_trimmed.to_lowercase())))
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-
-                    let is_journal = work_type == "journal-article";
-
-                    let exact_title = norm_cand == norm_orig;
-                    let valid_substring = substring_title
-                        && (len_ratio >= 0.60
-                            || (has_author && author_matched && len_ratio >= 0.40));
-
-                    let is_valid = if books_only && has_author && !author_matched {
-                        false
-                    } else if exact_title {
-                        !has_author || author_matched
-                    } else if has_author {
-                        if !author_matched {
-                            false
-                        } else {
-                            score >= 20.0 && (valid_substring || dice >= 0.65)
+                        if let Some(best) = select_best_crossref_candidate(
+                            items,
+                            &title_s,
+                            author_trimmed,
+                            has_author,
+                            books_only,
+                        ) {
+                            return parse_crossref_message(best).map(Some);
                         }
-                    } else {
-                        score >= 25.0 && ((valid_substring && dice >= 0.70) || dice >= 0.80)
-                    };
-
-                    if is_valid {
-                        candidates.push(Candidate {
-                            item,
-                            exact_title,
-                            valid_substring,
-                            dice,
-                            score,
-                            author_matched,
-                            is_journal,
-                            book_rank,
-                        });
                     }
-                }
-
-                // Rank candidates:
-                // 1. Exact title match
-                // 2. Author match
-                // 3. Book-level type (when books_only) or journal article over proceedings
-                // 4. Substring title match
-                // 5. Higher Dice word similarity
-                // 6. CrossRef relevance score
-                candidates.sort_by(|a, b| {
-                    b.exact_title
-                        .cmp(&a.exact_title)
-                        .then_with(|| b.author_matched.cmp(&a.author_matched))
-                        .then_with(|| {
-                            if books_only {
-                                b.book_rank.cmp(&a.book_rank)
-                            } else {
-                                b.is_journal.cmp(&a.is_journal)
-                            }
-                        })
-                        .then_with(|| b.valid_substring.cmp(&a.valid_substring))
-                        .then_with(|| {
-                            b.dice
-                                .partial_cmp(&a.dice)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .then_with(|| {
-                            b.score
-                                .partial_cmp(&a.score)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                });
-
-                if let Some(best) = candidates.first() {
-                    return parse_crossref_message(best.item).map(Some);
                 }
             }
+
+            // Fall back to a title-only query when the author-filtered query returned no
+            // valid candidate (e.g. CrossRef missed a diacritic like Hörmander vs Hormander).
+            if let Some(body_val) = search_with_author(None)? {
+                if let Some(items) = body_val
+                    .pointer("/message/items")
+                    .and_then(|v| v.as_array())
+                {
+                    if let Some(best) = select_best_crossref_candidate(
+                        items,
+                        &title_s,
+                        author_trimmed,
+                        has_author,
+                        books_only,
+                    ) {
+                        return parse_crossref_message(best).map(Some);
+                    }
+                }
+            }
+
             Ok(None)
         })
     }
@@ -420,6 +256,185 @@ impl CrossRefClient {
             Ok(None)
         })
     }
+}
+
+fn select_best_crossref_candidate<'a>(
+    items: &'a [Value],
+    title_s: &str,
+    author_trimmed: &str,
+    has_author: bool,
+    books_only: bool,
+) -> Option<&'a Value> {
+    let folded_orig = crate::text_utils::fold_diacritics_lowercase(title_s);
+    let norm_orig: String = folded_orig
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let words_orig: std::collections::HashSet<String> = folded_orig
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2)
+        .map(|w| w.to_string())
+        .collect();
+    let folded_author = crate::text_utils::fold_diacritics_lowercase(author_trimmed);
+
+    struct Candidate<'a> {
+        item: &'a Value,
+        exact_title: bool,
+        valid_substring: bool,
+        dice: f64,
+        score: f64,
+        author_matched: bool,
+        is_journal: bool,
+        book_rank: u8,
+    }
+
+    let mut candidates = Vec::new();
+
+    for item in items {
+        let cand_title = match item
+            .get("title")
+            .and_then(|t| t.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+        {
+            Some(t) => t,
+            None => continue,
+        };
+
+        let work_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let book_rank = book_work_rank(work_type);
+        if books_only && (book_rank == 0 || is_generic_book_part_title(cand_title)) {
+            continue;
+        }
+
+        let score = item.get("score").and_then(|s| s.as_f64()).unwrap_or(0.0);
+        let folded_cand = crate::text_utils::fold_diacritics_lowercase(cand_title);
+        let norm_cand: String = folded_cand
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+
+        let words_cand: std::collections::HashSet<String> = folded_cand
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+            .map(|w| w.to_string())
+            .collect();
+        let matches = words_orig.intersection(&words_cand).count();
+        let total_words = words_orig.len() + words_cand.len();
+        let dice = if total_words > 0 {
+            (2.0 * matches as f64) / (total_words as f64)
+        } else {
+            0.0
+        };
+
+        let len_ratio = if !norm_cand.is_empty() && !norm_orig.is_empty() {
+            (norm_cand.len().min(norm_orig.len()) as f64)
+                / (norm_cand.len().max(norm_orig.len()) as f64)
+        } else {
+            0.0
+        };
+        let substring_title = (norm_cand.contains(&norm_orig) || norm_orig.contains(&norm_cand))
+            && !norm_orig.is_empty();
+
+        let author_matched = if has_author {
+            item.get("author")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter().any(|author_val| {
+                        let fam = author_val
+                            .get("family")
+                            .and_then(|f| f.as_str())
+                            .unwrap_or("");
+                        let full = author_val
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("");
+                        if fam.is_empty() && full.is_empty() {
+                            return false;
+                        }
+                        let folded_fam = crate::text_utils::fold_diacritics_lowercase(fam);
+                        let folded_full = crate::text_utils::fold_diacritics_lowercase(full);
+                        folded_fam == folded_author
+                            || (!folded_fam.is_empty()
+                                && folded_author
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .any(|w| w == folded_fam))
+                            || (!folded_full.is_empty()
+                                && (folded_full == folded_author
+                                    || folded_full.contains(&folded_author)))
+                    })
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let is_journal = work_type == "journal-article";
+
+        let exact_title = norm_cand == norm_orig;
+        let valid_substring = substring_title
+            && (len_ratio >= 0.60 || (has_author && author_matched && len_ratio >= 0.40));
+
+        let is_valid = if books_only && has_author && !author_matched {
+            false
+        } else if exact_title {
+            !has_author || author_matched
+        } else if has_author {
+            if !author_matched {
+                false
+            } else {
+                score >= 20.0 && (valid_substring || dice >= 0.65)
+            }
+        } else {
+            score >= 25.0 && ((valid_substring && dice >= 0.70) || dice >= 0.80)
+        };
+
+        if is_valid {
+            candidates.push(Candidate {
+                item,
+                exact_title,
+                valid_substring,
+                dice,
+                score,
+                author_matched,
+                is_journal,
+                book_rank,
+            });
+        }
+    }
+
+    // Rank candidates:
+    // 1. Exact title match
+    // 2. Author match
+    // 3. Book-level type (when books_only) or journal article over proceedings
+    // 4. Substring title match
+    // 5. Higher Dice word similarity
+    // 6. CrossRef relevance score
+    candidates.sort_by(|a, b| {
+        b.exact_title
+            .cmp(&a.exact_title)
+            .then_with(|| b.author_matched.cmp(&a.author_matched))
+            .then_with(|| {
+                if books_only {
+                    b.book_rank.cmp(&a.book_rank)
+                } else {
+                    b.is_journal.cmp(&a.is_journal)
+                }
+            })
+            .then_with(|| b.valid_substring.cmp(&a.valid_substring))
+            .then_with(|| {
+                b.dice
+                    .partial_cmp(&a.dice)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    candidates.first().map(|c| c.item)
 }
 
 fn book_work_rank(work_type: &str) -> u8 {
@@ -818,6 +833,36 @@ mod tests {
         assert!(!is_generic_book_part_title(
             "A History of Western Philosophy"
         ));
+    }
+
+    #[test]
+    fn test_select_best_crossref_candidate_folds_author_diacritics() {
+        let items = vec![
+            serde_json::json!({
+                "DOI": "10.1007/978-3-662-03030-1_2",
+                "type": "book-chapter",
+                "title": ["Fourier Integral Operators. I"],
+                "author": [{"given": "Lars", "family": "Hörmander"}],
+                "score": 80.0
+            }),
+            serde_json::json!({
+                "DOI": "10.1007/bf02392052",
+                "type": "journal-article",
+                "title": ["Fourier integral operators. I"],
+                "author": [{"given": "Lars", "family": "Hörmander"}],
+                "score": 79.0
+            }),
+        ];
+
+        let best = select_best_crossref_candidate(
+            &items,
+            "Fourier integral operators. I",
+            "Hormander",
+            true,
+            false,
+        )
+        .expect("should match Hörmander when query author is ASCII Hormander");
+        assert_eq!(best["DOI"], "10.1007/bf02392052");
     }
 
     #[test]
