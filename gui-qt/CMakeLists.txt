@@ -115,6 +115,8 @@ add_executable(mouse-qt
     src/main.cpp
     src/api_keys_dialog.hpp
     src/api_keys_dialog.cpp
+    src/onboarding_dialog.hpp
+    src/onboarding_dialog.cpp
     src/doi_crossref_dialog.hpp
     src/doi_crossref_dialog.cpp
     src/import_activity_widget.hpp
@@ -251,6 +253,8 @@ add_executable(mouse_qt_ui_tests
     tests/ui_test.cpp
     src/api_keys_dialog.hpp
     src/api_keys_dialog.cpp
+    src/onboarding_dialog.hpp
+    src/onboarding_dialog.cpp
     src/paper_details_widget.hpp
     src/paper_details_widget.cpp
     src/paper_references_widget.hpp

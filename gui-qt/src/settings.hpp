@@ -78,6 +78,7 @@ struct AppSettings {
     std::unordered_map<std::string, PdfReadingState> pdf_positions;
     std::vector<SavedPdfTab> open_pdf_tabs;
     int active_tab_index = 0;
+    bool onboarding_completed = false;
 };
 
 [[nodiscard]] std::filesystem::path default_settings_path();

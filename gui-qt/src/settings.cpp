@@ -335,6 +335,11 @@ AppSettings load_settings(const std::filesystem::path& path) {
             std::max(0, obj.value(QStringLiteral("active_tab_index")).toInt(0));
     }
 
+    if (obj.value(QStringLiteral("onboarding_completed")).isBool()) {
+        settings.onboarding_completed =
+            obj.value(QStringLiteral("onboarding_completed")).toBool();
+    }
+
     return settings;
 }
 
@@ -443,6 +448,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     if (settings.active_tab_index > 0) {
         obj.insert(QStringLiteral("active_tab_index"), settings.active_tab_index);
     }
+
+    obj.insert(QStringLiteral("onboarding_completed"), settings.onboarding_completed);
 
     const QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Indented);
     return file.write(json) == json.size();

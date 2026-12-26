@@ -1,6 +1,7 @@
 #include "main_window.hpp"
 
 #include "api_keys_dialog.hpp"
+#include "onboarding_dialog.hpp"
 #include "icons.hpp"
 #include "import_activity_widget.hpp"
 #include "merge_papers_dialog.hpp"
@@ -1371,6 +1372,9 @@ void MainWindow::setup_menu_bar() {
     QAction* prefs_act = settings_menu_->addAction(QStringLiteral("Preferences..."));
     prefs_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
     connect(prefs_act, &QAction::triggered, this, &MainWindow::open_settings_dialog);
+
+    QAction* setup_wizard_act = settings_menu_->addAction(QStringLiteral("Setup Wizard..."));
+    connect(setup_wizard_act, &QAction::triggered, this, &MainWindow::open_onboarding_dialog);
 
     QAction* update_act = settings_menu_->addAction(QStringLiteral("Check for Updates..."));
     connect(update_act, &QAction::triggered, this, [this]() {
@@ -4818,6 +4822,20 @@ void MainWindow::open_settings_dialog() {
         if (settings_.doi_resolver != prev_doi_resolver) {
             set_doi_resolver(prev_doi_resolver);
         }
+    }
+}
+
+void MainWindow::open_onboarding_dialog() {
+    OnboardingDialog dlg(this);
+    const int result = dlg.exec();
+    settings_.onboarding_completed = true;
+    persist_settings();
+    if (result == QDialog::Accepted) {
+        if (import_activity_ != nullptr) {
+            import_activity_->reload_inbox_watcher();
+            import_activity_->refresh_action_states();
+        }
+        statusBar()->showMessage(QStringLiteral("Setup complete."), 3000);
     }
 }
 

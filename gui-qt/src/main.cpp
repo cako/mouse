@@ -3,6 +3,7 @@
 #include "icons.hpp"
 #include "main_window.hpp"
 #include "settings.hpp"
+#include "settings_dialog.hpp"
 #include "theme.hpp"
 #include "url_opener.hpp"
 
@@ -11,6 +12,7 @@
 #include <QCommandLineParser>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QTimer>
 #include <filesystem>
 
 int main(int argc, char* argv[]) {
@@ -54,6 +56,11 @@ int main(int argc, char* argv[]) {
         window.showMaximized();
     } else {
         window.show();
+    }
+
+    if (!settings.onboarding_completed &&
+        !std::filesystem::exists(mouse::SettingsDialog::default_config_path())) {
+        QTimer::singleShot(0, &window, &mouse::MainWindow::open_onboarding_dialog);
     }
 
     return app.exec();

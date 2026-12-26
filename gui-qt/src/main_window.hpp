@@ -66,6 +66,8 @@ public:
                         QWidget* parent = nullptr);
     ~MainWindow() override;
 
+    void open_onboarding_dialog();
+
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;

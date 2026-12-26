@@ -100,7 +100,9 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("apiKeyVisibilityBtn"), QStringLiteral("geminiAddKeyBtn"),
             QStringLiteral("geminiSetActiveBtn"), QStringLiteral("geminiRemoveKeyBtn"),
             QStringLiteral("Paste GEMINI_API_KEY (AIza...)"),
-            QStringLiteral("Used for AI Free-Text Search & Google Search DOI fallback.")),
+            QStringLiteral("Used for AI Free-Text Search & Google Search DOI fallback."),
+            QStringLiteral("Get a Gemini API key"),
+            QStringLiteral("https://aistudio.google.com/api-keys")),
         QStringLiteral("Gemini"));
 
     service_tabs_[1].service = ApiService::OpenRouter;
@@ -112,7 +114,9 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("openrouterAddKeyBtn"), QStringLiteral("openrouterSetActiveBtn"),
             QStringLiteral("openrouterRemoveKeyBtn"),
             QStringLiteral("Paste OPENROUTER_API_KEY (sk-or-...)"),
-            QStringLiteral("Unified LLM, embeddings & web search fallback (preferred when configured).")),
+            QStringLiteral("Unified LLM, embeddings & web search fallback (preferred when configured)."),
+            QStringLiteral("Get an OpenRouter API key"),
+            QStringLiteral("https://openrouter.ai/keys")),
         QStringLiteral("OpenRouter"));
 
     service_tabs_[2].service = ApiService::OpenAlex;
@@ -124,7 +128,9 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("openalexAddKeyBtn"), QStringLiteral("openalexSetActiveBtn"),
             QStringLiteral("openalexRemoveKeyBtn"),
             QStringLiteral("Optional OPENALEX_API_KEY (higher daily quota)"),
-            QStringLiteral("Used for DOI metadata & batch reference resolution.")),
+            QStringLiteral("Used for DOI metadata & batch reference resolution."),
+            QStringLiteral("Get an OpenAlex API key"),
+            QStringLiteral("https://openalex.org/settings/api")),
         QStringLiteral("OpenAlex"));
 
     service_tabs_[3].service = ApiService::SemanticScholar;
@@ -135,8 +141,14 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("s2KeyVisibilityBtn"), QStringLiteral("s2AddKeyBtn"),
             QStringLiteral("s2SetActiveBtn"), QStringLiteral("s2RemoveKeyBtn"),
             QStringLiteral("Optional SEMANTIC_SCHOLAR_API_KEY (avoids shared 429s)"),
-            QStringLiteral("Used for DOI/arXiv metadata & supplemental reference lookup.")),
+            QStringLiteral("Used for DOI/arXiv metadata & supplemental reference lookup."),
+            QStringLiteral("Request a Semantic Scholar API key"),
+            QStringLiteral("https://www.semanticscholar.org/product/api")),
         QStringLiteral("Semantic Scholar"));
+
+    connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
+            &ApiKeysDialog::update_note_links);
+    update_note_links();
 
     root->addWidget(tabs_, 1);
 
@@ -203,15 +215,23 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
                                            const QString& active_obj_name,
                                            const QString& remove_obj_name,
                                            const QString& key_placeholder,
-                                           const QString& helper_note) {
+                                           const QString& helper_note,
+                                           const QString& get_key_label,
+                                           const QString& get_key_url) {
     auto* page = new QWidget(tabs_);
     auto* lay = new QVBoxLayout(page);
     lay->setContentsMargins(10, 10, 10, 10);
     lay->setSpacing(8);
 
-    auto* note_lbl = new QLabel(helper_note, page);
-    note_lbl->setWordWrap(true);
-    lay->addWidget(note_lbl);
+    tab.note_label = new QLabel(page);
+    tab.note_text = helper_note;
+    tab.get_key_label = get_key_label;
+    tab.get_key_url = get_key_url;
+    tab.note_label->setWordWrap(true);
+    tab.note_label->setTextFormat(Qt::RichText);
+    tab.note_label->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    tab.note_label->setOpenExternalLinks(true);
+    lay->addWidget(tab.note_label);
 
     tab.status_label = new QLabel(page);
     tab.status_label->setObjectName(status_obj_name);
@@ -287,6 +307,19 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     lay->addWidget(add_frame);
 
     return page;
+}
+
+void ApiKeysDialog::update_note_links() {
+    const QString link_color = ThemeManager::instance().tokens().link.name();
+    for (ServiceTabUi& tab : service_tabs_) {
+        if (tab.note_label == nullptr) {
+            continue;
+        }
+        tab.note_label->setText(
+            QStringLiteral("%1 <a href=\"%2\" style=\"color:%3; text-decoration:underline;\">%4 ↗</a>")
+                .arg(tab.note_text.toHtmlEscaped(), tab.get_key_url.toHtmlEscaped(), link_color,
+                     tab.get_key_label.toHtmlEscaped()));
+    }
 }
 
 void ApiKeysDialog::refresh_all_tabs() {

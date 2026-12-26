@@ -35,6 +35,10 @@ public:
 private:
     struct ServiceTabUi {
         ApiService service = ApiService::Gemini;
+        QLabel* note_label = nullptr;
+        QString note_text;
+        QString get_key_label;
+        QString get_key_url;
         QLabel* status_label = nullptr;
         QListWidget* list_widget = nullptr;
         QPushButton* set_active_btn = nullptr;
@@ -58,7 +62,10 @@ private:
                                 const QString& active_obj_name,
                                 const QString& remove_obj_name,
                                 const QString& key_placeholder,
-                                const QString& helper_note);
+                                const QString& helper_note,
+                                const QString& get_key_label,
+                                const QString& get_key_url);
+    void update_note_links();
     void refresh_all_tabs();
     void refresh_tab(ServiceTabUi& tab);
     void update_tab_selection_buttons(ServiceTabUi& tab);

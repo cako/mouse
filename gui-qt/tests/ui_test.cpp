@@ -1,5 +1,6 @@
 #include "api_keys_dialog.hpp"
 #include "icons.hpp"
+#include "onboarding_dialog.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
 #include "paper_table_model.hpp"
@@ -26,6 +27,7 @@
 #include <QStyleOptionViewItem>
 #include <QTableView>
 #include <QTabBar>
+#include <QTemporaryDir>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <array>
@@ -1448,6 +1450,80 @@ void test_api_keys_dialog(QApplication& app) {
     MOUSE_CHECK(dlg.width() >= 520);
     MOUSE_CHECK(save_btn->isVisible() && save_btn->width() >= save_btn->sizeHint().width());
     MOUSE_CHECK(cancel_btn->isVisible() && cancel_btn->width() >= cancel_btn->sizeHint().width());
+
+    // Verify all four service tabs display their clickable API key URL.
+    const std::array<QString, 4> expected_urls{
+        QStringLiteral("https://aistudio.google.com/api-keys"),
+        QStringLiteral("https://openrouter.ai/keys"),
+        QStringLiteral("https://openalex.org/settings/api"),
+        QStringLiteral("https://www.semanticscholar.org/product/api"),
+    };
+    for (int i = 0; i < 4; ++i) {
+        QWidget* page = tab_widget->widget(i);
+        MOUSE_CHECK(page != nullptr);
+        bool found_url = false;
+        for (QLabel* lbl : page->findChildren<QLabel*>()) {
+            if (lbl->openExternalLinks() &&
+                lbl->text().contains(expected_urls[static_cast<std::size_t>(i)])) {
+                found_url = true;
+                break;
+            }
+        }
+        MOUSE_CHECK(found_url);
+    }
+}
+
+void test_onboarding_dialog(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_dark"), mouse::ThemeMode::Dark);
+
+    QTemporaryDir tmp;
+    MOUSE_CHECK(tmp.isValid());
+    const std::filesystem::path cfg_path =
+        std::filesystem::path(tmp.path().toStdString()) / ".mouse" / "config.json";
+    const QString lib_path = tmp.path() + QStringLiteral("/MyLibrary");
+    const QString inbox_path = tmp.path() + QStringLiteral("/MyLibrary/Inbox");
+
+    mouse::OnboardingDialog dlg(nullptr, cfg_path, false);
+    dlg.show();
+    QCoreApplication::processEvents();
+
+    auto* lib_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingLibraryDirInput"));
+    auto* inbox_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingInboxDirInput"));
+    auto* provider_combo = dlg.findChild<QComboBox*>(QStringLiteral("onboardingProviderCombo"));
+    auto* link_label = dlg.findChild<QLabel*>(QStringLiteral("onboardingProviderLinkLabel"));
+    auto* opt_label = dlg.findChild<QLabel*>(QStringLiteral("onboardingOptionalKeysLabel"));
+    auto* key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingApiKeyInput"));
+    auto* vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingKeyVisibilityBtn"));
+    auto* skip_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSkipBtn"));
+    auto* start_btn = dlg.findChild<QPushButton*>(QStringLiteral("primaryButton"));
+
+    MOUSE_CHECK(lib_edit != nullptr && inbox_edit != nullptr);
+    MOUSE_CHECK(provider_combo != nullptr && link_label != nullptr && opt_label != nullptr);
+    MOUSE_CHECK(key_edit != nullptr && vis_btn != nullptr);
+    MOUSE_CHECK(skip_btn != nullptr && start_btn != nullptr);
+    MOUSE_CHECK(link_label->openExternalLinks());
+    MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://aistudio.google.com/api-keys")));
+    MOUSE_CHECK(opt_label->text().contains(QStringLiteral("https://openalex.org/settings/api")));
+    MOUSE_CHECK(
+        opt_label->text().contains(QStringLiteral("https://www.semanticscholar.org/product/api")));
+
+    provider_combo->setCurrentIndex(1);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://openrouter.ai/keys")));
+
+    MOUSE_CHECK(key_edit->echoMode() == QLineEdit::Password);
+    vis_btn->setChecked(true);
+    MOUSE_CHECK(key_edit->echoMode() == QLineEdit::Normal);
+
+    lib_edit->setText(lib_path);
+    inbox_edit->setText(inbox_path);
+    start_btn->click();
+    QCoreApplication::processEvents();
+
+    MOUSE_CHECK(dlg.result() == QDialog::Accepted);
+    MOUSE_CHECK(std::filesystem::exists(cfg_path));
+    MOUSE_CHECK(QDir(lib_path).exists());
+    MOUSE_CHECK(QDir(inbox_path).exists());
 }
 
 }  // namespace
@@ -1475,6 +1551,7 @@ int main(int argc, char* argv[]) {
     test_workspace_tabs_with_pinned_map(app);
     test_topic_map_widget_smoke(app);
     test_api_keys_dialog(app);
+    test_onboarding_dialog(app);
 
     std::cout << "All mouse_qt_ui_tests passed.\n";
     return 0;
