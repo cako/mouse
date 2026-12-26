@@ -197,9 +197,11 @@ private:
     QString pending_fallback_token_;
 
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
-    [[nodiscard]] ContentBounds probe_page_bounds(int zero_page);
-    [[nodiscard]] ContentBounds effective_content_bounds(int zero_page);
-    [[nodiscard]] ContentFitTarget compute_page_fit_target(int zero_page);
+    [[nodiscard]] ContentBounds cached_page_bounds(int zero_page) const;
+    [[nodiscard]] ContentBounds effective_cached_content_bounds(int zero_page, bool* needs_probe) const;
+    [[nodiscard]] ContentFitTarget compute_page_fit_target(int zero_page, bool* needs_probe) const;
+    void request_content_bounds_probe(int page_a, int page_b);
+    void dispatch_next_content_bounds_probe();
     void update_content_centering_on_scroll();
     void populate_outline();
     void jump_to_search_result(int idx);
@@ -217,6 +219,10 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> search_generation_;
     QString last_completed_query_;
     bool search_in_flight_ = false;
+    std::shared_ptr<std::atomic<uint64_t>> bounds_probe_generation_;
+    bool bounds_probe_in_flight_ = false;
+    int pending_probe_page_a_ = -1;
+    int pending_probe_page_b_ = -1;
     std::unordered_map<int, ContentBounds> content_bounds_cache_;
 #elif defined(MOUSE_HAS_QT_PDF)
     PdfToneEffect* tone_effect_ = nullptr;

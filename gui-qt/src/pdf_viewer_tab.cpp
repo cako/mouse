@@ -197,6 +197,123 @@ private:
     QString query_;
     std::function<void(uint64_t, std::vector<PdfSearchHit>)> on_done_;
 };
+
+class AsyncContentBoundsTask final : public QRunnable {
+public:
+    AsyncContentBoundsTask(QPointer<PdfViewerTab> owner,
+                           std::shared_ptr<DocumentBackend> doc,
+                           std::shared_ptr<std::atomic<uint64_t>> gen_counter,
+                           uint64_t gen,
+                           int zero_page,
+                           int page_count,
+                           std::function<void(uint64_t, int, PdfViewerTab::ContentBounds)> on_done)
+        : owner_(std::move(owner)),
+          doc_(std::move(doc)),
+          gen_counter_(std::move(gen_counter)),
+          gen_(gen),
+          zero_page_(zero_page),
+          page_count_(page_count),
+          on_done_(std::move(on_done)) {
+        setAutoDelete(true);
+    }
+
+    void run() override {
+        if (!doc_ || !gen_counter_ ||
+            gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        }
+        const PdfViewerTab::ContentBounds bounds = probe_bounds();
+        if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        }
+        auto* app = QCoreApplication::instance();
+        if (app == nullptr) {
+            return;
+        }
+        QPointer<PdfViewerTab> target = owner_;
+        auto cb = std::move(on_done_);
+        const uint64_t g = gen_;
+        const int page = zero_page_;
+        // Post via QCoreApplication so `target` is only checked/dereferenced on the GUI thread.
+        QMetaObject::invokeMethod(
+            app,
+            [target, g, page, bounds, cb = std::move(cb)]() mutable {
+                if (!target.isNull() && cb) {
+                    cb(g, page, bounds);
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+private:
+    [[nodiscard]] PdfViewerTab::ContentBounds probe_bounds() const {
+        if (zero_page_ < 0 || zero_page_ >= page_count_) {
+            return {};
+        }
+        const QSizeF pt = doc_->page_point_size(zero_page_);
+        if (!pt.isValid() || pt.width() <= 1.0 || pt.height() <= 1.0) {
+            return {};
+        }
+
+        // 1. Prefer MuPDF structured text/image boxes (filters rotated stamps and repeated margins).
+        //    For sparse figure/diagram pages (< 12 non-rotated text lines with no block images),
+        //    fall through to pixel ink projection so vector graphics aren't cropped off.
+        const std::vector<PageHorizontalBox> primary_boxes =
+            doc_->page_horizontal_boxes(zero_page_);
+        if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return {};
+        }
+        if (!primary_boxes.empty()) {
+            int body_text_lines = 0;
+            bool has_image_box = false;
+            for (const PageHorizontalBox& b : primary_boxes) {
+                if (b.is_image) {
+                    has_image_box = true;
+                } else if (!b.is_rotated && !b.text.isEmpty()) {
+                    ++body_text_lines;
+                }
+            }
+            const bool likely_vector_figure_page = (body_text_lines < 12 && !has_image_box);
+            if (!likely_vector_figure_page) {
+                std::vector<std::vector<PageHorizontalBox>> neighbor_boxes;
+                const std::array<int, 3> cand_pages{
+                    {zero_page_ - 1, zero_page_ + 1, zero_page_ + 2}};
+                for (int cand : cand_pages) {
+                    if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+                        return {};
+                    }
+                    if (cand >= 0 && cand < page_count_ && cand != zero_page_) {
+                        auto nb = doc_->page_horizontal_boxes(cand);
+                        if (!nb.empty()) {
+                            neighbor_boxes.push_back(std::move(nb));
+                        }
+                    }
+                }
+                const PdfViewerTab::ContentBounds structured =
+                    PdfViewerTab::compute_structured_content_bounds(primary_boxes, neighbor_boxes);
+                if (structured.valid) {
+                    return structured;
+                }
+            }
+        }
+
+        // 2. Fallback to pixel-based ink projection for scanned/image-only pages.
+        constexpr int kProbeWidth = 320;
+        const int probe_height = std::clamp(
+            static_cast<int>(std::lround(kProbeWidth * (pt.height() / pt.width()))), 120, 900);
+        const QImage rendered =
+            doc_->render_page(zero_page_, QSize(kProbeWidth, probe_height), PdfColorMode::Normal);
+        return PdfViewerTab::compute_content_bounds(rendered);
+    }
+
+    QPointer<PdfViewerTab> owner_;
+    std::shared_ptr<DocumentBackend> doc_;
+    std::shared_ptr<std::atomic<uint64_t>> gen_counter_;
+    uint64_t gen_ = 0;
+    int zero_page_ = 0;
+    int page_count_ = 0;
+    std::function<void(uint64_t, int, PdfViewerTab::ContentBounds)> on_done_;
+};
 #endif
 
 }  // namespace
@@ -399,6 +516,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
 
 #ifdef MOUSE_HAS_MUPDF
     search_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
+    bounds_probe_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
 
     mupdf_view_ = new MuPdfView(this);
     mupdf_view_->set_color_mode(resolve_pdf_color_mode(color_mode_));
@@ -736,6 +854,9 @@ PdfViewerTab::~PdfViewerTab() {
 #ifdef MOUSE_HAS_MUPDF
     if (search_generation_) {
         search_generation_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (bounds_probe_generation_) {
+        bounds_probe_generation_->fetch_add(1, std::memory_order_relaxed);
     }
     if (outline_view_ != nullptr) {
         disconnect(outline_view_, nullptr, this, nullptr);
@@ -1856,71 +1977,27 @@ PdfViewerTab::ContentFitTarget PdfViewerTab::interpolate_content_fit(
 }
 
 #ifdef MOUSE_HAS_MUPDF
-PdfViewerTab::ContentBounds PdfViewerTab::probe_page_bounds(int zero_page) {
-    if (!mupdf_doc_ || !doc_ready_ || zero_page < 0 || zero_page >= page_count_) {
+PdfViewerTab::ContentBounds PdfViewerTab::cached_page_bounds(int zero_page) const {
+    if (zero_page < 0 || zero_page >= page_count_) {
         return {};
     }
     if (const auto it = content_bounds_cache_.find(zero_page); it != content_bounds_cache_.end()) {
         return it->second;
     }
-
-    const QSizeF pt = mupdf_doc_->page_point_size(zero_page);
-    if (!pt.isValid() || pt.width() <= 1.0 || pt.height() <= 1.0) {
-        ContentBounds invalid;
-        content_bounds_cache_.emplace(zero_page, invalid);
-        return invalid;
-    }
-
-    // 1. Prefer MuPDF structured text/image boxes (filters rotated stamps and repeated margins).
-    //    For sparse figure/diagram pages (< 12 non-rotated text lines with no block images),
-    //    fall through to pixel ink projection so vector graphics aren't cropped off.
-    const std::vector<PageHorizontalBox> primary_boxes = mupdf_doc_->page_horizontal_boxes(zero_page);
-    if (!primary_boxes.empty()) {
-        int body_text_lines = 0;
-        bool has_image_box = false;
-        for (const PageHorizontalBox& b : primary_boxes) {
-            if (b.is_image) {
-                has_image_box = true;
-            } else if (!b.is_rotated && !b.text.isEmpty()) {
-                ++body_text_lines;
-            }
-        }
-        const bool likely_vector_figure_page = (body_text_lines < 12 && !has_image_box);
-        if (!likely_vector_figure_page) {
-            std::vector<std::vector<PageHorizontalBox>> neighbor_boxes;
-            const std::array<int, 3> cand_pages{{zero_page - 1, zero_page + 1, zero_page + 2}};
-            for (int cand : cand_pages) {
-                if (cand >= 0 && cand < page_count_ && cand != zero_page) {
-                    auto nb = mupdf_doc_->page_horizontal_boxes(cand);
-                    if (!nb.empty()) {
-                        neighbor_boxes.push_back(std::move(nb));
-                    }
-                }
-            }
-            const ContentBounds structured =
-                compute_structured_content_bounds(primary_boxes, neighbor_boxes);
-            if (structured.valid) {
-                content_bounds_cache_.emplace(zero_page, structured);
-                return structured;
-            }
-        }
-    }
-
-    // 2. Fallback to pixel-based ink projection for scanned/image-only pages.
-    constexpr int kProbeWidth = 320;
-    const int probe_height =
-        std::clamp(static_cast<int>(std::lround(kProbeWidth * (pt.height() / pt.width()))), 120, 900);
-    const QImage rendered =
-        mupdf_doc_->render_page(zero_page, QSize(kProbeWidth, probe_height), PdfColorMode::Normal);
-    const ContentBounds bounds = compute_content_bounds(rendered);
-    content_bounds_cache_.emplace(zero_page, bounds);
-    return bounds;
+    return {};
 }
 
-PdfViewerTab::ContentBounds PdfViewerTab::effective_content_bounds(int zero_page) {
-    ContentBounds primary = probe_page_bounds(zero_page);
-    if (primary.valid) {
-        return primary;
+PdfViewerTab::ContentBounds PdfViewerTab::effective_cached_content_bounds(int zero_page,
+                                                                          bool* needs_probe) const {
+    if (zero_page >= 0 && zero_page < page_count_) {
+        if (const auto it = content_bounds_cache_.find(zero_page);
+            it != content_bounds_cache_.end()) {
+            if (it->second.valid) {
+                return it->second;
+            }
+        } else if (needs_probe != nullptr) {
+            *needs_probe = true;
+        }
     }
 
     const std::array<int, 3> candidates{{zero_page + 1, zero_page + 2, zero_page - 1}};
@@ -1930,7 +2007,7 @@ PdfViewerTab::ContentBounds PdfViewerTab::effective_content_bounds(int zero_page
         if (cand < 0 || cand >= page_count_) {
             continue;
         }
-        const ContentBounds b = probe_page_bounds(cand);
+        const ContentBounds b = cached_page_bounds(cand);
         if (!b.valid) {
             continue;
         }
@@ -1949,7 +2026,8 @@ PdfViewerTab::ContentBounds PdfViewerTab::effective_content_bounds(int zero_page
     return ContentBounds{0.0, 1.0, false};
 }
 
-PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_page) {
+PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_page,
+                                                                     bool* needs_probe) const {
     if (!mupdf_doc_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
         !doc_ready_) {
         return {};
@@ -1964,7 +2042,10 @@ PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_pa
     if (vp_w < 160) {
         return {};
     }
-    const ContentBounds bounds = effective_content_bounds(clamped_page);
+    const ContentBounds bounds = effective_cached_content_bounds(clamped_page, needs_probe);
+    if (!bounds.valid) {
+        return {};
+    }
     const int avail_w = std::max(120, vp_w - 32);
     const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
     const double dpi_x = scr ? std::max<double>(72.0, scr->logicalDotsPerInch()) : 96.0;
@@ -1974,6 +2055,58 @@ PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_pa
         std::clamp(static_cast<double>(avail_w) / (page_w_at_1 * span), 0.25, 4.0);
     const double center = std::clamp(0.5 * (bounds.left_frac + bounds.right_frac), 0.0, 1.0);
     return ContentFitTarget{target_zoom, center, true};
+}
+
+void PdfViewerTab::request_content_bounds_probe(int page_a, int page_b) {
+    if (!mupdf_doc_ || !doc_ready_ || !bounds_probe_generation_) {
+        return;
+    }
+    pending_probe_page_a_ = std::clamp(page_a, 0, std::max(0, page_count_ - 1));
+    pending_probe_page_b_ = std::clamp(page_b, 0, std::max(0, page_count_ - 1));
+    if (!bounds_probe_in_flight_) {
+        dispatch_next_content_bounds_probe();
+    }
+}
+
+void PdfViewerTab::dispatch_next_content_bounds_probe() {
+    if (!mupdf_doc_ || !doc_ready_ || !bounds_probe_generation_ || bounds_probe_in_flight_) {
+        return;
+    }
+
+    int target_page = -1;
+    if (pending_probe_page_a_ >= 0 && pending_probe_page_a_ < page_count_ &&
+        !content_bounds_cache_.contains(pending_probe_page_a_)) {
+        target_page = pending_probe_page_a_;
+    } else if (pending_probe_page_b_ >= 0 && pending_probe_page_b_ < page_count_ &&
+               !content_bounds_cache_.contains(pending_probe_page_b_)) {
+        target_page = pending_probe_page_b_;
+    }
+    if (target_page < 0) {
+        return;
+    }
+
+    bounds_probe_in_flight_ = true;
+    const uint64_t gen = bounds_probe_generation_->load(std::memory_order_relaxed);
+    auto* task = new AsyncContentBoundsTask(
+        QPointer<PdfViewerTab>(this),
+        mupdf_doc_,
+        bounds_probe_generation_,
+        gen,
+        target_page,
+        page_count_,
+        [this](uint64_t done_gen, int done_page, ContentBounds bounds) {
+            if (!bounds_probe_generation_ ||
+                done_gen != bounds_probe_generation_->load(std::memory_order_relaxed)) {
+                return;
+            }
+            bounds_probe_in_flight_ = false;
+            content_bounds_cache_.insert_or_assign(done_page, bounds);
+            if (doc_ready_ && isVisible() && content_centering_) {
+                update_content_centering_on_scroll();
+            }
+            dispatch_next_content_bounds_probe();
+        });
+    QThreadPool::globalInstance()->start(task);
 }
 
 void PdfViewerTab::update_content_centering_on_scroll() {
@@ -1988,9 +2121,13 @@ void PdfViewerTab::update_content_centering_on_scroll() {
         return;
     }
 
-    const ContentFitTarget target_a = compute_page_fit_target(tr.page_a);
+    bool needs_probe = false;
+    const ContentFitTarget target_a = compute_page_fit_target(tr.page_a, &needs_probe);
     const ContentFitTarget target_b =
-        (tr.page_b == tr.page_a) ? target_a : compute_page_fit_target(tr.page_b);
+        (tr.page_b == tr.page_a) ? target_a : compute_page_fit_target(tr.page_b, &needs_probe);
+    if (needs_probe) {
+        request_content_bounds_probe(tr.page_a, tr.page_b);
+    }
     const ContentFitTarget interp = interpolate_content_fit(target_a, target_b, tr.linear_t);
     if (!interp.valid) {
         return;
@@ -2393,20 +2530,26 @@ void PdfViewerTab::apply_content_centering(bool user_initiated) {
     int ref_page_a = std::clamp(current_page_ - 1, 0, std::max(0, page_count_ - 1));
     int ref_page_b = ref_page_a;
     double ref_weight = 0.0;
+    bool needs_probe = false;
     if (tr.valid) {
         ref_page_a = tr.page_a;
         ref_page_b = tr.page_b;
         ref_weight = tr.linear_t;
-        const ContentFitTarget ta = compute_page_fit_target(tr.page_a);
+        const ContentFitTarget ta = compute_page_fit_target(tr.page_a, &needs_probe);
         const ContentFitTarget tb =
-            (tr.page_b == tr.page_a) ? ta : compute_page_fit_target(tr.page_b);
+            (tr.page_b == tr.page_a) ? ta : compute_page_fit_target(tr.page_b, &needs_probe);
         target = interpolate_content_fit(ta, tb, tr.linear_t);
     } else {
-        target = compute_page_fit_target(ref_page_a);
+        target = compute_page_fit_target(ref_page_a, &needs_probe);
+    }
+    if (needs_probe) {
+        request_content_bounds_probe(ref_page_a, ref_page_b);
     }
 
     if (!target.valid) {
-        mupdf_view_->clear_content_centering();
+        if (!needs_probe) {
+            mupdf_view_->clear_content_centering();
+        }
         update_zoom_label();
         return;
     }

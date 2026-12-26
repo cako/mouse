@@ -77,11 +77,23 @@ QThreadPool* mupdf_render_pool() {
     return pool.data();
 }
 
+constexpr uint64_t pack_visible_range(int first_vis, int last_vis) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(first_vis)) << 32) |
+           static_cast<uint64_t>(static_cast<uint32_t>(last_vis));
+}
+
+constexpr std::pair<int, int> unpack_visible_range(uint64_t packed) noexcept {
+    const int first_vis = static_cast<int>(static_cast<int32_t>(packed >> 32));
+    const int last_vis = static_cast<int>(static_cast<int32_t>(packed & 0xFFFFFFFFu));
+    return {first_vis, last_vis};
+}
+
 class PageRenderTask final : public QRunnable {
 public:
     PageRenderTask(QPointer<MuPdfView> view,
                    std::shared_ptr<DocumentBackend> doc,
                    std::shared_ptr<std::atomic<bool>> cancel_token,
+                   std::shared_ptr<std::atomic<uint64_t>> visible_range,
                    uint64_t epoch,
                    int page,
                    QSize phys_size,
@@ -91,6 +103,7 @@ public:
         : view_(std::move(view)),
           doc_(std::move(doc)),
           cancel_token_(std::move(cancel_token)),
+          visible_range_(std::move(visible_range)),
           epoch_(epoch),
           page_(page),
           phys_size_(phys_size),
@@ -104,10 +117,25 @@ public:
         if (!doc_ || !cancel_token_ || cancel_token_->load(std::memory_order_relaxed)) {
             return;
         }
+        if (visible_range_) {
+            const auto [fv, lv] =
+                unpack_visible_range(visible_range_->load(std::memory_order_relaxed));
+            if (fv >= 0 && lv >= fv &&
+                (page_ < fv - kPrefetchPages || page_ > lv + kPrefetchPages)) {
+                post_result({});
+                return;
+            }
+        }
         QImage img = doc_->render_page(page_, phys_size_, mode_, cancel_token_.get());
         if (img.isNull() || cancel_token_->load(std::memory_order_relaxed)) {
+            post_result({});
             return;
         }
+        post_result(std::move(img));
+    }
+
+private:
+    void post_result(QImage img) {
         QPointer<MuPdfView> target = view_;
         auto* app = QCoreApplication::instance();
         if (app == nullptr) {
@@ -131,10 +159,10 @@ public:
             Qt::QueuedConnection);
     }
 
-private:
     QPointer<MuPdfView> view_;
     std::shared_ptr<DocumentBackend> doc_;
     std::shared_ptr<std::atomic<bool>> cancel_token_;
+    std::shared_ptr<std::atomic<uint64_t>> visible_range_;
     uint64_t epoch_ = 0;
     int page_ = 0;
     QSize phys_size_;
@@ -363,6 +391,7 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
     setFrameShape(QFrame::NoFrame);
 
     cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+    visible_range_ = std::make_shared<std::atomic<uint64_t>>(pack_visible_range(0, -1));
 
     smooth_scroll_timer_ = new QTimer(this);
     smooth_scroll_timer_->setTimerType(Qt::PreciseTimer);
@@ -883,6 +912,7 @@ void MuPdfView::invalidate_renders() {
         cancel_token_->store(true, std::memory_order_relaxed);
     }
     cancel_token_ = std::make_shared<std::atomic<bool>>(false);
+    visible_range_ = std::make_shared<std::atomic<uint64_t>>(pack_visible_range(0, -1));
     ++render_epoch_;
     in_flight_pages_.clear();
     page_cache_.clear();
@@ -929,6 +959,9 @@ void MuPdfView::schedule_renders(int first_vis, int last_vis) {
     if (!doc_ || layout_.empty() || last_vis < first_vis) {
         return;
     }
+    if (visible_range_) {
+        visible_range_->store(pack_visible_range(first_vis, last_vis), std::memory_order_relaxed);
+    }
     const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
     const int max_page = static_cast<int>(layout_.size()) - 1;
 
@@ -967,8 +1000,8 @@ void MuPdfView::enqueue_render(int page, const QSize& phys_size, qreal dpr, int 
 
     const uint64_t captured_doc_epoch = doc_epoch_;
     auto* task = new PageRenderTask(
-        QPointer<MuPdfView>(this), doc_, cancel_token_, render_epoch_, page, phys_size, dpr,
-        color_mode_,
+        QPointer<MuPdfView>(this), doc_, cancel_token_, visible_range_, render_epoch_, page,
+        phys_size, dpr, color_mode_,
         [this, captured_doc_epoch](uint64_t epoch, int p, QSize sz, qreal r_dpr, PdfColorMode mode,
                                    QImage img) {
             on_page_rendered(captured_doc_epoch, epoch, p, sz, r_dpr, mode, img);
@@ -989,6 +1022,10 @@ void MuPdfView::on_page_rendered(uint64_t doc_epoch,
     if (image.isNull()) {
         if (epoch == render_epoch_) {
             in_flight_pages_.erase(page);
+            const auto [fv, lv] = visible_page_range();
+            if (page >= fv && page <= lv && viewport() != nullptr) {
+                viewport()->update();
+            }
         }
         return;
     }
@@ -1971,6 +2008,7 @@ void MuPdfView::show_link_preview_now() {
         this,
         doc_,
         cancel_token_,
+        nullptr,
         expected_epoch,
         dest_page,
         target_phys,

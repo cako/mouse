@@ -196,6 +196,7 @@ private:
     int current_page_ = 0;
 
     std::shared_ptr<std::atomic<bool>> cancel_token_;
+    std::shared_ptr<std::atomic<uint64_t>> visible_range_;
     uint64_t doc_epoch_ = 1;
     uint64_t render_epoch_ = 1;
     uint64_t cache_tick_ = 0;
