@@ -3628,7 +3628,21 @@ pub fn clean_title(title: &str) -> String {
     }
 
     let without_footnote = crate::text_utils::strip_trailing_title_footnote(&result);
-    crate::text_utils::normalize_all_caps_title(without_footnote)
+
+    // Strip IEEE Xplore trailing journal suffix (e.g. " - Information Theory, IEEE Transactions on")
+    static IEEE_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\s*-\s*[^-]+,\s*IEEE\s+(?:Transactions|Journal|Letters|Magazine|Access)(?:\s+on|\s+of|\s+in)?\s*$",
+        )
+        .unwrap()
+    });
+    let without_ieee = IEEE_SUFFIX_RE.replace(without_footnote, "");
+    let without_trailing_dash = without_ieee
+        .trim_end()
+        .trim_end_matches(['-', '–'])
+        .trim_end();
+
+    crate::text_utils::normalize_all_caps_title(without_trailing_dash)
 }
 
 pub fn compute_path_hash(path: &Path) -> u64 {
@@ -3663,6 +3677,7 @@ pub fn is_valid_embedded_title(t: &str) -> bool {
         "click here",
         "type your title",
         "your title here",
+        "arxiv query:",
     ];
     if bad_prefixes.iter().any(|p| lower.starts_with(p)) {
         return false;
@@ -3676,6 +3691,8 @@ pub fn is_valid_embedded_title(t: &str) -> bool {
         "wiley online",
         "springerlink",
         "ieee xplore",
+        "is collaborating with jstor",
+        "jstor to digitize",
         "session ",
     ];
     if bad_substrings.iter().any(|s| lower.contains(s)) {
@@ -3780,6 +3797,8 @@ fn is_header_or_skip_line(line: &str) -> bool {
         "ieeexplore",
         "sciencedirect",
         "springerlink",
+        "is collaborating with jstor",
+        "jstor to digitize",
         "proper attribution",
         "grants permission",
         "solely for use in",

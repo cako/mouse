@@ -196,6 +196,10 @@ fn parse_atom_feed(xml: &str, fallback_id: &str) -> Vec<ArxivMetadata> {
         .skip(1)
         .filter(|entry| !entry.contains("arxiv.org/api/errors#"))
         .map(|entry| parse_atom_entry(entry, fallback_id))
+        .filter(|meta| {
+            let low = meta.title.trim().to_ascii_lowercase();
+            !low.starts_with("arxiv query:") && low != "error"
+        })
         .collect()
 }
 

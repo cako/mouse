@@ -1027,3 +1027,25 @@ fn test_affil_num_does_not_truncate_math_title() {
         Some("Some Paper Title")
     );
 }
+
+#[test]
+fn test_clean_title_and_guards_for_bad_imports() {
+    assert_eq!(
+        clean_title("Entropy expressions and their estimators for multivariate distributions - Information Theory, IEEE Transactions on"),
+        "Entropy expressions and their estimators for multivariate distributions"
+    );
+    assert_eq!(
+        clean_title("High performance scalable image compression with EBCOT - Image Processing, IEEE Transactions on"),
+        "High performance scalable image compression with EBCOT"
+    );
+    assert_eq!(
+        clean_title("The adjoint method in seismology-"),
+        "The adjoint method in seismology"
+    );
+    assert!(!is_valid_embedded_title(
+        "arXiv Query: search query=&id list=math.HO/0409196&start=0&max results=10"
+    ));
+    assert!(!is_valid_embedded_title(
+        "Institute of Mathematical Statistics is collaborating with JSTOR to digitize, preserve, and extend access"
+    ));
+}
