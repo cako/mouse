@@ -31,8 +31,15 @@ void apply_pdf_color_mode(QImage& img, PdfColorMode mode) {
                 line[x] = qRgba(r, g, b, a);
             }
         }
-    } else if (mode == PdfColorMode::Dark) {
-        // Hue-preserving lightness inversion mapped into [24, 232] for dark reading.
+    } else if (mode == PdfColorMode::Dark || mode == PdfColorMode::DarkSepia) {
+        // Hue-preserving lightness inversion mapped into dark reading ranges.
+        const bool warm = (mode == PdfColorMode::DarkSepia);
+        const int base_r = warm ? 30 : 24;
+        const int base_g = warm ? 26 : 24;
+        const int base_b = warm ? 20 : 24;
+        const int span_r = warm ? 200 : 208;
+        const int span_g = warm ? 190 : 208;
+        const int span_b = warm ? 168 : 208;
         for (int y = 0; y < h; ++y) {
             auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
             for (int x = 0; x < w; ++x) {
@@ -47,9 +54,9 @@ void apply_pdf_color_mode(QImage& img, PdfColorMode mode) {
                 const int inv_r = std::clamp(255 - sum_mm + r, 0, 255);
                 const int inv_g = std::clamp(255 - sum_mm + g, 0, 255);
                 const int inv_b = std::clamp(255 - sum_mm + b, 0, 255);
-                const int out_r = 24 + (inv_r * 208) / 255;
-                const int out_g = 24 + (inv_g * 208) / 255;
-                const int out_b = 24 + (inv_b * 208) / 255;
+                const int out_r = base_r + (inv_r * span_r) / 255;
+                const int out_g = base_g + (inv_g * span_g) / 255;
+                const int out_b = base_b + (inv_b * span_b) / 255;
                 line[x] = qRgba(out_r, out_g, out_b, a);
             }
         }

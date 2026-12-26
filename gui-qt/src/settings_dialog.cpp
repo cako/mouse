@@ -286,6 +286,8 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     color_mode_combo_->addItem(QStringLiteral("Warm Sepia"), static_cast<int>(PdfColorMode::Sepia));
     color_mode_combo_->addItem(QStringLiteral("Dark Reading"),
                                static_cast<int>(PdfColorMode::Dark));
+    color_mode_combo_->addItem(QStringLiteral("Dark Sepia"),
+                               static_cast<int>(PdfColorMode::DarkSepia));
     const int color_idx =
         color_mode_combo_->findData(static_cast<int>(current_settings.pdf_color_mode));
     color_mode_combo_->setCurrentIndex(color_idx >= 0 ? color_idx : 0);

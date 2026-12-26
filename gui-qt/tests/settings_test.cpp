@@ -97,6 +97,9 @@ void test_round_trip_and_clamping() {
     assert(mouse::pdf_color_mode_from_string("auto") == mouse::PdfColorMode::Auto);
     assert(mouse::pdf_color_mode_to_string(mouse::PdfColorMode::Auto) == QStringLiteral("auto"));
     assert(mouse::pdf_color_mode_from_string("dark") == mouse::PdfColorMode::Dark);
+    assert(mouse::pdf_color_mode_from_string("dark_sepia") == mouse::PdfColorMode::DarkSepia);
+    assert(mouse::pdf_color_mode_to_string(mouse::PdfColorMode::DarkSepia) ==
+           QStringLiteral("dark_sepia"));
     assert(mouse::pdf_zoom_mode_from_string("fit_width") == mouse::PdfZoomMode::FitWidth);
     assert(mouse::pdf_zoom_mode_from_string("fit_content") == mouse::PdfZoomMode::FitWidth);
     assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitWidth);

@@ -646,6 +646,7 @@ int main(int argc, char* argv[]) {
 
     tab->set_color_mode(mouse::PdfColorMode::Sepia);
     tab->set_color_mode(mouse::PdfColorMode::Dark);
+    tab->set_color_mode(mouse::PdfColorMode::DarkSepia);
 #ifdef MOUSE_HAS_MUPDF
     // Verify no QGraphicsEffect is attached anywhere under MuPdfView.
     for (QWidget* w : tab->findChildren<QWidget*>()) {
@@ -679,13 +680,20 @@ int main(int argc, char* argv[]) {
 
     const QImage sepia_img = mupdf->render_page(0, QSize(300, 390), mouse::PdfColorMode::Sepia);
     const QImage dark_img = mupdf->render_page(0, QSize(300, 390), mouse::PdfColorMode::Dark);
+    const QImage dark_sepia_img =
+        mupdf->render_page(0, QSize(300, 390), mouse::PdfColorMode::DarkSepia);
     MOUSE_REQUIRE(!sepia_img.isNull());
     MOUSE_REQUIRE(!dark_img.isNull());
-    // Sepia background should be warm-tinted (R > B); Dark background should be dark (< 40).
+    MOUSE_REQUIRE(!dark_sepia_img.isNull());
+    // Sepia background should be warm-tinted (R > B); Dark background should be dark (< 40);
+    // Dark Sepia should be both dark (< 40) and warm-tinted (R > B).
     const QRgb sepia_bg = sepia_img.pixel(5, 5);
     const QRgb dark_bg = dark_img.pixel(5, 5);
+    const QRgb dark_sepia_bg = dark_sepia_img.pixel(5, 5);
     MOUSE_REQUIRE(qRed(sepia_bg) > qBlue(sepia_bg));
     MOUSE_REQUIRE(qRed(dark_bg) < 40 && qGreen(dark_bg) < 40 && qBlue(dark_bg) < 40);
+    MOUSE_REQUIRE(qRed(dark_sepia_bg) < 40 && qGreen(dark_sepia_bg) < 40 &&
+                  qBlue(dark_sepia_bg) < 40 && qRed(dark_sepia_bg) > qBlue(dark_sepia_bg));
 
     const auto hits = mupdf->search_page(0, QStringLiteral("Selection"));
     MOUSE_REQUIRE(!hits.empty());

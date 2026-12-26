@@ -56,7 +56,7 @@ constexpr std::array<const char*, 3> kSlideDescriptions = {
     "</div>",
     "<div style='line-height:150%;'>"
     "• <b>Native PDF &amp; DjVu viewer</b> with multi-tab reading and automatic reading-position sync.<br/>"
-    "• <b>Smart theming:</b> Normal, Sepia, and Dark reading modes plus collapsible document outlines.<br/>"
+    "• <b>Smart theming:</b> Normal, Sepia, Dark, and Dark Sepia reading modes plus collapsible document outlines.<br/>"
     "• <b>Fast navigation:</b> smooth high-DPI rendering, zoom presets, and click-to-jump references."
     "</div>",
     "<div style='line-height:150%;'>"

@@ -1371,7 +1371,7 @@ void MuPdfView::paintEvent(QPaintEvent* event) {
     if (!bg.isValid()) {
         bg = palette().color(QPalette::Window);
     }
-    if (color_mode_ == PdfColorMode::Dark) {
+    if (color_mode_ == PdfColorMode::Dark || color_mode_ == PdfColorMode::DarkSepia) {
         bg = bg.darker(150);
     }
     const QRect update_rect = event ? event->rect() : viewport()->rect();
@@ -1397,6 +1397,8 @@ void MuPdfView::paintEvent(QPaintEvent* event) {
         placeholder_fill = QColor(250, 237, 209);
     } else if (color_mode_ == PdfColorMode::Dark) {
         placeholder_fill = QColor(24, 24, 24);
+    } else if (color_mode_ == PdfColorMode::DarkSepia) {
+        placeholder_fill = QColor(30, 26, 20);
     }
 
     QColor border_col = tokens.border_subtle.isValid() ? tokens.border_subtle : QColor(0, 0, 0, 40);

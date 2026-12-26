@@ -119,6 +119,8 @@ QString pdf_color_mode_to_string(PdfColorMode mode) {
             return QStringLiteral("sepia");
         case PdfColorMode::Dark:
             return QStringLiteral("dark");
+        case PdfColorMode::DarkSepia:
+            return QStringLiteral("dark_sepia");
     }
     return QStringLiteral("normal");
 }
@@ -133,6 +135,9 @@ PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept {
     }
     if (lower == QStringLiteral("dark")) {
         return PdfColorMode::Dark;
+    }
+    if (lower == QStringLiteral("dark_sepia")) {
+        return PdfColorMode::DarkSepia;
     }
     return PdfColorMode::Normal;
 }

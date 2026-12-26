@@ -26,6 +26,7 @@ enum class PdfColorMode {
     Normal,
     Sepia,
     Dark,
+    DarkSepia,
 };
 
 enum class PdfZoomMode {

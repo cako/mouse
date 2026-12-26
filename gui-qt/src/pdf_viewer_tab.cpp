@@ -251,8 +251,15 @@ protected:
                     line[x] = qRgba(r, g, b, a);
                 }
             }
-        } else if (mode_ == PdfColorMode::Dark) {
-            // Hue-preserving lightness inversion mapped into [24, 232] for dark reading.
+        } else if (mode_ == PdfColorMode::Dark || mode_ == PdfColorMode::DarkSepia) {
+            // Hue-preserving lightness inversion mapped into dark reading ranges.
+            const bool warm = (mode_ == PdfColorMode::DarkSepia);
+            const int base_r = warm ? 30 : 24;
+            const int base_g = warm ? 26 : 24;
+            const int base_b = warm ? 20 : 24;
+            const int span_r = warm ? 200 : 208;
+            const int span_g = warm ? 190 : 208;
+            const int span_b = warm ? 168 : 208;
             for (int y = 0; y < h; ++y) {
                 auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
                 for (int x = 0; x < w; ++x) {
@@ -267,9 +274,9 @@ protected:
                     const int inv_r = std::clamp(255 - sum_mm + r, 0, 255);
                     const int inv_g = std::clamp(255 - sum_mm + g, 0, 255);
                     const int inv_b = std::clamp(255 - sum_mm + b, 0, 255);
-                    const int out_r = 24 + (inv_r * 208) / 255;
-                    const int out_g = 24 + (inv_g * 208) / 255;
-                    const int out_b = 24 + (inv_b * 208) / 255;
+                    const int out_r = base_r + (inv_r * span_r) / 255;
+                    const int out_g = base_g + (inv_g * span_g) / 255;
+                    const int out_b = base_b + (inv_b * span_b) / 255;
                     line[x] = qRgba(out_r, out_g, out_b, a);
                 }
             }
@@ -293,14 +300,18 @@ namespace {
         return mode;
     }
     const ThemeTokens& t = ThemeManager::instance().tokens();
+    const QString id_lower = t.id.toLower();
+    const bool is_warm_id = id_lower.contains(QStringLiteral("sepia")) ||
+                            id_lower.contains(QStringLiteral("paper")) ||
+                            id_lower.contains(QStringLiteral("warm"));
     if (t.is_dark) {
+        if (is_warm_id ||
+            (t.text_primary.isValid() && t.text_primary.red() - t.text_primary.blue() >= 18)) {
+            return PdfColorMode::DarkSepia;
+        }
         return PdfColorMode::Dark;
     }
-    const QString id_lower = t.id.toLower();
-    if (id_lower.contains(QStringLiteral("sepia")) ||
-        id_lower.contains(QStringLiteral("paper")) ||
-        id_lower.contains(QStringLiteral("warm")) ||
-        (t.bg_canvas.isValid() && t.bg_canvas.red() - t.bg_canvas.blue() >= 18)) {
+    if (is_warm_id || (t.bg_canvas.isValid() && t.bg_canvas.red() - t.bg_canvas.blue() >= 18)) {
         return PdfColorMode::Sepia;
     }
     return PdfColorMode::Normal;
@@ -933,7 +944,8 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     tone_btn_ = new QToolButton(parent_bar);
     tone_btn_->setText(QStringLiteral("Normal"));
     configure_tool_btn(tone_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
-    tone_btn_->setToolTip(QStringLiteral("Cycle reading tone: Normal / Sepia / Dark"));
+    tone_btn_->setToolTip(
+        QStringLiteral("Cycle reading tone: Auto / Normal / Sepia / Dark / Dark Sepia"));
 
     find_btn_ = new QToolButton(parent_bar);
     find_btn_->setText(QStringLiteral("Find"));
@@ -987,6 +999,8 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
             next = PdfColorMode::Sepia;
         } else if (color_mode_ == PdfColorMode::Sepia) {
             next = PdfColorMode::Dark;
+        } else if (color_mode_ == PdfColorMode::Dark) {
+            next = PdfColorMode::DarkSepia;
         } else {
             next = PdfColorMode::Auto;
         }
@@ -2567,14 +2581,18 @@ void PdfViewerTab::update_tone_button() {
         return;
     }
     QString label = QStringLiteral("Normal");
-    QString tip = QStringLiteral("Cycle PDF reading tone (Auto / Normal / Sepia / Dark)");
+    QString tip =
+        QStringLiteral("Cycle PDF reading tone (Auto / Normal / Sepia / Dark / Dark Sepia)");
     if (color_mode_ == PdfColorMode::Auto) {
         const PdfColorMode resolved = resolve_pdf_color_mode(PdfColorMode::Auto);
-        const QString resolved_name = (resolved == PdfColorMode::Dark)
-                                          ? QStringLiteral("Dark")
-                                          : (resolved == PdfColorMode::Sepia
-                                                 ? QStringLiteral("Sepia")
-                                                 : QStringLiteral("Normal"));
+        QString resolved_name = QStringLiteral("Normal");
+        if (resolved == PdfColorMode::Dark) {
+            resolved_name = QStringLiteral("Dark");
+        } else if (resolved == PdfColorMode::DarkSepia) {
+            resolved_name = QStringLiteral("Dark Sepia");
+        } else if (resolved == PdfColorMode::Sepia) {
+            resolved_name = QStringLiteral("Sepia");
+        }
         label = QStringLiteral("Auto");
         tip = QStringLiteral("PDF tone follows theme (currently %1). Click to cycle.")
                   .arg(resolved_name);
@@ -2582,6 +2600,8 @@ void PdfViewerTab::update_tone_button() {
         label = QStringLiteral("Sepia");
     } else if (color_mode_ == PdfColorMode::Dark) {
         label = QStringLiteral("Dark");
+    } else if (color_mode_ == PdfColorMode::DarkSepia) {
+        label = QStringLiteral("Dark Sepia");
     }
     tone_btn_->setText(label);
     tone_btn_->setToolTip(tip);
