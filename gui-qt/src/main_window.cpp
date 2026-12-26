@@ -1966,6 +1966,11 @@ void MainWindow::refresh_theme_icons() {
         unresolved_btn_->setIcon(
             icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
     }
+    if (no_pdf_btn_ != nullptr) {
+        no_pdf_btn_->setIcon(icon(IconId::FileText,
+                                  no_pdf_btn_->isChecked() ? t.status_danger : t.status_warning,
+                                  14));
+    }
     if (unembedded_btn_ != nullptr) {
         const bool has_any = unembedded_btn_->isEnabled();
         unembedded_btn_->setIcon(
@@ -4487,6 +4492,9 @@ void MainWindow::update_chip_bar() {
         }
         const QSignalBlocker blocker(no_pdf_btn_);
         no_pdf_btn_->setChecked(has_neg_pdf);
+        const ThemeTokens& t = ThemeManager::instance().tokens();
+        no_pdf_btn_->setIcon(
+            icon(IconId::FileText, has_neg_pdf ? t.status_danger : t.status_warning, 14));
     }
 }
 

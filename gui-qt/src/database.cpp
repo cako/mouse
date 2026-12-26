@@ -857,9 +857,15 @@ int Database::count_unembedded_documents() const {
     if (!db_) {
         return 0;
     }
-    std::string sql = "SELECT COUNT(*) FROM documents d";
+    std::string sql =
+        "SELECT COUNT(*) FROM documents d "
+        "WHERE (d.file_path IS NOT NULL AND TRIM(d.file_path) != '') "
+        "  AND (LENGTH(TRIM(COALESCE(d.fulltext_content, ''))) > 0 "
+        "    OR LENGTH(TRIM(COALESCE(d.pdftotext_content, ''))) > 0 "
+        "    OR LENGTH(TRIM(COALESCE(d.tex_content, ''))) > 0 "
+        "    OR LENGTH(TRIM(COALESCE(d.decompiled_content, ''))) > 0)";
     if (caps_.has_document_chunks || caps_.has_document_embeddings) {
-        sql.append(" WHERE NOT (");
+        sql.append(" AND NOT (");
         bool added = false;
         if (caps_.has_document_chunks) {
             sql.append("EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)");

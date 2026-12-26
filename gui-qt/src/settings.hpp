@@ -61,8 +61,8 @@ struct AppSettings {
     static constexpr int kMinZoomLevel = -5;
     static constexpr int kMaxZoomLevel = 16;
     static constexpr int kFactoryZoomLevel = 0;
-    static constexpr const char* kDefaultDoiResolver = "https://dx.doi.org/";
-    static constexpr const char* kDefaultIsbnResolver = "https://openlibrary.org/isbn/";
+    static constexpr const char* kDefaultDoiResolver = "https://dx.doi.org/{doi}";
+    static constexpr const char* kDefaultIsbnResolver = "https://openlibrary.org/isbn/{isbn}";
     static constexpr const char* kDefaultSearchResolver =
         "https://duckduckgo.com/?q={title}+{authors}+{year}";
 
