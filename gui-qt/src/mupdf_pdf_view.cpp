@@ -1263,6 +1263,13 @@ bool MuPdfView::try_advance_column(int direction) {
         }
     } else {
         if (sy <= seg_top_y + 12.0 && active_column_index_ > 0) {
+            const ReadingSegment& prev_seg = segs[static_cast<std::size_t>(active_column_index_ - 1)];
+            // Avoid snapping right to center (0.5) for a short title/header strip when
+            // scrolling up to the top of page 1 from the left column.
+            if (prev_seg.column_count == 1 &&
+                (prev_seg.bottom_frac - prev_seg.top_frac) < 0.20) {
+                return false;
+            }
             --active_column_index_;
             animate_to_column(p, active_column_index_, true);
             return true;
@@ -2136,9 +2143,9 @@ void MuPdfView::update_current_page() {
                         ? static_cast<int>(it_seg->second.size()) - 1
                         : 0;
             }
-            // Crossing a page boundary supersedes any in-flight pan from the previous page.
-            column_pan_active_ = false;
-            pan_horizontal_to_active_column();
+            if (!column_pan_active_) {
+                pan_horizontal_to_active_column();
+            }
         }
         emit current_page_changed(current_page_);
     }
