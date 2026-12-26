@@ -55,15 +55,21 @@ constexpr std::array<const char*, 3> kSlideHeadlines = {
 };
 
 constexpr std::array<const char*, 3> kSlideDescriptions = {
+    "<div style='line-height:150%;'>"
     "• <b>Instant FTS5 search</b> across titles, authors, abstracts, and full PDF/DjVu text.<br/>"
     "• <b>Auto-metadata &amp; citations:</b> fetch DOIs, arXiv IDs, ISBNs, and reference graphs automatically.<br/>"
-    "• <b>AI Free-Text Search:</b> ask natural-language questions grounded directly in your own papers.",
+    "• <b>AI Free-Text Search:</b> ask natural-language questions grounded directly in your own papers."
+    "</div>",
+    "<div style='line-height:150%;'>"
     "• <b>Native PDF &amp; DjVu viewer</b> with multi-tab reading and automatic reading-position sync.<br/>"
     "• <b>Smart theming:</b> Normal, Sepia, and Dark reading modes plus collapsible document outlines.<br/>"
-    "• <b>Fast navigation:</b> smooth high-DPI rendering, zoom presets, and click-to-jump references.",
+    "• <b>Fast navigation:</b> smooth high-DPI rendering, zoom presets, and click-to-jump references."
+    "</div>",
+    "<div style='line-height:150%;'>"
     "• <b>Visual clustering:</b> see your entire library grouped into overlapping research neighborhoods.<br/>"
     "• <b>Explore related papers:</b> filter by topic group, zoom into clusters, and open papers directly.<br/>"
-    "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in Step 3 to generate your map.",
+    "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in Step 3 to generate your map."
+    "</div>",
 };
 
 QString expand_tilde_qstring(const QString& raw) {
@@ -83,9 +89,13 @@ QString onboarding_asset_path(int slide_index, bool is_dark) {
              is_dark ? QStringLiteral("dark") : QStringLiteral("light"));
 }
 
-/// Renders a crisp rounded banner cropped from a screenshot to give secondary
-/// steps visual continuity without stealing vertical space from the form.
-void apply_cropped_banner(QLabel* label, int slide_index, bool is_dark, const QRectF& norm_crop) {
+/// Renders a crisp full-width rounded banner cropped from a screenshot with zero
+/// dark scrim so secondary steps stay bright and properly aligned at any dialog width.
+void apply_cropped_banner(QLabel* label,
+                          int slide_index,
+                          bool is_dark,
+                          const QRectF& norm_crop,
+                          int fallback_w) {
     if (label == nullptr) {
         return;
     }
@@ -99,8 +109,8 @@ void apply_cropped_banner(QLabel* label, int slide_index, bool is_dark, const QR
                         static_cast<int>(norm_crop.width() * src.width()),
                         static_cast<int>(norm_crop.height() * src.height()));
     const QPixmap cropped = src.copy(crop_px.intersected(src.rect()));
-    const int target_w = std::max(label->width(), 560);
-    const int target_h = std::max(label->height(), 86);
+    const int target_w = std::max(label->width() > 40 ? label->width() : fallback_w, 160);
+    const int target_h = std::max(label->height(), 96);
     const qreal dpr = label->devicePixelRatioF();
     QPixmap out(static_cast<int>(target_w * dpr), static_cast<int>(target_h * dpr));
     out.setDevicePixelRatio(dpr);
@@ -113,16 +123,12 @@ void apply_cropped_banner(QLabel* label, int slide_index, bool is_dark, const QR
     clip.addRoundedRect(QRectF(0, 0, target_w, target_h), 8.0, 8.0);
     p.setClipPath(clip);
 
-    const QSizeF sz = QSizeF(cropped.size()).scaled(QSizeF(target_w, target_h), Qt::KeepAspectRatioByExpanding);
+    const QSizeF sz =
+        QSizeF(cropped.size()).scaled(QSizeF(target_w, target_h), Qt::KeepAspectRatioByExpanding);
     const QPointF offset((target_w - sz.width()) * 0.5, (target_h - sz.height()) * 0.5);
     p.drawPixmap(QRectF(offset, sz), cropped, QRectF(cropped.rect()));
 
     const ThemeTokens& t = ThemeManager::instance().tokens();
-    QLinearGradient scrim(0, 0, 0, target_h);
-    scrim.setColorAt(0.0, QColor(0, 0, 0, 0));
-    scrim.setColorAt(1.0, t.is_dark ? QColor(10, 12, 16, 150) : QColor(245, 247, 250, 150));
-    p.fillRect(QRectF(0, 0, target_w, target_h), scrim);
-
     p.setClipping(false);
     p.setPen(QPen(t.border_subtle, 1.0));
     p.drawRoundedRect(QRectF(0.5, 0.5, target_w - 1.0, target_h - 1.0), 8.0, 8.0);
@@ -267,6 +273,11 @@ public:
 
     void toggle_zoom(const QPointF& norm_focus, bool zoomed) {
         zoomed_ = zoomed;
+        if (zoomed_) {
+            // Ensure any in-flight slide crossfade completes immediately when zooming in.
+            crossfade_anim_->stop();
+            fade_t_ = 1.0;
+        }
         focus_ = QPointF(std::clamp(norm_focus.x(), 0.15, 0.85),
                          std::clamp(norm_focus.y(), 0.15, 0.85));
         zoom_anim_->stop();
@@ -490,8 +501,8 @@ void OnboardingDialog::setup_ui() {
     outer->addWidget(make_dialog_title_bar(this, QStringLiteral("Welcome to Mouse")));
 
     auto* root = new QVBoxLayout();
-    root->setContentsMargins(20, 12, 20, 16);
-    root->setSpacing(12);
+    root->setContentsMargins(24, 16, 24, 20);
+    root->setSpacing(14);
     outer->addLayout(root, 1);
 
     // Step indicator pills + smooth progress bar
@@ -534,6 +545,7 @@ void OnboardingDialog::setup_ui() {
     for (int i = 0; i < StepCount; ++i) {
         auto* eff = new QGraphicsOpacityEffect(stack_->widget(i));
         eff->setOpacity(1.0);
+        eff->setEnabled(false);
         stack_->widget(i)->setGraphicsEffect(eff);
         page_effects_[static_cast<std::size_t>(i)] = eff;
     }
@@ -545,7 +557,16 @@ void OnboardingDialog::setup_ui() {
     connect(page_fade_anim_, &QVariantAnimation::valueChanged, this, [this](const QVariant& v) {
         const int idx = stack_->currentIndex();
         if (idx >= 0 && idx < StepCount) {
-            page_effects_[static_cast<std::size_t>(idx)]->setOpacity(v.toDouble());
+            auto* eff = page_effects_[static_cast<std::size_t>(idx)];
+            eff->setOpacity(v.toDouble());
+        }
+    });
+    connect(page_fade_anim_, &QVariantAnimation::finished, this, [this]() {
+        const int idx = stack_->currentIndex();
+        if (idx >= 0 && idx < StepCount) {
+            auto* eff = page_effects_[static_cast<std::size_t>(idx)];
+            eff->setOpacity(1.0);
+            eff->setEnabled(false);
         }
     });
 
@@ -566,7 +587,14 @@ void OnboardingDialog::setup_ui() {
     back_btn_ = new QPushButton(QStringLiteral("Back"), this);
     back_btn_->setObjectName(QStringLiteral("onboardingBackBtn"));
     connect(back_btn_, &QPushButton::clicked, this, [this]() {
+        if (current_step() == TourStep && showcase_ != nullptr && showcase_->current_slide() > 0) {
+            showcase_->set_slide(showcase_->current_slide() - 1, true);
+            return;
+        }
         if (current_step() > 0) {
+            if (current_step() == FoldersStep && showcase_ != nullptr) {
+                showcase_->set_slide(2, false);
+            }
             set_step(current_step() - 1, true);
         }
     });
@@ -597,8 +625,8 @@ void OnboardingDialog::setup_ui() {
         update_step_ui(false);
     });
 
-    setMinimumSize(760, 560);
-    resize(820, 620);
+    setMinimumSize(780, 600);
+    resize(840, 650);
 }
 
 QWidget* OnboardingDialog::build_tour_page() {
@@ -626,7 +654,9 @@ QWidget* OnboardingDialog::build_tour_page() {
     prev_slide_btn_->setToolTip(QStringLiteral("Previous screenshot"));
     style_arrow(prev_slide_btn_);
     connect(prev_slide_btn_, &QToolButton::clicked, this, [this]() {
-        showcase_->set_slide((showcase_->current_slide() + 2) % 3, true);
+        if (showcase_->current_slide() > 0) {
+            showcase_->set_slide(showcase_->current_slide() - 1, true);
+        }
     });
 
     showcase_ = new OnboardingShowcase(page);
@@ -638,7 +668,9 @@ QWidget* OnboardingDialog::build_tour_page() {
     next_slide_btn_->setToolTip(QStringLiteral("Next screenshot"));
     style_arrow(next_slide_btn_);
     connect(next_slide_btn_, &QToolButton::clicked, this, [this]() {
-        showcase_->set_slide((showcase_->current_slide() + 1) % 3, true);
+        if (showcase_->current_slide() < 2) {
+            showcase_->set_slide(showcase_->current_slide() + 1, true);
+        }
     });
 
     carousel_row->addWidget(prev_slide_btn_, 0, Qt::AlignVCenter);
@@ -705,30 +737,42 @@ QWidget* OnboardingDialog::build_tour_page() {
 QWidget* OnboardingDialog::build_folders_page() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(0, 4, 0, 0);
-    lay->setSpacing(12);
+    lay->setContentsMargins(0, 6, 0, 0);
+    lay->setSpacing(16);
 
     folders_banner_ = new QLabel(page);
-    folders_banner_->setFixedHeight(92);
+    folders_banner_->setFixedHeight(112);
+    folders_banner_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    folders_banner_->setAlignment(Qt::AlignCenter);
     folders_banner_->setScaledContents(false);
     lay->addWidget(folders_banner_);
 
     auto* heading = new QLabel(QStringLiteral("Choose Your Library Folders"), page);
     heading->setObjectName(QStringLiteral("sectionHeading"));
+    QFont f_hf = heading->font();
+    f_hf.setPointSizeF(std::max(13.0, f_hf.pointSizeF() + 3.0));
+    f_hf.setWeight(QFont::DemiBold);
+    heading->setFont(f_hf);
     lay->addWidget(heading);
 
     auto* intro = new QLabel(
-        QStringLiteral("Mouse keeps your PDFs neatly organized inside your Library folder and "
-                       "automatically imports anything dropped into your Inbox."),
+        QStringLiteral("<div style='line-height:150%;'>"
+                       "Mouse keeps your PDFs neatly organized inside your Library folder and "
+                       "automatically imports anything dropped into your Inbox."
+                       "</div>"),
         page);
+    intro->setTextFormat(Qt::RichText);
+    QFont f_if = intro->font();
+    f_if.setPointSizeF(std::max(10.5, f_if.pointSizeF() + 1.0));
+    intro->setFont(f_if);
     intro->setWordWrap(true);
     lay->addWidget(intro);
 
     auto* folders_card = new QFrame(page);
     folders_card->setObjectName(QStringLiteral("inspectorCard"));
     auto* folders_lay = new QVBoxLayout(folders_card);
-    folders_lay->setContentsMargins(14, 14, 14, 14);
-    folders_lay->setSpacing(10);
+    folders_lay->setContentsMargins(18, 16, 18, 16);
+    folders_lay->setSpacing(14);
 
     auto* form = new QFormLayout();
     form->setSpacing(10);
@@ -775,36 +819,47 @@ QWidget* OnboardingDialog::build_folders_page() {
 QWidget* OnboardingDialog::build_keys_page() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(0, 4, 0, 0);
-    lay->setSpacing(12);
+    lay->setContentsMargins(0, 6, 0, 0);
+    lay->setSpacing(16);
 
     keys_banner_ = new QLabel(page);
-    keys_banner_->setFixedHeight(92);
+    keys_banner_->setFixedHeight(112);
+    keys_banner_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    keys_banner_->setAlignment(Qt::AlignCenter);
     keys_banner_->setScaledContents(false);
     lay->addWidget(keys_banner_);
 
     auto* heading = new QLabel(QStringLiteral("Unlock Topic Map & AI Search with Embeddings"), page);
     heading->setObjectName(QStringLiteral("sectionHeading"));
+    QFont k_hf = heading->font();
+    k_hf.setPointSizeF(std::max(13.0, k_hf.pointSizeF() + 3.0));
+    k_hf.setWeight(QFont::DemiBold);
+    heading->setFont(k_hf);
     lay->addWidget(heading);
 
     auto* intro = new QLabel(
-        QStringLiteral("<b>Map empty? You need embeddings.</b> Embeddings capture the semantic "
+        QStringLiteral("<div style='line-height:150%;'>"
+                       "<b>Map empty? You need embeddings.</b> Embeddings capture the semantic "
                        "meaning of your documents — grouping related papers on the Topic Map and "
-                       "powering natural-language AI search.<br/>"
+                       "powering natural-language AI search.<br/><br/>"
                        "Mouse uses <b>Gemini Embedding 2</b>, available via a <b>Gemini</b> key "
                        "(Google AI Studio) or an <b>OpenRouter</b> key. This is optional — you "
-                       "can skip and add a key anytime in Settings."),
+                       "can skip and add a key anytime in Settings."
+                       "</div>"),
         page);
     intro->setObjectName(QStringLiteral("onboardingEmbeddingsNote"));
     intro->setTextFormat(Qt::RichText);
+    QFont k_if = intro->font();
+    k_if.setPointSizeF(std::max(10.5, k_if.pointSizeF() + 1.0));
+    intro->setFont(k_if);
     intro->setWordWrap(true);
     lay->addWidget(intro);
 
     auto* ai_card = new QFrame(page);
     ai_card->setObjectName(QStringLiteral("inspectorCard"));
     auto* ai_lay = new QVBoxLayout(ai_card);
-    ai_lay->setContentsMargins(14, 14, 14, 14);
-    ai_lay->setSpacing(10);
+    ai_lay->setContentsMargins(18, 16, 18, 16);
+    ai_lay->setSpacing(12);
 
     auto* key_row = new QHBoxLayout();
     key_row->setSpacing(6);
@@ -916,6 +971,7 @@ void OnboardingDialog::set_step(int step, bool animate) {
     const int clamped = std::clamp(step, 0, StepCount - 1);
     error_label_->hide();
     stack_->setCurrentIndex(clamped);
+    update_preview_banners();
     update_step_ui(animate);
     if (clamped == ReadyStep) {
         update_ready_summary();
@@ -949,7 +1005,9 @@ void OnboardingDialog::update_step_ui(bool animate) {
             static_cast<double>(idx + 1) / static_cast<double>(StepCount), animate);
     }
 
-    back_btn_->setVisible(idx > 0);
+    const bool can_go_back =
+        (idx > 0) || (idx == TourStep && showcase_ != nullptr && showcase_->current_slide() > 0);
+    back_btn_->setVisible(can_go_back);
     const bool on_last = (idx == StepCount - 1);
     next_btn_->setVisible(!on_last);
     start_btn_->setVisible(on_last);
@@ -958,12 +1016,16 @@ void OnboardingDialog::update_step_ui(bool animate) {
 
     if (animate && page_fade_anim_ != nullptr && idx >= 0 && idx < StepCount) {
         page_fade_anim_->stop();
-        page_effects_[static_cast<std::size_t>(idx)]->setOpacity(0.0);
+        auto* eff = page_effects_[static_cast<std::size_t>(idx)];
+        eff->setEnabled(true);
+        eff->setOpacity(0.0);
         page_fade_anim_->setStartValue(0.0);
         page_fade_anim_->setEndValue(1.0);
         page_fade_anim_->start();
     } else if (idx >= 0 && idx < StepCount) {
-        page_effects_[static_cast<std::size_t>(idx)]->setOpacity(1.0);
+        auto* eff = page_effects_[static_cast<std::size_t>(idx)];
+        eff->setOpacity(1.0);
+        eff->setEnabled(false);
     }
 }
 
@@ -973,6 +1035,15 @@ void OnboardingDialog::update_showcase_caption(int slide_index) {
         if (slide_buttons_[static_cast<std::size_t>(i)] != nullptr) {
             slide_buttons_[static_cast<std::size_t>(i)]->setChecked(i == clamped);
         }
+    }
+    if (prev_slide_btn_ != nullptr) {
+        prev_slide_btn_->setEnabled(clamped > 0);
+    }
+    if (next_slide_btn_ != nullptr) {
+        next_slide_btn_->setEnabled(clamped < 2);
+    }
+    if (back_btn_ != nullptr && current_step() == TourStep) {
+        back_btn_->setVisible(clamped > 0);
     }
     if (showcase_headline_ != nullptr) {
         showcase_headline_->setText(
@@ -986,11 +1057,13 @@ void OnboardingDialog::update_showcase_caption(int slide_index) {
 
 void OnboardingDialog::update_preview_banners() {
     const bool is_dark = ThemeManager::instance().tokens().is_dark;
-    apply_cropped_banner(folders_banner_, 0, is_dark, QRectF(0.0, 0.04, 1.0, 0.34));
-    apply_cropped_banner(keys_banner_, 2, is_dark, QRectF(0.05, 0.14, 0.90, 0.42));
+    const int content_w = std::max(width() - 40, 740);
+    const int thumb_w = std::max((content_w - 20) / 3, 200);
+    apply_cropped_banner(folders_banner_, 0, is_dark, QRectF(0.0, 0.04, 1.0, 0.34), content_w);
+    apply_cropped_banner(keys_banner_, 2, is_dark, QRectF(0.0, 0.10, 1.0, 0.62), content_w);
     for (int i = 0; i < 3; ++i) {
         apply_cropped_banner(ready_thumbs_[static_cast<std::size_t>(i)], i, is_dark,
-                             QRectF(0.0, 0.0, 1.0, 1.0));
+                             QRectF(0.0, 0.0, 1.0, 1.0), thumb_w);
     }
 }
 
@@ -1009,7 +1082,9 @@ void OnboardingDialog::update_ready_summary() {
                                  "Settings anytime to enable Gemini Embedding 2 (Topic Map &amp; AI search).");
 
     ready_summary_label_->setText(
-        QStringLiteral("Library: <b>%1</b><br/>Inbox: <b>%2</b><br/>%3")
+        QStringLiteral("<div style='line-height:160%;'>"
+                       "Library: <b>%1</b><br/>Inbox: <b>%2</b><br/>%3"
+                       "</div>")
             .arg(lib_dir.toHtmlEscaped(), inbox_dir.toHtmlEscaped(), key_note));
 }
 
@@ -1079,6 +1154,10 @@ void OnboardingDialog::update_optional_keys_note() {
 
 void OnboardingDialog::on_primary_clicked() {
     const int idx = current_step();
+    if (idx == TourStep && showcase_ != nullptr && showcase_->current_slide() < 2) {
+        showcase_->set_slide(showcase_->current_slide() + 1, true);
+        return;
+    }
     if (idx == FoldersStep) {
         if (library_dir_edit_->text().trimmed().isEmpty() ||
             inbox_dir_edit_->text().trimmed().isEmpty()) {

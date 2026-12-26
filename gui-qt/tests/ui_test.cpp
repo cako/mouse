@@ -1511,18 +1511,30 @@ void test_onboarding_dialog(QApplication& app) {
     MOUSE_CHECK(prev_slide_btn != nullptr && next_slide_btn != nullptr);
     MOUSE_CHECK(slide1_btn != nullptr && caption != nullptr && summary != nullptr);
 
-    // Step 1: Switch tour slide via carousel arrow & tab button
+    // Step 1: Non-cyclic carousel driven by arrow buttons and Next/Back
+    MOUSE_CHECK(!prev_slide_btn->isEnabled());
+    MOUSE_CHECK(next_slide_btn->isEnabled());
     next_slide_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
+    MOUSE_CHECK(prev_slide_btn->isEnabled());
     prev_slide_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(caption->text().contains(QStringLiteral("FTS5 search")));
-    slide1_btn->click();
-    QCoreApplication::processEvents();
-    MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
+    MOUSE_CHECK(!prev_slide_btn->isEnabled());
 
-    // Step 2: Folders
+    // Main Next button advances carousel slides before moving to Step 2
+    next_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::TourStep);
+    MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
+    next_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::TourStep);
+    MOUSE_CHECK(caption->text().contains(QStringLiteral("Gemini Embedding 2")));
+    MOUSE_CHECK(!next_slide_btn->isEnabled());
+
+    // Step 2: Folders (advances once carousel reaches the last slide)
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::FoldersStep);
