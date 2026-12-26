@@ -11,6 +11,7 @@
 #include <QFileDialog>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -20,9 +21,11 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
+#include <QScreen>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace mouse {
 
@@ -47,7 +50,7 @@ QString expand_tilde_qstring(const QString& raw) {
 SettingsDialog::SettingsDialog(const AppSettings& current_settings, QWidget* parent)
     : QDialog(parent), config_path_(default_config_path()) {
     setWindowTitle(QStringLiteral("Settings"));
-    setMinimumSize(760, 500);
+    setMinimumSize(940, 580);
     setup_ui(current_settings);
     load_library_config();
     update_filename_preview();
@@ -357,10 +360,37 @@ void SettingsDialog::apply_ui_font(const QFont& base_font) {
             t->setFont(title_font);
         }
     }
+    const QFontMetrics fm(base_font);
     if (sidebar_ != nullptr) {
-        const QFontMetrics fm(base_font);
-        sidebar_->setMinimumWidth(std::max(170, fm.horizontalAdvance(QStringLiteral("Library & Inbox")) + 40));
+        sidebar_->setFixedWidth(
+            std::max(180, fm.horizontalAdvance(QStringLiteral("Library & Inbox")) + 44));
+        const int item_h = std::max(30, fm.height() + 12);
+        for (int i = 0; i < sidebar_->count(); ++i) {
+            if (QListWidgetItem* item = sidebar_->item(i)) {
+                item->setSizeHint(QSize(sidebar_->width() - 8, item_h));
+            }
+        }
     }
+    if (pages_ != nullptr) {
+        for (int i = 0; i < pages_->count(); ++i) {
+            if (QWidget* p = pages_->widget(i)) {
+                p->updateGeometry();
+            }
+        }
+        pages_->updateGeometry();
+    }
+    if (auto* l = layout()) {
+        l->activate();
+    }
+    QSize desired = size().expandedTo(sizeHint()).expandedTo(minimumSizeHint());
+    const QScreen* scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    if (scr != nullptr) {
+        const QSize avail = scr->availableGeometry().size();
+        const int max_w = std::max(minimumWidth(), static_cast<int>(avail.width() * 0.92));
+        const int max_h = std::max(minimumHeight(), static_cast<int>(avail.height() * 0.92));
+        desired = QSize(std::min(desired.width(), max_w), std::min(desired.height(), max_h));
+    }
+    resize(desired);
 }
 
 void SettingsDialog::browse_dir(QLineEdit* target, const QString& title) {

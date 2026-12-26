@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -43,6 +44,7 @@ ApiKeysDialog::ApiKeysDialog(QWidget* parent, bool allow_keyring, bool embedded)
       client_(new GeminiClient(this)) {
     setWindowTitle(QStringLiteral("API Keys"));
     if (embedded_) {
+        setObjectName(QStringLiteral("embeddedApiKeys"));
         setWindowFlags(Qt::Widget);
         setModal(false);
     } else {
@@ -218,7 +220,13 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
                                            const QString& helper_note,
                                            const QString& get_key_label,
                                            const QString& get_key_url) {
-    auto* page = new QWidget(tabs_);
+    auto* scroll = new QScrollArea(tabs_);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+
+    auto* page = new QWidget(scroll);
     auto* lay = new QVBoxLayout(page);
     lay->setContentsMargins(10, 10, 10, 10);
     lay->setSpacing(8);
@@ -306,7 +314,8 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     add_lay->addWidget(tab.add_btn);
     lay->addWidget(add_frame);
 
-    return page;
+    scroll->setWidget(page);
+    return scroll;
 }
 
 void ApiKeysDialog::update_note_links() {

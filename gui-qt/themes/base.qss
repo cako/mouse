@@ -9,6 +9,10 @@ QMainWindow, QDialog, QWidget#libraryPage, QWidget#pdfViewerTab {
 QDialog {
     border: 1px solid @border@;
 }
+QDialog#embeddedApiKeys {
+    border: none;
+    background-color: transparent;
+}
 QWidget#dialogTitleBar {
     background-color: @bg_canvas@;
     border-bottom: 1px solid @border_subtle@;
