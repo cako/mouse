@@ -65,8 +65,10 @@ void test_round_trip_and_clamping() {
     s.pdf_zoom_factor = 1.65;
     s.pdf_content_centering = false;
     s.zoom_level = 3;
-    s.pdf_positions["doc_a"] = mouse::PdfReadingState{12, mouse::PdfZoomMode::FitWidth, 1.45, true};
-    s.pdf_positions["doc_b"] = mouse::PdfReadingState{-5, mouse::PdfZoomMode::Custom, 9.5, false};
+    s.pdf_positions["doc_a"] = mouse::PdfReadingState{
+        12, mouse::PdfZoomMode::FitWidth, 1.45, true, false, 0.375, 0.125};
+    s.pdf_positions["doc_b"] = mouse::PdfReadingState{
+        -5, mouse::PdfZoomMode::Custom, 9.5, false, false, 5.0, -2.0};
     s.open_pdf_tabs = {
         {QStringLiteral("doc_a"), QStringLiteral("Paper A"), QStringLiteral("~/Articles/a.pdf")},
     };
@@ -88,9 +90,19 @@ void test_round_trip_and_clamping() {
     assert(loaded.pdf_positions.at("doc_a").zoom_mode == mouse::PdfZoomMode::FitWidth);
     assert(loaded.pdf_positions.at("doc_a").zoom_factor > 1.44);
     assert(loaded.pdf_positions.at("doc_a").content_centering);
+    assert(loaded.pdf_positions.at("doc_a").scroll_y_frac.has_value());
+    assert(*loaded.pdf_positions.at("doc_a").scroll_y_frac > 0.374 &&
+           *loaded.pdf_positions.at("doc_a").scroll_y_frac < 0.376);
+    assert(loaded.pdf_positions.at("doc_a").scroll_x_frac.has_value());
+    assert(*loaded.pdf_positions.at("doc_a").scroll_x_frac > 0.124 &&
+           *loaded.pdf_positions.at("doc_a").scroll_x_frac < 0.126);
     assert(loaded.pdf_positions.at("doc_b").page == 1);
     assert(loaded.pdf_positions.at("doc_b").zoom_factor == 4.0);
     assert(!loaded.pdf_positions.at("doc_b").content_centering);
+    assert(loaded.pdf_positions.at("doc_b").scroll_y_frac.has_value());
+    assert(*loaded.pdf_positions.at("doc_b").scroll_y_frac == 2.0);
+    assert(loaded.pdf_positions.at("doc_b").scroll_x_frac.has_value());
+    assert(*loaded.pdf_positions.at("doc_b").scroll_x_frac == -0.5);
     assert(loaded.open_pdf_tabs.size() == 1);
     assert(loaded.open_pdf_tabs[0].doc_id == QStringLiteral("doc_a"));
     assert(loaded.active_tab_index == 1);

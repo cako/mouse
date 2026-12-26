@@ -4145,12 +4145,16 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         std::clamp(settings_.pdf_zoom_factor, 0.25, 4.0),
         settings_.pdf_content_centering,
         false,
+        std::nullopt,
+        std::nullopt,
     };
     bool auto_detect_columns = true;
     if (const auto it = settings_.pdf_positions.find(doc_id.toUtf8().toStdString());
         it != settings_.pdf_positions.end()) {
         saved_state.page = it->second.page;
         saved_state.column_mode = it->second.column_mode;
+        saved_state.scroll_y_frac = it->second.scroll_y_frac;
+        saved_state.scroll_x_frac = it->second.scroll_x_frac;
         auto_detect_columns = false;
     }
 

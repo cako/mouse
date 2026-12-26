@@ -561,7 +561,8 @@ int main(int argc, char* argv[]) {
         QStringLiteral("test_doc"),
         QStringLiteral("Sample Paper"),
         QString::fromStdString(pdf_path.string()),
-        mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0},
+        mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0, true, false, std::nullopt,
+                               std::nullopt},
         mouse::PdfColorMode::Normal,
         false);
     tab->resize(800, 600);
@@ -737,7 +738,8 @@ int main(int argc, char* argv[]) {
             QStringLiteral("multi_doc"),
             QStringLiteral("Multi Paper"),
             QString::fromStdString(multi_path.string()),
-            mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0},
+            mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0, true, false, std::nullopt,
+                               std::nullopt},
             mouse::PdfColorMode::Normal,
             false);
         multi_tab->resize(800, 600);
@@ -773,6 +775,41 @@ int main(int argc, char* argv[]) {
         QCoreApplication::processEvents();
         MOUSE_REQUIRE(view->current_page() == 1);
         MOUSE_REQUIRE(vbar->value() > 0);
+
+        // Verify exact fractional scroll position round-trips across tab reopen and resize.
+        multi_tab->close_find_bar();
+        QCoreApplication::processEvents();
+        view->restore_scroll_anchor(1, 0.22);
+        QCoreApplication::processEvents();
+        const auto saved_mid = multi_tab->reading_state();
+        MOUSE_REQUIRE(saved_mid.page == 2);
+        MOUSE_REQUIRE(saved_mid.scroll_y_frac.has_value());
+        MOUSE_REQUIRE(std::abs(*saved_mid.scroll_y_frac - 0.22) < 0.01);
+
+        auto* reopened_tab = new mouse::PdfViewerTab(
+            QStringLiteral("multi_doc"),
+            QStringLiteral("Multi Paper"),
+            QString::fromStdString(multi_path.string()),
+            saved_mid,
+            mouse::PdfColorMode::Normal,
+            false);
+        reopened_tab->resize(920, 720);
+        reopened_tab->show();
+        QCoreApplication::processEvents();
+
+        const auto restored_mid = reopened_tab->reading_state();
+        MOUSE_REQUIRE(restored_mid.page == 2);
+        MOUSE_REQUIRE(restored_mid.scroll_y_frac.has_value());
+        MOUSE_REQUIRE(std::abs(*restored_mid.scroll_y_frac - *saved_mid.scroll_y_frac) < 0.01);
+
+        reopened_tab->resize(1100, 820);
+        QCoreApplication::processEvents();
+        const auto restored_after_resize = reopened_tab->reading_state();
+        MOUSE_REQUIRE(restored_after_resize.page == 2);
+        MOUSE_REQUIRE(restored_after_resize.scroll_y_frac.has_value());
+        MOUSE_REQUIRE(std::abs(*restored_after_resize.scroll_y_frac - *saved_mid.scroll_y_frac) <
+                      0.01);
+        delete reopened_tab;
 
         delete multi_tab;
         QCoreApplication::processEvents();
@@ -860,7 +897,8 @@ int main(int argc, char* argv[]) {
             QStringLiteral("djvu_doc"),
             QStringLiteral("Sample DjVu"),
             QString::fromStdString(djvu_path.string()),
-            mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0},
+            mouse::PdfReadingState{1, mouse::PdfZoomMode::FitWidth, 1.0, true, false, std::nullopt,
+                               std::nullopt},
             mouse::PdfColorMode::Normal,
             true);
         djvu_tab->resize(800, 600);

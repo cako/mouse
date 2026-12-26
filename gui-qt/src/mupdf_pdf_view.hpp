@@ -98,6 +98,17 @@ public:
     [[nodiscard]] int active_column_index() const noexcept { return active_column_index_; }
     void set_page_segments(int page, std::vector<ReadingSegment> segments);
 
+    struct ScrollAnchor {
+        int page = 0;
+        double y_frac = 0.0;
+        std::optional<double> x_frac;
+    };
+
+    [[nodiscard]] std::optional<ScrollAnchor> scroll_anchor(int zero_page = -1) const;
+    void restore_scroll_anchor(int zero_page,
+                               double y_frac,
+                               std::optional<double> x_frac = std::nullopt);
+
     [[nodiscard]] int current_page() const noexcept { return current_page_; }
     void jump_to(int zero_page, const QPointF& page_pt = {}, bool record_history = true);
     void navigate_back();
@@ -116,6 +127,7 @@ public:
 signals:
     void current_page_changed(int zero_page);
     void vertical_scroll_changed();
+    void scroll_position_changed();
     void zoom_by_wheel_requested(double factor_multiplier, QPointF viewport_anchor);
     void status_message(const QString& msg);
     void find_in_pdf_requested(const QString& text);
@@ -179,6 +191,7 @@ private:
 
     void rebuild_layout();
     void apply_jump_scroll(int target, const QPointF& page_pt);
+    void apply_scroll_anchor(const ScrollAnchor& anchor);
     [[nodiscard]] ReadingSegment column_segment_at(int page, int seg_idx) const;
     [[nodiscard]] int best_column_index_for_viewport(int page) const;
     [[nodiscard]] bool try_advance_column(int direction);
@@ -274,6 +287,7 @@ private:
     std::vector<NavLocation> nav_history_;
     int last_jump_page_ = -1;
     QPointF last_jump_pt_;
+    std::optional<ScrollAnchor> pending_restore_anchor_;
     bool programmatic_scroll_ = false;
     bool rebuilding_layout_ = false;
     bool applying_content_frame_ = false;

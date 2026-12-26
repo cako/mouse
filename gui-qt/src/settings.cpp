@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 namespace mouse {
@@ -20,6 +21,10 @@ constexpr std::size_t kMaxSavedPositions = 500;
 constexpr std::size_t kMaxSavedTabs = 20;
 constexpr double kMinPdfZoomFactor = 0.25;
 constexpr double kMaxPdfZoomFactor = 4.0;
+constexpr double kMinPdfScrollYFrac = -2.0;
+constexpr double kMaxPdfScrollYFrac = 2.0;
+constexpr double kMinPdfScrollXFrac = -0.5;
+constexpr double kMaxPdfScrollXFrac = 1.5;
 
 [[nodiscard]] std::vector<int> read_int_array(const QJsonObject& obj,
                                               const char* key,
@@ -419,6 +424,18 @@ AppSettings load_settings(const std::filesystem::path& path) {
                     st_obj.value(QStringLiteral("zoom_factor")).toDouble(1.0),
                     kMinPdfZoomFactor, kMaxPdfZoomFactor);
             }
+            if (st_obj.value(QStringLiteral("scroll_y_frac")).isDouble()) {
+                const double y = st_obj.value(QStringLiteral("scroll_y_frac")).toDouble();
+                if (std::isfinite(y)) {
+                    state.scroll_y_frac = std::clamp(y, kMinPdfScrollYFrac, kMaxPdfScrollYFrac);
+                }
+            }
+            if (st_obj.value(QStringLiteral("scroll_x_frac")).isDouble()) {
+                const double x = st_obj.value(QStringLiteral("scroll_x_frac")).toDouble();
+                if (std::isfinite(x)) {
+                    state.scroll_x_frac = std::clamp(x, kMinPdfScrollXFrac, kMaxPdfScrollXFrac);
+                }
+            }
             settings.pdf_positions.emplace(it.key().toUtf8().toStdString(), state);
         }
     }
@@ -538,6 +555,16 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
             st_obj.insert(QStringLiteral("column_mode"), st.column_mode);
             st_obj.insert(QStringLiteral("zoom_factor"),
                           std::clamp(st.zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
+            if (st.scroll_y_frac && std::isfinite(*st.scroll_y_frac)) {
+                st_obj.insert(QStringLiteral("scroll_y_frac"),
+                              std::clamp(*st.scroll_y_frac, kMinPdfScrollYFrac,
+                                         kMaxPdfScrollYFrac));
+            }
+            if (st.scroll_x_frac && std::isfinite(*st.scroll_x_frac)) {
+                st_obj.insert(QStringLiteral("scroll_x_frac"),
+                              std::clamp(*st.scroll_x_frac, kMinPdfScrollXFrac,
+                                         kMaxPdfScrollXFrac));
+            }
             pos_obj.insert(QString::fromUtf8(doc_id.data(), static_cast<int>(doc_id.size())),
                            st_obj);
             ++count;

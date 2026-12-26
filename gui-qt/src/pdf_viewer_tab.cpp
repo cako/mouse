@@ -548,6 +548,11 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     });
     connect(mupdf_view_, &MuPdfView::vertical_scroll_changed, this,
             &PdfViewerTab::update_content_centering_on_scroll);
+    connect(mupdf_view_, &MuPdfView::scroll_position_changed, this, [this]() {
+        if (doc_ready_ && !applying_fit_content_) {
+            schedule_state_emit();
+        }
+    });
 
     outline_model_ = new QStandardItemModel(this);
     outline_panel_ = new QWidget(this);
@@ -721,7 +726,11 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             }
         }
 
-        if (current_page_ > 1) {
+        if (pending_initial_state_.scroll_y_frac.has_value()) {
+            mupdf_view_->restore_scroll_anchor(current_page_ - 1,
+                                               *pending_initial_state_.scroll_y_frac,
+                                               pending_initial_state_.scroll_x_frac);
+        } else if (current_page_ > 1) {
             mupdf_view_->jump_to(current_page_ - 1, QPointF{}, false);
         }
         if (!pending_find_term_.isEmpty()) {
@@ -1067,13 +1076,24 @@ void PdfViewerTab::select_current_page_text() {
 }
 
 PdfReadingState PdfViewerTab::reading_state() const noexcept {
-    return PdfReadingState{
+    PdfReadingState state{
         std::max(1, current_page_),
         zoom_mode_,
         std::clamp(zoom_factor_, 0.25, 4.0),
         content_centering_,
         column_mode_,
+        std::nullopt,
+        std::nullopt,
     };
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+    if (mupdf_view_ != nullptr && doc_ready_) {
+        if (const auto anchor = mupdf_view_->scroll_anchor(current_page_ - 1)) {
+            state.scroll_y_frac = anchor->y_frac;
+            state.scroll_x_frac = anchor->x_frac;
+        }
+    }
+#endif
+    return state;
 }
 
 void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {

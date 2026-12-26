@@ -42,6 +42,8 @@ struct PdfReadingState {
     double zoom_factor = 1.0;
     bool content_centering = true;
     bool column_mode = false;
+    std::optional<double> scroll_y_frac;
+    std::optional<double> scroll_x_frac;
 };
 
 struct SavedPdfTab {
