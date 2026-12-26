@@ -76,6 +76,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QWindow>
 #include <algorithm>
 #include <chrono>
@@ -2188,14 +2190,102 @@ void MainWindow::apply_zoom(bool show_status) {
     }
 }
 
+namespace {
+
+QScreen* find_target_screen(const WindowGeometry& wg) {
+    const QList<QScreen*> screens = QGuiApplication::screens();
+    if (!wg.screen_name.isEmpty()) {
+        for (QScreen* scr : screens) {
+            if (scr != nullptr && scr->name() == wg.screen_name) {
+                return scr;
+            }
+        }
+    }
+    if (wg.x && wg.y && wg.width && wg.height) {
+        const QRect saved(*wg.x, *wg.y, *wg.width, *wg.height);
+        QScreen* best = nullptr;
+        qint64 best_area = 0;
+        for (QScreen* scr : screens) {
+            if (scr == nullptr) {
+                continue;
+            }
+            const QRect inter = scr->geometry().intersected(saved);
+            if (!inter.isEmpty()) {
+                const qint64 area =
+                    static_cast<qint64>(inter.width()) * static_cast<qint64>(inter.height());
+                if (area > best_area) {
+                    best_area = area;
+                    best = scr;
+                }
+            }
+        }
+        if (best != nullptr) {
+            return best;
+        }
+    } else if (wg.x && wg.y) {
+        if (QScreen* scr = QGuiApplication::screenAt(QPoint(*wg.x, *wg.y))) {
+            return scr;
+        }
+    }
+    return QGuiApplication::primaryScreen();
+}
+
+}  // namespace
+
+void MainWindow::apply_target_screen() {
+    QScreen* target = find_target_screen(settings_.window);
+    if (target == nullptr) {
+        return;
+    }
+    if (windowHandle() == nullptr) {
+        create();
+    }
+    if (QWindow* wh = windowHandle()) {
+        wh->setScreen(target);
+    }
+    if (settings_.window.width && settings_.window.height) {
+        const QRect avail = target->availableGeometry();
+        const int max_w = std::max(480, avail.width());
+        const int max_h = std::max(320, avail.height());
+        const int w = std::clamp(*settings_.window.width, 480, max_w);
+        const int h = std::clamp(*settings_.window.height, 320, max_h);
+        resize(w, h);
+        if (settings_.window.x && settings_.window.y) {
+            const int x =
+                std::clamp(*settings_.window.x, avail.left(), std::max(avail.left(), avail.right() - w + 1));
+            const int y =
+                std::clamp(*settings_.window.y, avail.top(), std::max(avail.top(), avail.bottom() - h + 1));
+            move(x, y);
+        } else {
+            move(avail.left() + (avail.width() - w) / 2, avail.top() + (avail.height() - h) / 2);
+        }
+    }
+}
+
 void MainWindow::restore_layout() {
     restoring_layout_ = true;
 
-    const int w = settings_.window.width.value_or(1280);
-    const int h = settings_.window.height.value_or(780);
-    resize(w, h);
-    if (settings_.window.x && settings_.window.y) {
-        move(*settings_.window.x, *settings_.window.y);
+    int w = settings_.window.width.value_or(1280);
+    int h = settings_.window.height.value_or(780);
+    if (QScreen* target = find_target_screen(settings_.window)) {
+        const QRect avail = target->availableGeometry();
+        w = std::clamp(w, 480, std::max(480, avail.width()));
+        h = std::clamp(h, 320, std::max(320, avail.height()));
+        resize(w, h);
+        if (settings_.window.x && settings_.window.y) {
+            const int x = std::clamp(*settings_.window.x, avail.left(),
+                                     std::max(avail.left(), avail.right() - w + 1));
+            const int y = std::clamp(*settings_.window.y, avail.top(),
+                                     std::max(avail.top(), avail.bottom() - h + 1));
+            move(x, y);
+        } else {
+            move(avail.left() + (avail.width() - w) / 2, avail.top() + (avail.height() - h) / 2);
+        }
+    } else {
+        resize(w, h);
+        if (settings_.window.x && settings_.window.y) {
+            move(*settings_.window.x, *settings_.window.y);
+        }
     }
 
     if (settings_.column_widths.size() == kPersistentColumns.size()) {
@@ -2514,15 +2604,19 @@ void MainWindow::schedule_layout_save() {
 }
 
 void MainWindow::capture_layout_into_settings() {
+    settings_.window.fullscreen = isFullScreen();
     settings_.window.maximized = isMaximized();
-    if (!isMaximized()) {
+    if (QScreen* scr = screen() ? screen() : (windowHandle() ? windowHandle()->screen() : nullptr)) {
+        settings_.window.screen_name = scr->name();
+    }
+    if (!isMaximized() && !isFullScreen()) {
         if (width() >= 480 && height() >= 320) {
             settings_.window.x = pos().x();
             settings_.window.y = pos().y();
             settings_.window.width = width();
             settings_.window.height = height();
         }
-    } else if (!settings_.window.width || !settings_.window.height) {
+    } else {
         const QRect norm = normalGeometry();
         if (norm.isValid() && norm.width() >= 480 && norm.height() >= 320) {
             settings_.window.x = norm.x();

@@ -68,6 +68,7 @@ public:
     ~MainWindow() override;
 
     void open_onboarding_dialog();
+    void apply_target_screen();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

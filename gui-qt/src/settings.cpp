@@ -377,6 +377,12 @@ AppSettings load_settings(const std::filesystem::path& path) {
         if (wobj.value(QStringLiteral("maximized")).isBool()) {
             settings.window.maximized = wobj.value(QStringLiteral("maximized")).toBool();
         }
+        if (wobj.value(QStringLiteral("fullscreen")).isBool()) {
+            settings.window.fullscreen = wobj.value(QStringLiteral("fullscreen")).toBool();
+        }
+        if (wobj.value(QStringLiteral("screen")).isString()) {
+            settings.window.screen_name = wobj.value(QStringLiteral("screen")).toString().trimmed();
+        }
     }
 
     settings.column_widths = read_int_array(obj, "column_widths", kMaxSavedSizes);
@@ -508,7 +514,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
                std::clamp(settings.zoom_level, AppSettings::kMinZoomLevel,
                           AppSettings::kMaxZoomLevel));
 
-    if (settings.window.maximized || settings.window.x.has_value() ||
+    if (settings.window.maximized || settings.window.fullscreen ||
+        !settings.window.screen_name.isEmpty() || settings.window.x.has_value() ||
         settings.window.y.has_value() || settings.window.width.has_value() ||
         settings.window.height.has_value()) {
         QJsonObject wobj;
@@ -522,7 +529,13 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
             wobj.insert(QStringLiteral("width"), *settings.window.width);
             wobj.insert(QStringLiteral("height"), *settings.window.height);
         }
+        if (!settings.window.screen_name.isEmpty()) {
+            wobj.insert(QStringLiteral("screen"), settings.window.screen_name);
+        }
         wobj.insert(QStringLiteral("maximized"), settings.window.maximized);
+        if (settings.window.fullscreen) {
+            wobj.insert(QStringLiteral("fullscreen"), true);
+        }
         obj.insert(QStringLiteral("window"), wobj);
     }
 

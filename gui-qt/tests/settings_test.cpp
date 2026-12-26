@@ -179,11 +179,9 @@ void test_window_geometry_and_layout() {
     mouse::AppSettings s;
     s.theme = mouse::ThemeMode::Dark;
     s.zoom_level = 3;
-    s.window.x = 120;
-    s.window.y = 85;
-    s.window.width = 1440;
-    s.window.height = 900;
     s.window.maximized = true;
+    s.window.fullscreen = true;
+    s.window.screen_name = QStringLiteral("DP-2");
     s.column_widths = {80, 520, 210, 170};
     s.main_splitter = {980, 440};
     s.right_splitter = {420, 460};
@@ -198,6 +196,8 @@ void test_window_geometry_and_layout() {
     assert(loaded.window.width == 1440);
     assert(loaded.window.height == 900);
     assert(loaded.window.maximized);
+    assert(loaded.window.fullscreen);
+    assert(loaded.window.screen_name == QStringLiteral("DP-2"));
     assert((loaded.column_widths == std::vector<int>{80, 520, 210, 170}));
     assert((loaded.main_splitter == std::vector<int>{980, 440}));
     assert((loaded.right_splitter == std::vector<int>{420, 460}));

@@ -52,7 +52,10 @@ int main(int argc, char* argv[]) {
 
     mouse::MainWindow window(std::move(db_path), settings_path, settings);
     window.setWindowIcon(win_icon);
-    if (settings.window.maximized) {
+    window.apply_target_screen();
+    if (settings.window.fullscreen) {
+        window.showFullScreen();
+    } else if (settings.window.maximized) {
         window.showMaximized();
     } else {
         window.show();

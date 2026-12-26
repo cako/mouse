@@ -58,6 +58,8 @@ struct WindowGeometry {
     std::optional<int> width;
     std::optional<int> height;
     bool maximized = false;
+    bool fullscreen = false;
+    QString screen_name;
 };
 
 struct AppSettings {
