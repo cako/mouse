@@ -703,96 +703,16 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
     }
 
     constexpr int kBins = 200;
-    std::array<int, kBins> hist{};
-    int narrow_count = 0;
-    for (const PageHorizontalBox* b : text_lines) {
-        const double width = b->right_frac - b->left_frac;
-        // Skip full-width spanning lines and tiny figure/axis/equation labels when locating the gutter.
-        if (width < 0.06 || width >= 0.55) {
-            continue;
-        }
-        ++narrow_count;
-        const int b0 = std::clamp(static_cast<int>(std::floor(b->left_frac * kBins)), 0, kBins - 1);
-        const int b1 = std::clamp(static_cast<int>(std::ceil(b->right_frac * kBins)), b0 + 1, kBins);
-        for (int i = b0; i < b1; ++i) {
-            ++hist[static_cast<std::size_t>(i)];
-        }
-    }
+    struct Valley {
+        double left = 0.0;
+        double right = 0.0;
+        double ratio = 1.0;
+    };
 
-    if (narrow_count < 8) {
-        return full_page();
-    }
-
-    // Use a peak-to-valley ratio so a few centered title/abstract/header lines
-    // crossing the middle (common on Elsevier/Springer page 1) don't hide the gutter.
-    int left_peak = 0;
-    for (int i = 0; i < (kBins * 45) / 100; ++i) {
-        left_peak = std::max(left_peak, hist[static_cast<std::size_t>(i)]);
-    }
-    int right_peak = 0;
-    for (int i = (kBins * 55) / 100; i < kBins; ++i) {
-        right_peak = std::max(right_peak, hist[static_cast<std::size_t>(i)]);
-    }
-    const int min_col_peak = std::min(left_peak, right_peak);
-    const int max_gutter_occ = std::max(1, static_cast<int>(min_col_peak * 0.35));
-    constexpr int kSearchStart = (kBins * 35) / 100;
-    constexpr int kSearchEnd = (kBins * 65) / 100;
-    constexpr int kMinGutterBins = 2;  // >= 1.0% of page width (handles tight scanned IEEE gutters)
-
-    int best_start = -1;
-    int best_end = -1;
-    int cur_start = -1;
-    for (int i = kSearchStart; i < kSearchEnd; ++i) {
-        if (hist[static_cast<std::size_t>(i)] <= max_gutter_occ) {
-            if (cur_start < 0) {
-                cur_start = i;
-            }
-        } else if (cur_start >= 0) {
-            if (i - cur_start > best_end - best_start) {
-                best_start = cur_start;
-                best_end = i;
-            }
-            cur_start = -1;
-        }
-    }
-    if (cur_start >= 0 && kSearchEnd - cur_start > best_end - best_start) {
-        best_start = cur_start;
-        best_end = kSearchEnd;
-    }
-
-    if (best_start < 0 || best_end - best_start < kMinGutterBins) {
-        return full_page();
-    }
-
-    const double gutter_left = static_cast<double>(best_start) / static_cast<double>(kBins);
-    const double gutter_right = static_cast<double>(best_end) / static_cast<double>(kBins);
-    const double gutter_center = 0.5 * (gutter_left + gutter_right);
-
-    std::vector<const PageHorizontalBox*> left_lines;
-    std::vector<const PageHorizontalBox*> right_lines;
-    std::vector<const PageHorizontalBox*> spanning_lines;
-    for (const PageHorizontalBox* b : text_lines) {
-        const double width = b->right_frac - b->left_frac;
-        const bool is_margin_page_num =
-            width < 0.06 && (b->bottom_frac < 0.07 || b->top_frac > 0.92);
-        if (is_margin_page_num) {
-            continue;
-        }
-        if (b->right_frac <= gutter_right + 0.005 && b->right_frac <= gutter_center + 0.01) {
-            left_lines.push_back(b);
-        } else if (b->left_frac >= gutter_left - 0.005 && b->left_frac >= gutter_center - 0.01) {
-            right_lines.push_back(b);
-        } else if (b->left_frac < gutter_right && b->right_frac > gutter_left) {
-            spanning_lines.push_back(b);
-        }
-    }
-
-    if (left_lines.size() < 4 || right_lines.size() < 4) {
-        return full_page();
-    }
-
-    constexpr double kPadX = 0.025;
-    constexpr double kPadY = 0.015;
+    auto is_margin_page_num = [](const PageHorizontalBox* b) {
+        return (b->right_frac - b->left_frac) < 0.06 &&
+               (b->bottom_frac < 0.07 || b->top_frac > 0.92);
+    };
 
     auto compute_bounds = [](const std::vector<const PageHorizontalBox*>& items) {
         double l = 1.0;
@@ -808,76 +728,379 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
         return std::array<double, 4>{l, r, t, bt};
     };
 
-    const auto left_b = compute_bounds(left_lines);
-    const auto right_b = compute_bounds(right_lines);
+    constexpr double kPadX = 0.025;
+    constexpr double kPadY = 0.015;
 
-    const double two_top = std::min(left_b[2], right_b[2]);
-    const double two_bot = std::max(left_b[3], right_b[3]);
-
-    // Include column-local images inside vertical bounds.
-    double col0_top = left_b[2];
-    double col0_bot = left_b[3];
-    double col1_top = right_b[2];
-    double col1_bot = right_b[3];
-    std::vector<const PageHorizontalBox*> top_spanning;
-    std::vector<const PageHorizontalBox*> bot_spanning;
-
-    for (const PageHorizontalBox* b : spanning_lines) {
-        if (b->bottom_frac <= two_top + 0.02) {
-            top_spanning.push_back(b);
-        } else if (b->top_frac >= two_bot - 0.02) {
-            bot_spanning.push_back(b);
-        }
-    }
-    for (const PageHorizontalBox* img : image_boxes) {
-        const bool is_wide = (img->left_frac < gutter_left - 0.02 && img->right_frac > gutter_right + 0.02);
-        if (is_wide) {
-            if (img->bottom_frac <= two_top + 0.02) {
-                top_spanning.push_back(img);
-            } else if (img->top_frac >= two_bot - 0.02) {
-                bot_spanning.push_back(img);
+    auto detect_in_band = [&](double y_lo,
+                              double y_hi,
+                              int min_narrow,
+                              int min_flank,
+                              int min_col_lines,
+                              double min_col_w,
+                              double max_cross_ratio) -> std::vector<ReadingSegment> {
+        std::vector<const PageHorizontalBox*> band_lines;
+        band_lines.reserve(text_lines.size());
+        for (const PageHorizontalBox* b : text_lines) {
+            if (b->bottom_frac > y_lo && b->top_frac < y_hi) {
+                band_lines.push_back(b);
             }
-        } else if (img->right_frac <= gutter_right + 0.02) {
-            col0_top = std::min(col0_top, img->top_frac);
-            col0_bot = std::max(col0_bot, img->bottom_frac);
-        } else if (img->left_frac >= gutter_left - 0.02) {
-            col1_top = std::min(col1_top, img->top_frac);
-            col1_bot = std::max(col1_bot, img->bottom_frac);
+        }
+        if (static_cast<int>(band_lines.size()) < std::max(8, min_col_lines * 2)) {
+            return {};
+        }
+
+        std::array<int, kBins> hist{};
+        int narrow_count = 0;
+        for (const PageHorizontalBox* b : band_lines) {
+            const double width = b->right_frac - b->left_frac;
+            if (width < 0.06 || width >= 0.55) {
+                continue;
+            }
+            ++narrow_count;
+            const int b0 = std::clamp(static_cast<int>(std::floor(b->left_frac * kBins)), 0, kBins - 1);
+            const int b1 = std::clamp(static_cast<int>(std::ceil(b->right_frac * kBins)), b0 + 1, kBins);
+            for (int i = b0; i < b1; ++i) {
+                ++hist[static_cast<std::size_t>(i)];
+            }
+        }
+        if (narrow_count < min_narrow) {
+            return {};
+        }
+
+        // Scan using local flanking-peak thresholds so centered headers/abstracts don't hide
+        // a real gutter and shorter second columns don't widen the valley past the cutoff.
+        auto find_valleys = [&](int search_lo, int search_hi, int min_bins, int max_bins) {
+            std::vector<Valley> valleys;
+            int i = search_lo;
+            while (i < search_hi) {
+                int lp = 0;
+                for (int j = 0; j < i; ++j) {
+                    lp = std::max(lp, hist[static_cast<std::size_t>(j)]);
+                }
+                int rp = 0;
+                for (int j = i; j < kBins; ++j) {
+                    rp = std::max(rp, hist[static_cast<std::size_t>(j)]);
+                }
+                const int flank = std::min(lp, rp);
+                if (flank < min_flank) {
+                    ++i;
+                    continue;
+                }
+                const int thresh = std::max(1, static_cast<int>(flank * 0.35));
+                if (hist[static_cast<std::size_t>(i)] <= thresh) {
+                    const int s = i;
+                    while (i < search_hi && hist[static_cast<std::size_t>(i)] <= thresh) {
+                        ++i;
+                    }
+                    const int e = i;
+                    int lp_e = 0;
+                    for (int j = 0; j < s; ++j) {
+                        lp_e = std::max(lp_e, hist[static_cast<std::size_t>(j)]);
+                    }
+                    int rp_e = 0;
+                    for (int j = e; j < kBins; ++j) {
+                        rp_e = std::max(rp_e, hist[static_cast<std::size_t>(j)]);
+                    }
+                    const int flank_e = std::min(lp_e, rp_e);
+                    if (flank_e >= min_flank && (e - s) >= min_bins && (e - s) <= max_bins) {
+                        int v_min = hist[static_cast<std::size_t>(s)];
+                        for (int j = s + 1; j < e; ++j) {
+                            v_min = std::min(v_min, hist[static_cast<std::size_t>(j)]);
+                        }
+                        if (v_min <= std::max(1, static_cast<int>(flank_e * 0.35))) {
+                            valleys.push_back(Valley{
+                                static_cast<double>(s) / static_cast<double>(kBins),
+                                static_cast<double>(e) / static_cast<double>(kBins),
+                                static_cast<double>(v_min) / static_cast<double>(flank_e),
+                            });
+                        }
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            return valleys;
+        };
+
+        // 1. Try 3-column split first (Science/Nature/PNAS/cheat sheets).
+        const std::vector<Valley> all_valleys =
+            find_valleys((kBins * 24) / 100, (kBins * 76) / 100, 2, 14);
+        bool found_3 = false;
+        double best_3_score = 1e9;
+        Valley best_va, best_vb;
+        std::array<std::vector<const PageHorizontalBox*>, 3> best_3_cols;
+
+        for (std::size_t ia = 0; ia < all_valleys.size(); ++ia) {
+            const Valley& va = all_valleys[ia];
+            const double gca = 0.5 * (va.left + va.right);
+            if (gca < 0.25 || gca > 0.42) {
+                continue;
+            }
+            for (std::size_t ib = ia + 1; ib < all_valleys.size(); ++ib) {
+                const Valley& vb = all_valleys[ib];
+                const double gcb = 0.5 * (vb.left + vb.right);
+                if (gcb < 0.58 || gcb > 0.75 || (gcb - gca) < 0.20) {
+                    continue;
+                }
+                std::array<std::vector<const PageHorizontalBox*>, 3> cols;
+                for (const PageHorizontalBox* b : band_lines) {
+                    if (is_margin_page_num(b)) {
+                        continue;
+                    }
+                    if (b->right_frac <= va.right + 0.005 && b->right_frac <= gca + 0.01) {
+                        cols[0].push_back(b);
+                    } else if (b->left_frac >= va.left - 0.005 && b->left_frac >= gca - 0.01 &&
+                               b->right_frac <= vb.right + 0.005 && b->right_frac <= gcb + 0.01) {
+                        cols[1].push_back(b);
+                    } else if (b->left_frac >= vb.left - 0.005 && b->left_frac >= gcb - 0.01) {
+                        cols[2].push_back(b);
+                    }
+                }
+                if (static_cast<int>(cols[0].size()) < min_col_lines ||
+                    static_cast<int>(cols[1].size()) < min_col_lines ||
+                    static_cast<int>(cols[2].size()) < min_col_lines) {
+                    continue;
+                }
+                const auto b0 = compute_bounds(cols[0]);
+                const auto b1 = compute_bounds(cols[1]);
+                const auto b2 = compute_bounds(cols[2]);
+                const double w0 = b0[1] - b0[0];
+                const double w1 = b1[1] - b1[0];
+                const double w2 = b2[1] - b2[0];
+                const double min_w = std::min({w0, w1, w2});
+                const double max_w = std::max({w0, w1, w2});
+                if (min_w < 0.16 || max_w / min_w > 1.60) {
+                    continue;
+                }
+                const double score = 0.5 * (va.ratio + vb.ratio);
+                if (!found_3 || score < best_3_score) {
+                    found_3 = true;
+                    best_3_score = score;
+                    best_va = va;
+                    best_vb = vb;
+                    best_3_cols = std::move(cols);
+                }
+            }
+        }
+
+        if (found_3) {
+            const double gca = 0.5 * (best_va.left + best_va.right);
+            const double gcb = 0.5 * (best_vb.left + best_vb.right);
+            const auto b0 = compute_bounds(best_3_cols[0]);
+            const auto b1 = compute_bounds(best_3_cols[1]);
+            const auto b2 = compute_bounds(best_3_cols[2]);
+            const double three_top = std::min({b0[2], b1[2], b2[2]});
+
+            std::vector<const PageHorizontalBox*> top_spanning;
+            for (const PageHorizontalBox* b : text_lines) {
+                if (!is_margin_page_num(b) && b->bottom_frac <= three_top + 0.02 &&
+                    b->left_frac < best_va.right && b->right_frac > best_vb.left) {
+                    top_spanning.push_back(b);
+                }
+            }
+
+            std::vector<ReadingSegment> out;
+            if (top_spanning.size() >= 2) {
+                const auto hb = compute_bounds(top_spanning);
+                const double hl = std::clamp(hb[0] - kPadX, 0.0, 1.0);
+                const double hr = std::clamp(hb[1] + kPadX, hl + 0.1, 1.0);
+                const double ht = std::clamp(hb[2] - kPadY, 0.0, 1.0);
+                const double hbt = std::clamp(std::min(three_top, hb[3] + kPadY), ht + 0.02, 1.0);
+                out.push_back(ReadingSegment{page, hl, hr, ht, hbt, 0, 1});
+            }
+            auto make_col = [&](const std::array<double, 4>& cb, double min_l, double max_r, int idx) {
+                const double l = std::clamp(cb[0] - kPadX, min_l, max_r - 0.1);
+                const double r = std::clamp(cb[1] + kPadX, l + 0.1, max_r);
+                const double t = std::clamp(cb[2] - kPadY, 0.0, 1.0);
+                const double bt = std::clamp(cb[3] + kPadY, t + 0.05, 1.0);
+                return ReadingSegment{page, l, r, t, bt, idx, 3};
+            };
+            out.push_back(make_col(b0, 0.0, gca + 0.005, 0));
+            out.push_back(make_col(b1, gca - 0.005, gcb + 0.005, 1));
+            out.push_back(make_col(b2, gcb - 0.005, 1.0, 2));
+            return out;
+        }
+
+        // 2. Try 2-column split (best balanced valley inside [0.36, 0.64]).
+        const std::vector<Valley> mid_valleys =
+            find_valleys((kBins * 36) / 100, (kBins * 64) / 100, 2, 20);
+        bool found_2 = false;
+        double best_2_score = 1e9;
+        Valley best_v;
+        std::vector<const PageHorizontalBox*> left_lines;
+        std::vector<const PageHorizontalBox*> right_lines;
+        std::vector<const PageHorizontalBox*> spanning_lines;
+
+        for (const Valley& v : mid_valleys) {
+            const double gc = 0.5 * (v.left + v.right);
+            std::vector<const PageHorizontalBox*> cand_left;
+            std::vector<const PageHorizontalBox*> cand_right;
+            std::vector<const PageHorizontalBox*> cand_span;
+            std::vector<const PageHorizontalBox*> cand_cross;
+            for (const PageHorizontalBox* b : band_lines) {
+                if (is_margin_page_num(b)) {
+                    continue;
+                }
+                const double width = b->right_frac - b->left_frac;
+                if (b->right_frac <= v.right + 0.005 && b->right_frac <= gc + 0.01) {
+                    cand_left.push_back(b);
+                } else if (b->left_frac >= v.left - 0.005 && b->left_frac >= gc - 0.01) {
+                    cand_right.push_back(b);
+                } else if (b->left_frac < v.right && b->right_frac > v.left) {
+                    cand_span.push_back(b);
+                    if (width >= 0.12 && width < 0.50 && b->left_frac < v.left - 0.01 &&
+                        b->right_frac > v.right + 0.01) {
+                        cand_cross.push_back(b);
+                    }
+                }
+            }
+            if (static_cast<int>(cand_left.size()) < min_col_lines ||
+                static_cast<int>(cand_right.size()) < min_col_lines) {
+                continue;
+            }
+            const auto lb = compute_bounds(cand_left);
+            const auto rb = compute_bounds(cand_right);
+            const double w0 = lb[1] - lb[0];
+            const double w1 = rb[1] - rb[0];
+            if (std::min(w0, w1) < min_col_w || std::max(w0, w1) / std::min(w0, w1) > 1.65) {
+                continue;
+            }
+            const double two_top = std::min(lb[2], rb[2]);
+            const double two_bot = std::max(lb[3], rb[3]);
+            int body_cross = 0;
+            for (const PageHorizontalBox* b : cand_cross) {
+                if (b->bottom_frac > two_top + 0.02 && b->top_frac < two_bot - 0.02) {
+                    ++body_cross;
+                }
+            }
+            const int total_body =
+                static_cast<int>(cand_left.size() + cand_right.size()) + body_cross;
+            if (static_cast<double>(body_cross) / static_cast<double>(std::max(1, total_body)) >
+                max_cross_ratio) {
+                continue;
+            }
+            const double score = v.ratio + std::abs(gc - 0.50) * 0.5 - (v.right - v.left) * 0.5;
+            if (!found_2 || score < best_2_score) {
+                found_2 = true;
+                best_2_score = score;
+                best_v = v;
+                left_lines = std::move(cand_left);
+                right_lines = std::move(cand_right);
+                spanning_lines = std::move(cand_span);
+            }
+        }
+
+        if (!found_2) {
+            return {};
+        }
+
+        const double gutter_left = best_v.left;
+        const double gutter_right = best_v.right;
+        const double gutter_center = 0.5 * (gutter_left + gutter_right);
+
+        const auto left_b = compute_bounds(left_lines);
+        const auto right_b = compute_bounds(right_lines);
+        const double two_top = std::min(left_b[2], right_b[2]);
+        const double two_bot = std::max(left_b[3], right_b[3]);
+
+        // Re-collect top/bottom spanning lines across the entire page height when using a sub-band.
+        if (y_lo > 0.0 || y_hi < 1.0) {
+            spanning_lines.clear();
+            for (const PageHorizontalBox* b : text_lines) {
+                if (!is_margin_page_num(b) && b->left_frac < gutter_right &&
+                    b->right_frac > gutter_left) {
+                    spanning_lines.push_back(b);
+                }
+            }
+        }
+
+        double col0_top = left_b[2];
+        double col0_bot = left_b[3];
+        double col1_top = right_b[2];
+        double col1_bot = right_b[3];
+        std::vector<const PageHorizontalBox*> top_spanning;
+        std::vector<const PageHorizontalBox*> bot_spanning;
+
+        for (const PageHorizontalBox* b : spanning_lines) {
+            if (b->bottom_frac <= two_top + 0.02) {
+                top_spanning.push_back(b);
+            } else if (b->top_frac >= two_bot - 0.02) {
+                bot_spanning.push_back(b);
+            }
+        }
+        for (const PageHorizontalBox* img : image_boxes) {
+            const bool is_wide =
+                (img->left_frac < gutter_left - 0.02 && img->right_frac > gutter_right + 0.02);
+            if (is_wide) {
+                if (img->bottom_frac <= two_top + 0.02) {
+                    top_spanning.push_back(img);
+                } else if (img->top_frac >= two_bot - 0.02) {
+                    bot_spanning.push_back(img);
+                }
+            } else if (img->right_frac <= gutter_right + 0.02) {
+                col0_top = std::min(col0_top, img->top_frac);
+                col0_bot = std::max(col0_bot, img->bottom_frac);
+            } else if (img->left_frac >= gutter_left - 0.02) {
+                col1_top = std::min(col1_top, img->top_frac);
+                col1_bot = std::max(col1_bot, img->bottom_frac);
+            }
+        }
+
+        const double col0_l = std::clamp(left_b[0] - kPadX, 0.0, gutter_center);
+        const double col0_r = std::clamp(left_b[1] + kPadX, col0_l + 0.1, gutter_center + 0.005);
+        const double col1_l = std::clamp(right_b[0] - kPadX, gutter_center - 0.005, 1.0);
+        const double col1_r = std::clamp(right_b[1] + kPadX, col1_l + 0.1, 1.0);
+
+        std::vector<ReadingSegment> out;
+        if (top_spanning.size() >= 2) {
+            const auto hb = compute_bounds(top_spanning);
+            const double hl = std::clamp(hb[0] - kPadX, 0.0, 1.0);
+            const double hr = std::clamp(hb[1] + kPadX, hl + 0.1, 1.0);
+            const double ht = std::clamp(hb[2] - kPadY, 0.0, 1.0);
+            const double hbt = std::clamp(std::min(two_top, hb[3] + kPadY), ht + 0.02, 1.0);
+            out.push_back(ReadingSegment{page, hl, hr, ht, hbt, 0, 1});
+        }
+
+        const double c0t = std::clamp(col0_top - kPadY, 0.0, 1.0);
+        const double c0b = std::clamp(col0_bot + kPadY, c0t + 0.05, 1.0);
+        const double c1t = std::clamp(col1_top - kPadY, 0.0, 1.0);
+        const double c1b = std::clamp(col1_bot + kPadY, c1t + 0.05, 1.0);
+        out.push_back(ReadingSegment{page, col0_l, col0_r, c0t, c0b, 0, 2});
+        out.push_back(ReadingSegment{page, col1_l, col1_r, c1t, c1b, 1, 2});
+
+        if (bot_spanning.size() >= 2) {
+            const auto fb = compute_bounds(bot_spanning);
+            const double fl = std::clamp(fb[0] - kPadX, 0.0, 1.0);
+            const double fr = std::clamp(fb[1] + kPadX, fl + 0.1, 1.0);
+            const double ft = std::clamp(std::max(two_bot, fb[2] - kPadY), 0.0, 1.0);
+            const double fbt = std::clamp(fb[3] + kPadY, ft + 0.02, 1.0);
+            out.push_back(ReadingSegment{page, fl, fr, ft, fbt, 0, 1});
+        }
+        return out;
+    };
+
+    // 1. Full-page detection first.
+    if (auto full = detect_in_band(0.0, 1.0, 8, 4, 5, 0.20, 0.15); !full.empty()) {
+        return full;
+    }
+
+    // 2. Strict sub-band fallback: handles title pages, abstracts, and full-width figures
+    //    obscuring the gutter while rejecting small tables/lists in single-column books.
+    if (text_lines.size() >= 16) {
+        const std::array<std::pair<double, double>, 4> bands{{
+            {0.35, 1.0},
+            {0.50, 1.0},
+            {0.20, 0.80},
+            {0.0, 0.55},
+        }};
+        for (const auto& [ylo, yhi] : bands) {
+            if (auto sub = detect_in_band(ylo, yhi, 14, 6, 8, 0.25, 0.05); !sub.empty()) {
+                return sub;
+            }
         }
     }
 
-    const double col0_l = std::clamp(left_b[0] - kPadX, 0.0, gutter_center);
-    const double col0_r = std::clamp(left_b[1] + kPadX, col0_l + 0.1, gutter_center + 0.005);
-    const double col1_l = std::clamp(right_b[0] - kPadX, gutter_center - 0.005, 1.0);
-    const double col1_r = std::clamp(right_b[1] + kPadX, col1_l + 0.1, 1.0);
-
-    std::vector<ReadingSegment> out;
-    if (top_spanning.size() >= 2) {
-        const auto hb = compute_bounds(top_spanning);
-        const double hl = std::clamp(hb[0] - kPadX, 0.0, 1.0);
-        const double hr = std::clamp(hb[1] + kPadX, hl + 0.1, 1.0);
-        const double ht = std::clamp(hb[2] - kPadY, 0.0, 1.0);
-        const double hbt = std::clamp(std::min(two_top, hb[3] + kPadY), ht + 0.02, 1.0);
-        out.push_back(ReadingSegment{page, hl, hr, ht, hbt, 0, 1});
-    }
-
-    const double c0t = std::clamp(col0_top - kPadY, 0.0, 1.0);
-    const double c0b = std::clamp(col0_bot + kPadY, c0t + 0.05, 1.0);
-    const double c1t = std::clamp(col1_top - kPadY, 0.0, 1.0);
-    const double c1b = std::clamp(col1_bot + kPadY, c1t + 0.05, 1.0);
-    out.push_back(ReadingSegment{page, col0_l, col0_r, c0t, c0b, 0, 2});
-    out.push_back(ReadingSegment{page, col1_l, col1_r, c1t, c1b, 1, 2});
-
-    if (bot_spanning.size() >= 2) {
-        const auto fb = compute_bounds(bot_spanning);
-        const double fl = std::clamp(fb[0] - kPadX, 0.0, 1.0);
-        const double fr = std::clamp(fb[1] + kPadX, fl + 0.1, 1.0);
-        const double ft = std::clamp(std::max(two_bot, fb[2] - kPadY), 0.0, 1.0);
-        const double fbt = std::clamp(fb[3] + kPadY, ft + 0.02, 1.0);
-        out.push_back(ReadingSegment{page, fl, fr, ft, fbt, 0, 1});
-    }
-
-    return out;
+    return full_page();
 }
 
 void MuPdfView::set_column_mode(bool enabled) {

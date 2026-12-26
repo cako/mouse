@@ -1084,6 +1084,60 @@ int main(int argc, char* argv[]) {
         MOUSE_REQUIRE(segs_els[1].column_count == 2 && segs_els[1].column_index == 0);
         MOUSE_REQUIRE(segs_els[2].column_count == 2 && segs_els[2].column_index == 1);
 
+        // 3d. Three-column layout (Science/Nature style) detects all 3 columns.
+        std::vector<PageHorizontalBox> three_col;
+        for (int i = 0; i < 10; ++i) {
+            const double top = 0.12 + i * 0.07;
+            three_col.push_back(PageHorizontalBox{
+                0.06, 0.32, false, false, QStringLiteral("Col 1 prose"), top, top + 0.02});
+            three_col.push_back(PageHorizontalBox{
+                0.37, 0.63, false, false, QStringLiteral("Col 2 prose"), top, top + 0.02});
+            three_col.push_back(PageHorizontalBox{
+                0.68, 0.94, false, false, QStringLiteral("Col 3 prose"), top, top + 0.02});
+        }
+        const auto segs_three = MuPdfView::detect_page_segments(0, three_col);
+        MOUSE_REQUIRE(segs_three.size() == 3);
+        MOUSE_REQUIRE(segs_three[0].column_count == 3 && segs_three[0].column_index == 0);
+        MOUSE_REQUIRE(segs_three[1].column_count == 3 && segs_three[1].column_index == 1);
+        MOUSE_REQUIRE(segs_three[2].column_count == 3 && segs_three[2].column_index == 2);
+
+        // 3e. Asymmetric margin notes beside a single body column must NOT falsely split.
+        std::vector<PageHorizontalBox> margin_notes;
+        for (int i = 0; i < 12; ++i) {
+            const double top = 0.10 + i * 0.06;
+            margin_notes.push_back(PageHorizontalBox{
+                0.12, 0.56, false, false, QStringLiteral("Main body text"), top, top + 0.02});
+        }
+        for (int i = 0; i < 6; ++i) {
+            const double top = 0.15 + i * 0.10;
+            margin_notes.push_back(PageHorizontalBox{
+                0.80, 0.88, false, false, QStringLiteral("Margin note"), top, top + 0.02});
+        }
+        const auto segs_margin = MuPdfView::detect_page_segments(0, margin_notes);
+        MOUSE_REQUIRE(segs_margin.size() == 1);
+        MOUSE_REQUIRE(segs_margin[0].column_count == 1);
+
+        // 3f. Sub-band fallback catches a page with many centered header/abstract lines
+        //     obscuring the gutter in the top half and crisp two-column body below.
+        std::vector<PageHorizontalBox> obscured_top;
+        for (int i = 0; i < 12; ++i) {
+            const double top = 0.06 + i * 0.032;
+            obscured_top.push_back(PageHorizontalBox{
+                0.28, 0.72, false, false, QStringLiteral("Centered header/abstract"), top, top + 0.02});
+        }
+        for (int i = 0; i < 12; ++i) {
+            const double top = 0.52 + i * 0.035;
+            obscured_top.push_back(PageHorizontalBox{
+                0.08, 0.46, false, false, QStringLiteral("Left body line"), top, top + 0.02});
+            obscured_top.push_back(PageHorizontalBox{
+                0.54, 0.92, false, false, QStringLiteral("Right body line"), top, top + 0.02});
+        }
+        const auto segs_sub = MuPdfView::detect_page_segments(0, obscured_top);
+        MOUSE_REQUIRE(segs_sub.size() == 3);
+        MOUSE_REQUIRE(segs_sub[0].column_count == 1);
+        MOUSE_REQUIRE(segs_sub[1].column_count == 2 && segs_sub[1].column_index == 0);
+        MOUSE_REQUIRE(segs_sub[2].column_count == 2 && segs_sub[2].column_index == 1);
+
         // 4. Enabling column mode keeps intact pages and pans diagonally across columns.
         const auto col_pdf = dir.path / "col_layout.pdf";
         write_minimal_pdf(col_pdf, "Column layout test");
