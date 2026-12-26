@@ -3202,12 +3202,9 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress)) {
         auto* w = static_cast<QWidget*>(watched);
         QWidget* win = w->window();
-        const bool is_resizable_frameless =
-            (win == this) ||
-            (qobject_cast<QDialog*>(win) != nullptr &&
-             win->windowFlags().testFlag(Qt::FramelessWindowHint));
-        if (win != nullptr && is_resizable_frameless && !win->isMaximized() &&
-            !win->isFullScreen()) {
+        // Only handle edge resize for MainWindow itself; frameless QDialogs manage their own
+        // drag/resize via make_dialog_title_bar() in theme.cpp.
+        if (win == this && !win->isMaximized() && !win->isFullScreen()) {
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
             const QPoint win_pos = w->mapTo(win, mouse_ev->position().toPoint());
             constexpr int kBorder = 6;
