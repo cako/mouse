@@ -372,14 +372,14 @@ SearchFilterPopover::SearchFilterPopover(QWidget* parent) : QFrame(parent) {
                 }
             }
         });
-        is_pills_[i] = TogglePill{kIsDefs[i].value, btn};
+        is_pills_[i] = TogglePill{kIsDefs[i].value, btn, {}, PillState::Off};
         status_row->addWidget(btn);
     }
     status_row->addStretch(1);
     body_layout->addLayout(status_row);
 
-    // Has pills (multi-select) in two compact flow-aligned rows
-    auto* has_hdr = new QLabel(QStringLiteral("Includes (has:)"), body_widget_);
+    // Has pills (tri-state: off -> has:<x> -> -has:<x>) in two compact flow-aligned rows
+    auto* has_hdr = new QLabel(QStringLiteral("Has / Missing (click twice for missing)"), body_widget_);
     has_hdr->setObjectName(QStringLiteral("filterSectionLabel"));
     body_layout->addWidget(has_hdr);
 
@@ -407,7 +407,25 @@ SearchFilterPopover::SearchFilterPopover(QWidget* parent) : QFrame(parent) {
         btn->setCheckable(true);
         btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         btn->setFocusPolicy(Qt::NoFocus);
-        has_pills_[i] = TogglePill{kHasDefs[i].value, btn};
+        btn->setToolTip(QStringLiteral("Click once: has:%1  •  Click twice: -has:%1 (missing)")
+                            .arg(QString::fromLatin1(kHasDefs[i].value)));
+        has_pills_[i] = TogglePill{kHasDefs[i].value, btn,
+                                   QString::fromLatin1(kHasDefs[i].label), PillState::Off};
+        connect(btn, &QToolButton::clicked, this, [this, i](bool) {
+            TogglePill& pill = has_pills_[i];
+            switch (pill.state) {
+                case PillState::Off:
+                    pill.state = PillState::Include;
+                    break;
+                case PillState::Include:
+                    pill.state = PillState::Exclude;
+                    break;
+                case PillState::Exclude:
+                    pill.state = PillState::Off;
+                    break;
+            }
+            apply_has_pill_visual(pill);
+        });
         if (i < 5) {
             has_row_1->addWidget(btn);
         } else {
@@ -534,11 +552,36 @@ void SearchFilterPopover::clear_inputs() {
             p.button->setChecked(false);
         }
     }
-    for (const TogglePill& p : has_pills_) {
-        if (p.button != nullptr) {
-            p.button->setChecked(false);
-        }
+    for (TogglePill& p : has_pills_) {
+        p.state = PillState::Off;
+        apply_has_pill_visual(p);
     }
+}
+
+void SearchFilterPopover::apply_has_pill_visual(TogglePill& pill) {
+    if (pill.button == nullptr) {
+        return;
+    }
+    const QSignalBlocker blocker(pill.button);
+    switch (pill.state) {
+        case PillState::Off:
+            pill.button->setChecked(false);
+            pill.button->setProperty("negated", false);
+            pill.button->setText(pill.base_label);
+            break;
+        case PillState::Include:
+            pill.button->setChecked(true);
+            pill.button->setProperty("negated", false);
+            pill.button->setText(pill.base_label);
+            break;
+        case PillState::Exclude:
+            pill.button->setChecked(true);
+            pill.button->setProperty("negated", true);
+            pill.button->setText(QStringLiteral("No ") + pill.base_label);
+            break;
+    }
+    pill.button->style()->unpolish(pill.button);
+    pill.button->style()->polish(pill.button);
 }
 
 void SearchFilterPopover::open_for_query(QWidget* anchor, std::string_view current_query) {
@@ -624,15 +667,26 @@ void SearchFilterPopover::open_for_query(QWidget* anchor, std::string_view curre
                 }
                 case QualifierKind::Has: {
                     const std::string norm = canonical_has_name(p.value);
-                    for (const TogglePill& pill : has_pills_) {
+                    for (TogglePill& pill : has_pills_) {
                         if (pill.button != nullptr && norm == pill.value) {
-                            pill.button->setChecked(true);
+                            pill.state = PillState::Include;
+                            apply_has_pill_visual(pill);
                         }
                     }
                     break;
                 }
                 default:
                     break;
+            }
+        } else if (node.kind == QueryNode::Kind::Not && node.children.size() == 1 &&
+                   node.children.front().kind == QueryNode::Kind::Predicate &&
+                   node.children.front().predicate.kind == QualifierKind::Has) {
+            const std::string norm = canonical_has_name(node.children.front().predicate.value);
+            for (TogglePill& pill : has_pills_) {
+                if (pill.button != nullptr && norm == pill.value) {
+                    pill.state = PillState::Exclude;
+                    apply_has_pill_visual(pill);
+                }
             }
         } else if (node.kind == QueryNode::Kind::Not && node.children.size() == 1 &&
                    node.children.front().kind == QueryNode::Kind::Predicate &&
@@ -830,6 +884,10 @@ std::string SearchFilterPopover::build_updated_query(std::string_view existing_q
             spans.emplace_back(node.predicate.span_start, node.predicate.span_end);
         } else if (node.kind == QueryNode::Kind::Not && node.children.size() == 1 &&
                    node.children.front().kind == QueryNode::Kind::Predicate &&
+                   node.children.front().predicate.kind == QualifierKind::Has) {
+            spans.emplace_back(node.span_start, node.span_end);
+        } else if (node.kind == QueryNode::Kind::Not && node.children.size() == 1 &&
+                   node.children.front().kind == QueryNode::Kind::Predicate &&
                    node.children.front().predicate.kind == QualifierKind::FreeText) {
             spans.emplace_back(node.span_start, node.span_end);
         }
@@ -894,8 +952,10 @@ std::string SearchFilterPopover::build_updated_query(std::string_view existing_q
         }
     }
     for (const TogglePill& p : has_pills_) {
-        if (p.button != nullptr && p.button->isChecked()) {
+        if (p.state == PillState::Include) {
             result = append_filter_token(result, std::string("has:") + p.value);
+        } else if (p.state == PillState::Exclude) {
+            result = append_filter_token(result, std::string("-has:") + p.value);
         }
     }
 

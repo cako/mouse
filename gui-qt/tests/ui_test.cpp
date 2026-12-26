@@ -1188,9 +1188,9 @@ void test_search_filter_popover(QApplication& app) {
     MOUSE_CHECK(tex_pill != nullptr && tex_pill->isChecked());
     MOUSE_CHECK(unres_pill != nullptr && unres_pill->isChecked());
 
-    // Edit Venue, check PDF, clear To year -> >=2015, then click Apply Filters
+    // Edit Venue, click PDF (-> has:pdf), clear To year -> >=2015, then click Apply Filters
     combos[1]->setCurrentText(QStringLiteral("Geophysics"));
-    pdf_pill->setChecked(true);
+    pdf_pill->click();
     for (QLineEdit* e : edits) {
         if (e->placeholderText() == QStringLiteral("To")) {
             e->clear();

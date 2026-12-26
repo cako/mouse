@@ -43,10 +43,16 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    enum class PillState { Off, Include, Exclude };
+
     struct TogglePill {
         const char* value = "";
         QToolButton* button = nullptr;
+        QString base_label;
+        PillState state = PillState::Off;
     };
+
+    static void apply_has_pill_visual(TogglePill& pill);
 
     void clear_inputs();
     void apply_and_close();

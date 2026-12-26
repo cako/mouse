@@ -627,6 +627,12 @@ QToolButton#filterTogglePill:checked {
     border: 1px solid @accent_border@;
     font-weight: 600;
 }
+QToolButton#filterTogglePill[negated="true"]:checked {
+    background-color: @status_danger_bg@;
+    color: @status_danger@;
+    border: 1px solid @status_danger_border@;
+    font-weight: 600;
+}
 QToolButton#filterPresetBtn {
     background-color: @bg_surface_alt@;
     color: @text_muted@;
