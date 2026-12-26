@@ -1501,7 +1501,7 @@ void MuPdfView::jump_to(int zero_page, const QPointF& page_pt, bool record_histo
         if (hit_test(QPointF(viewport()->width() * 0.5, 24.0), true, cur_hit)) {
             if (cur_hit.page != target ||
                 (cur_hit.page_pt - page_pt).manhattanLength() > 24.0) {
-                nav_history_.push_back(NavLocation{cur_hit.page, cur_hit.page_pt});
+                nav_history_.push_back(NavLocation{cur_hit.page, QPointF(0.0, cur_hit.page_pt.y())});
                 if (nav_history_.size() > 64) {
                     nav_history_.erase(nav_history_.begin());
                 }
@@ -1560,7 +1560,8 @@ void MuPdfView::navigate_back() {
     }
     const NavLocation prev = nav_history_.back();
     nav_history_.pop_back();
-    jump_to(prev.page, prev.page_pt, false);
+    jump_to(prev.page, QPointF(0.0, prev.page_pt.y()), false);
+    emit vertical_scroll_changed();
 }
 
 void MuPdfView::recenter_on_current_search_hit() {
@@ -2717,7 +2718,8 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
 
     const QPoint px_delta = event->pixelDelta();
     if (!px_delta.isNull()) {
-        const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+        const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0 &&
+                           (QGuiApplication::queryKeyboardModifiers() & Qt::ShiftModifier) != 0;
         const int dx = shift && px_delta.x() == 0 ? px_delta.y() : px_delta.x();
         const int dy = shift && px_delta.x() == 0 ? 0 : px_delta.y();
         if (column_mode_ && dy != 0 && try_advance_column(dy < 0 ? 1 : -1)) {
@@ -2748,7 +2750,8 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
         return;
     }
 
-    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0 &&
+                       (QGuiApplication::queryKeyboardModifiers() & Qt::ShiftModifier) != 0;
     const double delta_x =
         shift && ang.x() == 0 ? static_cast<double>(ang.y()) : static_cast<double>(ang.x());
     const double delta_y =
