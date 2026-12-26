@@ -1495,53 +1495,44 @@ void test_onboarding_dialog(QApplication& app) {
     auto* key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingApiKeyInput"));
     auto* vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingKeyVisibilityBtn"));
     auto* skip_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSkipBtn"));
+    auto* back_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingBackBtn"));
     auto* next_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingNextBtn"));
     auto* start_btn = dlg.findChild<QPushButton*>(QStringLiteral("primaryButton"));
-    auto* prev_slide_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingPrevSlideBtn"));
-    auto* next_slide_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingNextSlideBtn"));
-    auto* slide1_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSlideBtn1"));
-    auto* caption = dlg.findChild<QLabel*>(QStringLiteral("onboardingShowcaseCaption"));
+    auto* cap0 = dlg.findChild<QLabel*>(QStringLiteral("onboardingShowcaseCaption0"));
+    auto* cap1 = dlg.findChild<QLabel*>(QStringLiteral("onboardingShowcaseCaption1"));
+    auto* cap2 = dlg.findChild<QLabel*>(QStringLiteral("onboardingShowcaseCaption2"));
     auto* summary = dlg.findChild<QLabel*>(QStringLiteral("onboardingReadySummary"));
 
-    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::TourStep);
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::LibraryTourStep);
     MOUSE_CHECK(lib_edit != nullptr && inbox_edit != nullptr);
     MOUSE_CHECK(provider_combo != nullptr && link_label != nullptr && opt_label != nullptr);
     MOUSE_CHECK(key_edit != nullptr && vis_btn != nullptr);
-    MOUSE_CHECK(skip_btn != nullptr && next_btn != nullptr && start_btn != nullptr);
-    MOUSE_CHECK(prev_slide_btn != nullptr && next_slide_btn != nullptr);
-    MOUSE_CHECK(slide1_btn != nullptr && caption != nullptr && summary != nullptr);
+    MOUSE_CHECK(skip_btn != nullptr && back_btn != nullptr && next_btn != nullptr &&
+                start_btn != nullptr);
+    MOUSE_CHECK(cap0 != nullptr && cap1 != nullptr && cap2 != nullptr && summary != nullptr);
+    MOUSE_CHECK(cap0->text().contains(QStringLiteral("FTS5 search")));
+    MOUSE_CHECK(!back_btn->isVisible());
 
-    // Step 1: Non-cyclic carousel driven by arrow buttons and Next/Back
-    MOUSE_CHECK(!prev_slide_btn->isEnabled());
-    MOUSE_CHECK(next_slide_btn->isEnabled());
-    next_slide_btn->click();
-    QCoreApplication::processEvents();
-    MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
-    MOUSE_CHECK(prev_slide_btn->isEnabled());
-    prev_slide_btn->click();
-    QCoreApplication::processEvents();
-    MOUSE_CHECK(caption->text().contains(QStringLiteral("FTS5 search")));
-    MOUSE_CHECK(!prev_slide_btn->isEnabled());
-
-    // Main Next button advances carousel slides before moving to Step 2
+    // Steps 1 -> 2 -> 3: Linear tour pages
     next_btn->click();
     QCoreApplication::processEvents();
-    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::TourStep);
-    MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::ReaderTourStep);
+    MOUSE_CHECK(cap1->text().contains(QStringLiteral("multi-tab reading")));
+    MOUSE_CHECK(back_btn->isVisible());
+
     next_btn->click();
     QCoreApplication::processEvents();
-    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::TourStep);
-    MOUSE_CHECK(caption->text().contains(QStringLiteral("Gemini Embedding 2")));
-    MOUSE_CHECK(!next_slide_btn->isEnabled());
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::MapTourStep);
+    MOUSE_CHECK(cap2->text().contains(QStringLiteral("Gemini Embedding 2")));
 
-    // Step 2: Folders (advances once carousel reaches the last slide)
+    // Step 4: Folders
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::FoldersStep);
     lib_edit->setText(lib_path);
     inbox_edit->setText(inbox_path);
 
-    // Step 3: Optional AI Keys
+    // Step 5: Optional AI Keys
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::KeysStep);
@@ -1563,7 +1554,7 @@ void test_onboarding_dialog(QApplication& app) {
     vis_btn->setChecked(true);
     MOUSE_CHECK(key_edit->echoMode() == QLineEdit::Normal);
 
-    // Step 4: Ready & Finish
+    // Step 6: Ready & Finish
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::ReadyStep);

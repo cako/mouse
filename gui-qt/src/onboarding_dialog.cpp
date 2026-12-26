@@ -42,12 +42,6 @@ constexpr std::array<const char*, 3> kSlideKeys = {
     "map",
 };
 
-constexpr std::array<const char*, 3> kSlideButtonLabels = {
-    "Library && AI Search",
-    "Built-in Reader",
-    "Topic Map",
-};
-
 constexpr std::array<const char*, 3> kSlideHeadlines = {
     "Your Research Library, Supercharged",
     "Distraction-Free Tabbed Reader",
@@ -68,7 +62,7 @@ constexpr std::array<const char*, 3> kSlideDescriptions = {
     "<div style='line-height:150%;'>"
     "• <b>Visual clustering:</b> see your entire library grouped into overlapping research neighborhoods.<br/>"
     "• <b>Explore related papers:</b> filter by topic group, zoom into clusters, and open papers directly.<br/>"
-    "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in Step 3 to generate your map."
+    "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in <b>AI Keys</b> to generate your map."
     "</div>",
 };
 
@@ -509,10 +503,12 @@ void OnboardingDialog::setup_ui() {
     auto* step_row = new QHBoxLayout();
     step_row->setSpacing(8);
     constexpr std::array<const char*, StepCount> kStepLabels = {
-        "1. Tour",
-        "2. Folders",
-        "3. AI Keys",
-        "4. Ready",
+        "Library",
+        "Reader",
+        "Map",
+        "Folders",
+        "AI Keys",
+        "Ready",
     };
     for (int i = 0; i < StepCount; ++i) {
         auto* pill = new QPushButton(QString::fromUtf8(kStepLabels[static_cast<std::size_t>(i)]), this);
@@ -537,7 +533,9 @@ void OnboardingDialog::setup_ui() {
 
     stack_ = new QStackedWidget(this);
     stack_->setObjectName(QStringLiteral("onboardingStack"));
-    stack_->addWidget(build_tour_page());
+    stack_->addWidget(build_showcase_page(0));
+    stack_->addWidget(build_showcase_page(1));
+    stack_->addWidget(build_showcase_page(2));
     stack_->addWidget(build_folders_page());
     stack_->addWidget(build_keys_page());
     stack_->addWidget(build_ready_page());
@@ -587,14 +585,7 @@ void OnboardingDialog::setup_ui() {
     back_btn_ = new QPushButton(QStringLiteral("Back"), this);
     back_btn_->setObjectName(QStringLiteral("onboardingBackBtn"));
     connect(back_btn_, &QPushButton::clicked, this, [this]() {
-        if (current_step() == TourStep && showcase_ != nullptr && showcase_->current_slide() > 0) {
-            showcase_->set_slide(showcase_->current_slide() - 1, true);
-            return;
-        }
         if (current_step() > 0) {
-            if (current_step() == FoldersStep && showcase_ != nullptr) {
-                showcase_->set_slide(2, false);
-            }
             set_step(current_step() - 1, true);
         }
     });
@@ -616,8 +607,10 @@ void OnboardingDialog::setup_ui() {
     root->addLayout(btn_row);
 
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this, [this]() {
-        if (showcase_ != nullptr) {
-            showcase_->reload_pixmaps();
+        for (OnboardingShowcase* sc : showcases_) {
+            if (sc != nullptr) {
+                sc->reload_pixmaps();
+            }
         }
         update_provider_link();
         update_optional_keys_note();
@@ -629,108 +622,46 @@ void OnboardingDialog::setup_ui() {
     resize(840, 650);
 }
 
-QWidget* OnboardingDialog::build_tour_page() {
+QWidget* OnboardingDialog::build_showcase_page(int slide_index) {
+    const int clamped = std::clamp(slide_index, 0, 2);
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
     lay->setContentsMargins(0, 6, 0, 0);
-    lay->setSpacing(12);
+    lay->setSpacing(14);
 
-    auto* carousel_row = new QHBoxLayout();
-    carousel_row->setSpacing(10);
-
-    auto style_arrow = [](QToolButton* btn) {
-        QFont af = btn->font();
-        af.setPointSizeF(18.0);
-        af.setWeight(QFont::DemiBold);
-        btn->setFont(af);
-        btn->setFixedSize(36, 76);
-        btn->setFocusPolicy(Qt::NoFocus);
-        btn->setCursor(Qt::PointingHandCursor);
-    };
-
-    prev_slide_btn_ = new QToolButton(page);
-    prev_slide_btn_->setObjectName(QStringLiteral("onboardingPrevSlideBtn"));
-    prev_slide_btn_->setText(QString::fromUtf8("\xe2\x80\xb9"));
-    prev_slide_btn_->setToolTip(QStringLiteral("Previous screenshot"));
-    style_arrow(prev_slide_btn_);
-    connect(prev_slide_btn_, &QToolButton::clicked, this, [this]() {
-        if (showcase_->current_slide() > 0) {
-            showcase_->set_slide(showcase_->current_slide() - 1, true);
-        }
-    });
-
-    showcase_ = new OnboardingShowcase(page);
-    showcase_->setObjectName(QStringLiteral("onboardingShowcase"));
-
-    next_slide_btn_ = new QToolButton(page);
-    next_slide_btn_->setObjectName(QStringLiteral("onboardingNextSlideBtn"));
-    next_slide_btn_->setText(QString::fromUtf8("\xe2\x80\xba"));
-    next_slide_btn_->setToolTip(QStringLiteral("Next screenshot"));
-    style_arrow(next_slide_btn_);
-    connect(next_slide_btn_, &QToolButton::clicked, this, [this]() {
-        if (showcase_->current_slide() < 2) {
-            showcase_->set_slide(showcase_->current_slide() + 1, true);
-        }
-    });
-
-    carousel_row->addWidget(prev_slide_btn_, 0, Qt::AlignVCenter);
-    carousel_row->addWidget(showcase_, 1);
-    carousel_row->addWidget(next_slide_btn_, 0, Qt::AlignVCenter);
-    lay->addLayout(carousel_row, 1);
-
-    auto* tab_row = new QHBoxLayout();
-    tab_row->setSpacing(10);
-    tab_row->addStretch(1);
-    for (int i = 0; i < 3; ++i) {
-        auto* btn = new QPushButton(
-            QString::fromUtf8(kSlideButtonLabels[static_cast<std::size_t>(i)]), page);
-        btn->setObjectName(QStringLiteral("onboardingSlideBtn%1").arg(i));
-        btn->setCheckable(true);
-        btn->setFocusPolicy(Qt::NoFocus);
-        btn->setCursor(Qt::PointingHandCursor);
-        QFont bf = btn->font();
-        bf.setPointSizeF(std::max(10.5, bf.pointSizeF() + 1.0));
-        btn->setFont(bf);
-        btn->setMinimumHeight(32);
-        connect(btn, &QPushButton::clicked, this, [this, i]() {
-            showcase_->set_slide(i, true);
-        });
-        slide_buttons_[static_cast<std::size_t>(i)] = btn;
-        tab_row->addWidget(btn);
-    }
-    tab_row->addStretch(1);
-    lay->addLayout(tab_row);
+    auto* showcase = new OnboardingShowcase(page);
+    showcase->setObjectName(QStringLiteral("onboardingShowcase%1").arg(clamped));
+    showcase->set_slide(clamped, false);
+    showcases_[static_cast<std::size_t>(clamped)] = showcase;
+    lay->addWidget(showcase, 1);
 
     auto* desc_card = new QFrame(page);
     desc_card->setObjectName(QStringLiteral("inspectorCard"));
     auto* desc_lay = new QVBoxLayout(desc_card);
-    desc_lay->setContentsMargins(16, 12, 16, 12);
-    desc_lay->setSpacing(6);
+    desc_lay->setContentsMargins(18, 14, 18, 14);
+    desc_lay->setSpacing(8);
 
-    showcase_headline_ = new QLabel(desc_card);
-    showcase_headline_->setObjectName(QStringLiteral("sectionHeading"));
-    QFont hl_font = showcase_headline_->font();
-    hl_font.setPointSizeF(std::max(12.5, hl_font.pointSizeF() + 2.5));
+    auto* headline = new QLabel(
+        QString::fromUtf8(kSlideHeadlines[static_cast<std::size_t>(clamped)]), desc_card);
+    headline->setObjectName(QStringLiteral("onboardingShowcaseHeadline%1").arg(clamped));
+    QFont hl_font = headline->font();
+    hl_font.setPointSizeF(std::max(13.0, hl_font.pointSizeF() + 3.0));
     hl_font.setWeight(QFont::DemiBold);
-    showcase_headline_->setFont(hl_font);
-    desc_lay->addWidget(showcase_headline_);
+    headline->setFont(hl_font);
+    desc_lay->addWidget(headline);
 
-    showcase_caption_ = new QLabel(desc_card);
-    showcase_caption_->setObjectName(QStringLiteral("onboardingShowcaseCaption"));
-    showcase_caption_->setTextFormat(Qt::RichText);
-    showcase_caption_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    showcase_caption_->setWordWrap(true);
-    QFont cap_font = showcase_caption_->font();
+    auto* caption = new QLabel(
+        QString::fromUtf8(kSlideDescriptions[static_cast<std::size_t>(clamped)]), desc_card);
+    caption->setObjectName(QStringLiteral("onboardingShowcaseCaption%1").arg(clamped));
+    caption->setTextFormat(Qt::RichText);
+    caption->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    caption->setWordWrap(true);
+    QFont cap_font = caption->font();
     cap_font.setPointSizeF(std::max(10.5, cap_font.pointSizeF() + 1.0));
-    showcase_caption_->setFont(cap_font);
-    desc_lay->addWidget(showcase_caption_);
+    caption->setFont(cap_font);
+    desc_lay->addWidget(caption);
 
     lay->addWidget(desc_card);
-
-    connect(showcase_, &OnboardingShowcase::slide_changed, this,
-            &OnboardingDialog::update_showcase_caption);
-    update_showcase_caption(0);
-
     return page;
 }
 
@@ -1005,9 +936,7 @@ void OnboardingDialog::update_step_ui(bool animate) {
             static_cast<double>(idx + 1) / static_cast<double>(StepCount), animate);
     }
 
-    const bool can_go_back =
-        (idx > 0) || (idx == TourStep && showcase_ != nullptr && showcase_->current_slide() > 0);
-    back_btn_->setVisible(can_go_back);
+    back_btn_->setVisible(idx > 0);
     const bool on_last = (idx == StepCount - 1);
     next_btn_->setVisible(!on_last);
     start_btn_->setVisible(on_last);
@@ -1026,32 +955,6 @@ void OnboardingDialog::update_step_ui(bool animate) {
         auto* eff = page_effects_[static_cast<std::size_t>(idx)];
         eff->setOpacity(1.0);
         eff->setEnabled(false);
-    }
-}
-
-void OnboardingDialog::update_showcase_caption(int slide_index) {
-    const int clamped = std::clamp(slide_index, 0, 2);
-    for (int i = 0; i < 3; ++i) {
-        if (slide_buttons_[static_cast<std::size_t>(i)] != nullptr) {
-            slide_buttons_[static_cast<std::size_t>(i)]->setChecked(i == clamped);
-        }
-    }
-    if (prev_slide_btn_ != nullptr) {
-        prev_slide_btn_->setEnabled(clamped > 0);
-    }
-    if (next_slide_btn_ != nullptr) {
-        next_slide_btn_->setEnabled(clamped < 2);
-    }
-    if (back_btn_ != nullptr && current_step() == TourStep) {
-        back_btn_->setVisible(clamped > 0);
-    }
-    if (showcase_headline_ != nullptr) {
-        showcase_headline_->setText(
-            QString::fromUtf8(kSlideHeadlines[static_cast<std::size_t>(clamped)]));
-    }
-    if (showcase_caption_ != nullptr) {
-        showcase_caption_->setText(
-            QString::fromUtf8(kSlideDescriptions[static_cast<std::size_t>(clamped)]));
     }
 }
 
@@ -1154,10 +1057,6 @@ void OnboardingDialog::update_optional_keys_note() {
 
 void OnboardingDialog::on_primary_clicked() {
     const int idx = current_step();
-    if (idx == TourStep && showcase_ != nullptr && showcase_->current_slide() < 2) {
-        showcase_->set_slide(showcase_->current_slide() + 1, true);
-        return;
-    }
     if (idx == FoldersStep) {
         if (library_dir_edit_->text().trimmed().isEmpty() ||
             inbox_dir_edit_->text().trimmed().isEmpty()) {

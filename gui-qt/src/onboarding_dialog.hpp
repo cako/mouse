@@ -22,19 +22,21 @@ class CheckBadgeWidget;
 class OnboardingProgressBar;
 class OnboardingShowcase;
 
-/// Interactive, skippable multi-step onboarding wizard featuring theme-aware
-/// screenshots with Ken Burns / click-to-zoom animations, crossfade transitions,
-/// Library/Inbox setup (`~/.mouse/config.json`), and optional API key setup.
+/// Interactive, skippable 6-step linear onboarding wizard featuring theme-aware
+/// screenshots with Ken Burns / click-to-zoom animations, Library/Inbox setup
+/// (`~/.mouse/config.json`), and optional API key / embeddings setup.
 class OnboardingDialog final : public QDialog {
     Q_OBJECT
 
 public:
     enum Step {
-        TourStep = 0,
-        FoldersStep = 1,
-        KeysStep = 2,
-        ReadyStep = 3,
-        StepCount = 4,
+        LibraryTourStep = 0,
+        ReaderTourStep = 1,
+        MapTourStep = 2,
+        FoldersStep = 3,
+        KeysStep = 4,
+        ReadyStep = 5,
+        StepCount = 6,
     };
 
     explicit OnboardingDialog(QWidget* parent = nullptr,
@@ -46,13 +48,12 @@ public:
 
 private:
     void setup_ui();
-    QWidget* build_tour_page();
+    QWidget* build_showcase_page(int slide_index);
     QWidget* build_folders_page();
     QWidget* build_keys_page();
     QWidget* build_ready_page();
     void load_existing_config();
     void update_step_ui(bool animate);
-    void update_showcase_caption(int slide_index);
     void update_provider_link();
     void update_optional_keys_note();
     void update_ready_summary();
@@ -69,21 +70,16 @@ private:
     std::array<QGraphicsOpacityEffect*, StepCount> page_effects_{};
     QVariantAnimation* page_fade_anim_ = nullptr;
 
-    // Step 1: Feature tour
-    OnboardingShowcase* showcase_ = nullptr;
-    QToolButton* prev_slide_btn_ = nullptr;
-    QToolButton* next_slide_btn_ = nullptr;
-    std::array<QPushButton*, 3> slide_buttons_{};
-    QLabel* showcase_headline_ = nullptr;
-    QLabel* showcase_caption_ = nullptr;
+    // Steps 1-3: Linear screenshot showcase pages
+    std::array<OnboardingShowcase*, 3> showcases_{};
 
-    // Step 2: Folders
+    // Step 4: Folders
     QLabel* folders_banner_ = nullptr;
     QLineEdit* library_dir_edit_ = nullptr;
     QLineEdit* inbox_dir_edit_ = nullptr;
     QCheckBox* watch_inbox_check_ = nullptr;
 
-    // Step 3: Optional AI key
+    // Step 5: Optional AI key
     QLabel* keys_banner_ = nullptr;
     QComboBox* provider_combo_ = nullptr;
     QLineEdit* api_key_edit_ = nullptr;
@@ -91,7 +87,7 @@ private:
     QLabel* provider_link_label_ = nullptr;
     QLabel* optional_keys_label_ = nullptr;
 
-    // Step 4: Ready
+    // Step 6: Ready
     CheckBadgeWidget* ready_badge_ = nullptr;
     QLabel* ready_summary_label_ = nullptr;
     std::array<QLabel*, 3> ready_thumbs_{};
