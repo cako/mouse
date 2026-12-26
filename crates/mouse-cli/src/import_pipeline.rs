@@ -300,7 +300,62 @@ pub async fn import_files(
             continue;
         }
 
-        if let Some(existing) = find_duplicate_in_db(database, &parsed, src) {
+        if let Some(mut existing) = find_duplicate_in_db(database, &parsed, src) {
+            if existing.is_metadata_only() {
+                // Attach the incoming PDF to the existing metadata-only record instead of skipping.
+                let dest = build_dest_path(
+                    &library_dir,
+                    src,
+                    &existing,
+                    &cfg.filename_template,
+                    opts.rename,
+                );
+                if let Err(e) = copy_or_move_file(src, &dest, opts.mode) {
+                    summary.needs_review += 1;
+                    emit_event(
+                        opts.json_mode,
+                        &ProgressEvent {
+                            stage: "needs_review".into(),
+                            file: Some(src_str),
+                            dest: Some(dest.display().to_string()),
+                            doc_id: Some(existing.id),
+                            title: Some(existing.title),
+                            message: Some(format!("Failed to attach file: {e}")),
+                        },
+                    );
+                    continue;
+                }
+                let file_size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                existing.file_path = dest.clone();
+                existing.file_name = dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                existing.file_size_bytes = file_size;
+                existing.files = vec![mouse_core::DocumentFile {
+                    path: dest.clone(),
+                    role: mouse_core::FileRole::Canonical,
+                    file_size_bytes: file_size,
+                }];
+                let _ = database.upsert_document(&existing);
+                let _ = engine.extract_local_info_and_fulltext(&existing);
+
+                summary.added += 1;
+                newly_added_ids.push(existing.id.clone());
+                emit_event(
+                    opts.json_mode,
+                    &ProgressEvent {
+                        stage: "added".into(),
+                        file: Some(src_str),
+                        dest: Some(dest.display().to_string()),
+                        doc_id: Some(existing.id),
+                        title: Some(existing.title),
+                        message: Some("Attached PDF to existing metadata-only record".into()),
+                    },
+                );
+                continue;
+            }
             summary.duplicates += 1;
             emit_event(
                 opts.json_mode,
