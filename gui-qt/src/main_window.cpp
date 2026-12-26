@@ -2860,8 +2860,8 @@ void MainWindow::update_inspector_for_row(int row) {
     const std::uint64_t ai_gen =
         ai_search_gen_ ? ai_search_gen_->load(std::memory_order_relaxed) : 0;
     const QString inspector_key =
-        paper->id + QLatin1Char('\n') + query_text + QLatin1Char('\n') +
-        QString::number(static_cast<int>(relation_mode_)) + QLatin1Char('\n') +
+        paper->id + QLatin1Char('\n') + paper->file_path + QLatin1Char('\n') + query_text +
+        QLatin1Char('\n') + QString::number(static_cast<int>(relation_mode_)) + QLatin1Char('\n') +
         QString::number(ai_gen) + QLatin1Char('\n') + QString::number(ai_synthesis_rev_);
     if (last_inspected_key_ == inspector_key) {
         return;
