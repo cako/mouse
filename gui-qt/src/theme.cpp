@@ -863,8 +863,16 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
 
     protected:
         bool eventFilter(QObject* watched, QEvent* event) override {
-            if (dlg_ == nullptr || event == nullptr || dlg_->isMaximized() ||
-                dlg_->isFullScreen()) {
+            if (dlg_ == nullptr || event == nullptr) {
+                return QObject::eventFilter(watched, event);
+            }
+            if (event->type() == QEvent::Show && watched == dlg_ &&
+                QGuiApplication::platformName().startsWith(QLatin1String("wayland"))) {
+                if (QWindow* wh = dlg_->windowHandle()) {
+                    wh->setTransientParent(nullptr);
+                }
+            }
+            if (dlg_->isMaximized() || dlg_->isFullScreen()) {
                 return QObject::eventFilter(watched, event);
             }
             if (event->type() == QEvent::MouseMove) {
