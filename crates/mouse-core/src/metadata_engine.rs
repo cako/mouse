@@ -2569,12 +2569,31 @@ pub fn is_usable_extracted_text(text: &str) -> bool {
         "journal",
     ];
     let lower = trimmed.to_lowercase();
-    common_tokens.iter().any(|&token| {
-        lower.split_whitespace().any(|word| {
-            let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
-            clean == token
-        })
-    })
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+
+    let mut matched_words = 0usize;
+    let mut distinct_hits = std::collections::HashSet::new();
+    for word in &words {
+        if common_tokens.contains(word) {
+            matched_words += 1;
+            distinct_hits.insert(*word);
+        }
+    }
+
+    if words.len() >= 50 {
+        // Long documents must show a real stopword density, not accidental 2-letter hits
+        // in tens of thousands of Type-3 CMap mojibake tokens.
+        distinct_hits.len() >= 3 && (matched_words as f64 / words.len() as f64) >= 0.02
+    } else {
+        matched_words >= 1
+    }
 }
 
 /// Pipe an image stdout stream into `tesseract stdin stdout` and return recognized text.
@@ -2598,38 +2617,57 @@ fn run_tesseract_on_stream(image_stdout: std::process::ChildStdout) -> Option<St
     None
 }
 
+/// Fallback OCR for an inclusive 1-based page range using pdftoppm (or ddjvu for DjVu)
+/// piped directly into tesseract stdin/stdout (zero temp files).
+pub fn extract_pdf_pages_ocr(path: &Path, start_page: usize, end_page: usize) -> Option<String> {
+    let start = start_page.max(1);
+    if end_page < start {
+        return None;
+    }
+    let mut combined = String::new();
+    for page in start..=end_page {
+        let mut img_child = if crate::scanner::is_djvu_path(path) {
+            std::process::Command::new("ddjvu")
+                .arg("-format=ppm")
+                .arg("-scale=150")
+                .arg(format!("-page={page}"))
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?
+        } else {
+            std::process::Command::new("pdftoppm")
+                .arg("-png")
+                .arg("-r")
+                .arg("150")
+                .arg("-f")
+                .arg(page.to_string())
+                .arg("-l")
+                .arg(page.to_string())
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?
+        };
+
+        let img_out = img_child.stdout.take()?;
+        let ocr_text = run_tesseract_on_stream(img_out);
+        let _ = img_child.wait();
+        if let Some(t) = ocr_text {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&t);
+        }
+    }
+    (!combined.trim().is_empty()).then_some(combined)
+}
+
 /// Fallback OCR for page 1 using pdftoppm (or ddjvu for DjVu) piped directly into tesseract stdin/stdout (zero temp files)
 pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
-    let mut img_child = if crate::scanner::is_djvu_path(path) {
-        std::process::Command::new("ddjvu")
-            .arg("-format=ppm")
-            .arg("-scale=150")
-            .arg("-page=1")
-            .arg(path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?
-    } else {
-        std::process::Command::new("pdftoppm")
-            .arg("-png")
-            .arg("-r")
-            .arg("150")
-            .arg("-f")
-            .arg("1")
-            .arg("-l")
-            .arg("1")
-            .arg(path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?
-    };
-
-    let img_out = img_child.stdout.take()?;
-    let ocr_text = run_tesseract_on_stream(img_out);
-    let _ = img_child.wait();
-    ocr_text
+    extract_pdf_pages_ocr(path, 1, 1)
 }
 
 /// Extract plain text for an inclusive 1-based page range from a PDF (`pdftotext`) or DjVu (`djvutxt`).
@@ -2680,7 +2718,7 @@ pub fn extract_pdf_header_text(path: &Path) -> (String, usize) {
         }
     }
 
-    if let Some(ocr_text) = extract_pdf_page1_ocr(path) {
+    if let Some(ocr_text) = extract_pdf_pages_ocr(path, 1, end_page) {
         if is_usable_extracted_text(&ocr_text) {
             return (ocr_text, total_pages);
         }
@@ -3025,7 +3063,7 @@ pub fn extract_fulltext_detailed(
             });
         }
         let text = String::from_utf8_lossy(&out.stdout).to_string();
-        if text.trim().is_empty() {
+        if !is_usable_extracted_text(&text) {
             return Err(FulltextExtractionError::NoTextLayer { format: "DjVu" });
         }
         return Ok((text, FulltextFormat::Txt));
@@ -3041,7 +3079,7 @@ pub fn extract_fulltext_detailed(
                     text.push('\n');
                 }
             }
-            if !text.trim().is_empty() {
+            if is_usable_extracted_text(&text) {
                 return Ok((text, FulltextFormat::Txt));
             }
         }
@@ -3065,7 +3103,7 @@ pub fn extract_fulltext_detailed(
     }
 
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if text.trim().is_empty() {
+    if !is_usable_extracted_text(&text) {
         return Err(FulltextExtractionError::NoTextLayer { format: "PDF" });
     }
     Ok((text, FulltextFormat::Txt))

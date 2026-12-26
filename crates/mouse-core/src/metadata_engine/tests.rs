@@ -302,6 +302,15 @@ fn test_is_usable_extracted_text() {
     // Valid academic text
     let valid = "Mathematics of Reflection Seismology\nWilliam W. Symes\nDepartment of Computational and Applied Mathematics, Rice University";
     assert!(is_usable_extracted_text(valid));
+
+    // Long Type-3 CMap mojibake blob with accidental 2-letter tokens ("at", "to") must still be rejected
+    let long_mojibake = format!(
+        "{} at {} to {}",
+        "prqJsutwvZxzy\\{({)|~} {g€gtw ƒ‚„xD… ".repeat(20),
+        "st†qZ{gxD‚a‡?ˆŠ‰‹€Œ {ŽZ€)‡D U}Z‚a ".repeat(20),
+        "t„qZ{…xD™atŒP…} x;‚atVsuŽ ".repeat(20)
+    );
+    assert!(!is_usable_extracted_text(&long_mojibake));
 }
 
 #[test]
