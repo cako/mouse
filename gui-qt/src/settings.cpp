@@ -198,6 +198,37 @@ QString resolve_doi_url(const QString& doi, const QString& resolver) {
     return normalize_doi_resolver(resolver) + trimmed;
 }
 
+QString normalize_isbn_resolver(const QString& raw) {
+    QString cleaned = raw.trimmed();
+    if (cleaned.isEmpty()) {
+        return QString::fromLatin1(AppSettings::kDefaultIsbnResolver);
+    }
+    if (!cleaned.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
+        !cleaned.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
+        cleaned.prepend(QStringLiteral("https://"));
+    }
+    if (!cleaned.contains(QStringLiteral("{isbn}")) && !cleaned.endsWith(QLatin1Char('/')) &&
+        !cleaned.endsWith(QLatin1Char('=')) && !cleaned.endsWith(QLatin1Char('?'))) {
+        cleaned.append(QLatin1Char('/'));
+    }
+    return cleaned;
+}
+
+QString resolve_isbn_url(const QString& isbn, const QString& resolver) {
+    QString clean = isbn.trimmed();
+    clean.remove(QLatin1Char('-'));
+    if (clean.isEmpty()) {
+        return {};
+    }
+    QString tmpl = normalize_isbn_resolver(resolver);
+    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(clean));
+    if (tmpl.contains(QStringLiteral("{isbn}"))) {
+        tmpl.replace(QStringLiteral("{isbn}"), encoded);
+        return tmpl;
+    }
+    return tmpl + encoded;
+}
+
 AppSettings load_settings(const std::filesystem::path& path) {
     AppSettings settings;
     const QString qpath = QString::fromStdString(path.string());
@@ -222,6 +253,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
     if (obj.value(QStringLiteral("doi_resolver")).isString()) {
         settings.doi_resolver =
             normalize_doi_resolver(obj.value(QStringLiteral("doi_resolver")).toString());
+    }
+    if (obj.value(QStringLiteral("isbn_resolver")).isString()) {
+        settings.isbn_resolver =
+            normalize_isbn_resolver(obj.value(QStringLiteral("isbn_resolver")).toString());
     }
     if (obj.contains(QStringLiteral("pdf_open_mode")) &&
         obj.value(QStringLiteral("pdf_open_mode")).isString()) {
@@ -382,6 +417,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
         obj.insert(QStringLiteral("theme_id"), settings.theme_id);
     }
     obj.insert(QStringLiteral("doi_resolver"), normalize_doi_resolver(settings.doi_resolver));
+    obj.insert(QStringLiteral("isbn_resolver"), normalize_isbn_resolver(settings.isbn_resolver));
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
     obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);

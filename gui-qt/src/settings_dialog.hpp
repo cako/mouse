@@ -33,6 +33,7 @@ public:
 
     [[nodiscard]] static std::filesystem::path default_config_path();
     [[nodiscard]] QString doi_resolver() const;
+    [[nodiscard]] QString isbn_resolver() const;
     void apply_ui_font(const QFont& base_font);
 
 signals:
@@ -42,6 +43,7 @@ signals:
     void pdf_open_mode_changed(PdfOpenMode mode);
     void pdf_color_mode_changed(PdfColorMode mode);
     void doi_resolver_changed(const QString& resolver);
+    void isbn_resolver_changed(const QString& resolver);
 
 private:
     void setup_ui(const AppSettings& current_settings);
@@ -72,6 +74,7 @@ private:
     QComboBox* open_mode_combo_ = nullptr;
     QComboBox* color_mode_combo_ = nullptr;
     QLineEdit* doi_resolver_edit_ = nullptr;
+    QLineEdit* isbn_resolver_edit_ = nullptr;
     ApiKeysDialog* api_keys_widget_ = nullptr;
 };
 

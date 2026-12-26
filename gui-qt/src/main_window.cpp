@@ -20,9 +20,13 @@
 
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDockWidget>
 #include <QDragEnterEvent>
@@ -30,6 +34,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QMimeData>
 #include <QFontMetrics>
 #include <QFrame>
@@ -656,6 +661,63 @@ void MainWindow::setup_ui() {
     });
     search_row->addWidget(unresolved_btn_);
 
+    no_pdf_btn_ = new QToolButton(search_row_wrap);
+    no_pdf_btn_->setText(QStringLiteral("Needs PDF"));
+    no_pdf_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    no_pdf_btn_->setIconSize(QSize(14, 14));
+    no_pdf_btn_->setToolTip(
+        QStringLiteral("Filter to documents without a local PDF/DjVu file (-has:pdf)"));
+    no_pdf_btn_->setCheckable(true);
+    no_pdf_btn_->setAutoRaise(false);
+    no_pdf_btn_->setFocusPolicy(Qt::NoFocus);
+    no_pdf_btn_->setObjectName(QStringLiteral("unresolvedButton"));
+    connect(no_pdf_btn_, &QToolButton::clicked, this, [this](bool checked) {
+        if (search_edit_ == nullptr) {
+            return;
+        }
+        std::string q = search_edit_->text().toUtf8().toStdString();
+        const ParsedQuery parsed = parse_search_query(q);
+        std::vector<std::pair<std::size_t, std::size_t>> spans;
+        auto mark = [&](const QueryNode& n) {
+            if (n.kind == QueryNode::Kind::Not && n.children.size() == 1 &&
+                n.children.front().kind == QueryNode::Kind::Predicate &&
+                n.children.front().predicate.kind == QualifierKind::Has &&
+                n.children.front().predicate.value == "pdf") {
+                spans.emplace_back(n.span_start, n.span_end);
+            }
+        };
+        if (parsed.root.has_value()) {
+            if (parsed.root->kind == QueryNode::Kind::And) {
+                for (const QueryNode& c : parsed.root->children) {
+                    mark(c);
+                }
+            } else {
+                mark(*parsed.root);
+            }
+        }
+        std::sort(spans.begin(), spans.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [s, e] : spans) {
+            if (s <= e && e <= q.size()) {
+                q.erase(s, e - s);
+            }
+        }
+        QString next = QString::fromStdString(q).simplified();
+        if (checked) {
+            next = next.isEmpty() ? QStringLiteral("-has:pdf")
+                                  : (next + QStringLiteral(" -has:pdf"));
+        }
+        {
+            const QSignalBlocker blocker(search_edit_);
+            search_edit_->setText(next);
+            search_edit_->setCursorPosition(next.size());
+        }
+        update_chip_bar();
+        search_timer_->stop();
+        refresh_active_search();
+    });
+    search_row->addWidget(no_pdf_btn_);
+
     unembedded_btn_ = new QToolButton(search_row_wrap);
     unembedded_btn_->setText(QStringLiteral("Needs Embed"));
     unembedded_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -899,25 +961,54 @@ void MainWindow::setup_ui() {
                         QStringLiteral("Update available: Mouse %1").arg(info.tag_name), 8000);
                     return;
                 }
-                auto* box = new QMessageBox(this);
+                auto* box = new QDialog(this);
                 box->setAttribute(Qt::WA_DeleteOnClose);
                 box->setWindowTitle(QStringLiteral("Update Available"));
-                box->setText(QStringLiteral("Mouse %1 is available (you have %2).")
-                                 .arg(info.tag_name, QCoreApplication::applicationVersion()));
-                QPushButton* install_btn =
-                    box->addButton(QStringLiteral("Download && Install"), QMessageBox::AcceptRole);
-                QPushButton* open_btn =
-                    box->addButton(QStringLiteral("Open Release Page"), QMessageBox::ActionRole);
-                box->addButton(QStringLiteral("Later"), QMessageBox::RejectRole);
-                connect(box, &QDialog::finished, this, [this, box, install_btn, open_btn, info](int) {
-                    if (box->clickedButton() == install_btn && update_checker_ != nullptr) {
+                box->setMinimumWidth(420);
+
+                auto* outer = new QVBoxLayout(box);
+                outer->setContentsMargins(0, 0, 0, 0);
+                outer->setSpacing(0);
+                outer->addWidget(make_dialog_title_bar(box, QStringLiteral("Update Available")));
+
+                auto* body = new QVBoxLayout();
+                body->setContentsMargins(20, 18, 20, 18);
+                body->setSpacing(16);
+
+                auto* msg = new QLabel(
+                    QStringLiteral("Mouse %1 is available (you have %2).")
+                        .arg(info.tag_name, QCoreApplication::applicationVersion()),
+                    box);
+                msg->setWordWrap(true);
+                body->addWidget(msg);
+
+                auto* btn_row = new QHBoxLayout();
+                btn_row->setSpacing(8);
+                btn_row->addStretch(1);
+                auto* open_btn = new QPushButton(QStringLiteral("Open Release Page"), box);
+                auto* later_btn = new QPushButton(QStringLiteral("Later"), box);
+                auto* install_btn = new QPushButton(QStringLiteral("Download && Install"), box);
+                install_btn->setDefault(true);
+                btn_row->addWidget(open_btn);
+                btn_row->addWidget(later_btn);
+                btn_row->addWidget(install_btn);
+                body->addLayout(btn_row);
+                outer->addLayout(body);
+
+                connect(open_btn, &QPushButton::clicked, box, [info]() {
+                    if (!info.html_url.isEmpty()) {
+                        QDesktopServices::openUrl(QUrl(info.html_url));
+                    }
+                });
+                connect(later_btn, &QPushButton::clicked, box, &QDialog::reject);
+                connect(install_btn, &QPushButton::clicked, box, [this, box, info]() {
+                    box->accept();
+                    if (update_checker_ != nullptr) {
 #ifdef Q_OS_WIN
                         update_checker_->download_and_install_windows(info);
 #else
                         update_checker_->download_and_install_linux(info);
 #endif
-                    } else if (box->clickedButton() == open_btn && !info.html_url.isEmpty()) {
-                        QDesktopServices::openUrl(QUrl(info.html_url));
                     }
                 });
                 box->open();
@@ -1245,6 +1336,11 @@ void MainWindow::setup_menu_bar() {
     QAction* import_folder_act = file_menu_->addAction(QStringLiteral("Import Folder..."));
     import_folder_act->setToolTip(QStringLiteral("Copy PDF/DjVu files from a folder into your library"));
     connect(import_folder_act, &QAction::triggered, this, &MainWindow::import_folder_dialog);
+
+    QAction* import_bibtex_act = file_menu_->addAction(QStringLiteral("Import from BibTeX..."));
+    import_bibtex_act->setToolTip(
+        QStringLiteral("Import entries from a BibTeX (.bib) file"));
+    connect(import_bibtex_act, &QAction::triggered, this, &MainWindow::import_bibtex_dialog);
 
     QAction* add_id_act = file_menu_->addAction(QStringLiteral("Add by DOI / arXiv / ISBN..."));
     add_id_act->setToolTip(
@@ -1965,6 +2061,9 @@ void MainWindow::apply_zoom(bool show_status) {
     if (unembedded_btn_ != nullptr) {
         unembedded_btn_->setFont(zoomed);
     }
+    if (no_pdf_btn_ != nullptr) {
+        no_pdf_btn_->setFont(zoomed);
+    }
 
     const QFontMetrics fm(zoomed);
     const int ctrl_h = std::max(30, fm.height() + 14);
@@ -1980,6 +2079,9 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (unembedded_btn_ != nullptr) {
         unembedded_btn_->setFixedHeight(ctrl_h);
+    }
+    if (no_pdf_btn_ != nullptr) {
+        no_pdf_btn_->setFixedHeight(ctrl_h);
     }
     const int min_row_h = ThemeManager::instance().tokens().table_row_height;
     table_view_->verticalHeader()->setDefaultSectionSize(std::max(min_row_h, fm.height() + 14));
@@ -2437,6 +2539,86 @@ void MainWindow::import_folder_dialog() {
         this, QStringLiteral("Import Folder (Copy to Library)"));
     if (!dir.isEmpty() && import_activity_ != nullptr) {
         import_activity_->import_paths({dir}, /*move_files=*/false);
+    }
+}
+
+void MainWindow::import_bibtex_dialog() {
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Import from BibTeX"));
+    dialog.setMinimumSize(540, 230);
+    dialog.resize(580, 245);
+
+    auto* outer = new QVBoxLayout(&dialog);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    outer->addWidget(make_dialog_title_bar(&dialog, QStringLiteral("Import from BibTeX")));
+
+    auto* layout = new QVBoxLayout();
+    layout->setContentsMargins(20, 18, 20, 18);
+    layout->setSpacing(14);
+    outer->addLayout(layout, 1);
+
+    auto* form = new QFormLayout();
+    form->setHorizontalSpacing(12);
+    form->setVerticalSpacing(12);
+    form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+    auto* path_row = new QHBoxLayout();
+    path_row->setSpacing(8);
+    auto* path_edit = new QLineEdit(&dialog);
+    path_edit->setPlaceholderText(QStringLiteral("Path to .bib file..."));
+    path_edit->setMinimumHeight(30);
+    const QString default_bib = QDir::home().filePath(QStringLiteral("Articles/library.bib"));
+    if (QFileInfo::exists(default_bib)) {
+        path_edit->setText(default_bib);
+    }
+    auto* browse_btn = new QPushButton(QStringLiteral("Browse..."), &dialog);
+    browse_btn->setMinimumHeight(30);
+    path_row->addWidget(path_edit, 1);
+    path_row->addWidget(browse_btn);
+    form->addRow(QStringLiteral("BibTeX file:"), path_row);
+
+    auto* groups_check = new QCheckBox(QStringLiteral("Import groups as tags"), &dialog);
+    groups_check->setMinimumHeight(24);
+    form->addRow(QString(), groups_check);
+
+    layout->addLayout(form);
+
+    auto* note_label = new QLabel(
+        QStringLiteral("Imports metadata-only entries (skipping entries with an existing local "
+                       "PDF and entries already in your Mouse library)."),
+        &dialog);
+    note_label->setWordWrap(true);
+    layout->addWidget(note_label);
+
+    layout->addStretch(1);
+
+    auto* buttons =
+        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    QPushButton* import_btn = buttons->button(QDialogButtonBox::Ok);
+    import_btn->setText(QStringLiteral("Import"));
+    import_btn->setEnabled(!path_edit->text().trimmed().isEmpty());
+    layout->addWidget(buttons);
+
+    QObject::connect(browse_btn, &QPushButton::clicked, &dialog, [&dialog, path_edit]() {
+        const QString start_dir = path_edit->text().isEmpty()
+                                      ? QDir::homePath()
+                                      : QFileInfo(path_edit->text()).absolutePath();
+        const QString chosen = QFileDialog::getOpenFileName(
+            &dialog, QStringLiteral("Select BibTeX File"), start_dir,
+            QStringLiteral("BibTeX Files (*.bib);;All Files (*)"));
+        if (!chosen.isEmpty()) {
+            path_edit->setText(chosen);
+        }
+    });
+    QObject::connect(path_edit, &QLineEdit::textChanged, &dialog, [import_btn](const QString& t) {
+        import_btn->setEnabled(!t.trimmed().isEmpty());
+    });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+    if (dialog.exec() == QDialog::Accepted && import_activity_ != nullptr) {
+        import_activity_->import_bibtex(path_edit->text().trimmed(), groups_check->isChecked());
     }
 }
 
@@ -3790,6 +3972,60 @@ void MainWindow::open_selected_paper() {
 }
 
 void MainWindow::open_paper_row(int row) {
+    const Paper* paper = model_->paper_at(row);
+    if (paper == nullptr) {
+        return;
+    }
+    const QString resolved = expand_home_path(paper->file_path);
+    if (resolved.isEmpty()) {
+        // Metadata-only entry: fall back to DOI -> arXiv -> ISBN in browser, matching References.
+        QString doi;
+        QString arxiv_id;
+        QString isbn;
+        if (db_) {
+            if (auto details_res = db_->get_paper_details(paper->id.toUtf8().toStdString());
+                details_res && details_res->has_value()) {
+                const PaperDetails& d = **details_res;
+                doi = d.doi.trimmed();
+                arxiv_id = d.arxiv_id.trimmed();
+                isbn = d.isbn.trimmed();
+            }
+        }
+        QUrl url;
+        QString label;
+        if (!doi.isEmpty()) {
+            const QString resolver = normalize_doi_resolver(settings_.doi_resolver);
+            url = QUrl(resolver + doi);
+            label = QStringLiteral("DOI");
+        } else if (!arxiv_id.isEmpty()) {
+            url = QUrl(QStringLiteral("https://arxiv.org/abs/") + arxiv_id);
+            label = QStringLiteral("arXiv");
+        } else if (!isbn.isEmpty()) {
+            url = QUrl(resolve_isbn_url(isbn, settings_.isbn_resolver));
+            label = QStringLiteral("ISBN");
+        } else if (!paper->title.trimmed().isEmpty()) {
+            QStringList terms;
+            terms << paper->title.trimmed();
+            if (!paper->authors.trimmed().isEmpty()) {
+                terms << paper->authors.trimmed();
+            }
+            if (paper->year.has_value() && *paper->year > 0) {
+                terms << QString::number(*paper->year);
+            }
+            url = QUrl(QStringLiteral("https://duckduckgo.com/?q=") +
+                       QString::fromUtf8(QUrl::toPercentEncoding(terms.join(QLatin1Char(' ')))));
+            label = QStringLiteral("DuckDuckGo search");
+        }
+        if (url.isValid() && !label.isEmpty()) {
+            QDesktopServices::openUrl(url);
+            statusBar()->showMessage(
+                QStringLiteral("No PDF attached — opening %1 in browser.").arg(label), 4000);
+        } else {
+            statusBar()->showMessage(
+                QStringLiteral("No local file, identifier, or title available to open."), 4000);
+        }
+        return;
+    }
     if (settings_.pdf_open_mode == PdfOpenMode::InApp) {
         open_paper_in_tab(row);
     } else {
@@ -4177,6 +4413,28 @@ void MainWindow::update_chip_bar() {
     }
     const ParsedQuery parsed = parse_search_query(search_edit_->text().toUtf8().toStdString());
     chip_bar_->set_state(parsed.chips, parsed.warnings);
+    if (no_pdf_btn_ != nullptr) {
+        bool has_neg_pdf = false;
+        auto check = [&](const QueryNode& n) {
+            if (n.kind == QueryNode::Kind::Not && n.children.size() == 1 &&
+                n.children.front().kind == QueryNode::Kind::Predicate &&
+                n.children.front().predicate.kind == QualifierKind::Has &&
+                n.children.front().predicate.value == "pdf") {
+                has_neg_pdf = true;
+            }
+        };
+        if (parsed.root.has_value()) {
+            if (parsed.root->kind == QueryNode::Kind::And) {
+                for (const QueryNode& c : parsed.root->children) {
+                    check(c);
+                }
+            } else {
+                check(*parsed.root);
+            }
+        }
+        const QSignalBlocker blocker(no_pdf_btn_);
+        no_pdf_btn_->setChecked(has_neg_pdf);
+    }
 }
 
 void MainWindow::trigger_autocomplete(bool manual_trigger) {
@@ -4781,12 +5039,18 @@ void MainWindow::set_doi_resolver(const QString& resolver) {
     persist_settings();
 }
 
+void MainWindow::set_isbn_resolver(const QString& resolver) {
+    settings_.isbn_resolver = normalize_isbn_resolver(resolver);
+    persist_settings();
+}
+
 void MainWindow::open_settings_dialog() {
     const QString prev_theme_id = settings_.theme_id;
     const int prev_zoom_level = settings_.zoom_level;
     const PdfOpenMode prev_pdf_open_mode = settings_.pdf_open_mode;
     const PdfColorMode prev_pdf_color_mode = settings_.pdf_color_mode;
     const QString prev_doi_resolver = settings_.doi_resolver;
+    const QString prev_isbn_resolver = settings_.isbn_resolver;
 
     SettingsDialog dialog(settings_, this);
     dialog.apply_ui_font(font());
@@ -4807,8 +5071,10 @@ void MainWindow::open_settings_dialog() {
     connect(&dialog, &SettingsDialog::pdf_color_mode_changed, this,
             [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });
     connect(&dialog, &SettingsDialog::doi_resolver_changed, this, &MainWindow::set_doi_resolver);
+    connect(&dialog, &SettingsDialog::isbn_resolver_changed, this, &MainWindow::set_isbn_resolver);
     if (dialog.exec() == QDialog::Accepted) {
         set_doi_resolver(dialog.doi_resolver());
+        set_isbn_resolver(dialog.isbn_resolver());
         if (import_activity_ != nullptr) {
             import_activity_->reload_inbox_watcher();
             import_activity_->refresh_action_states();
@@ -4829,6 +5095,9 @@ void MainWindow::open_settings_dialog() {
         }
         if (settings_.doi_resolver != prev_doi_resolver) {
             set_doi_resolver(prev_doi_resolver);
+        }
+        if (settings_.isbn_resolver != prev_isbn_resolver) {
+            set_isbn_resolver(prev_isbn_resolver);
         }
     }
 }

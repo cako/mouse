@@ -87,6 +87,7 @@ private slots:
     void run_query(bool immediate_sync = false);
     void import_pdfs_dialog();
     void import_folder_dialog();
+    void import_bibtex_dialog();
     void add_by_identifier_dialog();
     void sync_inbox();
     void attach_or_relocate_file_for_row(int row, bool relocate_mode);
@@ -125,6 +126,7 @@ private:
     void set_pdf_open_mode(PdfOpenMode mode);
     void set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs = true);
     void set_doi_resolver(const QString& resolver);
+    void set_isbn_resolver(const QString& resolver);
     void set_zoom_level(int level, bool show_status);
     void adjust_zoom(int delta_steps);
     void reset_zoom();
@@ -263,6 +265,7 @@ private:
     TopicMapTab* map_tab_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
     QToolButton* ai_search_btn_ = nullptr;
+    QToolButton* no_pdf_btn_ = nullptr;
     QToolButton* add_filter_btn_ = nullptr;
     SearchChipBar* chip_bar_ = nullptr;
     SearchCompleterPopup* completer_popup_ = nullptr;

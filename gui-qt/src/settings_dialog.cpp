@@ -67,6 +67,12 @@ QString SettingsDialog::doi_resolver() const {
                : QString::fromLatin1(AppSettings::kDefaultDoiResolver);
 }
 
+QString SettingsDialog::isbn_resolver() const {
+    return isbn_resolver_edit_ != nullptr
+               ? normalize_isbn_resolver(isbn_resolver_edit_->text())
+               : QString::fromLatin1(AppSettings::kDefaultIsbnResolver);
+}
+
 void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -326,6 +332,31 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     resolver_row->addWidget(doi_resolver_edit_, 1);
     resolver_row->addWidget(reset_resolver_btn);
     form->addRow(QStringLiteral("DOI Resolver:"), resolver_row);
+
+    auto* isbn_row = new QHBoxLayout();
+    isbn_resolver_edit_ = new QLineEdit(page);
+    isbn_resolver_edit_->setPlaceholderText(
+        QStringLiteral("https://openlibrary.org/isbn/{isbn}"));
+    isbn_resolver_edit_->setText(current_settings.isbn_resolver);
+    isbn_resolver_edit_->setToolTip(
+        QStringLiteral("URL prefix or template containing {isbn} used when opening ISBNs in a "
+                       "browser (e.g. https://openlibrary.org/isbn/ or a custom catalog URL)."));
+    connect(isbn_resolver_edit_, &QLineEdit::editingFinished, this, [this]() {
+        const QString normalized = normalize_isbn_resolver(isbn_resolver_edit_->text());
+        if (isbn_resolver_edit_->text() != normalized) {
+            isbn_resolver_edit_->setText(normalized);
+        }
+        emit isbn_resolver_changed(normalized);
+    });
+    auto* reset_isbn_btn = new QPushButton(QStringLiteral("Reset"), page);
+    connect(reset_isbn_btn, &QPushButton::clicked, this, [this]() {
+        const QString def = QString::fromLatin1(AppSettings::kDefaultIsbnResolver);
+        isbn_resolver_edit_->setText(def);
+        emit isbn_resolver_changed(def);
+    });
+    isbn_row->addWidget(isbn_resolver_edit_, 1);
+    isbn_row->addWidget(reset_isbn_btn);
+    form->addRow(QStringLiteral("ISBN Resolver:"), isbn_row);
 
     vbox->addLayout(form);
     vbox->addStretch(1);
