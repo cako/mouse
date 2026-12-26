@@ -953,70 +953,48 @@ void MainWindow::setup_ui() {
         }
     });
 
+    update_pill_ = new QToolButton(this);
+    update_pill_->setObjectName(QStringLiteral("unresolvedButton"));
+    update_pill_->setAutoRaise(false);
+    update_pill_->setFocusPolicy(Qt::NoFocus);
+    update_pill_->hide();
+    connect(update_pill_, &QToolButton::clicked, this, [this]() {
+        if (!pending_update_.has_value() || update_checker_ == nullptr) {
+            return;
+        }
+        update_pill_->setEnabled(false);
+        update_pill_->setText(QStringLiteral("Updating…"));
+#ifdef Q_OS_WIN
+        update_checker_->download_and_install_windows(*pending_update_);
+#else
+        update_checker_->download_and_install_linux(*pending_update_);
+#endif
+    });
+    statusBar()->addPermanentWidget(update_pill_);
+
     update_checker_ = new UpdateChecker(this);
     connect(update_checker_, &UpdateChecker::update_available, this,
             [this](const UpdateInfo& info) {
-                if (QApplication::activeModalWidget() != nullptr) {
-                    statusBar()->showMessage(
-                        QStringLiteral("Update available: Mouse %1").arg(info.tag_name), 8000);
-                    return;
+                pending_update_ = info;
+                if (update_pill_ != nullptr) {
+                    update_pill_->setEnabled(true);
+                    update_pill_->setText(QStringLiteral("Restart to Update (%1)").arg(info.tag_name));
+                    update_pill_->setToolTip(
+                        QStringLiteral("Mouse %1 is available (you have %2) — click to install and "
+                                       "restart")
+                            .arg(info.tag_name, QCoreApplication::applicationVersion()));
+                    update_pill_->show();
                 }
-                auto* box = new QDialog(this);
-                box->setAttribute(Qt::WA_DeleteOnClose);
-                box->setWindowTitle(QStringLiteral("Update Available"));
-                box->setMinimumWidth(420);
-
-                auto* outer = new QVBoxLayout(box);
-                outer->setContentsMargins(0, 0, 0, 0);
-                outer->setSpacing(0);
-                outer->addWidget(make_dialog_title_bar(box, QStringLiteral("Update Available")));
-
-                auto* body = new QVBoxLayout();
-                body->setContentsMargins(20, 18, 20, 18);
-                body->setSpacing(16);
-
-                auto* msg = new QLabel(
-                    QStringLiteral("Mouse %1 is available (you have %2).")
-                        .arg(info.tag_name, QCoreApplication::applicationVersion()),
-                    box);
-                msg->setWordWrap(true);
-                body->addWidget(msg);
-
-                auto* btn_row = new QHBoxLayout();
-                btn_row->setSpacing(8);
-                btn_row->addStretch(1);
-                auto* open_btn = new QPushButton(QStringLiteral("Open Release Page"), box);
-                auto* later_btn = new QPushButton(QStringLiteral("Later"), box);
-                auto* install_btn = new QPushButton(QStringLiteral("Download && Install"), box);
-                install_btn->setDefault(true);
-                btn_row->addWidget(open_btn);
-                btn_row->addWidget(later_btn);
-                btn_row->addWidget(install_btn);
-                body->addLayout(btn_row);
-                outer->addLayout(body);
-
-                connect(open_btn, &QPushButton::clicked, box, [info]() {
-                    if (!info.html_url.isEmpty()) {
-                        QDesktopServices::openUrl(QUrl(info.html_url));
-                    }
-                });
-                connect(later_btn, &QPushButton::clicked, box, &QDialog::reject);
-                connect(install_btn, &QPushButton::clicked, box, [this, box, info]() {
-                    box->accept();
-                    if (update_checker_ != nullptr) {
-#ifdef Q_OS_WIN
-                        update_checker_->download_and_install_windows(info);
-#else
-                        update_checker_->download_and_install_linux(info);
-#endif
-                    }
-                });
-                box->open();
+                statusBar()->showMessage(
+                    QStringLiteral("Update available: Mouse %1 — click \"Restart to Update\" when "
+                                   "ready.")
+                        .arg(info.tag_name),
+                    8000);
             });
     connect(update_checker_, &UpdateChecker::no_update_available, this,
             [this](const QString& cur) {
-                QMessageBox::information(this, QStringLiteral("Up to Date"),
-                                         QStringLiteral("Mouse %1 is the latest version.").arg(cur));
+                statusBar()->showMessage(
+                    QStringLiteral("Mouse %1 is the latest version.").arg(cur), 5000);
             });
     connect(update_checker_, &UpdateChecker::check_failed, this, [this](const QString& err) {
         statusBar()->showMessage(QStringLiteral("Update check failed: %1").arg(err), 5000);
@@ -1024,7 +1002,12 @@ void MainWindow::setup_ui() {
     connect(update_checker_, &UpdateChecker::install_status, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 10000); });
     connect(update_checker_, &UpdateChecker::install_failed, this, [this](const QString& err) {
-        QMessageBox::warning(this, QStringLiteral("Update Failed"), err);
+        if (update_pill_ != nullptr && pending_update_.has_value()) {
+            update_pill_->setEnabled(true);
+            update_pill_->setText(
+                QStringLiteral("Restart to Update (%1)").arg(pending_update_->tag_name));
+        }
+        statusBar()->showMessage(QStringLiteral("Update failed: %1").arg(err), 8000);
     });
     connect(update_checker_, &UpdateChecker::ready_to_restart, qApp, &QCoreApplication::quit);
     QTimer::singleShot(4000, this, [this]() {

@@ -7,6 +7,7 @@
 #include "search_completer_popup.hpp"
 #include "search_query.hpp"
 #include "settings.hpp"
+#include "update_checker.hpp"
 
 #include <QHash>
 #include <QMainWindow>
@@ -268,6 +269,8 @@ private:
     QToolButton* ai_search_btn_ = nullptr;
     QToolButton* no_pdf_btn_ = nullptr;
     QToolButton* add_filter_btn_ = nullptr;
+    QToolButton* update_pill_ = nullptr;
+    std::optional<UpdateInfo> pending_update_;
     SearchChipBar* chip_bar_ = nullptr;
     SearchCompleterPopup* completer_popup_ = nullptr;
     SearchFilterPopover* filter_popover_ = nullptr;
