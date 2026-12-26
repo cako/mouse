@@ -813,10 +813,22 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
     if (dialog == nullptr) {
         return nullptr;
     }
-    // Use Qt::Window (not Qt::Dialog) so GNOME Mutter/Wayland does not glue modal
-    // frameless dialogs to MainWindow when attach-modal-dialogs is enabled.
-    dialog->setWindowFlags((dialog->windowFlags() & ~Qt::Dialog) | Qt::Window |
-                           Qt::FramelessWindowHint);
+    // On Wayland (GNOME Mutter), any modal QDialog with a parent widget gets attached via
+    // xdg_toplevel.set_parent when attach-modal-dialogs=true, so dragging moves/resizes
+    // MainWindow instead of the dialog. Detach the parent on Wayland while keeping dialogs
+    // centered on the owner and closed if the owner is destroyed.
+    const Qt::WindowFlags flags =
+        (dialog->windowFlags() & ~Qt::Dialog) | Qt::Window | Qt::FramelessWindowHint;
+    if (QGuiApplication::platformName().startsWith(QLatin1String("wayland")) &&
+        dialog->parentWidget() != nullptr) {
+        QWidget* owner = dialog->parentWidget();
+        const QPoint center = owner->geometry().center();
+        QObject::connect(owner, &QObject::destroyed, dialog, &QWidget::close);
+        dialog->setParent(nullptr, flags);
+        dialog->move(center - QPoint(dialog->width() / 2, dialog->height() / 2));
+    } else {
+        dialog->setWindowFlags(flags);
+    }
     dialog->setMouseTracking(true);
     dialog->setSizeGripEnabled(true);
 
@@ -863,17 +875,8 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
 
     protected:
         bool eventFilter(QObject* watched, QEvent* event) override {
-            if (dlg_ == nullptr || event == nullptr) {
-                return QObject::eventFilter(watched, event);
-            }
-            if ((event->type() == QEvent::PlatformSurface || event->type() == QEvent::Show) &&
-                watched == dlg_ &&
-                QGuiApplication::platformName().startsWith(QLatin1String("wayland"))) {
-                if (QWindow* wh = dlg_->windowHandle()) {
-                    wh->setTransientParent(nullptr);
-                }
-            }
-            if (dlg_->isMaximized() || dlg_->isFullScreen()) {
+            if (dlg_ == nullptr || event == nullptr || dlg_->isMaximized() ||
+                dlg_->isFullScreen()) {
                 return QObject::eventFilter(watched, event);
             }
             if (event->type() == QEvent::MouseMove) {
