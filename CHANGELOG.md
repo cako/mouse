@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-25
+
+### Added
+- **BibTeX metadata-only importer (`mouse-core`, `mouse-cli`, `gui-qt`)**: Import metadata-only entries (skipping entries with an existing local PDF) from `.bib` files using `biblatex`, with duplicate cite-key disambiguation, LaTeX accent decoding, optional generic `--groups-as-tags` (`groups` / `mendeley-groups`), **File → Import from BibTeX…** dialog, and automatic background reference enrichment.
+- **Standalone `Needs PDF` quick filter & tri-state filter pills (`gui-qt`)**: Added a `Needs PDF` button (with icon, positioned between `Needs Review` and `Needs Embed`) synced with `-has:pdf`, and turned `Has / Missing` pills in the Filter popover tri-state (`has:<x>` / `-has:<x>`).
+- **Configurable URL templates & fallback search (`gui-qt`)**: Added `{doi}`, `{arxiv}`, `{isbn}`, `{title}`, `{authors}`, `{year}` template expansion, configurable **ISBN Resolver** and **Fallback Search** URLs in **Settings → Reading**, default placeholder templates (`https://dx.doi.org/{doi}`, `https://openlibrary.org/isbn/{isbn}`), and browser fallback (DOI → arXiv → ISBN → search) when double-clicking metadata-only library entries or unresolved references.
+- **About Mouse dialog (`gui-qt`)**: Added **Settings → About Mouse…** and widened `SettingsDialog` default width by 10% (`1034×580`).
+- **Dynamic update status (`gui-qt`)**: Replaced the modal Update Available popup with a status-bar **Restart to Update** pill synced with **Settings → Check for Updates...** (dynamically transitions to `Restart to Update` / `Downloading Update…`, and skips auto-updates on local Linux `/build/` dev binaries).
+
+### Fixed
+- **Automatic PDF attachment to metadata-only records (`mouse-cli`)**: Attach incoming PDFs to matching metadata-only records during `import` (both pre-enrichment and post-enrichment by DOI/ISBN/`is_same_article`), preserving tags, keywords, abstracts, and references.
+- **Frameless dialog dragging & borders on GNOME Wayland (`gui-qt`)**: Stopped `MainWindow::eventFilter` from hijacking dialog edge resizes, kept the dialog title bar top strip strictly draggable, unparented frameless dialogs on Wayland so Mutter cannot attach them to `MainWindow`, and removed the `QDialog` outer border.
+- **Import Activity & `Needs Embed` accuracy (`gui-qt`)**: Keyed Activity rows by `doc_id` first so multi-entry imports batch cleanly, persisted CLI errors as `Needs Review` rows, and excluded documents without a local file/fulltext from `Needs Embed` counts.
+- **Merge Documents dialog (`gui-qt`)**: Added and auto-inferred the `Conference Proceedings` file role and fixed `&` mnemonic rendering on labels and radio buttons.
+- **Details preview & layout (`gui-qt`)**: Included `file_path` in `inspector_key` so thumbnails refresh immediately when a PDF is attached, and fixed vertical clipping of wrapped Venue/metadata lines in `PaperDetailsWidget`.
+- **Search bar spacing & CI (`gui-qt`, `mouse-core`)**: Tightened search bar button spacing/padding and updated expected casing in `test_extract_candidate_title_multiline_heuristics`.
+
 ## [0.1.7] - 2026-12-25
 
 ### Fixed
