@@ -535,7 +535,18 @@ void PaperReferencesWidget::activate_item(QTreeWidgetItem* item) {
         return;
     }
     if (!ref->title.isEmpty()) {
-        emit search_title_requested(ref->title);
+        QStringList terms;
+        terms << ref->title.trimmed();
+        if (!ref->authors_display.trimmed().isEmpty()) {
+            terms << ref->authors_display.trimmed();
+        }
+        if (ref->year.has_value() && *ref->year > 0) {
+            terms << QString::number(*ref->year);
+        }
+        const QUrl url(QStringLiteral("https://duckduckgo.com/?q=") +
+                       QString::fromUtf8(QUrl::toPercentEncoding(terms.join(QLatin1Char(' ')))));
+        QDesktopServices::openUrl(url);
+        emit status_message(QStringLiteral("Searching DuckDuckGo for reference…"));
     }
 }
 
@@ -581,8 +592,10 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
 
     QAction* copy_ref_act = menu.addAction(QStringLiteral("Copy Reference Text"));
     QAction* search_title_act = nullptr;
+    QAction* search_ddg_act = nullptr;
     if (!ref_copy.title.isEmpty()) {
         search_title_act = menu.addAction(QStringLiteral("Search Title in Library"));
+        search_ddg_act = menu.addAction(QStringLiteral("Search on DuckDuckGo"));
     }
 
     QAction* chosen = menu.exec(tree_->viewport()->mapToGlobal(pos));
@@ -610,6 +623,19 @@ void PaperReferencesWidget::show_context_menu(const QPoint& pos) {
         emit status_message(QStringLiteral("Copied reference text"));
     } else if (chosen == search_title_act) {
         emit search_title_requested(ref_copy.title);
+    } else if (chosen == search_ddg_act) {
+        QStringList terms;
+        terms << ref_copy.title.trimmed();
+        if (!ref_copy.authors_display.trimmed().isEmpty()) {
+            terms << ref_copy.authors_display.trimmed();
+        }
+        if (ref_copy.year.has_value() && *ref_copy.year > 0) {
+            terms << QString::number(*ref_copy.year);
+        }
+        const QUrl url(QStringLiteral("https://duckduckgo.com/?q=") +
+                       QString::fromUtf8(QUrl::toPercentEncoding(terms.join(QLatin1Char(' ')))));
+        QDesktopServices::openUrl(url);
+        emit status_message(QStringLiteral("Searching DuckDuckGo for reference…"));
     }
 }
 
