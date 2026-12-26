@@ -953,13 +953,21 @@ void MainWindow::setup_ui() {
         }
     });
 
+    const bool is_dev_build =
+#ifdef Q_OS_WIN
+        false;
+#else
+        qEnvironmentVariableIsEmpty("APPIMAGE") &&
+        QCoreApplication::applicationFilePath().contains(QStringLiteral("/build/"));
+#endif
+
     update_pill_ = new QToolButton(this);
     update_pill_->setObjectName(QStringLiteral("unresolvedButton"));
     update_pill_->setAutoRaise(false);
     update_pill_->setFocusPolicy(Qt::NoFocus);
     update_pill_->hide();
-    connect(update_pill_, &QToolButton::clicked, this, [this]() {
-        if (!pending_update_.has_value() || update_checker_ == nullptr) {
+    connect(update_pill_, &QToolButton::clicked, this, [this, is_dev_build]() {
+        if (!pending_update_.has_value() || update_checker_ == nullptr || is_dev_build) {
             return;
         }
         update_pill_->setEnabled(false);
@@ -974,21 +982,28 @@ void MainWindow::setup_ui() {
 
     update_checker_ = new UpdateChecker(this);
     connect(update_checker_, &UpdateChecker::update_available, this,
-            [this](const UpdateInfo& info) {
+            [this, is_dev_build](const UpdateInfo& info) {
                 pending_update_ = info;
                 if (update_pill_ != nullptr) {
-                    update_pill_->setEnabled(true);
-                    update_pill_->setText(QStringLiteral("Restart to Update (%1)").arg(info.tag_name));
+                    update_pill_->setText(QStringLiteral("Restart to Update"));
+                    update_pill_->setEnabled(!is_dev_build);
                     update_pill_->setToolTip(
-                        QStringLiteral("Mouse %1 is available (you have %2) — click to install and "
-                                       "restart")
-                            .arg(info.tag_name, QCoreApplication::applicationVersion()));
+                        is_dev_build
+                            ? QStringLiteral("Mouse %1 is available (you have %2) — self-update is "
+                                             "disabled in dev builds")
+                                  .arg(info.tag_name, QCoreApplication::applicationVersion())
+                            : QStringLiteral("Mouse %1 is available (you have %2) — click to "
+                                             "install and restart")
+                                  .arg(info.tag_name, QCoreApplication::applicationVersion()));
                     update_pill_->show();
                 }
                 statusBar()->showMessage(
-                    QStringLiteral("Update available: Mouse %1 — click \"Restart to Update\" when "
-                                   "ready.")
-                        .arg(info.tag_name),
+                    is_dev_build
+                        ? QStringLiteral("Update available: Mouse %1 (disabled in dev build).")
+                              .arg(info.tag_name)
+                        : QStringLiteral("Update available: Mouse %1 — click \"Restart to Update\" "
+                                         "when ready.")
+                              .arg(info.tag_name),
                     8000);
             });
     connect(update_checker_, &UpdateChecker::no_update_available, this,
@@ -1004,17 +1019,18 @@ void MainWindow::setup_ui() {
     connect(update_checker_, &UpdateChecker::install_failed, this, [this](const QString& err) {
         if (update_pill_ != nullptr && pending_update_.has_value()) {
             update_pill_->setEnabled(true);
-            update_pill_->setText(
-                QStringLiteral("Restart to Update (%1)").arg(pending_update_->tag_name));
+            update_pill_->setText(QStringLiteral("Restart to Update"));
         }
         statusBar()->showMessage(QStringLiteral("Update failed: %1").arg(err), 8000);
     });
     connect(update_checker_, &UpdateChecker::ready_to_restart, qApp, &QCoreApplication::quit);
-    QTimer::singleShot(4000, this, [this]() {
-        if (update_checker_ != nullptr) {
-            update_checker_->check_for_updates(/*manual=*/false);
-        }
-    });
+    if (!is_dev_build) {
+        QTimer::singleShot(4000, this, [this]() {
+            if (update_checker_ != nullptr) {
+                update_checker_->check_for_updates(/*manual=*/false);
+            }
+        });
+    }
 
     workspace_tabs_->set_library_page(library_page_, QStringLiteral("Library"));
     map_tab_ = new TopicMapTab(db_path_, workspace_tabs_);
