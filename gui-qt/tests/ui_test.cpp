@@ -1495,12 +1495,35 @@ void test_onboarding_dialog(QApplication& app) {
     auto* key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingApiKeyInput"));
     auto* vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingKeyVisibilityBtn"));
     auto* skip_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSkipBtn"));
+    auto* next_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingNextBtn"));
     auto* start_btn = dlg.findChild<QPushButton*>(QStringLiteral("primaryButton"));
+    auto* slide1_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSlideBtn1"));
+    auto* caption = dlg.findChild<QLabel*>(QStringLiteral("onboardingShowcaseCaption"));
+    auto* summary = dlg.findChild<QLabel*>(QStringLiteral("onboardingReadySummary"));
 
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::TourStep);
     MOUSE_CHECK(lib_edit != nullptr && inbox_edit != nullptr);
     MOUSE_CHECK(provider_combo != nullptr && link_label != nullptr && opt_label != nullptr);
     MOUSE_CHECK(key_edit != nullptr && vis_btn != nullptr);
-    MOUSE_CHECK(skip_btn != nullptr && start_btn != nullptr);
+    MOUSE_CHECK(skip_btn != nullptr && next_btn != nullptr && start_btn != nullptr);
+    MOUSE_CHECK(slide1_btn != nullptr && caption != nullptr && summary != nullptr);
+
+    // Step 1: Switch tour slide
+    slide1_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(caption->text().contains(QStringLiteral("tabs")));
+
+    // Step 2: Folders
+    next_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::FoldersStep);
+    lib_edit->setText(lib_path);
+    inbox_edit->setText(inbox_path);
+
+    // Step 3: Optional AI Keys
+    next_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::KeysStep);
     MOUSE_CHECK(link_label->openExternalLinks());
     MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://aistudio.google.com/api-keys")));
     MOUSE_CHECK(opt_label->text().contains(QStringLiteral("https://openalex.org/settings/api")));
@@ -1515,8 +1538,11 @@ void test_onboarding_dialog(QApplication& app) {
     vis_btn->setChecked(true);
     MOUSE_CHECK(key_edit->echoMode() == QLineEdit::Normal);
 
-    lib_edit->setText(lib_path);
-    inbox_edit->setText(inbox_path);
+    // Step 4: Ready & Finish
+    next_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::ReadyStep);
+    MOUSE_CHECK(summary->text().contains(lib_path));
     start_btn->click();
     QCoreApplication::processEvents();
 

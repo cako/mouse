@@ -40,4 +40,12 @@
         <file alias="warm_dark.json">themes/warm_dark.json</file>
         <file alias="warm_light.json">themes/warm_light.json</file>
     </qresource>
+    <qresource prefix="/onboarding">
+        <file alias="library-dark.jpg">resources/onboarding/library-dark.jpg</file>
+        <file alias="library-light.jpg">resources/onboarding/library-light.jpg</file>
+        <file alias="reader-dark.jpg">resources/onboarding/reader-dark.jpg</file>
+        <file alias="reader-light.jpg">resources/onboarding/reader-light.jpg</file>
+        <file alias="map-dark.jpg">resources/onboarding/map-dark.jpg</file>
+        <file alias="map-light.jpg">resources/onboarding/map-light.jpg</file>
+    </qresource>
 </RCC>
