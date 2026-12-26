@@ -3988,30 +3988,29 @@ void MainWindow::open_paper_row(int row) {
                 isbn = d.isbn.trimmed();
             }
         }
+        UrlTemplateVars vars;
+        vars.doi = doi;
+        vars.arxiv = arxiv_id;
+        vars.isbn = isbn;
+        vars.title = paper->title;
+        vars.authors = paper->authors;
+        if (paper->year.has_value() && *paper->year > 0) {
+            vars.year = QString::number(*paper->year);
+        }
         QUrl url;
         QString label;
         if (!doi.isEmpty()) {
-            const QString resolver = normalize_doi_resolver(settings_.doi_resolver);
-            url = QUrl(resolver + doi);
+            url = QUrl(resolve_doi_url(doi, settings_.doi_resolver, vars));
             label = QStringLiteral("DOI");
         } else if (!arxiv_id.isEmpty()) {
             url = QUrl(QStringLiteral("https://arxiv.org/abs/") + arxiv_id);
             label = QStringLiteral("arXiv");
         } else if (!isbn.isEmpty()) {
-            url = QUrl(resolve_isbn_url(isbn, settings_.isbn_resolver));
+            url = QUrl(resolve_isbn_url(isbn, settings_.isbn_resolver, vars));
             label = QStringLiteral("ISBN");
         } else if (!paper->title.trimmed().isEmpty()) {
-            QStringList terms;
-            terms << paper->title.trimmed();
-            if (!paper->authors.trimmed().isEmpty()) {
-                terms << paper->authors.trimmed();
-            }
-            if (paper->year.has_value() && *paper->year > 0) {
-                terms << QString::number(*paper->year);
-            }
-            url = QUrl(QStringLiteral("https://duckduckgo.com/?q=") +
-                       QString::fromUtf8(QUrl::toPercentEncoding(terms.join(QLatin1Char(' ')))));
-            label = QStringLiteral("DuckDuckGo search");
+            url = QUrl(resolve_search_url(vars, settings_.search_resolver));
+            label = QStringLiteral("search");
         }
         if (url.isValid() && !label.isEmpty()) {
             QDesktopServices::openUrl(url);
@@ -5041,6 +5040,11 @@ void MainWindow::set_isbn_resolver(const QString& resolver) {
     persist_settings();
 }
 
+void MainWindow::set_search_resolver(const QString& resolver) {
+    settings_.search_resolver = normalize_search_resolver(resolver);
+    persist_settings();
+}
+
 void MainWindow::open_settings_dialog() {
     const QString prev_theme_id = settings_.theme_id;
     const int prev_zoom_level = settings_.zoom_level;
@@ -5048,6 +5052,7 @@ void MainWindow::open_settings_dialog() {
     const PdfColorMode prev_pdf_color_mode = settings_.pdf_color_mode;
     const QString prev_doi_resolver = settings_.doi_resolver;
     const QString prev_isbn_resolver = settings_.isbn_resolver;
+    const QString prev_search_resolver = settings_.search_resolver;
 
     SettingsDialog dialog(settings_, this);
     dialog.apply_ui_font(font());
@@ -5069,9 +5074,12 @@ void MainWindow::open_settings_dialog() {
             [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });
     connect(&dialog, &SettingsDialog::doi_resolver_changed, this, &MainWindow::set_doi_resolver);
     connect(&dialog, &SettingsDialog::isbn_resolver_changed, this, &MainWindow::set_isbn_resolver);
+    connect(&dialog, &SettingsDialog::search_resolver_changed, this,
+            &MainWindow::set_search_resolver);
     if (dialog.exec() == QDialog::Accepted) {
         set_doi_resolver(dialog.doi_resolver());
         set_isbn_resolver(dialog.isbn_resolver());
+        set_search_resolver(dialog.search_resolver());
         if (import_activity_ != nullptr) {
             import_activity_->reload_inbox_watcher();
             import_activity_->refresh_action_states();
@@ -5095,6 +5103,9 @@ void MainWindow::open_settings_dialog() {
         }
         if (settings_.isbn_resolver != prev_isbn_resolver) {
             set_isbn_resolver(prev_isbn_resolver);
+        }
+        if (settings_.search_resolver != prev_search_resolver) {
+            set_search_resolver(prev_search_resolver);
         }
     }
 }

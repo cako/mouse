@@ -170,23 +170,64 @@ PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept {
     return PdfZoomMode::FitWidth;
 }
 
-QString normalize_doi_resolver(const QString& raw) {
+static QString encode_query_plus(const QString& raw) {
+    const QString collapsed = raw.simplified();
+    if (collapsed.isEmpty()) {
+        return {};
+    }
+    const QStringList words = collapsed.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    QStringList encoded;
+    encoded.reserve(words.size());
+    for (const QString& w : words) {
+        encoded.push_back(QString::fromUtf8(QUrl::toPercentEncoding(w)));
+    }
+    return encoded.join(QLatin1Char('+'));
+}
+
+QString expand_url_template(const QString& raw_template, const UrlTemplateVars& vars) {
+    QString out = raw_template.trimmed();
+    QString clean_isbn = vars.isbn.trimmed();
+    clean_isbn.remove(QLatin1Char('-'));
+    out.replace(QStringLiteral("{doi}"), QString::fromUtf8(QUrl::toPercentEncoding(vars.doi.trimmed(), "/:")));
+    out.replace(QStringLiteral("{arxiv}"), QString::fromUtf8(QUrl::toPercentEncoding(vars.arxiv.trimmed(), "/.:")));
+    out.replace(QStringLiteral("{isbn}"), QString::fromUtf8(QUrl::toPercentEncoding(clean_isbn)));
+    out.replace(QStringLiteral("{title}"), encode_query_plus(vars.title));
+    out.replace(QStringLiteral("{authors}"), encode_query_plus(vars.authors));
+    out.replace(QStringLiteral("{year}"), QString::fromUtf8(QUrl::toPercentEncoding(vars.year.trimmed())));
+    // Collapse consecutive `+` separators when optional fields (e.g. authors/year) are empty.
+    while (out.contains(QStringLiteral("++"))) {
+        out.replace(QStringLiteral("++"), QStringLiteral("+"));
+    }
+    out.replace(QStringLiteral("=+"), QStringLiteral("="));
+    if (out.endsWith(QLatin1Char('+'))) {
+        out.chop(1);
+    }
+    return out;
+}
+
+static QString normalize_resolver_url(const QString& raw, const char* fallback) {
     QString cleaned = raw.trimmed();
     if (cleaned.isEmpty()) {
-        return QString::fromLatin1(AppSettings::kDefaultDoiResolver);
+        return QString::fromLatin1(fallback);
     }
     if (!cleaned.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
         !cleaned.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
         cleaned.prepend(QStringLiteral("https://"));
     }
-    if (!cleaned.endsWith(QLatin1Char('/')) && !cleaned.endsWith(QLatin1Char('=')) &&
-        !cleaned.endsWith(QLatin1Char('?'))) {
+    if (!cleaned.contains(QLatin1Char('{')) && !cleaned.endsWith(QLatin1Char('/')) &&
+        !cleaned.endsWith(QLatin1Char('=')) && !cleaned.endsWith(QLatin1Char('?'))) {
         cleaned.append(QLatin1Char('/'));
     }
     return cleaned;
 }
 
-QString resolve_doi_url(const QString& doi, const QString& resolver) {
+QString normalize_doi_resolver(const QString& raw) {
+    return normalize_resolver_url(raw, AppSettings::kDefaultDoiResolver);
+}
+
+QString resolve_doi_url(const QString& doi,
+                        const QString& resolver,
+                        const UrlTemplateVars& extra) {
     const QString trimmed = doi.trimmed();
     if (trimmed.isEmpty()) {
         return {};
@@ -195,38 +236,50 @@ QString resolve_doi_url(const QString& doi, const QString& resolver) {
         trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
         return trimmed;
     }
-    return normalize_doi_resolver(resolver) + trimmed;
+    const QString tmpl = normalize_doi_resolver(resolver);
+    if (tmpl.contains(QLatin1Char('{'))) {
+        UrlTemplateVars vars = extra;
+        vars.doi = trimmed;
+        return expand_url_template(tmpl, vars);
+    }
+    return tmpl + trimmed;
 }
 
 QString normalize_isbn_resolver(const QString& raw) {
-    QString cleaned = raw.trimmed();
-    if (cleaned.isEmpty()) {
-        return QString::fromLatin1(AppSettings::kDefaultIsbnResolver);
-    }
-    if (!cleaned.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) &&
-        !cleaned.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
-        cleaned.prepend(QStringLiteral("https://"));
-    }
-    if (!cleaned.contains(QStringLiteral("{isbn}")) && !cleaned.endsWith(QLatin1Char('/')) &&
-        !cleaned.endsWith(QLatin1Char('=')) && !cleaned.endsWith(QLatin1Char('?'))) {
-        cleaned.append(QLatin1Char('/'));
-    }
-    return cleaned;
+    return normalize_resolver_url(raw, AppSettings::kDefaultIsbnResolver);
 }
 
-QString resolve_isbn_url(const QString& isbn, const QString& resolver) {
+QString resolve_isbn_url(const QString& isbn,
+                         const QString& resolver,
+                         const UrlTemplateVars& extra) {
     QString clean = isbn.trimmed();
     clean.remove(QLatin1Char('-'));
     if (clean.isEmpty()) {
         return {};
     }
-    QString tmpl = normalize_isbn_resolver(resolver);
-    const QString encoded = QString::fromUtf8(QUrl::toPercentEncoding(clean));
-    if (tmpl.contains(QStringLiteral("{isbn}"))) {
-        tmpl.replace(QStringLiteral("{isbn}"), encoded);
-        return tmpl;
+    const QString tmpl = normalize_isbn_resolver(resolver);
+    if (tmpl.contains(QLatin1Char('{'))) {
+        UrlTemplateVars vars = extra;
+        vars.isbn = clean;
+        return expand_url_template(tmpl, vars);
     }
-    return tmpl + encoded;
+    return tmpl + QString::fromUtf8(QUrl::toPercentEncoding(clean));
+}
+
+QString normalize_search_resolver(const QString& raw) {
+    return normalize_resolver_url(raw, AppSettings::kDefaultSearchResolver);
+}
+
+QString resolve_search_url(const UrlTemplateVars& vars, const QString& resolver) {
+    const QString tmpl = normalize_search_resolver(resolver);
+    if (tmpl.contains(QLatin1Char('{'))) {
+        return expand_url_template(tmpl, vars);
+    }
+    QStringList parts;
+    if (!vars.title.trimmed().isEmpty()) parts << vars.title;
+    if (!vars.authors.trimmed().isEmpty()) parts << vars.authors;
+    if (!vars.year.trimmed().isEmpty()) parts << vars.year;
+    return tmpl + encode_query_plus(parts.join(QLatin1Char(' ')));
 }
 
 AppSettings load_settings(const std::filesystem::path& path) {
@@ -257,6 +310,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
     if (obj.value(QStringLiteral("isbn_resolver")).isString()) {
         settings.isbn_resolver =
             normalize_isbn_resolver(obj.value(QStringLiteral("isbn_resolver")).toString());
+    }
+    if (obj.value(QStringLiteral("search_resolver")).isString()) {
+        settings.search_resolver =
+            normalize_search_resolver(obj.value(QStringLiteral("search_resolver")).toString());
     }
     if (obj.contains(QStringLiteral("pdf_open_mode")) &&
         obj.value(QStringLiteral("pdf_open_mode")).isString()) {
@@ -418,6 +475,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     }
     obj.insert(QStringLiteral("doi_resolver"), normalize_doi_resolver(settings.doi_resolver));
     obj.insert(QStringLiteral("isbn_resolver"), normalize_isbn_resolver(settings.isbn_resolver));
+    obj.insert(QStringLiteral("search_resolver"),
+               normalize_search_resolver(settings.search_resolver));
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
     obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);

@@ -127,6 +127,7 @@ private:
     void set_pdf_color_mode(PdfColorMode mode, bool propagate_to_tabs = true);
     void set_doi_resolver(const QString& resolver);
     void set_isbn_resolver(const QString& resolver);
+    void set_search_resolver(const QString& resolver);
     void set_zoom_level(int level, bool show_status);
     void adjust_zoom(int delta_steps);
     void reset_zoom();

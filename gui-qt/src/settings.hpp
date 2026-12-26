@@ -63,11 +63,14 @@ struct AppSettings {
     static constexpr int kFactoryZoomLevel = 0;
     static constexpr const char* kDefaultDoiResolver = "https://dx.doi.org/";
     static constexpr const char* kDefaultIsbnResolver = "https://openlibrary.org/isbn/";
+    static constexpr const char* kDefaultSearchResolver =
+        "https://duckduckgo.com/?q={title}+{authors}+{year}";
 
     ThemeMode theme = ThemeMode::System;
     QString theme_id;
     QString doi_resolver = QString::fromLatin1(kDefaultDoiResolver);
     QString isbn_resolver = QString::fromLatin1(kDefaultIsbnResolver);
+    QString search_resolver = QString::fromLatin1(kDefaultSearchResolver);
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Auto;
     bool pdf_outline_visible = false;
@@ -96,10 +99,28 @@ struct AppSettings {
 [[nodiscard]] PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept;
 [[nodiscard]] QString pdf_zoom_mode_to_string(PdfZoomMode mode);
 [[nodiscard]] PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept;
+struct UrlTemplateVars {
+    QString doi;
+    QString arxiv;
+    QString isbn;
+    QString title;
+    QString authors;
+    QString year;
+};
+
+[[nodiscard]] QString expand_url_template(const QString& raw_template,
+                                          const UrlTemplateVars& vars);
 [[nodiscard]] QString normalize_doi_resolver(const QString& raw);
-[[nodiscard]] QString resolve_doi_url(const QString& doi, const QString& resolver = {});
+[[nodiscard]] QString resolve_doi_url(const QString& doi,
+                                      const QString& resolver = {},
+                                      const UrlTemplateVars& extra = {});
 [[nodiscard]] QString normalize_isbn_resolver(const QString& raw);
-[[nodiscard]] QString resolve_isbn_url(const QString& isbn, const QString& resolver = {});
+[[nodiscard]] QString resolve_isbn_url(const QString& isbn,
+                                       const QString& resolver = {},
+                                       const UrlTemplateVars& extra = {});
+[[nodiscard]] QString normalize_search_resolver(const QString& raw);
+[[nodiscard]] QString resolve_search_url(const UrlTemplateVars& vars,
+                                         const QString& resolver = {});
 [[nodiscard]] AppSettings load_settings(const std::filesystem::path& path);
 [[nodiscard]] bool save_settings(const std::filesystem::path& path, const AppSettings& settings);
 

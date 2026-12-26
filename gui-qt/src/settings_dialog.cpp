@@ -73,6 +73,12 @@ QString SettingsDialog::isbn_resolver() const {
                : QString::fromLatin1(AppSettings::kDefaultIsbnResolver);
 }
 
+QString SettingsDialog::search_resolver() const {
+    return search_resolver_edit_ != nullptr
+               ? normalize_search_resolver(search_resolver_edit_->text())
+               : QString::fromLatin1(AppSettings::kDefaultSearchResolver);
+}
+
 void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -357,6 +363,31 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     isbn_row->addWidget(isbn_resolver_edit_, 1);
     isbn_row->addWidget(reset_isbn_btn);
     form->addRow(QStringLiteral("ISBN Resolver:"), isbn_row);
+
+    auto* search_row = new QHBoxLayout();
+    search_resolver_edit_ = new QLineEdit(page);
+    search_resolver_edit_->setPlaceholderText(
+        QString::fromLatin1(AppSettings::kDefaultSearchResolver));
+    search_resolver_edit_->setText(current_settings.search_resolver);
+    search_resolver_edit_->setToolTip(
+        QStringLiteral("Fallback browser search URL template. Supports {title}, {authors}, "
+                       "{year}, {doi}, {arxiv}, and {isbn} ({title}/{authors} use + for spaces)."));
+    connect(search_resolver_edit_, &QLineEdit::editingFinished, this, [this]() {
+        const QString normalized = normalize_search_resolver(search_resolver_edit_->text());
+        if (search_resolver_edit_->text() != normalized) {
+            search_resolver_edit_->setText(normalized);
+        }
+        emit search_resolver_changed(normalized);
+    });
+    auto* reset_search_btn = new QPushButton(QStringLiteral("Reset"), page);
+    connect(reset_search_btn, &QPushButton::clicked, this, [this]() {
+        const QString def = QString::fromLatin1(AppSettings::kDefaultSearchResolver);
+        search_resolver_edit_->setText(def);
+        emit search_resolver_changed(def);
+    });
+    search_row->addWidget(search_resolver_edit_, 1);
+    search_row->addWidget(reset_search_btn);
+    form->addRow(QStringLiteral("Fallback Search:"), search_row);
 
     vbox->addLayout(form);
     vbox->addStretch(1);
