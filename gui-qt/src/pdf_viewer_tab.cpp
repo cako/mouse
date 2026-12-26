@@ -280,6 +280,35 @@ protected:
                     line[x] = qRgba(out_r, out_g, out_b, a);
                 }
             }
+        } else if (mode_ == PdfColorMode::DuotoneLight) {
+            // Grayscale mapped to dark espresso ink (#3A2A1C) on warm parchment (#F5E8CC).
+            for (int y = 0; y < h; ++y) {
+                auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+                for (int x = 0; x < w; ++x) {
+                    const QRgb px = line[x];
+                    const int a = qAlpha(px);
+                    const int lum = (qRed(px) * 77 + qGreen(px) * 150 + qBlue(px) * 29) >> 8;
+                    const int out_r = 58 + (lum * 187) / 255;
+                    const int out_g = 42 + (lum * 190) / 255;
+                    const int out_b = 28 + (lum * 176) / 255;
+                    line[x] = qRgba(out_r, out_g, out_b, a);
+                }
+            }
+        } else if (mode_ == PdfColorMode::DuotoneDark) {
+            // Inverted grayscale mapped to cream ink (#EAD9B7) on dark walnut (#241C16).
+            for (int y = 0; y < h; ++y) {
+                auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+                for (int x = 0; x < w; ++x) {
+                    const QRgb px = line[x];
+                    const int a = qAlpha(px);
+                    const int lum = (qRed(px) * 77 + qGreen(px) * 150 + qBlue(px) * 29) >> 8;
+                    const int inv_lum = 255 - lum;
+                    const int out_r = 36 + (inv_lum * 198) / 255;
+                    const int out_g = 28 + (inv_lum * 189) / 255;
+                    const int out_b = 22 + (inv_lum * 161) / 255;
+                    line[x] = qRgba(out_r, out_g, out_b, a);
+                }
+            }
         }
 
         painter->save();
@@ -944,8 +973,9 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     tone_btn_ = new QToolButton(parent_bar);
     tone_btn_->setText(QStringLiteral("Normal"));
     configure_tool_btn(tone_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
-    tone_btn_->setToolTip(
-        QStringLiteral("Cycle reading tone: Auto / Normal / Sepia / Dark / Dark Sepia"));
+    tone_btn_->setToolTip(QStringLiteral(
+        "Cycle reading tone: Auto / Normal / Sepia / Dark / Dark Sepia / Duotone Light / "
+        "Duotone Dark"));
 
     find_btn_ = new QToolButton(parent_bar);
     find_btn_->setText(QStringLiteral("Find"));
@@ -1001,6 +1031,10 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
             next = PdfColorMode::Dark;
         } else if (color_mode_ == PdfColorMode::Dark) {
             next = PdfColorMode::DarkSepia;
+        } else if (color_mode_ == PdfColorMode::DarkSepia) {
+            next = PdfColorMode::DuotoneLight;
+        } else if (color_mode_ == PdfColorMode::DuotoneLight) {
+            next = PdfColorMode::DuotoneDark;
         } else {
             next = PdfColorMode::Auto;
         }
@@ -2581,8 +2615,9 @@ void PdfViewerTab::update_tone_button() {
         return;
     }
     QString label = QStringLiteral("Normal");
-    QString tip =
-        QStringLiteral("Cycle PDF reading tone (Auto / Normal / Sepia / Dark / Dark Sepia)");
+    QString tip = QStringLiteral(
+        "Cycle PDF reading tone (Auto / Normal / Sepia / Dark / Dark Sepia / Duotone Light / "
+        "Duotone Dark)");
     if (color_mode_ == PdfColorMode::Auto) {
         const PdfColorMode resolved = resolve_pdf_color_mode(PdfColorMode::Auto);
         QString resolved_name = QStringLiteral("Normal");
@@ -2602,6 +2637,10 @@ void PdfViewerTab::update_tone_button() {
         label = QStringLiteral("Dark");
     } else if (color_mode_ == PdfColorMode::DarkSepia) {
         label = QStringLiteral("Dark Sepia");
+    } else if (color_mode_ == PdfColorMode::DuotoneLight) {
+        label = QStringLiteral("Duotone Light");
+    } else if (color_mode_ == PdfColorMode::DuotoneDark) {
+        label = QStringLiteral("Duotone Dark");
     }
     tone_btn_->setText(label);
     tone_btn_->setToolTip(tip);

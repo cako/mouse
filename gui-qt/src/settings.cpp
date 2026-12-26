@@ -121,6 +121,10 @@ QString pdf_color_mode_to_string(PdfColorMode mode) {
             return QStringLiteral("dark");
         case PdfColorMode::DarkSepia:
             return QStringLiteral("dark_sepia");
+        case PdfColorMode::DuotoneLight:
+            return QStringLiteral("duotone_light");
+        case PdfColorMode::DuotoneDark:
+            return QStringLiteral("duotone_dark");
     }
     return QStringLiteral("normal");
 }
@@ -138,6 +142,12 @@ PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept {
     }
     if (lower == QStringLiteral("dark_sepia")) {
         return PdfColorMode::DarkSepia;
+    }
+    if (lower == QStringLiteral("duotone_light")) {
+        return PdfColorMode::DuotoneLight;
+    }
+    if (lower == QStringLiteral("duotone_dark")) {
+        return PdfColorMode::DuotoneDark;
     }
     return PdfColorMode::Normal;
 }

@@ -60,6 +60,35 @@ void apply_pdf_color_mode(QImage& img, PdfColorMode mode) {
                 line[x] = qRgba(out_r, out_g, out_b, a);
             }
         }
+    } else if (mode == PdfColorMode::DuotoneLight) {
+        // Grayscale mapped to dark espresso ink (#3A2A1C) on warm parchment (#F5E8CC).
+        for (int y = 0; y < h; ++y) {
+            auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = line[x];
+                const int a = qAlpha(px);
+                const int lum = (qRed(px) * 77 + qGreen(px) * 150 + qBlue(px) * 29) >> 8;
+                const int out_r = 58 + (lum * 187) / 255;
+                const int out_g = 42 + (lum * 190) / 255;
+                const int out_b = 28 + (lum * 176) / 255;
+                line[x] = qRgba(out_r, out_g, out_b, a);
+            }
+        }
+    } else if (mode == PdfColorMode::DuotoneDark) {
+        // Inverted grayscale mapped to cream ink (#EAD9B7) on dark walnut (#241C16).
+        for (int y = 0; y < h; ++y) {
+            auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const QRgb px = line[x];
+                const int a = qAlpha(px);
+                const int lum = (qRed(px) * 77 + qGreen(px) * 150 + qBlue(px) * 29) >> 8;
+                const int inv_lum = 255 - lum;
+                const int out_r = 36 + (inv_lum * 198) / 255;
+                const int out_g = 28 + (inv_lum * 189) / 255;
+                const int out_b = 22 + (inv_lum * 161) / 255;
+                line[x] = qRgba(out_r, out_g, out_b, a);
+            }
+        }
     }
 }
 
