@@ -24,6 +24,7 @@
 #include <QWindow>
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <map>
 
 static void ensure_mouse_qt_resources_loaded() {
@@ -813,16 +814,102 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
         return nullptr;
     }
     dialog->setWindowFlags(dialog->windowFlags() | Qt::FramelessWindowHint);
+    dialog->setMouseTracking(true);
+    dialog->setSizeGripEnabled(true);
+
+    auto edges_at = [dialog](const QPoint& dlg_pos) -> Qt::Edges {
+        constexpr int kBorder = 6;
+        Qt::Edges edges;
+        if (dlg_pos.x() <= kBorder) edges |= Qt::LeftEdge;
+        if (dlg_pos.x() >= dialog->width() - kBorder) edges |= Qt::RightEdge;
+        if (dlg_pos.y() <= kBorder) edges |= Qt::TopEdge;
+        if (dlg_pos.y() >= dialog->height() - kBorder) edges |= Qt::BottomEdge;
+        return edges;
+    };
+
+    auto cursor_for_edges = [](Qt::Edges edges) -> std::optional<Qt::CursorShape> {
+        const bool left = edges.testFlag(Qt::LeftEdge);
+        const bool right = edges.testFlag(Qt::RightEdge);
+        const bool top = edges.testFlag(Qt::TopEdge);
+        const bool bottom = edges.testFlag(Qt::BottomEdge);
+        if ((left && top) || (right && bottom)) return Qt::SizeFDiagCursor;
+        if ((right && top) || (left && bottom)) return Qt::SizeBDiagCursor;
+        if (left || right) return Qt::SizeHorCursor;
+        if (top || bottom) return Qt::SizeVerCursor;
+        return std::nullopt;
+    };
+
+    class ResizeFilter final : public QObject {
+    public:
+        explicit ResizeFilter(QDialog* dlg,
+                              std::function<Qt::Edges(const QPoint&)> edges_fn,
+                              std::function<std::optional<Qt::CursorShape>(Qt::Edges)> cursor_fn)
+            : QObject(dlg),
+              dlg_(dlg),
+              edges_fn_(std::move(edges_fn)),
+              cursor_fn_(std::move(cursor_fn)) {}
+
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override {
+            if (dlg_ == nullptr || event == nullptr || dlg_->isMaximized() ||
+                dlg_->isFullScreen()) {
+                return QObject::eventFilter(watched, event);
+            }
+            if (event->type() == QEvent::MouseMove) {
+                const auto* me = static_cast<const QMouseEvent*>(event);
+                QWidget* w = qobject_cast<QWidget*>(watched);
+                if (w != nullptr) {
+                    const QPoint dlg_pos = w->mapTo(dlg_, me->position().toPoint());
+                    const Qt::Edges edges = edges_fn_(dlg_pos);
+                    if (const auto shape = cursor_fn_(edges)) {
+                        w->setCursor(*shape);
+                    } else {
+                        w->unsetCursor();
+                    }
+                }
+            } else if (event->type() == QEvent::MouseButtonPress) {
+                const auto* me = static_cast<const QMouseEvent*>(event);
+                if (me->button() == Qt::LeftButton && dlg_->windowHandle() != nullptr) {
+                    QWidget* w = qobject_cast<QWidget*>(watched);
+                    if (w != nullptr) {
+                        const QPoint dlg_pos = w->mapTo(dlg_, me->position().toPoint());
+                        const Qt::Edges edges = edges_fn_(dlg_pos);
+                        if (edges != Qt::Edges{}) {
+                            dlg_->windowHandle()->startSystemResize(edges);
+                            return true;
+                        }
+                    }
+                }
+            }
+            return QObject::eventFilter(watched, event);
+        }
+
+    private:
+        QDialog* dlg_ = nullptr;
+        std::function<Qt::Edges(const QPoint&)> edges_fn_;
+        std::function<std::optional<Qt::CursorShape>(Qt::Edges)> cursor_fn_;
+    };
 
     class DragBar final : public QWidget {
     public:
-        explicit DragBar(QDialog* dlg, QWidget* parent = nullptr) : QWidget(parent), dlg_(dlg) {}
+        explicit DragBar(QDialog* dlg,
+                         std::function<Qt::Edges(const QPoint&)> edges_fn,
+                         QWidget* parent = nullptr)
+            : QWidget(parent), dlg_(dlg), edges_fn_(std::move(edges_fn)) {
+            setMouseTracking(true);
+        }
 
     protected:
         void mousePressEvent(QMouseEvent* event) override {
             if (event != nullptr && event->button() == Qt::LeftButton && dlg_ != nullptr &&
                 dlg_->windowHandle() != nullptr) {
-                dlg_->windowHandle()->startSystemMove();
+                const QPoint dlg_pos = mapTo(dlg_, event->position().toPoint());
+                const Qt::Edges edges = edges_fn_(dlg_pos);
+                if (edges != Qt::Edges{}) {
+                    dlg_->windowHandle()->startSystemResize(edges);
+                } else {
+                    dlg_->windowHandle()->startSystemMove();
+                }
                 event->accept();
                 return;
             }
@@ -831,11 +918,16 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
 
     private:
         QDialog* dlg_ = nullptr;
+        std::function<Qt::Edges(const QPoint&)> edges_fn_;
     };
 
-    auto* bar = new DragBar(dialog, dialog);
+    auto* filter = new ResizeFilter(dialog, edges_at, cursor_for_edges);
+    dialog->installEventFilter(filter);
+
+    auto* bar = new DragBar(dialog, edges_at, dialog);
     bar->setObjectName(QStringLiteral("dialogTitleBar"));
     bar->setFixedHeight(32);
+    bar->installEventFilter(filter);
 
     auto* lay = new QHBoxLayout(bar);
     lay->setContentsMargins(12, 0, 4, 0);
@@ -843,6 +935,7 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
 
     auto* title_lbl = new QLabel(title, bar);
     title_lbl->setObjectName(QStringLiteral("dialogTitleLabel"));
+    title_lbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     lay->addWidget(title_lbl, 1);
 
     auto* close_btn = new QToolButton(bar);

@@ -497,6 +497,7 @@ pub async fn import_files(
                 None,
                 false,
                 Some(newly_added_ids.len()),
+                None,
             )
             .await
             .unwrap_or(false);

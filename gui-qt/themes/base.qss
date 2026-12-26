@@ -111,6 +111,23 @@ QStatusBar {
 QStatusBar::item {
     border: none;
 }
+QToolButton#importStatusPill {
+    background-color: transparent;
+    color: @text_muted@;
+    border: 1px solid transparent;
+    border-radius: @radius_sm@px;
+    padding: 2px 8px;
+}
+QToolButton#importStatusPill:hover {
+    background-color: @bg_hover@;
+    color: @text_primary@;
+}
+QToolButton#importStatusPill[active="true"] {
+    background-color: @accent_subtle@;
+    color: @accent@;
+    border: 1px solid @accent_border@;
+    font-weight: 600;
+}
 
 /* Workspace Tabs */
 QWidget#workspaceTabs, QWidget#workspaceTabStrip {

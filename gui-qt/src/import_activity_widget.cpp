@@ -4,6 +4,8 @@
 
 #include <sqlite3.h>
 #include <QAbstractItemView>
+#include <QApplication>
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -14,10 +16,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QMenu>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QTableWidget>
 #include <QTimer>
 #include <QToolButton>
@@ -60,8 +64,12 @@ ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidge
         refresh_action_states();
         update_summary_pill();
     });
-    refresh_action_states();
-    setVisible(false);
+    // Defer DB pending counts + queue seeding until after the main window is visible.
+    QTimer::singleShot(50, this, [this]() {
+        if (!running_ && !bg_running_) {
+            refresh_action_states();
+        }
+    });
 }
 
 ImportActivityWidget::~ImportActivityWidget() {
@@ -117,6 +125,12 @@ void ImportActivityWidget::setup_ui() {
     hf.setBold(true);
     header_label_->setFont(hf);
 
+    activity_bar_ = new QProgressBar(this);
+    activity_bar_->setRange(0, 0);
+    activity_bar_->setTextVisible(false);
+    activity_bar_->setFixedSize(56, 6);
+    activity_bar_->setVisible(false);
+
     enrich_btn_ = new QPushButton(QStringLiteral("Enrich Pending"), this);
     enrich_btn_->setToolTip(QStringLiteral("Run online metadata + reference enrichment on pending documents"));
     connect(enrich_btn_, &QPushButton::clicked, this, [this]() { enrich_pending(false); });
@@ -135,9 +149,10 @@ void ImportActivityWidget::setup_ui() {
     clear_btn_ = new QPushButton(QStringLiteral("Clear"), this);
     close_btn_ = new QPushButton(QStringLiteral("Hide"), this);
     connect(clear_btn_, &QPushButton::clicked, this, &ImportActivityWidget::clear_finished);
-    connect(close_btn_, &QPushButton::clicked, this, [this]() { setVisible(false); });
+    connect(close_btn_, &QPushButton::clicked, this, [this]() { set_drawer_visible(false); });
 
     header->addWidget(header_label_);
+    header->addWidget(activity_bar_);
     header->addStretch(1);
     header->addWidget(clean_dups_btn_);
     header->addWidget(enrich_btn_);
@@ -156,6 +171,17 @@ void ImportActivityWidget::setup_ui() {
     table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     table_->setMaximumHeight(180);
+    table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(table_, &QTableWidget::customContextMenuRequested, this,
+            &ImportActivityWidget::show_table_context_menu);
+    connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int r, int) {
+        for (auto it = rows_.cbegin(); it != rows_.cend(); ++it) {
+            if (it->row == r && !it->doc_id.isEmpty()) {
+                emit reveal_document_requested(it->doc_id);
+                return;
+            }
+        }
+    });
 
     root->addLayout(header);
 
@@ -187,6 +213,8 @@ void ImportActivityWidget::setup_ui() {
     root->addWidget(stats_label_);
 
     status_pill_ = new QToolButton(this);
+    status_pill_->setObjectName(QStringLiteral("importStatusPill"));
+    status_pill_->setProperty("active", false);
     status_pill_->setAutoRaise(true);
     status_pill_->setVisible(false);
     status_pill_->setToolTip(QStringLiteral("Show or hide import activity"));
@@ -398,12 +426,48 @@ void ImportActivityWidget::embed_pending(bool force) {
                        : QStringLiteral("Embedding pending documents…"));
 }
 
+void ImportActivityWidget::embed_document(const QString& doc_id, bool force) {
+    const QString trimmed = doc_id.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QStringList args = {
+        QStringLiteral("embed"),
+        QStringLiteral("--id"),
+        trimmed,
+    };
+    if (force) {
+        args << QStringLiteral("--force");
+    }
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    start_bg_cli(args,
+                 force ? QStringLiteral("Re-embedding document")
+                       : QStringLiteral("Embedding document"),
+                 force ? QStringLiteral("Re-embedding document…")
+                       : QStringLiteral("Embedding document…"));
+}
+
 void ImportActivityWidget::show_drawer() {
     refresh_action_states();
     if (status_pill_ != nullptr) {
         status_pill_->setVisible(true);
     }
-    setVisible(true);
+    set_drawer_visible(true);
+}
+
+void ImportActivityWidget::resume_pending_if_enabled() {
+    refresh_action_states();
+    if (running_ || bg_running_) {
+        return;
+    }
+    if (auto_enrich_ && pending_enrich_count_ > 0) {
+        pending_bg_embed_ = auto_embed_ && has_embedding_key_ && pending_embed_count_ > 0;
+        enrich_pending(false);
+    } else if (auto_embed_ && has_embedding_key_ && pending_embed_count_ > 0) {
+        embed_pending(false);
+    }
 }
 
 void ImportActivityWidget::reload_inbox_watcher() {
@@ -550,7 +614,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                         }
                     }
                     if (has_embedded && !has_unembedded_active) {
-                        setVisible(false);
+                        set_drawer_visible(false);
                     }
                 }
             });
@@ -581,7 +645,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
             status_pill_->setVisible(true);
             status_pill_->setText(start_msg);
         }
-        setVisible(true);
+        set_drawer_visible(true);
         emit status_message(start_msg);
     }
     proc->start(exe, args);
@@ -642,7 +706,7 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
                 }
                 if (ok && !running_ && !bg_running_ && !pending_bg_embed_ &&
                     !pending_inbox_sync_ && pending_embed_count_ == 0) {
-                    setVisible(false);
+                    set_drawer_visible(false);
                 }
             });
     connect(bg_proc, &QProcess::errorOccurred, this,
@@ -659,7 +723,7 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
     if (status_pill_ != nullptr) {
         status_pill_->setVisible(true);
     }
-    setVisible(true);
+    set_drawer_visible(true);
     emit status_message(start_msg);
     bg_proc->start(exe, args);
 }
@@ -743,9 +807,9 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
         if (status_pill_ != nullptr) {
             status_pill_->setVisible(true);
         }
-        setVisible(true);
+        set_drawer_visible(true);
     }
-    upsert_row(key, stage, label, detail, file);
+    upsert_row(key, stage, label, detail, file, doc_id);
     update_summary_pill();
 
     if (stage == Stage::Added || stage == Stage::Enriched || stage == Stage::Embedded) {
@@ -757,7 +821,8 @@ void ImportActivityWidget::upsert_row(const QString& key,
                                       Stage stage,
                                       const QString& label,
                                       const QString& detail,
-                                      const QString& source_file) {
+                                      const QString& source_file,
+                                      const QString& doc_id) {
     auto it = rows_.find(key);
     if (it == rows_.end()) {
         const int r = table_->rowCount();
@@ -765,7 +830,7 @@ void ImportActivityWidget::upsert_row(const QString& key,
         table_->setItem(r, 0, new QTableWidgetItem(label));
         table_->setItem(r, 1, new QTableWidgetItem(stage_label(stage)));
         table_->setItem(r, 2, new QTableWidgetItem(detail));
-        rows_.insert(key, RowState{r, stage, label, detail, source_file});
+        rows_.insert(key, RowState{r, stage, label, detail, source_file, doc_id});
         return;
     }
 
@@ -774,6 +839,9 @@ void ImportActivityWidget::upsert_row(const QString& key,
     it->detail = detail;
     if (!source_file.isEmpty()) {
         it->source_file = source_file;
+    }
+    if (!doc_id.isEmpty()) {
+        it->doc_id = doc_id;
     }
     if (auto* item0 = table_->item(it->row, 0)) {
         item0->setText(label);
@@ -786,7 +854,60 @@ void ImportActivityWidget::upsert_row(const QString& key,
     }
 }
 
+void ImportActivityWidget::show_table_context_menu(const QPoint& pos) {
+    const QModelIndex idx = table_->indexAt(pos);
+    if (!idx.isValid()) {
+        return;
+    }
+    const int r = idx.row();
+    QString doc_id;
+    QString source_file;
+    for (auto it = rows_.cbegin(); it != rows_.cend(); ++it) {
+        if (it->row == r) {
+            doc_id = it->doc_id;
+            source_file = it->source_file;
+            break;
+        }
+    }
+
+    QMenu menu(this);
+    QAction* reveal_act = menu.addAction(QStringLiteral("Reveal in Library"));
+    reveal_act->setEnabled(!doc_id.isEmpty());
+    QAction* copy_path_act = nullptr;
+    if (!source_file.isEmpty()) {
+        copy_path_act = menu.addAction(QStringLiteral("Copy File Path"));
+    }
+
+    QAction* chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
+    if (chosen == reveal_act && !doc_id.isEmpty()) {
+        emit reveal_document_requested(doc_id);
+    } else if (copy_path_act != nullptr && chosen == copy_path_act) {
+        if (QClipboard* cb = QApplication::clipboard()) {
+            cb->setText(source_file);
+        }
+        emit status_message(QStringLiteral("Copied file path"));
+    }
+}
+
+void ImportActivityWidget::update_activity_indicator() {
+    const bool active = running_ || bg_running_;
+    if (activity_bar_ != nullptr) {
+        activity_bar_->setVisible(active);
+    }
+    if (status_pill_ != nullptr) {
+        if (status_pill_->property("active").toBool() != active) {
+            status_pill_->setProperty("active", active);
+            if (QStyle* s = status_pill_->style()) {
+                s->unpolish(status_pill_);
+                s->polish(status_pill_);
+            }
+            status_pill_->update();
+        }
+    }
+}
+
 void ImportActivityWidget::update_summary_pill() {
+    update_activity_indicator();
     int queued = 0;
     int added = 0;
     int enriched = 0;
@@ -1004,6 +1125,8 @@ void ImportActivityWidget::clean_inbox_duplicates() {
 void ImportActivityWidget::refresh_action_states() {
     int pending_enrich = 0;
     int pending_embed = 0;
+    const bool has_key = !SecretStore::resolve_gemini_api_key().value.isEmpty() ||
+                         !SecretStore::resolve_openrouter_api_key().value.isEmpty();
 
     if (!db_path_.empty() && std::filesystem::exists(db_path_)) {
         sqlite3* raw_db_ptr = nullptr;
@@ -1043,12 +1166,80 @@ void ImportActivityWidget::refresh_action_states() {
                 }
             }
             sync_row_stages_from_db(raw_db.get());
+            if (!running_ && !bg_running_ && rows_.isEmpty()) {
+                seed_pending_rows_from_db(raw_db.get(), has_key);
+            }
         }
     }
 
-    const bool has_key = !SecretStore::resolve_gemini_api_key().value.isEmpty() ||
-                         !SecretStore::resolve_openrouter_api_key().value.isEmpty();
     set_action_states(pending_enrich, pending_embed, has_key);
+}
+
+void ImportActivityWidget::seed_pending_rows_from_db(sqlite3* raw_db, bool has_key) {
+    if (raw_db == nullptr) {
+        return;
+    }
+    const char* sql =
+        "SELECT d.id, COALESCE(d.title, ''), COALESCE(d.file_path, ''), "
+        "       (COALESCE(d.processing_status, '') != 'Enriched' "
+        "        AND COALESCE(d.tags, '') NOT LIKE '%\"enriched_by:api\"%' "
+        "        AND COALESCE(d.tags, '') NOT LIKE '%\"enriched_by:gemini\"%' "
+        "        AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:api\"%' "
+        "        AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:gemini\"%' "
+        "        AND COALESCE(d.tags, '') NOT LIKE '%\"enrich:api_attempted\"%') AS needs_enrich, "
+        "       (d.id NOT IN (SELECT DISTINCT document_id FROM document_chunks "
+        "                     WHERE model = 'gemini-embedding-2')) AS needs_embed "
+        "FROM documents d "
+        "WHERE (COALESCE(d.processing_status, '') != 'Enriched' "
+        "       AND COALESCE(d.tags, '') NOT LIKE '%\"enriched_by:api\"%' "
+        "       AND COALESCE(d.tags, '') NOT LIKE '%\"enriched_by:gemini\"%' "
+        "       AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:api\"%' "
+        "       AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:gemini\"%' "
+        "       AND COALESCE(d.tags, '') NOT LIKE '%\"enrich:api_attempted\"%') "
+        "   OR (?1 = 1 AND d.id NOT IN (SELECT DISTINCT document_id FROM document_chunks "
+        "                               WHERE model = 'gemini-embedding-2')) "
+        "ORDER BY needs_enrich DESC, d.created_at DESC "
+        "LIMIT 50";
+    sqlite3_stmt* raw_stmt = nullptr;
+    if (sqlite3_prepare_v2(raw_db, sql, -1, &raw_stmt, nullptr) != SQLITE_OK) {
+        return;
+    }
+    StmtPtr stmt_guard(raw_stmt);
+    sqlite3_stmt* stmt = stmt_guard.get();
+    sqlite3_bind_int(stmt, 1, has_key ? 1 : 0);
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char* id_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+        if (id_c == nullptr) {
+            continue;
+        }
+        const QString doc_id = QString::fromUtf8(id_c);
+        if (doc_id.isEmpty() || doc_id_to_key_.contains(doc_id)) {
+            continue;
+        }
+        const char* title_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const char* path_c = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+        const bool needs_enrich = sqlite3_column_int(stmt, 3) != 0;
+        const bool needs_embed = sqlite3_column_int(stmt, 4) != 0 && has_key;
+        if (!needs_enrich && !needs_embed) {
+            continue;
+        }
+
+        const QString title = title_c ? QString::fromUtf8(title_c).trimmed() : QString();
+        const QString path = path_c ? QString::fromUtf8(path_c) : QString();
+        const QString label = !title.isEmpty() ? title : QFileInfo(path).fileName();
+        const Stage stage = needs_enrich ? Stage::Added : Stage::Enriched;
+        QString detail;
+        if (needs_enrich && needs_embed) {
+            detail = QStringLiteral("Pending enrichment & embedding");
+        } else if (needs_enrich) {
+            detail = QStringLiteral("Pending enrichment");
+        } else {
+            detail = QStringLiteral("Pending embedding");
+        }
+        doc_id_to_key_.insert(doc_id, doc_id);
+        upsert_row(doc_id, stage, label, detail, path, doc_id);
+    }
 }
 
 void ImportActivityWidget::sync_row_stages_from_db(sqlite3* raw_db) {
@@ -1164,11 +1355,16 @@ void ImportActivityWidget::update_action_buttons() {
     }
 }
 
+void ImportActivityWidget::set_drawer_visible(bool visible) {
+    emit drawer_visibility_requested(visible);
+}
+
 void ImportActivityWidget::toggle_drawer() {
-    if (!isVisible()) {
+    const bool show = !isVisible();
+    if (show) {
         refresh_action_states();
     }
-    setVisible(!isVisible());
+    set_drawer_visible(show);
 }
 
 void ImportActivityWidget::clear_finished() {
@@ -1180,7 +1376,7 @@ void ImportActivityWidget::clear_finished() {
     map_updated_ = false;
     table_->setRowCount(0);
     update_summary_pill();
-    setVisible(false);
+    set_drawer_visible(false);
 }
 
 }  // namespace mouse

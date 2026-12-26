@@ -276,12 +276,14 @@ private:
     QLabel* ai_answer_label_ = nullptr;
     QPushButton* relation_clear_btn_ = nullptr;
     QMenu* file_menu_ = nullptr;
+    QMenu* library_menu_ = nullptr;
     QMenu* settings_menu_ = nullptr;
     QWidget* title_brand_ = nullptr;
     QLabel* title_brand_icon_ = nullptr;
     QToolButton* win_max_btn_ = nullptr;
     bool title_drag_pending_ = false;
     QPoint title_drag_press_pos_;
+    QPointer<QWidget> last_resize_cursor_widget_;
 #ifdef Q_OS_WIN
     bool win_frame_initialized_ = false;
 #endif
@@ -290,6 +292,7 @@ private:
     QMainWindow* library_dock_host_ = nullptr;
     QDockWidget* inspector_dock_ = nullptr;
     QDockWidget* thumbnail_dock_ = nullptr;
+    QDockWidget* import_activity_dock_ = nullptr;
     QTabWidget* inspector_tabs_ = nullptr;
     PaperDetailsWidget* details_widget_ = nullptr;
     PaperReferencesWidget* references_widget_ = nullptr;

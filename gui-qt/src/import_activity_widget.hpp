@@ -43,6 +43,9 @@ public:
     /// Start/restart the built-in QFileSystemWatcher on the configured `inbox_dir`.
     void reload_inbox_watcher();
 
+    /// Resume pending enrichment (and embedding if `auto_embed` is enabled) when idle.
+    void resume_pending_if_enabled();
+
     /// Add a metadata-only entry (no PDF required) by resolving a DOI or ISBN via `mouse lookup --add`.
     void add_by_identifier(const QString& query);
 
@@ -55,6 +58,9 @@ public:
     /// Run `mouse embed` in the background for unembedded documents (or all with `force`).
     void embed_pending(bool force = false);
 
+    /// Run `mouse embed` in the background for a single document ID.
+    void embed_document(const QString& doc_id, bool force = false);
+
     /// Ensure the Import Activity drawer and its status-bar pill are visible.
     void show_drawer();
 
@@ -66,11 +72,19 @@ public:
                            int pending_embed_count,
                            bool has_embedding_key);
 
+    [[nodiscard]] int pending_enrich_count() const noexcept { return pending_enrich_count_; }
+    [[nodiscard]] int pending_embed_count() const noexcept { return pending_embed_count_; }
+    [[nodiscard]] bool has_embedding_key() const noexcept { return has_embedding_key_; }
+
 signals:
     /// Emitted when papers have been added, enriched, embedded, or the map updated.
     void library_changed();
     /// Emitted with short human-readable status updates.
     void status_message(const QString& message);
+    /// Emitted when the host dock/drawer should be shown or hidden.
+    void drawer_visibility_requested(bool visible);
+    /// Emitted when the user asks to reveal an imported document in the Library table.
+    void reveal_document_requested(const QString& doc_id);
 
 private:
     enum class Stage {
@@ -88,6 +102,7 @@ private:
         QString label;
         QString detail;
         QString source_file;
+        QString doc_id;
     };
 
     void setup_ui();
@@ -100,11 +115,16 @@ private:
                     Stage stage,
                     const QString& label,
                     const QString& detail,
-                    const QString& source_file = {});
+                    const QString& source_file = {},
+                    const QString& doc_id = {});
+    void show_table_context_menu(const QPoint& pos);
     void update_summary_pill();
+    void update_activity_indicator();
     void update_action_buttons();
     void sync_row_stages_from_db(sqlite3* raw_db);
+    void seed_pending_rows_from_db(sqlite3* raw_db, bool has_key);
     void clean_inbox_duplicates();
+    void set_drawer_visible(bool visible);
     void toggle_drawer();
     void clear_finished();
     [[nodiscard]] static QString resolve_mouse_cli();
@@ -114,6 +134,7 @@ private:
     std::filesystem::path db_path_;
     QPointer<QToolButton> status_pill_;
     QLabel* header_label_ = nullptr;
+    QProgressBar* activity_bar_ = nullptr;
     QLabel* stats_label_ = nullptr;
     QProgressBar* added_bar_ = nullptr;
     QProgressBar* enriched_bar_ = nullptr;

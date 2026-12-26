@@ -192,6 +192,10 @@ enum Commands {
         #[arg(short, long)]
         limit: Option<usize>,
 
+        /// Optional specific document ID or title substring to embed
+        #[arg(short, long)]
+        id: Option<String>,
+
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
@@ -768,7 +772,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
                 let semantic_projected =
-                    run_embed_step(&database, &engine, 4, None, force, limit).await?;
+                    run_embed_step(&database, &engine, 4, None, force, limit, None).await?;
                 run_project_step(&database, 1, semantic_projected).await?;
                 print_status(&database)?;
             }
@@ -869,12 +873,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             batch_size,
             force,
             limit,
+            id,
             db,
         } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            let _ =
-                run_embed_step(&database, &engine, concurrency, batch_size, force, limit).await?;
+            let _ = run_embed_step(
+                &database,
+                &engine,
+                concurrency,
+                batch_size,
+                force,
+                limit,
+                id.as_deref(),
+            )
+            .await?;
         }
 
         Commands::Project { min_citations, db } => {
@@ -2485,6 +2498,7 @@ async fn run_embed_step(
     batch_size: Option<usize>,
     force: bool,
     limit: Option<usize>,
+    target_id: Option<&str>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !engine.has_embedding_client() {
         return Err(
@@ -2511,9 +2525,17 @@ async fn run_embed_step(
 
     let embedded_ids = database.get_embedded_document_ids()?;
     let all = database.get_all_documents().unwrap_or_default();
+    let needle = target_id.map(|s| s.trim().to_ascii_lowercase());
     let mut targets: Vec<Document> = all
         .into_iter()
-        .filter(|d| force || !embedded_ids.contains(&d.id))
+        .filter(|d| {
+            if let Some(ref q) = needle {
+                if d.id.to_ascii_lowercase() != *q && !d.title.to_ascii_lowercase().contains(q) {
+                    return false;
+                }
+            }
+            force || !embedded_ids.contains(&d.id)
+        })
         .collect();
 
     if let Some(lim) = limit {

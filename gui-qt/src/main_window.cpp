@@ -835,6 +835,8 @@ void MainWindow::setup_ui() {
     library_dock_host_->splitDockWidget(inspector_dock_, thumbnail_dock_, Qt::Vertical);
     library_dock_host_->resizeDocks({inspector_dock_, thumbnail_dock_}, {370, 360}, Qt::Vertical);
     library_dock_host_->resizeDocks({inspector_dock_}, {410}, Qt::Horizontal);
+    library_dock_host_->setCorner(Qt::BottomRightCorner, Qt::RightDockWidgetArea);
+    library_dock_host_->setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
 
     layout->addWidget(library_dock_host_, 1);
 
@@ -844,8 +846,25 @@ void MainWindow::setup_ui() {
     import_reload_timer_->setInterval(350);
     connect(import_reload_timer_, &QTimer::timeout, this, &MainWindow::reload_database);
 
-    import_activity_ = new ImportActivityWidget(db_path_, library_page_);
-    layout->addWidget(import_activity_);
+    import_activity_dock_ = new QDockWidget(QStringLiteral("Import Activity"), library_dock_host_);
+    import_activity_dock_->setObjectName(QStringLiteral("importActivityDock"));
+    import_activity_dock_->setAllowedAreas(Qt::AllDockWidgetAreas);
+    import_activity_dock_->setFeatures(QDockWidget::DockWidgetMovable |
+                                       QDockWidget::DockWidgetFloatable |
+                                       QDockWidget::DockWidgetClosable);
+    import_activity_ = new ImportActivityWidget(db_path_, import_activity_dock_);
+    import_activity_dock_->setWidget(import_activity_);
+    library_dock_host_->addDockWidget(Qt::BottomDockWidgetArea, import_activity_dock_);
+    import_activity_dock_->setVisible(false);
+    connect(import_activity_, &ImportActivityWidget::drawer_visibility_requested, this,
+            [this](bool visible) {
+                if (import_activity_dock_ != nullptr) {
+                    import_activity_dock_->setVisible(visible);
+                    if (visible) {
+                        import_activity_dock_->raise();
+                    }
+                }
+            });
     statusBar()->addPermanentWidget(import_activity_->status_pill());
     connect(import_activity_, &ImportActivityWidget::library_changed, this, [this]() {
         if (import_reload_timer_ != nullptr) {
@@ -854,10 +873,20 @@ void MainWindow::setup_ui() {
     });
     connect(import_activity_, &ImportActivityWidget::status_message, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 5000); });
-    // Quietly sweep Inbox shortly after launch so files dropped while closed are picked up.
+    connect(import_activity_, &ImportActivityWidget::reveal_document_requested, this,
+            [this](const QString& doc_id) {
+                workspace_tabs_->setCurrentIndex(0);
+                select_paper_by_id(doc_id);
+                if (table_view_ != nullptr) {
+                    table_view_->setFocus();
+                }
+            });
+    // Quietly sweep Inbox shortly after launch so files dropped while closed are picked up,
+    // and resume any interrupted enrichment if auto_enrich is enabled.
     QTimer::singleShot(1500, this, [this]() {
         if (import_activity_ != nullptr) {
             import_activity_->sync_inbox(/*quiet=*/true);
+            import_activity_->resume_pending_if_enabled();
         }
     });
 
@@ -1227,27 +1256,13 @@ void MainWindow::setup_menu_bar() {
 
     file_menu_->addSeparator();
 
-    QAction* open_act = file_menu_->addAction(QStringLiteral("Open Selected PDF"));
-    connect(open_act, &QAction::triggered, this, &MainWindow::open_selected_paper);
-
-    QAction* open_ext_act =
-        file_menu_->addAction(QStringLiteral("Open Selected in External Viewer"));
-    connect(open_ext_act, &QAction::triggered, this,
-            [this]() { open_paper_external(selected_row()); });
-
-    QAction* close_tab_act = file_menu_->addAction(QStringLiteral("Close Current Tab"));
-    close_tab_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
-    connect(close_tab_act, &QAction::triggered, this, &MainWindow::close_current_tab);
-
-    file_menu_->addSeparator();
-
     QAction* quit_act = file_menu_->addAction(QStringLiteral("Quit"));
     quit_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     connect(quit_act, &QAction::triggered, this, &QWidget::close);
 
-    QMenu* library_menu = menuBar()->addMenu(QStringLiteral("&Library"));
+    library_menu_ = menuBar()->addMenu(QStringLiteral("&Library"));
 
-    QAction* import_activity_act = library_menu->addAction(QStringLiteral("Show Import Activity"));
+    QAction* import_activity_act = library_menu_->addAction(QStringLiteral("Show Import Activity"));
     import_activity_act->setToolTip(
         QStringLiteral("Open the Import Activity drawer to view progress, enrich, or embed documents"));
     connect(import_activity_act, &QAction::triggered, this, [this]() {
@@ -1257,9 +1272,9 @@ void MainWindow::setup_menu_bar() {
         }
     });
 
-    library_menu->addSeparator();
+    library_menu_->addSeparator();
 
-    QAction* enrich_pending_act = library_menu->addAction(QStringLiteral("Enrich Pending Documents"));
+    QAction* enrich_pending_act = library_menu_->addAction(QStringLiteral("Enrich Pending Documents"));
     enrich_pending_act->setToolTip(
         QStringLiteral("Run online metadata + reference enrichment on pending documents"));
     connect(enrich_pending_act, &QAction::triggered, this, [this]() {
@@ -1269,7 +1284,7 @@ void MainWindow::setup_menu_bar() {
         }
     });
 
-    QAction* embed_pending_act = library_menu->addAction(QStringLiteral("Embed Pending Documents"));
+    QAction* embed_pending_act = library_menu_->addAction(QStringLiteral("Embed Pending Documents"));
     embed_pending_act->setToolTip(
         QStringLiteral("Generate embeddings for unembedded documents (uses paid API)"));
     connect(embed_pending_act, &QAction::triggered, this, [this]() {
@@ -1279,7 +1294,16 @@ void MainWindow::setup_menu_bar() {
         }
     });
 
-    QAction* re_enrich_all_act = library_menu->addAction(QStringLiteral("Re-Enrich All Documents..."));
+    connect(library_menu_, &QMenu::aboutToShow, this,
+            [this, enrich_pending_act, embed_pending_act]() {
+                if (import_activity_ != nullptr) {
+                    enrich_pending_act->setEnabled(import_activity_->pending_enrich_count() > 0);
+                    embed_pending_act->setEnabled(import_activity_->pending_embed_count() > 0 &&
+                                                  import_activity_->has_embedding_key());
+                }
+            });
+
+    QAction* re_enrich_all_act = library_menu_->addAction(QStringLiteral("Re-Enrich All Documents..."));
     re_enrich_all_act->setToolTip(
         QStringLiteral("Force re-enrichment of all documents (including already enriched)"));
     connect(re_enrich_all_act, &QAction::triggered, this, [this]() {
@@ -1297,7 +1321,7 @@ void MainWindow::setup_menu_bar() {
         }
     });
 
-    QAction* re_embed_all_act = library_menu->addAction(QStringLiteral("Re-Embed All Documents..."));
+    QAction* re_embed_all_act = library_menu_->addAction(QStringLiteral("Re-Embed All Documents..."));
     re_embed_all_act->setToolTip(
         QStringLiteral("Force regenerating embeddings for all documents (uses paid API)"));
     connect(re_embed_all_act, &QAction::triggered, this, [this]() {
@@ -1315,29 +1339,29 @@ void MainWindow::setup_menu_bar() {
         }
     });
 
-    library_menu->addSeparator();
+    library_menu_->addSeparator();
 
     QAction* edit_doi_act =
-        library_menu->addAction(QStringLiteral("Lookup Metadata (DOI / arXiv)..."));
+        library_menu_->addAction(QStringLiteral("Lookup Metadata (DOI / arXiv)..."));
     connect(edit_doi_act, &QAction::triggered, this,
             [this]() { edit_doi_for_row(selected_row()); });
 
-    QAction* copy_bib_act = library_menu->addAction(QStringLiteral("Copy BibTeX Citation"));
+    QAction* copy_bib_act = library_menu_->addAction(QStringLiteral("Copy BibTeX Citation"));
     copy_bib_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
     connect(copy_bib_act, &QAction::triggered, this,
             [this]() { copy_citation_for_current(CitationFormat::BibTeX); });
 
-    merge_menu_act_ = library_menu->addAction(QStringLiteral("Merge Selected Documents..."));
+    merge_menu_act_ = library_menu_->addAction(QStringLiteral("Merge Selected Documents..."));
     merge_menu_act_->setEnabled(false);
     connect(merge_menu_act_, &QAction::triggered, this, &MainWindow::merge_selected_papers);
 
-    delete_menu_act_ = library_menu->addAction(QStringLiteral("Remove Selected from Database..."));
+    delete_menu_act_ = library_menu_->addAction(QStringLiteral("Remove Selected from Database..."));
     delete_menu_act_->setEnabled(false);
     connect(delete_menu_act_, &QAction::triggered, this, &MainWindow::delete_selected_papers);
 
-    library_menu->addSeparator();
+    library_menu_->addSeparator();
 
-    QAction* reload_act = library_menu->addAction(QStringLiteral("Reload Database"));
+    QAction* reload_act = library_menu_->addAction(QStringLiteral("Reload Database"));
     reload_act->setShortcuts(
         {QKeySequence(QStringLiteral("Ctrl+R")), QKeySequence(Qt::Key_F5)});
     connect(reload_act, &QAction::triggered, this, &MainWindow::reload_database);
@@ -1646,6 +1670,8 @@ void MainWindow::setup_shortcuts() {
     connect(zoom_out, &QShortcut::activated, this, [this]() { adjust_zoom(-1); });
     auto* zoom_reset = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), this);
     connect(zoom_reset, &QShortcut::activated, this, &MainWindow::reset_zoom);
+    auto* close_tab_shortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+W")), this);
+    connect(close_tab_shortcut, &QShortcut::activated, this, &MainWindow::close_current_tab);
     auto* reload_theme = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")), this);
     connect(reload_theme, &QShortcut::activated, this, [this]() {
         if (qApp != nullptr) {
@@ -1876,6 +1902,9 @@ void MainWindow::apply_zoom(bool show_status) {
     if (file_menu_ != nullptr) {
         file_menu_->setFont(zoomed);
     }
+    if (library_menu_ != nullptr) {
+        library_menu_->setFont(zoomed);
+    }
     if (settings_menu_ != nullptr) {
         settings_menu_->setFont(zoomed);
     }
@@ -2011,6 +2040,8 @@ void MainWindow::restore_layout() {
                                             {settings_.right_splitter[0], settings_.right_splitter[1]},
                                             Qt::Vertical);
         }
+        library_dock_host_->setCorner(Qt::BottomRightCorner, Qt::RightDockWidgetArea);
+        library_dock_host_->setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
     }
     if (map_tab_ != nullptr && !settings_.topic_map_dock_state.isEmpty()) {
         map_tab_->restore_dock_state(settings_.topic_map_dock_state);
@@ -2981,6 +3012,65 @@ void MainWindow::clear_relation_mode() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event != nullptr && watched != nullptr && watched->isWidgetType() &&
+        (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress)) {
+        auto* w = static_cast<QWidget*>(watched);
+        QWidget* win = w->window();
+        const bool is_resizable_frameless =
+            (win == this) ||
+            (qobject_cast<QDialog*>(win) != nullptr &&
+             win->windowFlags().testFlag(Qt::FramelessWindowHint));
+        if (win != nullptr && is_resizable_frameless && !win->isMaximized() &&
+            !win->isFullScreen()) {
+            const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
+            const QPoint win_pos = w->mapTo(win, mouse_ev->position().toPoint());
+            constexpr int kBorder = 6;
+            Qt::Edges edges;
+            if (win_pos.x() <= kBorder) edges |= Qt::LeftEdge;
+            if (win_pos.x() >= win->width() - kBorder) edges |= Qt::RightEdge;
+            if (win_pos.y() <= kBorder) edges |= Qt::TopEdge;
+            if (win_pos.y() >= win->height() - kBorder) edges |= Qt::BottomEdge;
+
+            if (event->type() == QEvent::MouseButtonPress) {
+                if (mouse_ev->button() == Qt::LeftButton && edges != Qt::Edges{} &&
+                    win->windowHandle() != nullptr) {
+                    title_drag_pending_ = false;
+                    win->windowHandle()->startSystemResize(edges);
+                    return true;
+                }
+            } else if (!title_drag_pending_ && mouse_ev->buttons() == Qt::NoButton) {
+                if (edges != Qt::Edges{}) {
+                    const bool left = edges.testFlag(Qt::LeftEdge);
+                    const bool right = edges.testFlag(Qt::RightEdge);
+                    const bool top = edges.testFlag(Qt::TopEdge);
+                    const bool bottom = edges.testFlag(Qt::BottomEdge);
+                    Qt::CursorShape shape = Qt::SizeHorCursor;
+                    if ((left && top) || (right && bottom)) {
+                        shape = Qt::SizeFDiagCursor;
+                    } else if ((right && top) || (left && bottom)) {
+                        shape = Qt::SizeBDiagCursor;
+                    } else if (left || right) {
+                        shape = Qt::SizeHorCursor;
+                    } else {
+                        shape = Qt::SizeVerCursor;
+                    }
+                    if (last_resize_cursor_widget_ != nullptr &&
+                        last_resize_cursor_widget_ != w) {
+                        last_resize_cursor_widget_->unsetCursor();
+                    }
+                    w->setCursor(shape);
+                    last_resize_cursor_widget_ = w;
+                } else if (last_resize_cursor_widget_ != nullptr) {
+                    last_resize_cursor_widget_->unsetCursor();
+                    last_resize_cursor_widget_.clear();
+                }
+            }
+        } else if (last_resize_cursor_widget_ != nullptr &&
+                   event->type() == QEvent::MouseMove) {
+            last_resize_cursor_widget_->unsetCursor();
+            last_resize_cursor_widget_.clear();
+        }
+    }
     if (table_view_ != nullptr && watched == table_view_->viewport() &&
         event->type() == QEvent::Resize) {
         const int vw = table_view_->viewport()->width();
@@ -4859,6 +4949,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
     QAction* enrich_doc_action = nullptr;
+    QAction* embed_doc_action = nullptr;
     QAction* mark_resolved_action = nullptr;
     menu.addSeparator();
     if (import_activity_ != nullptr) {
@@ -4866,6 +4957,14 @@ void MainWindow::show_context_menu(const QPoint& pos) {
             paper_enrichment == EnrichmentStatus::Enriched
                 ? QStringLiteral("Re-Enrich Metadata && References")
                 : QStringLiteral("Enrich Metadata && References"));
+        embed_doc_action = menu.addAction(
+            has_embedding ? QStringLiteral("Re-Embed Document")
+                          : QStringLiteral("Embed Document"));
+        if (!import_activity_->has_embedding_key()) {
+            embed_doc_action->setEnabled(false);
+            embed_doc_action->setToolTip(
+                QStringLiteral("Add a Gemini or OpenRouter API key in Settings to embed documents"));
+        }
     }
     if (paper_enrichment != EnrichmentStatus::Enriched) {
         mark_resolved_action = menu.addAction(QStringLiteral("Mark as Resolved"));
@@ -4909,6 +5008,10 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     } else if (enrich_doc_action != nullptr && chosen == enrich_doc_action) {
         if (import_activity_ != nullptr) {
             import_activity_->enrich_document(paper_id, true);
+        }
+    } else if (embed_doc_action != nullptr && chosen == embed_doc_action) {
+        if (import_activity_ != nullptr) {
+            import_activity_->embed_document(paper_id, has_embedding);
         }
     } else if (mark_resolved_action != nullptr && chosen == mark_resolved_action) {
         mark_documents_resolved({paper_id.toUtf8().toStdString()}, paper_id);
