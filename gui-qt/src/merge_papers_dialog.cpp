@@ -69,6 +69,9 @@ namespace {
     if (lower_role == QStringLiteral("preprint")) {
         return QStringLiteral("Preprint");
     }
+    if (lower_role.contains(QStringLiteral("conference"))) {
+        return QStringLiteral("Conference Proceedings");
+    }
     if (lower_role == QStringLiteral("journal") || lower_role == QStringLiteral("published")) {
         return QStringLiteral("Journal");
     }
@@ -92,6 +95,9 @@ namespace {
         source_details.document_type.compare(QStringLiteral("preprint"), Qt::CaseInsensitive) == 0;
     if (is_source_preprint && file.path == source_details.file_path) {
         return QStringLiteral("Preprint");
+    }
+    if (source_details.document_type.contains(QStringLiteral("conference"), Qt::CaseInsensitive)) {
+        return QStringLiteral("Conference Proceedings");
     }
     if (preprint_re.match(lower_name).hasMatch()) {
         return QStringLiteral("Preprint");
@@ -163,14 +169,17 @@ void MergePapersDialog::setup_ui() {
     primary_group_ = new QButtonGroup(this);
     const int default_idx = choose_default_primary(candidates_);
     for (std::size_t i = 0; i < candidates_.size(); ++i) {
-        auto* radio = new QRadioButton(format_candidate_label(candidates_[i].details), primary_box);
+        auto* radio = new QRadioButton(
+            format_candidate_label(candidates_[i].details)
+                .replace(QLatin1Char('&'), QStringLiteral("&&")),
+            primary_box);
         radio->setChecked(static_cast<int>(i) == default_idx);
         primary_group_->addButton(radio, static_cast<int>(i));
         primary_layout->addWidget(radio);
     }
     root->addWidget(primary_box);
 
-    auto* files_label = new QLabel(QStringLiteral("Attached Files && Roles"), this);
+    auto* files_label = new QLabel(QStringLiteral("Attached Files & Roles"), this);
     QFont bold_font = files_label->font();
     bold_font.setBold(true);
     files_label->setFont(bold_font);
@@ -189,6 +198,7 @@ void MergePapersDialog::setup_ui() {
     std::unordered_set<std::string> seen_paths;
     const QStringList role_options{
         QStringLiteral("Journal"),
+        QStringLiteral("Conference Proceedings"),
         QStringLiteral("Preprint"),
         QStringLiteral("Book"),
         QStringLiteral("PDF Scan"),
