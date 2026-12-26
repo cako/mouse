@@ -85,7 +85,7 @@ namespace {
     auto* lbl = new QLabel(parent);
     lbl->setObjectName(QStringLiteral("detailsValueLabel"));
     lbl->setWordWrap(true);
-    lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
+    lbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     lbl->setMinimumWidth(0);
     lbl->setTextInteractionFlags((clickable_links || external_links)
                                      ? Qt::TextBrowserInteraction
@@ -99,7 +99,7 @@ namespace {
                                          QLineEdit*& out_edit,
                                          const QString& placeholder) {
     auto* row = new QWidget(parent);
-    row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+    row->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* lay = new QHBoxLayout(row);
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(0);
