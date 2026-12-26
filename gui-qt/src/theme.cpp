@@ -818,12 +818,21 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
     dialog->setSizeGripEnabled(true);
 
     auto edges_at = [dialog](const QPoint& dlg_pos) -> Qt::Edges {
-        constexpr int kBorder = 6;
+        constexpr int kBorder = 5;
         Qt::Edges edges;
         if (dlg_pos.x() <= kBorder) edges |= Qt::LeftEdge;
         if (dlg_pos.x() >= dialog->width() - kBorder) edges |= Qt::RightEdge;
         if (dlg_pos.y() <= kBorder) edges |= Qt::TopEdge;
         if (dlg_pos.y() >= dialog->height() - kBorder) edges |= Qt::BottomEdge;
+        return edges;
+    };
+
+    auto bar_edges_at = [dialog](const QPoint& dlg_pos) -> Qt::Edges {
+        // Keep the top strip of the title bar strictly draggable except at the left/right edges.
+        constexpr int kSideBorder = 5;
+        Qt::Edges edges;
+        if (dlg_pos.x() <= kSideBorder) edges |= Qt::LeftEdge;
+        if (dlg_pos.x() >= dialog->width() - kSideBorder) edges |= Qt::RightEdge;
         return edges;
     };
 
@@ -924,10 +933,11 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
     auto* filter = new ResizeFilter(dialog, edges_at, cursor_for_edges);
     dialog->installEventFilter(filter);
 
-    auto* bar = new DragBar(dialog, edges_at, dialog);
+    auto* bar_filter = new ResizeFilter(dialog, bar_edges_at, cursor_for_edges);
+    auto* bar = new DragBar(dialog, bar_edges_at, dialog);
     bar->setObjectName(QStringLiteral("dialogTitleBar"));
     bar->setFixedHeight(32);
-    bar->installEventFilter(filter);
+    bar->installEventFilter(bar_filter);
 
     auto* lay = new QHBoxLayout(bar);
     lay->setContentsMargins(12, 0, 4, 0);

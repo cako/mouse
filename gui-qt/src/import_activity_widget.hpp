@@ -49,6 +49,9 @@ public:
     /// Add a metadata-only entry (no PDF required) by resolving a DOI or ISBN via `mouse lookup --add`.
     void add_by_identifier(const QString& query);
 
+    /// Import metadata-only entries from a BibTeX (.bib) file via `mouse import-bibtex`.
+    void import_bibtex(const QString& bib_path, bool groups_as_tags = false);
+
     /// Run `mouse enrich --references` in the background for pending documents (or all with `force`).
     void enrich_pending(bool force = false);
 

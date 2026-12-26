@@ -370,6 +370,27 @@ void ImportActivityWidget::add_by_identifier(const QString& query) {
     start_cli(args, QStringLiteral("Looking up %1…").arg(trimmed), /*quiet=*/false);
 }
 
+void ImportActivityWidget::import_bibtex(const QString& bib_path, bool groups_as_tags) {
+    const QString trimmed = bib_path.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QStringList args = {
+        QStringLiteral("import-bibtex"),
+        QStringLiteral("--progress-json"),
+    };
+    if (groups_as_tags) {
+        args << QStringLiteral("--groups-as-tags");
+    }
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    args << trimmed;
+    start_cli(args,
+              QStringLiteral("Importing from BibTeX (%1)…").arg(QFileInfo(trimmed).fileName()),
+              /*quiet=*/false);
+}
+
 void ImportActivityWidget::enrich_pending(bool force) {
     QStringList args = {
         QStringLiteral("enrich"),
@@ -578,9 +599,15 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                     const QString err = proc_guard
                                             ? QString::fromUtf8(proc_guard->readAllStandardError()).trimmed()
                                             : QString();
-                    emit status_message(err.isEmpty()
-                                            ? QStringLiteral("Import exited with code %1.").arg(exit_code)
-                                            : QStringLiteral("Import failed: %1").arg(err));
+                    const QString msg =
+                        err.isEmpty()
+                            ? QStringLiteral("Import exited with code %1.").arg(exit_code)
+                            : QStringLiteral("Import failed: %1").arg(err);
+                    const QString err_key =
+                        QStringLiteral("__cli_error_%1").arg(run_timer_.nsecsElapsed());
+                    upsert_row(err_key, Stage::NeedsReview, QStringLiteral("Import failed"), msg);
+                    set_drawer_visible(true);
+                    emit status_message(msg);
                 }
                 if (!was_quiet) {
                     emit library_changed();
@@ -631,8 +658,13 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                 refresh_action_states();
                 update_summary_pill();
                 if (!was_quiet) {
-                    emit status_message(
-                        QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
+                    const QString msg =
+                        QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH.");
+                    const QString err_key =
+                        QStringLiteral("__cli_error_%1").arg(run_timer_.nsecsElapsed());
+                    upsert_row(err_key, Stage::NeedsReview, QStringLiteral("CLI start failed"), msg);
+                    set_drawer_visible(true);
+                    emit status_message(msg);
                 }
                 if (pending_inbox_sync_) {
                     pending_inbox_sync_ = false;
@@ -777,14 +809,14 @@ void ImportActivityWidget::handle_json_line(const QByteArray& line) {
     const QString title = obj.value(QStringLiteral("title")).toString();
     const QString message = obj.value(QStringLiteral("message")).toString();
 
-    const QString raw_key = !file.isEmpty() ? file : (!dest.isEmpty() ? dest : doc_id);
+    const QString raw_key = !doc_id.isEmpty() ? doc_id : (!file.isEmpty() ? file : dest);
     QString key;
-    if (!file.isEmpty() && rows_.contains(file)) {
-        key = file;
-    } else if (!doc_id.isEmpty() && doc_id_to_key_.contains(doc_id)) {
+    if (!doc_id.isEmpty() && doc_id_to_key_.contains(doc_id)) {
         key = doc_id_to_key_.value(doc_id);
     } else if (!doc_id.isEmpty() && rows_.contains(doc_id)) {
         key = doc_id;
+    } else if (!file.isEmpty() && rows_.contains(file)) {
+        key = file;
     } else {
         key = raw_key;
     }
@@ -1151,13 +1183,17 @@ void ImportActivityWidget::refresh_action_states() {
                 }
             }
 
-            // Pending embeddings matches `mouse embed` default filter (gemini-embedding-2).
+            // Pending embeddings only counts documents that have fulltext to embed.
             const char* embed_sql =
                 "SELECT COUNT(*) FROM documents "
-                "WHERE id NOT IN ("
-                "  SELECT DISTINCT document_id FROM document_chunks "
-                "  WHERE model = 'gemini-embedding-2'"
-                ")";
+                "WHERE (LENGTH(TRIM(COALESCE(fulltext_content, ''))) > 0 "
+                "    OR LENGTH(TRIM(COALESCE(pdftotext_content, ''))) > 0 "
+                "    OR LENGTH(TRIM(COALESCE(tex_content, ''))) > 0 "
+                "    OR LENGTH(TRIM(COALESCE(decompiled_content, ''))) > 0) "
+                "  AND id NOT IN ("
+                "    SELECT DISTINCT document_id FROM document_chunks "
+                "    WHERE model = 'gemini-embedding-2'"
+                "  )";
             raw_stmt = nullptr;
             if (sqlite3_prepare_v2(raw_db.get(), embed_sql, -1, &raw_stmt, nullptr) == SQLITE_OK) {
                 StmtPtr stmt(raw_stmt);
@@ -1187,8 +1223,12 @@ void ImportActivityWidget::seed_pending_rows_from_db(sqlite3* raw_db, bool has_k
         "        AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:api\"%' "
         "        AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:gemini\"%' "
         "        AND COALESCE(d.tags, '') NOT LIKE '%\"enrich:api_attempted\"%') AS needs_enrich, "
-        "       (d.id NOT IN (SELECT DISTINCT document_id FROM document_chunks "
-        "                     WHERE model = 'gemini-embedding-2')) AS needs_embed "
+        "       ((LENGTH(TRIM(COALESCE(d.fulltext_content, ''))) > 0 "
+        "         OR LENGTH(TRIM(COALESCE(d.pdftotext_content, ''))) > 0 "
+        "         OR LENGTH(TRIM(COALESCE(d.tex_content, ''))) > 0 "
+        "         OR LENGTH(TRIM(COALESCE(d.decompiled_content, ''))) > 0) "
+        "        AND d.id NOT IN (SELECT DISTINCT document_id FROM document_chunks "
+        "                         WHERE model = 'gemini-embedding-2')) AS needs_embed "
         "FROM documents d "
         "WHERE (COALESCE(d.processing_status, '') != 'Enriched' "
         "       AND COALESCE(d.tags, '') NOT LIKE '%\"enriched_by:api\"%' "
@@ -1196,8 +1236,13 @@ void ImportActivityWidget::seed_pending_rows_from_db(sqlite3* raw_db, bool has_k
         "       AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:api\"%' "
         "       AND COALESCE(d.tags, '') NOT LIKE '%\"stage2:gemini\"%' "
         "       AND COALESCE(d.tags, '') NOT LIKE '%\"enrich:api_attempted\"%') "
-        "   OR (?1 = 1 AND d.id NOT IN (SELECT DISTINCT document_id FROM document_chunks "
-        "                               WHERE model = 'gemini-embedding-2')) "
+        "   OR (?1 = 1 "
+        "       AND (LENGTH(TRIM(COALESCE(d.fulltext_content, ''))) > 0 "
+        "         OR LENGTH(TRIM(COALESCE(d.pdftotext_content, ''))) > 0 "
+        "         OR LENGTH(TRIM(COALESCE(d.tex_content, ''))) > 0 "
+        "         OR LENGTH(TRIM(COALESCE(d.decompiled_content, ''))) > 0) "
+        "       AND d.id NOT IN (SELECT DISTINCT document_id FROM document_chunks "
+        "                        WHERE model = 'gemini-embedding-2')) "
         "ORDER BY needs_enrich DESC, d.created_at DESC "
         "LIMIT 50";
     sqlite3_stmt* raw_stmt = nullptr;
