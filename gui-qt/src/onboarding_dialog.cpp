@@ -22,7 +22,6 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QStackedWidget>
-#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QVariantAnimation>
@@ -43,16 +42,28 @@ constexpr std::array<const char*, 3> kSlideKeys = {
     "map",
 };
 
-constexpr std::array<const char*, 3> kSlideTitles = {
-    "Library & AI Search",
+constexpr std::array<const char*, 3> kSlideButtonLabels = {
+    "Library && AI Search",
     "Built-in Reader",
     "Topic Map",
 };
 
+constexpr std::array<const char*, 3> kSlideHeadlines = {
+    "Your Research Library, Supercharged",
+    "Distraction-Free Tabbed Reader",
+    "Interactive Semantic Topic Map",
+};
+
 constexpr std::array<const char*, 3> kSlideDescriptions = {
-    "Organize thousands of PDFs and DjVus with instant full-text search, citation links, and AI Q&A.",
-    "Read papers side-by-side in tabs with smooth rendering, outlines, themes, and reading-position sync.",
-    "Explore your research visually — discover clusters, related papers, and citation neighborhoods.",
+    "• <b>Instant FTS5 search</b> across titles, authors, abstracts, and full PDF/DjVu text.<br/>"
+    "• <b>Auto-metadata &amp; citations:</b> fetch DOIs, arXiv IDs, ISBNs, and reference graphs automatically.<br/>"
+    "• <b>AI Free-Text Search:</b> ask natural-language questions grounded directly in your own papers.",
+    "• <b>Native PDF &amp; DjVu viewer</b> with multi-tab reading and automatic reading-position sync.<br/>"
+    "• <b>Smart theming:</b> Normal, Sepia, and Dark reading modes plus collapsible document outlines.<br/>"
+    "• <b>Fast navigation:</b> smooth high-DPI rendering, zoom presets, and click-to-jump references.",
+    "• <b>Visual clustering:</b> see your entire library grouped into overlapping research neighborhoods.<br/>"
+    "• <b>Explore related papers:</b> filter by topic group, zoom into clusters, and open papers directly.<br/>"
+    "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in Step 3 to generate your map.",
 };
 
 QString expand_tilde_qstring(const QString& raw) {
@@ -493,12 +504,15 @@ void OnboardingDialog::setup_ui() {
         "4. Ready",
     };
     for (int i = 0; i < StepCount; ++i) {
-        auto* pill = new QPushButton(QLatin1String(kStepLabels[static_cast<std::size_t>(i)]), this);
+        auto* pill = new QPushButton(QString::fromUtf8(kStepLabels[static_cast<std::size_t>(i)]), this);
         pill->setObjectName(QStringLiteral("onboardingStepPill%1").arg(i));
         pill->setCheckable(true);
         pill->setFlat(true);
         pill->setFocusPolicy(Qt::NoFocus);
         pill->setCursor(Qt::PointingHandCursor);
+        QFont pf = pill->font();
+        pf.setPointSizeF(std::max(10.5, pf.pointSizeF() + 1.0));
+        pill->setFont(pf);
         connect(pill, &QPushButton::clicked, this, [this, i]() { set_step(i, true); });
         step_pills_[static_cast<std::size_t>(i)] = pill;
         step_row->addWidget(pill);
@@ -583,34 +597,71 @@ void OnboardingDialog::setup_ui() {
         update_step_ui(false);
     });
 
-    setMinimumSize(680, 500);
-    resize(740, 540);
+    setMinimumSize(760, 560);
+    resize(820, 620);
 }
 
 QWidget* OnboardingDialog::build_tour_page() {
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
-    lay->setContentsMargins(0, 4, 0, 0);
-    lay->setSpacing(10);
+    lay->setContentsMargins(0, 6, 0, 0);
+    lay->setSpacing(12);
+
+    auto* carousel_row = new QHBoxLayout();
+    carousel_row->setSpacing(10);
+
+    auto style_arrow = [](QToolButton* btn) {
+        QFont af = btn->font();
+        af.setPointSizeF(18.0);
+        af.setWeight(QFont::DemiBold);
+        btn->setFont(af);
+        btn->setFixedSize(36, 76);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setCursor(Qt::PointingHandCursor);
+    };
+
+    prev_slide_btn_ = new QToolButton(page);
+    prev_slide_btn_->setObjectName(QStringLiteral("onboardingPrevSlideBtn"));
+    prev_slide_btn_->setText(QString::fromUtf8("\xe2\x80\xb9"));
+    prev_slide_btn_->setToolTip(QStringLiteral("Previous screenshot"));
+    style_arrow(prev_slide_btn_);
+    connect(prev_slide_btn_, &QToolButton::clicked, this, [this]() {
+        showcase_->set_slide((showcase_->current_slide() + 2) % 3, true);
+    });
 
     showcase_ = new OnboardingShowcase(page);
     showcase_->setObjectName(QStringLiteral("onboardingShowcase"));
-    lay->addWidget(showcase_, 1);
+
+    next_slide_btn_ = new QToolButton(page);
+    next_slide_btn_->setObjectName(QStringLiteral("onboardingNextSlideBtn"));
+    next_slide_btn_->setText(QString::fromUtf8("\xe2\x80\xba"));
+    next_slide_btn_->setToolTip(QStringLiteral("Next screenshot"));
+    style_arrow(next_slide_btn_);
+    connect(next_slide_btn_, &QToolButton::clicked, this, [this]() {
+        showcase_->set_slide((showcase_->current_slide() + 1) % 3, true);
+    });
+
+    carousel_row->addWidget(prev_slide_btn_, 0, Qt::AlignVCenter);
+    carousel_row->addWidget(showcase_, 1);
+    carousel_row->addWidget(next_slide_btn_, 0, Qt::AlignVCenter);
+    lay->addLayout(carousel_row, 1);
 
     auto* tab_row = new QHBoxLayout();
-    tab_row->setSpacing(8);
+    tab_row->setSpacing(10);
     tab_row->addStretch(1);
     for (int i = 0; i < 3; ++i) {
-        auto* btn = new QPushButton(QLatin1String(kSlideTitles[static_cast<std::size_t>(i)]), page);
+        auto* btn = new QPushButton(
+            QString::fromUtf8(kSlideButtonLabels[static_cast<std::size_t>(i)]), page);
         btn->setObjectName(QStringLiteral("onboardingSlideBtn%1").arg(i));
         btn->setCheckable(true);
         btn->setFocusPolicy(Qt::NoFocus);
         btn->setCursor(Qt::PointingHandCursor);
+        QFont bf = btn->font();
+        bf.setPointSizeF(std::max(10.5, bf.pointSizeF() + 1.0));
+        btn->setFont(bf);
+        btn->setMinimumHeight(32);
         connect(btn, &QPushButton::clicked, this, [this, i]() {
             showcase_->set_slide(i, true);
-            if (auto_tour_timer_ != nullptr) {
-                auto_tour_timer_->start();
-            }
         });
         slide_buttons_[static_cast<std::size_t>(i)] = btn;
         tab_row->addWidget(btn);
@@ -618,25 +669,35 @@ QWidget* OnboardingDialog::build_tour_page() {
     tab_row->addStretch(1);
     lay->addLayout(tab_row);
 
-    showcase_caption_ = new QLabel(page);
+    auto* desc_card = new QFrame(page);
+    desc_card->setObjectName(QStringLiteral("inspectorCard"));
+    auto* desc_lay = new QVBoxLayout(desc_card);
+    desc_lay->setContentsMargins(16, 12, 16, 12);
+    desc_lay->setSpacing(6);
+
+    showcase_headline_ = new QLabel(desc_card);
+    showcase_headline_->setObjectName(QStringLiteral("sectionHeading"));
+    QFont hl_font = showcase_headline_->font();
+    hl_font.setPointSizeF(std::max(12.5, hl_font.pointSizeF() + 2.5));
+    hl_font.setWeight(QFont::DemiBold);
+    showcase_headline_->setFont(hl_font);
+    desc_lay->addWidget(showcase_headline_);
+
+    showcase_caption_ = new QLabel(desc_card);
     showcase_caption_->setObjectName(QStringLiteral("onboardingShowcaseCaption"));
-    showcase_caption_->setAlignment(Qt::AlignCenter);
+    showcase_caption_->setTextFormat(Qt::RichText);
+    showcase_caption_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     showcase_caption_->setWordWrap(true);
-    lay->addWidget(showcase_caption_);
+    QFont cap_font = showcase_caption_->font();
+    cap_font.setPointSizeF(std::max(10.5, cap_font.pointSizeF() + 1.0));
+    showcase_caption_->setFont(cap_font);
+    desc_lay->addWidget(showcase_caption_);
+
+    lay->addWidget(desc_card);
 
     connect(showcase_, &OnboardingShowcase::slide_changed, this,
             &OnboardingDialog::update_showcase_caption);
     update_showcase_caption(0);
-
-    auto_tour_timer_ = new QTimer(this);
-    auto_tour_timer_->setInterval(5200);
-    connect(auto_tour_timer_, &QTimer::timeout, this, [this]() {
-        if (current_step() == TourStep && showcase_ != nullptr && !showcase_->is_hovered() &&
-            !showcase_->is_zoomed()) {
-            showcase_->set_slide((showcase_->current_slide() + 1) % 3, true);
-        }
-    });
-    auto_tour_timer_->start();
 
     return page;
 }
@@ -722,14 +783,20 @@ QWidget* OnboardingDialog::build_keys_page() {
     keys_banner_->setScaledContents(false);
     lay->addWidget(keys_banner_);
 
-    auto* heading = new QLabel(QStringLiteral("Connect AI Search & Lookup Keys (Optional)"), page);
+    auto* heading = new QLabel(QStringLiteral("Unlock Topic Map & AI Search with Embeddings"), page);
     heading->setObjectName(QStringLiteral("sectionHeading"));
     lay->addWidget(heading);
 
     auto* intro = new QLabel(
-        QStringLiteral("Add a Gemini or OpenRouter key to unlock natural-language AI search and "
-                       "embeddings. You can skip this and add keys anytime in Settings."),
+        QStringLiteral("<b>Map empty? You need embeddings.</b> Embeddings capture the semantic "
+                       "meaning of your documents — grouping related papers on the Topic Map and "
+                       "powering natural-language AI search.<br/>"
+                       "Mouse uses <b>Gemini Embedding 2</b>, available via a <b>Gemini</b> key "
+                       "(Google AI Studio) or an <b>OpenRouter</b> key. This is optional — you "
+                       "can skip and add a key anytime in Settings."),
         page);
+    intro->setObjectName(QStringLiteral("onboardingEmbeddingsNote"));
+    intro->setTextFormat(Qt::RichText);
     intro->setWordWrap(true);
     lay->addWidget(intro);
 
@@ -907,9 +974,13 @@ void OnboardingDialog::update_showcase_caption(int slide_index) {
             slide_buttons_[static_cast<std::size_t>(i)]->setChecked(i == clamped);
         }
     }
+    if (showcase_headline_ != nullptr) {
+        showcase_headline_->setText(
+            QString::fromUtf8(kSlideHeadlines[static_cast<std::size_t>(clamped)]));
+    }
     if (showcase_caption_ != nullptr) {
         showcase_caption_->setText(
-            QLatin1String(kSlideDescriptions[static_cast<std::size_t>(clamped)]));
+            QString::fromUtf8(kSlideDescriptions[static_cast<std::size_t>(clamped)]));
     }
 }
 
@@ -932,12 +1003,14 @@ void OnboardingDialog::update_ready_summary() {
     const bool has_key = !api_key_edit_->text().trimmed().isEmpty();
     const QString provider = provider_combo_->currentText();
     const QString key_note =
-        has_key ? QStringLiteral("%1 API key will be saved securely.").arg(provider)
-                : QStringLiteral("No API key entered (optional — add anytime in Settings).");
+        has_key ? QStringLiteral("%1 API key will be saved securely for Gemini Embedding 2 &amp; AI search.")
+                      .arg(provider.toHtmlEscaped())
+                : QStringLiteral("No API key entered yet — add a Gemini or OpenRouter key in "
+                                 "Settings anytime to enable Gemini Embedding 2 (Topic Map &amp; AI search).");
 
     ready_summary_label_->setText(
         QStringLiteral("Library: <b>%1</b><br/>Inbox: <b>%2</b><br/>%3")
-            .arg(lib_dir.toHtmlEscaped(), inbox_dir.toHtmlEscaped(), key_note.toHtmlEscaped()));
+            .arg(lib_dir.toHtmlEscaped(), inbox_dir.toHtmlEscaped(), key_note));
 }
 
 void OnboardingDialog::load_existing_config() {
@@ -977,13 +1050,13 @@ void OnboardingDialog::update_provider_link() {
         provider_combo_->currentData().toInt() == static_cast<int>(ApiService::OpenRouter);
     if (is_openrouter) {
         provider_link_label_->setText(
-            QStringLiteral("Unified LLM &amp; embeddings key. "
+            QStringLiteral("Single key for LLM &amp; <b>Gemini Embedding 2</b>. "
                            "<a href=\"https://openrouter.ai/keys\" style=\"color:%1; "
                            "text-decoration:underline;\">Get an OpenRouter API key ↗</a>")
                 .arg(link_color));
     } else {
         provider_link_label_->setText(
-            QStringLiteral("Powers AI Free-Text Search &amp; DOI lookup fallback. "
+            QStringLiteral("Powers <b>Gemini Embedding 2</b>, AI Search &amp; DOI lookup fallback. "
                            "<a href=\"https://aistudio.google.com/api-keys\" style=\"color:%1; "
                            "text-decoration:underline;\">Get a Gemini API key ↗</a>")
                 .arg(link_color));

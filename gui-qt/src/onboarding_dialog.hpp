@@ -13,7 +13,6 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QStackedWidget;
-class QTimer;
 class QToolButton;
 class QVariantAnimation;
 
@@ -72,9 +71,11 @@ private:
 
     // Step 1: Feature tour
     OnboardingShowcase* showcase_ = nullptr;
+    QToolButton* prev_slide_btn_ = nullptr;
+    QToolButton* next_slide_btn_ = nullptr;
     std::array<QPushButton*, 3> slide_buttons_{};
+    QLabel* showcase_headline_ = nullptr;
     QLabel* showcase_caption_ = nullptr;
-    QTimer* auto_tour_timer_ = nullptr;
 
     // Step 2: Folders
     QLabel* folders_banner_ = nullptr;

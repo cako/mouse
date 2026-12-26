@@ -1497,6 +1497,8 @@ void test_onboarding_dialog(QApplication& app) {
     auto* skip_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSkipBtn"));
     auto* next_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingNextBtn"));
     auto* start_btn = dlg.findChild<QPushButton*>(QStringLiteral("primaryButton"));
+    auto* prev_slide_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingPrevSlideBtn"));
+    auto* next_slide_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingNextSlideBtn"));
     auto* slide1_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSlideBtn1"));
     auto* caption = dlg.findChild<QLabel*>(QStringLiteral("onboardingShowcaseCaption"));
     auto* summary = dlg.findChild<QLabel*>(QStringLiteral("onboardingReadySummary"));
@@ -1506,12 +1508,19 @@ void test_onboarding_dialog(QApplication& app) {
     MOUSE_CHECK(provider_combo != nullptr && link_label != nullptr && opt_label != nullptr);
     MOUSE_CHECK(key_edit != nullptr && vis_btn != nullptr);
     MOUSE_CHECK(skip_btn != nullptr && next_btn != nullptr && start_btn != nullptr);
+    MOUSE_CHECK(prev_slide_btn != nullptr && next_slide_btn != nullptr);
     MOUSE_CHECK(slide1_btn != nullptr && caption != nullptr && summary != nullptr);
 
-    // Step 1: Switch tour slide
+    // Step 1: Switch tour slide via carousel arrow & tab button
+    next_slide_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
+    prev_slide_btn->click();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(caption->text().contains(QStringLiteral("FTS5 search")));
     slide1_btn->click();
     QCoreApplication::processEvents();
-    MOUSE_CHECK(caption->text().contains(QStringLiteral("tabs")));
+    MOUSE_CHECK(caption->text().contains(QStringLiteral("multi-tab reading")));
 
     // Step 2: Folders
     next_btn->click();
@@ -1524,6 +1533,10 @@ void test_onboarding_dialog(QApplication& app) {
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::KeysStep);
+    auto* emb_note = dlg.findChild<QLabel*>(QStringLiteral("onboardingEmbeddingsNote"));
+    MOUSE_CHECK(emb_note != nullptr);
+    MOUSE_CHECK(emb_note->text().contains(QStringLiteral("Map empty?")));
+    MOUSE_CHECK(emb_note->text().contains(QStringLiteral("Gemini Embedding 2")));
     MOUSE_CHECK(link_label->openExternalLinks());
     MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://aistudio.google.com/api-keys")));
     MOUSE_CHECK(opt_label->text().contains(QStringLiteral("https://openalex.org/settings/api")));
