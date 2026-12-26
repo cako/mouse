@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-cli"
-version = "0.1.8"
+version = "0.1.11"
 dependencies = [
  "chrono",
  "clap",
@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-core"
-version = "0.1.8"
+version = "0.1.11"
 dependencies = [
  "bhtsne",
  "biblatex",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-mcp"
-version = "0.1.8"
+version = "0.1.11"
 dependencies = [
  "clap",
  "mouse-core",

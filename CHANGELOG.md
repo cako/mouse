@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.11] - 2026-12-26
+
+### Added
+- **Non-PDF double-click setting (`gui-qt`)**: Added **Open non-PDF items in browser on double-click** in **Settings → Reading** to toggle resolving metadata-only papers and unresolved references in the browser (DOI, arXiv, ISBN, or fallback search) while keeping resolver URLs active for links and context menus.
+- **Exact PDF scroll offset persistence (`gui-qt`)**: Save and restore exact PDF vertical and horizontal scroll offsets across sessions.
+
+### Fixed
+- **Double-column reading navigation (`gui-qt`)**: Improved tight IEEE gutter detection (doubled column histogram resolution), always pan to the target column when crossing page boundaries, stay on the left column when scrolling up past short title headers, prevent column panning from overriding scrollbar thumb drags, and added viewport leeway for smoother column navigation triggers.
+- **Duplicate merge during enrich (`mouse-cli`)**: Merge metadata-only duplicates during `enrich` while preserving `created_at`.
+- **Window & settings polish (`gui-qt`)**: Exposed `apply_target_screen` and kept window/settings changes clean.
+
+## [0.1.10] - 2026-12-25
+
+### Added
+- **arXiv PDF/TeX download & search sort preservation (`gui-qt`, `mouse-cli`)**: Added arXiv PDF/TeX download action and preserved the active sort order when clearing search.
+- **Multi-column detection (`gui-qt`)**: Upgraded column detection to multi-column valley detection with sub-band fallback.
+
+## [0.1.9] - 2026-12-25
+
+### Added
+- **Double-column reading mode (`gui-qt`)**: Added double-column reading mode with smooth column panning, column autodetection, autosnap, and improved scanned gutter detection.
+
 ## [0.1.8] - 2026-12-25
 
 ### Added
