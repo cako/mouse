@@ -410,7 +410,7 @@ QToolButton#unresolvedButton {
     color: @text_secondary@;
     border: 1px solid transparent;
     border-radius: @radius_md@px;
-    padding: 5px 10px;
+    padding: 4px 6px;
 }
 QToolButton#unresolvedButton:hover {
     background-color: @bg_hover@;
@@ -435,7 +435,7 @@ QToolButton#importButton {
     color: @text_secondary@;
     border: 1px solid transparent;
     border-radius: @radius_md@px;
-    padding: 5px 10px;
+    padding: 4px 6px;
 }
 QToolButton#importButton {
     padding-right: 18px;
@@ -467,7 +467,7 @@ QToolButton#aiSearchButton {
     color: @text_secondary@;
     border: 1px solid transparent;
     border-radius: @radius_md@px;
-    padding: 5px 10px;
+    padding: 4px 6px;
 }
 QToolButton#aiSearchButton:hover {
     background-color: @bg_hover@;

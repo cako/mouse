@@ -565,7 +565,7 @@ void MainWindow::setup_ui() {
     auto* search_row_wrap = new QWidget(central_host);
     auto* search_row = new QHBoxLayout(search_row_wrap);
     search_row->setContentsMargins(12, 6, 12, 4);
-    search_row->setSpacing(6);
+    search_row->setSpacing(2);
 
     search_edit_ = new QLineEdit(search_row_wrap);
     search_edit_->setObjectName(QStringLiteral("searchInput"));
