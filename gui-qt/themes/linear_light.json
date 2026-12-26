@@ -1,6 +1,6 @@
 {
   "id": "linear_light",
-  "name": "Linear (Light)",
+  "name": "Default (Light)",
   "is_dark": false,
   "colors": {
     "bg_canvas": "#FAFAFB",

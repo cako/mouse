@@ -3,8 +3,10 @@
 #include "settings.hpp"
 
 #include <QDialog>
+#include <QFont>
 #include <QString>
 #include <filesystem>
+#include <vector>
 
 class QCheckBox;
 class QComboBox;
@@ -31,6 +33,7 @@ public:
 
     [[nodiscard]] static std::filesystem::path default_config_path();
     [[nodiscard]] QString doi_resolver() const;
+    void apply_ui_font(const QFont& base_font);
 
 signals:
     void theme_id_selected(const QString& theme_id);
@@ -54,6 +57,7 @@ private:
     std::filesystem::path config_path_;
     QListWidget* sidebar_ = nullptr;
     QStackedWidget* pages_ = nullptr;
+    std::vector<QLabel*> page_titles_;
 
     QLineEdit* library_dir_edit_ = nullptr;
     QLineEdit* inbox_dir_edit_ = nullptr;

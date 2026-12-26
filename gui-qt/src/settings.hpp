@@ -30,14 +30,14 @@ enum class PdfColorMode {
 
 enum class PdfZoomMode {
     FitWidth,
-    FitContent,
     Custom,
 };
 
 struct PdfReadingState {
     int page = 1;
-    PdfZoomMode zoom_mode = PdfZoomMode::FitContent;
+    PdfZoomMode zoom_mode = PdfZoomMode::FitWidth;
     double zoom_factor = 1.0;
+    bool content_centering = true;
 };
 
 struct SavedPdfTab {
@@ -64,10 +64,11 @@ struct AppSettings {
     QString theme_id;
     QString doi_resolver = QString::fromLatin1(kDefaultDoiResolver);
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
-    PdfColorMode pdf_color_mode = PdfColorMode::Normal;
+    PdfColorMode pdf_color_mode = PdfColorMode::Auto;
     bool pdf_outline_visible = false;
-    PdfZoomMode pdf_zoom_mode = PdfZoomMode::FitContent;
+    PdfZoomMode pdf_zoom_mode = PdfZoomMode::FitWidth;
     double pdf_zoom_factor = 1.0;
+    bool pdf_content_centering = true;
     int zoom_level = kFactoryZoomLevel;
     WindowGeometry window;
     std::vector<int> column_widths;

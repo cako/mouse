@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
@@ -115,6 +116,7 @@ QWidget* SettingsDialog::build_library_page() {
     vbox->setSpacing(12);
 
     auto* title = new QLabel(QStringLiteral("Library & Inbox"), page);
+    page_titles_.push_back(title);
     QFont tf = title->font();
     tf.setPointSizeF(tf.pointSizeF() + 2.0);
     tf.setBold(true);
@@ -188,6 +190,7 @@ QWidget* SettingsDialog::build_appearance_page(const AppSettings& current_settin
     vbox->setSpacing(12);
 
     auto* title = new QLabel(QStringLiteral("Appearance"), page);
+    page_titles_.push_back(title);
     QFont tf = title->font();
     tf.setPointSizeF(tf.pointSizeF() + 2.0);
     tf.setBold(true);
@@ -199,8 +202,8 @@ QWidget* SettingsDialog::build_appearance_page(const AppSettings& current_settin
     form->setVerticalSpacing(10);
 
     theme_combo_ = new QComboBox(page);
-    theme_combo_->addItem(QStringLiteral("Auto (Follow System)"), QStringLiteral("auto"));
-    theme_combo_->addItem(QStringLiteral("Native OS"), QStringLiteral("native"));
+    theme_combo_->addItem(QStringLiteral("Default (Follow System)"), QStringLiteral("auto"));
+    theme_combo_->addItem(QStringLiteral("System (OS Native)"), QStringLiteral("native"));
     for (const ThemeDescriptor& desc : ThemeManager::instance().available_themes()) {
         theme_combo_->addItem(desc.name, desc.id);
     }
@@ -248,6 +251,7 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     vbox->setSpacing(12);
 
     auto* title = new QLabel(QStringLiteral("Reading"), page);
+    page_titles_.push_back(title);
     QFont tf = title->font();
     tf.setPointSizeF(tf.pointSizeF() + 2.0);
     tf.setBold(true);
@@ -326,6 +330,7 @@ QWidget* SettingsDialog::build_api_keys_page() {
     vbox->setSpacing(10);
 
     auto* title = new QLabel(QStringLiteral("API Keys"), page);
+    page_titles_.push_back(title);
     QFont tf = title->font();
     tf.setPointSizeF(tf.pointSizeF() + 2.0);
     tf.setBold(true);
@@ -335,6 +340,27 @@ QWidget* SettingsDialog::build_api_keys_page() {
     api_keys_widget_ = new ApiKeysDialog(page, /*allow_keyring=*/true, /*embedded=*/true);
     vbox->addWidget(api_keys_widget_, 1);
     return page;
+}
+
+void SettingsDialog::apply_ui_font(const QFont& base_font) {
+    setFont(base_font);
+    for (QWidget* w : findChildren<QWidget*>()) {
+        w->setFont(base_font);
+    }
+    QFont title_font = base_font;
+    if (title_font.pointSizeF() > 0.0) {
+        title_font.setPointSizeF(title_font.pointSizeF() + 2.0);
+    }
+    title_font.setBold(true);
+    for (QLabel* t : page_titles_) {
+        if (t != nullptr) {
+            t->setFont(title_font);
+        }
+    }
+    if (sidebar_ != nullptr) {
+        const QFontMetrics fm(base_font);
+        sidebar_->setMinimumWidth(std::max(170, fm.horizontalAdvance(QStringLiteral("Library & Inbox")) + 40));
+    }
 }
 
 void SettingsDialog::browse_dir(QLineEdit* target, const QString& title) {

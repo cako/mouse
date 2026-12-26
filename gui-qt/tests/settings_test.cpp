@@ -34,8 +34,10 @@ void test_factory_defaults() {
     assert(defaults.theme == mouse::ThemeMode::System);
     assert(defaults.doi_resolver == QStringLiteral("https://dx.doi.org/"));
     assert(defaults.pdf_open_mode == mouse::PdfOpenMode::InApp);
-    assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitContent);
+    assert(defaults.pdf_color_mode == mouse::PdfColorMode::Auto);
+    assert(defaults.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
     assert(defaults.pdf_zoom_factor == 1.0);
+    assert(defaults.pdf_content_centering);
     assert(defaults.zoom_level == 0);
     assert(mouse::AppSettings::kFactoryZoomLevel == 0);
 }
@@ -61,9 +63,10 @@ void test_round_trip_and_clamping() {
     s.pdf_outline_visible = true;
     s.pdf_zoom_mode = mouse::PdfZoomMode::Custom;
     s.pdf_zoom_factor = 1.65;
+    s.pdf_content_centering = false;
     s.zoom_level = 3;
-    s.pdf_positions["doc_a"] = mouse::PdfReadingState{12, mouse::PdfZoomMode::FitContent, 1.45};
-    s.pdf_positions["doc_b"] = mouse::PdfReadingState{-5, mouse::PdfZoomMode::Custom, 9.5};
+    s.pdf_positions["doc_a"] = mouse::PdfReadingState{12, mouse::PdfZoomMode::FitWidth, 1.45, true};
+    s.pdf_positions["doc_b"] = mouse::PdfReadingState{-5, mouse::PdfZoomMode::Custom, 9.5, false};
     s.open_pdf_tabs = {
         {QStringLiteral("doc_a"), QStringLiteral("Paper A"), QStringLiteral("~/Articles/a.pdf")},
     };
@@ -79,12 +82,15 @@ void test_round_trip_and_clamping() {
     assert(loaded.pdf_outline_visible);
     assert(loaded.pdf_zoom_mode == mouse::PdfZoomMode::Custom);
     assert(loaded.pdf_zoom_factor > 1.64 && loaded.pdf_zoom_factor < 1.66);
+    assert(!loaded.pdf_content_centering);
     assert(loaded.zoom_level == 3);
     assert(loaded.pdf_positions.at("doc_a").page == 12);
-    assert(loaded.pdf_positions.at("doc_a").zoom_mode == mouse::PdfZoomMode::FitContent);
+    assert(loaded.pdf_positions.at("doc_a").zoom_mode == mouse::PdfZoomMode::FitWidth);
     assert(loaded.pdf_positions.at("doc_a").zoom_factor > 1.44);
+    assert(loaded.pdf_positions.at("doc_a").content_centering);
     assert(loaded.pdf_positions.at("doc_b").page == 1);
     assert(loaded.pdf_positions.at("doc_b").zoom_factor == 4.0);
+    assert(!loaded.pdf_positions.at("doc_b").content_centering);
     assert(loaded.open_pdf_tabs.size() == 1);
     assert(loaded.open_pdf_tabs[0].doc_id == QStringLiteral("doc_a"));
     assert(loaded.active_tab_index == 1);
@@ -92,18 +98,21 @@ void test_round_trip_and_clamping() {
     assert(mouse::pdf_color_mode_to_string(mouse::PdfColorMode::Auto) == QStringLiteral("auto"));
     assert(mouse::pdf_color_mode_from_string("dark") == mouse::PdfColorMode::Dark);
     assert(mouse::pdf_zoom_mode_from_string("fit_width") == mouse::PdfZoomMode::FitWidth);
-    assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitContent);
+    assert(mouse::pdf_zoom_mode_from_string("fit_content") == mouse::PdfZoomMode::FitWidth);
+    assert(mouse::pdf_zoom_mode_from_string("unknown") == mouse::PdfZoomMode::FitWidth);
 
     s.theme = mouse::ThemeMode::Light;
     s.pdf_open_mode = mouse::PdfOpenMode::InApp;
-    s.pdf_zoom_mode = mouse::PdfZoomMode::FitContent;
+    s.pdf_zoom_mode = mouse::PdfZoomMode::FitWidth;
+    s.pdf_content_centering = true;
     s.pdf_zoom_factor = 9.5;
     s.zoom_level = 999;
     assert(mouse::save_settings(cfg_path, s));
     const auto clamped_high = mouse::load_settings(cfg_path);
     assert(clamped_high.theme == mouse::ThemeMode::Light);
     assert(clamped_high.pdf_open_mode == mouse::PdfOpenMode::InApp);
-    assert(clamped_high.pdf_zoom_mode == mouse::PdfZoomMode::FitContent);
+    assert(clamped_high.pdf_zoom_mode == mouse::PdfZoomMode::FitWidth);
+    assert(clamped_high.pdf_content_centering);
     assert(clamped_high.pdf_zoom_factor == 4.0);
     assert(clamped_high.zoom_level == mouse::AppSettings::kMaxZoomLevel);
 

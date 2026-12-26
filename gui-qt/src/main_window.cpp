@@ -3826,6 +3826,7 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
         1,
         settings_.pdf_zoom_mode,
         std::clamp(settings_.pdf_zoom_factor, 0.25, 4.0),
+        settings_.pdf_content_centering,
     };
     if (const auto it = settings_.pdf_positions.find(doc_id.toUtf8().toStdString());
         it != settings_.pdf_positions.end()) {
@@ -3849,6 +3850,10 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
                 settings_.pdf_zoom_factor = std::clamp(factor, 0.25, 4.0);
                 schedule_layout_save();
             });
+    connect(tab, &PdfViewerTab::content_centering_changed, this, [this](bool enabled) {
+        settings_.pdf_content_centering = enabled;
+        schedule_layout_save();
+    });
     connect(tab, &PdfViewerTab::color_mode_changed, this, [this](PdfColorMode mode) {
         set_pdf_color_mode(mode, true);
     });
@@ -4784,6 +4789,7 @@ void MainWindow::open_settings_dialog() {
     const QString prev_doi_resolver = settings_.doi_resolver;
 
     SettingsDialog dialog(settings_, this);
+    dialog.apply_ui_font(font());
     connect(&dialog, &SettingsDialog::theme_id_selected, this, &MainWindow::set_theme_id);
     connect(&dialog, &SettingsDialog::reload_themes_requested, this, [this]() {
         if (qApp != nullptr) {
@@ -4793,8 +4799,10 @@ void MainWindow::open_settings_dialog() {
                 2000);
         }
     });
-    connect(&dialog, &SettingsDialog::zoom_level_changed, this,
-            [this](int val) { set_zoom_level(val, true); });
+    connect(&dialog, &SettingsDialog::zoom_level_changed, this, [this, &dialog](int val) {
+        set_zoom_level(val, true);
+        dialog.apply_ui_font(font());
+    });
     connect(&dialog, &SettingsDialog::pdf_open_mode_changed, this, &MainWindow::set_pdf_open_mode);
     connect(&dialog, &SettingsDialog::pdf_color_mode_changed, this,
             [this](PdfColorMode mode) { set_pdf_color_mode(mode, true); });

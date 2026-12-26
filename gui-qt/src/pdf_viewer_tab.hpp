@@ -102,6 +102,10 @@ public:
     void reset_zoom();
     void set_custom_zoom(double factor);
     void fit_to_width();
+    void toggle_fit_width();
+    void set_content_centering(bool enabled);
+    void toggle_content_centering();
+    [[nodiscard]] bool content_centering() const noexcept { return content_centering_; }
     void fit_to_content();
     void open_find_bar();
     void close_find_bar();
@@ -121,6 +125,7 @@ signals:
     void status_message(const QString& msg);
     void reading_state_changed(const QString& doc_id, PdfReadingState state);
     void zoom_state_changed(PdfZoomMode mode, double zoom_factor);
+    void content_centering_changed(bool enabled);
     void color_mode_changed(PdfColorMode mode);
     void outline_visibility_changed(bool visible);
 
@@ -139,7 +144,7 @@ private:
     void commit_zoom_edit();
     [[nodiscard]] double displayed_zoom_factor() const;
     void update_tone_button();
-    void apply_fit_content(bool user_initiated);
+    void apply_content_centering(bool user_initiated);
     void schedule_state_emit();
     void run_find();
     void find_next();
@@ -177,8 +182,9 @@ private:
 
     int page_count_ = 1;
     int current_page_ = 1;
-    PdfZoomMode zoom_mode_ = PdfZoomMode::FitContent;
+    PdfZoomMode zoom_mode_ = PdfZoomMode::FitWidth;
     double zoom_factor_ = 1.0;
+    bool content_centering_ = true;
     double last_content_center_ = 0.5;
     PdfColorMode color_mode_ = PdfColorMode::Normal;
     bool outline_visible_ = false;
@@ -194,7 +200,7 @@ private:
     [[nodiscard]] ContentBounds probe_page_bounds(int zero_page);
     [[nodiscard]] ContentBounds effective_content_bounds(int zero_page);
     [[nodiscard]] ContentFitTarget compute_page_fit_target(int zero_page);
-    void update_fit_content_on_scroll();
+    void update_content_centering_on_scroll();
     void populate_outline();
     void jump_to_search_result(int idx);
     void apply_anchored_zoom(double multiplier, QPointF anchor);

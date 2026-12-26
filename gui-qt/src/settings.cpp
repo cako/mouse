@@ -141,8 +141,6 @@ QString pdf_zoom_mode_to_string(PdfZoomMode mode) {
     switch (mode) {
         case PdfZoomMode::FitWidth:
             return QStringLiteral("fit_width");
-        case PdfZoomMode::FitContent:
-            return QStringLiteral("fit_content");
         case PdfZoomMode::Custom:
             return QStringLiteral("custom");
     }
@@ -151,16 +149,10 @@ QString pdf_zoom_mode_to_string(PdfZoomMode mode) {
 
 PdfZoomMode pdf_zoom_mode_from_string(const QString& str) noexcept {
     const QString lower = str.trimmed().toLower();
-    if (lower == QStringLiteral("fit_width")) {
-        return PdfZoomMode::FitWidth;
-    }
-    if (lower == QStringLiteral("fit_content")) {
-        return PdfZoomMode::FitContent;
-    }
     if (lower == QStringLiteral("custom")) {
         return PdfZoomMode::Custom;
     }
-    return PdfZoomMode::FitContent;
+    return PdfZoomMode::FitWidth;
 }
 
 QString normalize_doi_resolver(const QString& raw) {
@@ -230,8 +222,15 @@ AppSettings load_settings(const std::filesystem::path& path) {
         settings.pdf_outline_visible = obj.value(QStringLiteral("pdf_outline_visible")).toBool();
     }
     if (obj.value(QStringLiteral("pdf_zoom_mode")).isString()) {
-        settings.pdf_zoom_mode =
-            pdf_zoom_mode_from_string(obj.value(QStringLiteral("pdf_zoom_mode")).toString());
+        const QString mode_str = obj.value(QStringLiteral("pdf_zoom_mode")).toString();
+        settings.pdf_zoom_mode = pdf_zoom_mode_from_string(mode_str);
+        if (mode_str.trimmed().compare(QStringLiteral("fit_content"), Qt::CaseInsensitive) == 0 &&
+            !obj.value(QStringLiteral("pdf_content_centering")).isBool()) {
+            settings.pdf_content_centering = true;
+        }
+    }
+    if (obj.value(QStringLiteral("pdf_content_centering")).isBool()) {
+        settings.pdf_content_centering = obj.value(QStringLiteral("pdf_content_centering")).toBool();
     }
     if (obj.value(QStringLiteral("pdf_zoom_factor")).isDouble()) {
         settings.pdf_zoom_factor =
@@ -295,8 +294,15 @@ AppSettings load_settings(const std::filesystem::path& path) {
                 state.page = std::max(1, st_obj.value(QStringLiteral("page")).toInt(1));
             }
             if (st_obj.value(QStringLiteral("zoom_mode")).isString()) {
-                state.zoom_mode =
-                    pdf_zoom_mode_from_string(st_obj.value(QStringLiteral("zoom_mode")).toString());
+                const QString mode_str = st_obj.value(QStringLiteral("zoom_mode")).toString();
+                state.zoom_mode = pdf_zoom_mode_from_string(mode_str);
+                if (mode_str.trimmed().compare(QStringLiteral("fit_content"), Qt::CaseInsensitive) == 0 &&
+                    !st_obj.value(QStringLiteral("content_centering")).isBool()) {
+                    state.content_centering = true;
+                }
+            }
+            if (st_obj.value(QStringLiteral("content_centering")).isBool()) {
+                state.content_centering = st_obj.value(QStringLiteral("content_centering")).toBool();
             }
             if (st_obj.value(QStringLiteral("zoom_factor")).isDouble()) {
                 state.zoom_factor = std::clamp(
@@ -365,6 +371,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     obj.insert(QStringLiteral("pdf_color_mode"), pdf_color_mode_to_string(settings.pdf_color_mode));
     obj.insert(QStringLiteral("pdf_outline_visible"), settings.pdf_outline_visible);
     obj.insert(QStringLiteral("pdf_zoom_mode"), pdf_zoom_mode_to_string(settings.pdf_zoom_mode));
+    obj.insert(QStringLiteral("pdf_content_centering"), settings.pdf_content_centering);
     obj.insert(QStringLiteral("pdf_zoom_factor"),
                std::clamp(settings.pdf_zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
     obj.insert(QStringLiteral("zoom_level"),
@@ -414,6 +421,7 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
             QJsonObject st_obj;
             st_obj.insert(QStringLiteral("page"), std::max(1, st.page));
             st_obj.insert(QStringLiteral("zoom_mode"), pdf_zoom_mode_to_string(st.zoom_mode));
+            st_obj.insert(QStringLiteral("content_centering"), st.content_centering);
             st_obj.insert(QStringLiteral("zoom_factor"),
                           std::clamp(st.zoom_factor, kMinPdfZoomFactor, kMaxPdfZoomFactor));
             pos_obj.insert(QString::fromUtf8(doc_id.data(), static_cast<int>(doc_id.size())),

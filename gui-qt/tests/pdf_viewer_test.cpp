@@ -586,17 +586,34 @@ int main(int argc, char* argv[]) {
     MOUSE_REQUIRE(tab->has_text_selection());
     MOUSE_REQUIRE(tab->selected_text().contains(QStringLiteral("Hello Mouse PDF Selection")));
 
+    std::vector<bool> emitted_centering;
+    QObject::connect(tab, &mouse::PdfViewerTab::content_centering_changed,
+                     [&emitted_centering](bool enabled) {
+                         emitted_centering.push_back(enabled);
+                     });
+
     tab->zoom_in();
     MOUSE_REQUIRE(!emitted_zooms.empty());
     MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::Custom);
     MOUSE_REQUIRE(emitted_zooms.back().second > 0.25 && emitted_zooms.back().second <= 4.0);
+    // Zooming does not turn off content centering.
+    MOUSE_REQUIRE(tab->content_centering());
+
+    tab->set_content_centering(false);
+    MOUSE_REQUIRE(!tab->content_centering());
+    MOUSE_REQUIRE(!emitted_centering.empty() && !emitted_centering.back());
+    // Toggling content centering does not change zoom mode.
+    MOUSE_REQUIRE(tab->reading_state().zoom_mode == mouse::PdfZoomMode::Custom);
 
     tab->fit_to_content();
-    MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::FitContent);
+    MOUSE_REQUIRE(tab->content_centering());
+    MOUSE_REQUIRE(emitted_centering.back());
+    MOUSE_REQUIRE(tab->reading_state().zoom_mode == mouse::PdfZoomMode::Custom);
 
     tab->fit_to_width();
     MOUSE_REQUIRE(emitted_zooms.back().first == mouse::PdfZoomMode::FitWidth);
     MOUSE_REQUIRE(emitted_zooms.back().second == 1.0);
+    MOUSE_REQUIRE(tab->content_centering());
 
     // Manual zoom editing via QLineEdit#pdfZoomInput and set_custom_zoom().
     auto* zoom_input = tab->findChild<QLineEdit*>(QStringLiteral("pdfZoomInput"));

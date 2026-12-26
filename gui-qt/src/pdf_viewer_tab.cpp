@@ -322,6 +322,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
       file_path_(std::move(file_path)),
       zoom_mode_(initial_state.zoom_mode),
       zoom_factor_(std::clamp(initial_state.zoom_factor, 0.25, 4.0)),
+      content_centering_(initial_state.content_centering),
       color_mode_(initial_color_mode),
       outline_visible_(initial_outline_visible),
       pending_initial_state_(initial_state) {
@@ -385,7 +386,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         }
     });
     connect(mupdf_view_, &MuPdfView::vertical_scroll_changed, this,
-            &PdfViewerTab::update_fit_content_on_scroll);
+            &PdfViewerTab::update_content_centering_on_scroll);
 
     outline_model_ = new QStandardItemModel(this);
     outline_panel_ = new QWidget(this);
@@ -442,24 +443,26 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         current_page_ = std::clamp(pending_initial_state_.page, 1, page_count_);
         zoom_mode_ = pending_initial_state_.zoom_mode;
         zoom_factor_ = pending_initial_state_.zoom_factor;
+        content_centering_ = pending_initial_state_.content_centering;
 
         mupdf_view_->set_document(mupdf_doc_);
         populate_outline();
 
         if (zoom_mode_ == PdfZoomMode::Custom) {
             mupdf_view_->set_zoom_factor(zoom_factor_);
-        } else if (zoom_mode_ == PdfZoomMode::FitContent) {
-            apply_fit_content(true);
+        } else {
+            mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+        }
+        if (content_centering_) {
+            apply_content_centering(true);
             QTimer::singleShot(0, this, [this]() {
-                if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
-                    apply_fit_content(true);
+                if (doc_ready_ && content_centering_) {
+                    apply_content_centering(true);
                     if (search_result_idx_ >= 0) {
                         jump_to_search_result(search_result_idx_);
                     }
                 }
             });
-        } else {
-            mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
         }
 
         if (current_page_ > 1) {
@@ -587,14 +590,16 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
 
             zoom_mode_ = pending_initial_state_.zoom_mode;
             zoom_factor_ = pending_initial_state_.zoom_factor;
+            content_centering_ = pending_initial_state_.content_centering;
 
             if (zoom_mode_ == PdfZoomMode::Custom) {
                 pdf_view_->setZoomMode(QPdfView::ZoomMode::Custom);
                 pdf_view_->setZoomFactor(zoom_factor_);
-            } else if (zoom_mode_ == PdfZoomMode::FitContent) {
-                apply_fit_content(false);
             } else {
                 pdf_view_->setZoomMode(QPdfView::ZoomMode::FitToWidth);
+            }
+            if (content_centering_) {
+                apply_content_centering(false);
             }
 
             if (target_page > 1) {
@@ -628,8 +633,8 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             if (next_page != current_page_) {
                 current_page_ = next_page;
                 update_nav_state();
-                if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
-                    apply_fit_content(false);
+                if (doc_ready_ && content_centering_) {
+                    apply_content_centering(false);
                 }
                 schedule_state_emit();
             }
@@ -807,6 +812,7 @@ PdfReadingState PdfViewerTab::reading_state() const noexcept {
         std::max(1, current_page_),
         zoom_mode_,
         std::clamp(zoom_factor_, 0.25, 4.0),
+        content_centering_,
     };
 }
 
@@ -905,7 +911,7 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     zoom_grp_layout->addWidget(zoom_edit_);
     zoom_grp_layout->addWidget(zoom_in_btn_);
 
-    // Fit mode segmented control: [ Width | Content ]
+    // Independent toggles: [ Width | Center ]
     QHBoxLayout* fit_grp_layout = nullptr;
     QFrame* fit_group = make_group(fit_grp_layout);
 
@@ -915,10 +921,10 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     fit_width_btn_->setToolTip(QStringLiteral("Fit Page Width"));
 
     fit_content_btn_ = new QToolButton(fit_group);
-    fit_content_btn_->setText(QStringLiteral("Content"));
+    fit_content_btn_->setText(QStringLiteral("Center"));
     configure_tool_btn(fit_content_btn_, "pdfSegmentBtn", Qt::ToolButtonTextBesideIcon, true);
     fit_content_btn_->setToolTip(
-        QStringLiteral("Zoom to crop empty PDF page margins around content"));
+        QStringLiteral("Center text content horizontally (independent of zoom)"));
 
     fit_grp_layout->addWidget(fit_width_btn_);
     fit_grp_layout->addWidget(fit_content_btn_);
@@ -971,8 +977,8 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
             update_zoom_label();
         }
     });
-    connect(fit_width_btn_, &QToolButton::clicked, this, &PdfViewerTab::fit_to_width);
-    connect(fit_content_btn_, &QToolButton::clicked, this, &PdfViewerTab::fit_to_content);
+    connect(fit_width_btn_, &QToolButton::clicked, this, &PdfViewerTab::toggle_fit_width);
+    connect(fit_content_btn_, &QToolButton::clicked, this, &PdfViewerTab::toggle_content_centering);
     connect(tone_btn_, &QToolButton::clicked, this, [this]() {
         PdfColorMode next = PdfColorMode::Auto;
         if (color_mode_ == PdfColorMode::Auto) {
@@ -1088,18 +1094,18 @@ bool PdfViewerTab::eventFilter(QObject* watched, QEvent* event) {
 #if defined(MOUSE_HAS_MUPDF)
     if (event->type() == QEvent::Resize && mupdf_view_ != nullptr &&
         watched == mupdf_view_->viewport()) {
-        if (doc_ready_ && isVisible() && zoom_mode_ == PdfZoomMode::FitContent &&
+        if (doc_ready_ && isVisible() && content_centering_ &&
             !applying_fit_content_ && mupdf_view_->viewport()->width() >= 160) {
-            apply_fit_content(false);
+            apply_content_centering(false);
         }
         return false;
     }
 #elif defined(MOUSE_HAS_QT_PDF)
     if (event->type() == QEvent::Resize && pdf_view_ != nullptr &&
         watched == pdf_view_->viewport()) {
-        if (doc_ready_ && isVisible() && zoom_mode_ == PdfZoomMode::FitContent &&
+        if (doc_ready_ && isVisible() && content_centering_ &&
             !applying_fit_content_ && pdf_view_->viewport()->width() >= 160) {
-            apply_fit_content(false);
+            apply_content_centering(false);
         }
         return false;
     }
@@ -1275,8 +1281,8 @@ void PdfViewerTab::set_outline_visible(bool visible) {
     if (outline_panel_ != nullptr) {
         outline_panel_->setVisible(visible);
     }
-    if (zoom_mode_ == PdfZoomMode::FitContent && doc_ready_) {
-        QTimer::singleShot(0, this, [this]() { apply_fit_content(false); });
+    if (content_centering_ && doc_ready_) {
+        QTimer::singleShot(0, this, [this]() { apply_content_centering(false); });
     }
 #endif
     emit outline_visibility_changed(visible);
@@ -1922,8 +1928,8 @@ PdfViewerTab::ContentFitTarget PdfViewerTab::compute_page_fit_target(int zero_pa
     return ContentFitTarget{target_zoom, center, true};
 }
 
-void PdfViewerTab::update_fit_content_on_scroll() {
-    if (!doc_ready_ || !isVisible() || zoom_mode_ != PdfZoomMode::FitContent ||
+void PdfViewerTab::update_content_centering_on_scroll() {
+    if (!doc_ready_ || !isVisible() || !content_centering_ ||
         applying_fit_content_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
         mupdf_view_->viewport()->width() < 160) {
         return;
@@ -1942,11 +1948,8 @@ void PdfViewerTab::update_fit_content_on_scroll() {
         return;
     }
 
-    zoom_factor_ = interp.zoom;
     last_content_center_ = interp.center_frac;
-    mupdf_view_->apply_live_content_frame(
-        interp.zoom, interp.center_frac, tr.page_a, tr.page_b, tr.linear_t);
-    update_zoom_label();
+    mupdf_view_->apply_content_center(interp.center_frac, tr.page_a, tr.page_b, tr.linear_t);
 }
 
 void PdfViewerTab::populate_outline() {
@@ -2063,12 +2066,15 @@ void PdfViewerTab::apply_anchored_zoom(double multiplier, QPointF anchor) {
     if (mupdf_view_ == nullptr) {
         return;
     }
-    if (zoom_mode_ == PdfZoomMode::FitWidth || zoom_mode_ == PdfZoomMode::FitContent) {
+    if (zoom_mode_ == PdfZoomMode::FitWidth) {
         zoom_factor_ = mupdf_view_->effective_zoom_factor();
     }
     zoom_mode_ = PdfZoomMode::Custom;
     zoom_factor_ = std::clamp(zoom_factor_ * multiplier, 0.25, 4.0);
     mupdf_view_->set_zoom_anchored(zoom_factor_, anchor);
+    if (content_centering_) {
+        apply_content_centering(false);
+    }
     update_zoom_label();
     emit zoom_state_changed(zoom_mode_, zoom_factor_);
     schedule_state_emit();
@@ -2191,15 +2197,15 @@ void PdfViewerTab::go_to_page(int one_based_page) {
     if (mupdf_view_ != nullptr) {
         mupdf_view_->jump_to(current_page_ - 1, QPointF{}, false);
     }
-    if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
-        apply_fit_content(false);
+    if (doc_ready_ && content_centering_) {
+        apply_content_centering(false);
     }
 #elif defined(MOUSE_HAS_QT_PDF)
     if (auto* nav = pdf_view_->pageNavigator()) {
         nav->jump(current_page_ - 1, QPointF{});
     }
-    if (doc_ready_ && zoom_mode_ == PdfZoomMode::FitContent) {
-        apply_fit_content(false);
+    if (doc_ready_ && content_centering_) {
+        apply_content_centering(false);
     }
 #else
     render_current_page();
@@ -2230,10 +2236,16 @@ void PdfViewerTab::set_custom_zoom(double factor) {
 #ifdef MOUSE_HAS_MUPDF
     if (mupdf_view_ != nullptr) {
         mupdf_view_->set_zoom_factor(zoom_factor_);
+        if (content_centering_ && doc_ready_) {
+            apply_content_centering(false);
+        }
     }
 #elif defined(MOUSE_HAS_QT_PDF)
     pdf_view_->setZoomMode(QPdfView::ZoomMode::Custom);
     pdf_view_->setZoomFactor(zoom_factor_);
+    if (content_centering_ && doc_ready_) {
+        apply_content_centering(false);
+    }
 #else
     render_current_page();
 #endif
@@ -2248,9 +2260,15 @@ void PdfViewerTab::fit_to_width() {
 #ifdef MOUSE_HAS_MUPDF
     if (mupdf_view_ != nullptr) {
         mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+        if (content_centering_ && doc_ready_) {
+            apply_content_centering(false);
+        }
     }
 #elif defined(MOUSE_HAS_QT_PDF)
     pdf_view_->setZoomMode(QPdfView::ZoomMode::FitToWidth);
+    if (content_centering_ && doc_ready_) {
+        apply_content_centering(false);
+    }
 #else
     update_fallback_pixmap();
 #endif
@@ -2259,11 +2277,45 @@ void PdfViewerTab::fit_to_width() {
     schedule_state_emit();
 }
 
-void PdfViewerTab::fit_to_content() {
-    apply_fit_content(true);
+void PdfViewerTab::toggle_fit_width() {
+    if (zoom_mode_ == PdfZoomMode::FitWidth) {
+        set_custom_zoom(displayed_zoom_factor());
+    } else {
+        fit_to_width();
+    }
 }
 
-void PdfViewerTab::apply_fit_content(bool user_initiated) {
+void PdfViewerTab::set_content_centering(bool enabled) {
+    if (content_centering_ == enabled) {
+        if (enabled && doc_ready_) {
+            apply_content_centering(true);
+        }
+        return;
+    }
+    content_centering_ = enabled;
+    if (content_centering_) {
+        apply_content_centering(true);
+    } else {
+#ifdef MOUSE_HAS_MUPDF
+        if (mupdf_view_ != nullptr) {
+            mupdf_view_->clear_content_centering();
+        }
+#endif
+        update_zoom_label();
+    }
+    emit content_centering_changed(content_centering_);
+    schedule_state_emit();
+}
+
+void PdfViewerTab::toggle_content_centering() {
+    set_content_centering(!content_centering_);
+}
+
+void PdfViewerTab::fit_to_content() {
+    set_content_centering(true);
+}
+
+void PdfViewerTab::apply_content_centering(bool user_initiated) {
     if (applying_fit_content_) {
         return;
     }
@@ -2273,7 +2325,10 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
         ~Guard() { flag = false; }
     } guard(applying_fit_content_);
 
-    zoom_mode_ = PdfZoomMode::FitContent;
+    if (!content_centering_) {
+        update_zoom_label();
+        return;
+    }
 #ifdef MOUSE_HAS_MUPDF
     if (!mupdf_doc_ || mupdf_view_ == nullptr || mupdf_view_->viewport() == nullptr ||
         !doc_ready_) {
@@ -2303,27 +2358,14 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
     }
 
     if (!target.valid) {
-        mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+        mupdf_view_->clear_content_centering();
         update_zoom_label();
         return;
     }
 
-    const double target_zoom = target.zoom;
     const double center = target.center_frac;
-
-    const bool zoom_changed = std::abs(target_zoom - zoom_factor_) > 0.01;
-    const bool center_changed = std::abs(center - last_content_center_) > 0.005;
-
-    if (user_initiated || zoom_changed || mupdf_view_->zoom_mode() != PdfZoomMode::Custom) {
-        zoom_factor_ = target_zoom;
-        mupdf_view_->set_zoom_factor(zoom_factor_);
-    }
-
-    if (user_initiated || zoom_changed || center_changed) {
-        last_content_center_ = center;
-        mupdf_view_->apply_live_content_frame(
-            target_zoom, center, ref_page_a, ref_page_b, ref_weight);
-    }
+    last_content_center_ = center;
+    mupdf_view_->apply_content_center(center, ref_page_a, ref_page_b, ref_weight);
     update_zoom_label();
 #elif defined(MOUSE_HAS_QT_PDF)
     if (pdf_doc_ == nullptr || pdf_view_ == nullptr || !doc_ready_) {
@@ -2337,32 +2379,11 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
     }
 
     const int zero_page = std::clamp(current_page_ - 1, 0, std::max(0, page_count_ - 1));
-    const QSizeF page_pt = pdf_doc_->pagePointSize(zero_page);
-    if (!page_pt.isValid() || page_pt.width() <= 1.0) {
-        pdf_view_->setZoomMode(QPdfView::ZoomMode::FitToWidth);
-        update_zoom_label();
-        return;
-    }
-
     const ContentBounds bounds = effective_content_bounds(zero_page);
-    const int avail_w = std::max(120, pdf_view_->viewport()->width() - 24);
-    const QScreen* screen = QGuiApplication::primaryScreen();
-    const double dpi_x = screen ? std::max<double>(72.0, screen->logicalDotsPerInch()) : 96.0;
-    const double page_w_at_1 = page_pt.width() * (dpi_x / 72.0);
-    const double span = std::clamp(bounds.right_frac - bounds.left_frac, 0.35, 1.0);
-    const double target_zoom = std::clamp(static_cast<double>(avail_w) / (page_w_at_1 * span), 0.25, 4.0);
     const double center = 0.5 * (bounds.left_frac + bounds.right_frac);
-
-    const bool zoom_changed = std::abs(target_zoom - zoom_factor_) > 0.03;
     const bool center_changed = std::abs(center - last_content_center_) > 0.02;
 
-    if (user_initiated || zoom_changed || pdf_view_->zoomMode() != QPdfView::ZoomMode::Custom) {
-        zoom_factor_ = target_zoom;
-        pdf_view_->setZoomMode(QPdfView::ZoomMode::Custom);
-        pdf_view_->setZoomFactor(zoom_factor_);
-    }
-
-    if (user_initiated || zoom_changed || center_changed) {
+    if (user_initiated || center_changed) {
         last_content_center_ = center;
         QTimer::singleShot(0, this, [this, center]() {
             if (pdf_view_ == nullptr) {
@@ -2392,7 +2413,6 @@ void PdfViewerTab::apply_fit_content(bool user_initiated) {
     update_zoom_label();
 #endif
     if (user_initiated) {
-        emit zoom_state_changed(zoom_mode_, zoom_factor_);
         schedule_state_emit();
     }
 }
@@ -2531,7 +2551,7 @@ void PdfViewerTab::update_zoom_label() {
     }
     if (fit_content_btn_ != nullptr) {
         const QSignalBlocker b(fit_content_btn_);
-        fit_content_btn_->setChecked(zoom_mode_ == PdfZoomMode::FitContent);
+        fit_content_btn_->setChecked(content_centering_);
     }
     if (zoom_edit_ == nullptr || zoom_edit_->hasFocus()) {
         return;
@@ -2570,13 +2590,14 @@ void PdfViewerTab::update_tone_button() {
 void PdfViewerTab::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
-    if (zoom_mode_ == PdfZoomMode::FitContent && doc_ready_) {
-        apply_fit_content(false);
-    } else if (zoom_mode_ == PdfZoomMode::FitWidth && doc_ready_) {
+    if (content_centering_ && doc_ready_) {
+        apply_content_centering(false);
+    }
+    if (zoom_mode_ == PdfZoomMode::FitWidth && doc_ready_) {
         update_zoom_label();
     }
 #else
-    if (zoom_mode_ == PdfZoomMode::FitWidth || zoom_mode_ == PdfZoomMode::FitContent) {
+    if (zoom_mode_ == PdfZoomMode::FitWidth) {
         update_fallback_pixmap();
     }
 #endif
@@ -2585,10 +2606,10 @@ void PdfViewerTab::resizeEvent(QResizeEvent* event) {
 void PdfViewerTab::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_QT_PDF)
-    if (zoom_mode_ == PdfZoomMode::FitContent && doc_ready_) {
+    if (content_centering_ && doc_ready_) {
         QTimer::singleShot(0, this, [this]() {
-            if (doc_ready_ && isVisible() && zoom_mode_ == PdfZoomMode::FitContent) {
-                apply_fit_content(false);
+            if (doc_ready_ && isVisible() && content_centering_) {
+                apply_content_centering(false);
             }
         });
     }
@@ -2740,19 +2761,7 @@ void PdfViewerTab::update_fallback_pixmap() {
 
     const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
     QPixmap display;
-    if (zoom_mode_ == PdfZoomMode::FitContent) {
-        const ContentBounds bounds = compute_content_bounds(full_pixmap_.toImage());
-        QPixmap source = full_pixmap_;
-        if (bounds.valid) {
-            const int x0 = std::clamp(static_cast<int>(std::floor(bounds.left_frac * source.width())),
-                                      0, std::max(0, source.width() - 2));
-            const int cw = std::max(16, static_cast<int>(std::ceil((bounds.right_frac - bounds.left_frac) * source.width())));
-            source = source.copy(x0, 0, std::min(cw, source.width() - x0), source.height());
-        }
-        const int avail_w = std::max(120, scroll_area_->viewport()->width() - 28);
-        const int phys_w = static_cast<int>(avail_w * dpr);
-        display = source.scaledToWidth(phys_w, Qt::SmoothTransformation);
-    } else if (zoom_mode_ == PdfZoomMode::FitWidth) {
+    if (zoom_mode_ == PdfZoomMode::FitWidth) {
         const int avail_w = std::max(120, scroll_area_->viewport()->width() - 28);
         const int phys_w = static_cast<int>(avail_w * dpr);
         display = full_pixmap_.scaledToWidth(phys_w, Qt::SmoothTransformation);

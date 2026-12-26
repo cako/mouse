@@ -184,7 +184,7 @@ void load_bundled_fonts_once() {
     const bool dark = pal.color(QPalette::Window).lightness() < 128;
     ThemeTokens t = dark ? ThemeManager::default_dark_tokens() : ThemeManager::default_light_tokens();
     t.id = QStringLiteral("native");
-    t.name = QStringLiteral("Native OS");
+    t.name = QStringLiteral("System (OS Native)");
     t.is_dark = dark;
     t.bg_canvas = pal.color(QPalette::Window);
     t.bg_surface = pal.color(QPalette::Base);

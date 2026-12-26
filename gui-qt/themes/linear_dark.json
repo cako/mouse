@@ -1,6 +1,6 @@
 {
   "id": "linear_dark",
-  "name": "Linear (Dark)",
+  "name": "Default (Dark)",
   "is_dark": true,
   "colors": {
     "bg_canvas": "#09090B",
