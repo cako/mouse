@@ -1,5 +1,6 @@
 pub mod arxiv;
 pub mod bibtex;
+pub mod bibtex_import;
 pub mod citation_parser;
 pub mod config;
 pub mod crossref;

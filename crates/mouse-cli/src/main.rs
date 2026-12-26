@@ -287,6 +287,29 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
+    /// Import metadata-only documents (without existing PDFs) from a BibTeX (.bib) file
+    #[command(name = "import-bibtex")]
+    ImportBibtex {
+        /// Path to the .bib file
+        bib_file: PathBuf,
+
+        /// Import BibTeX groups as tags on each document
+        #[arg(long)]
+        groups_as_tags: bool,
+
+        /// Preview what would be imported without modifying the Mouse database
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit JSON-lines progress events (used by the desktop Activity drawer)
+        #[arg(long)]
+        progress_json: bool,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// Watch the configured Inbox folder and move/rename incoming papers into the library
     Watch {
         /// Run a single sweep of the Inbox folder and exit
@@ -1359,6 +1382,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     summary.embedded,
                     summary.duplicates,
                     summary.needs_review
+                );
+            }
+        }
+
+        Commands::ImportBibtex {
+            bib_file,
+            groups_as_tags,
+            dry_run,
+            progress_json,
+            db,
+        } => {
+            if !dry_run {
+                mouse_core::load_config().ensure_dirs()?;
+            }
+            let database = open_db(db.as_deref())?;
+            let opts = import_pipeline::BibtexPipelineOptions {
+                groups_as_tags,
+                dry_run,
+                json_mode: progress_json,
+            };
+            let summary = import_pipeline::import_bibtex_file(&bib_file, &database, &opts)?;
+            if !progress_json {
+                let prefix = if dry_run { "Dry run" } else { "BibTeX import" };
+                println!(
+                    "\n{} {prefix} complete: {} scanned ({} skipped with PDF, {} missing file ref) → {} {}, {} duplicate, {} failed.",
+                    "✓".green().bold(),
+                    summary.scan_stats.total_in_file,
+                    summary.scan_stats.skipped_with_pdf,
+                    summary.scan_stats.missing_file_ref,
+                    summary.added,
+                    if dry_run { "would add" } else { "added" },
+                    summary.duplicates,
+                    summary.failed
                 );
             }
         }

@@ -652,6 +652,120 @@ pub async fn watch_inbox(
     Ok(())
 }
 
+/// Options controlling `import_bibtex_file`.
+pub struct BibtexPipelineOptions {
+    pub groups_as_tags: bool,
+    pub dry_run: bool,
+    pub json_mode: bool,
+}
+
+/// Summary returned from importing metadata-only entries from a BibTeX `.bib` file.
+#[derive(Debug, Default)]
+pub struct BibtexImportSummary {
+    pub scan_stats: mouse_core::bibtex_import::BibtexScanStats,
+    pub added: usize,
+    pub duplicates: usize,
+    pub failed: usize,
+}
+
+/// Imports metadata-only entries (those without an existing local PDF) from a `.bib` file into Mouse.
+pub fn import_bibtex_file(
+    bib_path: &Path,
+    database: &Database,
+    opts: &BibtexPipelineOptions,
+) -> Result<BibtexImportSummary, Box<dyn std::error::Error>> {
+    let expanded = expand_tilde(bib_path);
+    let read_opts = mouse_core::bibtex_import::BibtexImportOptions {
+        include_groups_as_tags: opts.groups_as_tags,
+    };
+    let (records, scan_stats) = mouse_core::bibtex_import::read_bibtex_file(&expanded, &read_opts)?;
+
+    let mut summary = BibtexImportSummary {
+        scan_stats,
+        ..Default::default()
+    };
+
+    if records.is_empty() {
+        return Ok(summary);
+    }
+
+    let existing_docs = database.get_all_documents().unwrap_or_default();
+
+    for rec in &records {
+        emit_event(
+            opts.json_mode,
+            &ProgressEvent {
+                stage: "queued".into(),
+                file: None,
+                dest: None,
+                doc_id: Some(rec.document.id.clone()),
+                title: Some(rec.document.title.clone()),
+                message: None,
+            },
+        );
+    }
+
+    for rec in records {
+        let doc = rec.document;
+        let is_dup = existing_docs
+            .iter()
+            .any(|existing| existing.id == doc.id || existing.is_same_article(&doc));
+
+        if is_dup {
+            summary.duplicates += 1;
+            emit_event(
+                opts.json_mode,
+                &ProgressEvent {
+                    stage: "duplicate".into(),
+                    file: None,
+                    dest: None,
+                    doc_id: Some(doc.id),
+                    title: Some(doc.title),
+                    message: Some("Already in Mouse library".into()),
+                },
+            );
+            continue;
+        }
+
+        if !opts.dry_run {
+            if let Err(e) = database.upsert_document(&doc) {
+                summary.failed += 1;
+                emit_event(
+                    opts.json_mode,
+                    &ProgressEvent {
+                        stage: "needs_review".into(),
+                        file: None,
+                        dest: None,
+                        doc_id: Some(doc.id),
+                        title: Some(doc.title),
+                        message: Some(format!("Failed to save document: {e}")),
+                    },
+                );
+                continue;
+            }
+        }
+
+        summary.added += 1;
+        emit_event(
+            opts.json_mode,
+            &ProgressEvent {
+                stage: "enriched".into(),
+                file: None,
+                dest: None,
+                doc_id: Some(doc.id),
+                title: Some(doc.title),
+                message: Some(if opts.dry_run {
+                    "Would import metadata-only entry".into()
+                } else {
+                    "Imported metadata-only entry".into()
+                }),
+            },
+        );
+    }
+
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
