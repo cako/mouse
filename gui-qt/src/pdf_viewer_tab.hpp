@@ -19,6 +19,7 @@
 
 class QAction;
 class QEvent;
+class QFileSystemWatcher;
 class QFont;
 class QImage;
 class QLabel;
@@ -65,6 +66,8 @@ public:
     [[nodiscard]] const QString& doc_id() const noexcept { return doc_id_; }
     [[nodiscard]] const QString& title() const noexcept { return title_; }
     [[nodiscard]] const QString& file_path() const noexcept { return file_path_; }
+    [[nodiscard]] bool is_document_ready() const noexcept { return doc_ready_; }
+    [[nodiscard]] bool auto_reload() const noexcept { return auto_reload_enabled_; }
     [[nodiscard]] bool is_find_bar_visible() const noexcept;
     [[nodiscard]] bool is_outline_visible() const noexcept { return outline_visible_; }
     [[nodiscard]] bool has_text_selection() const noexcept;
@@ -83,6 +86,9 @@ public:
         double center_frac = 0.5;
         bool valid = false;
     };
+
+    [[nodiscard]] static QString standalone_doc_id(const QString& file_path);
+    [[nodiscard]] static bool is_standalone_doc_id(const QString& doc_id);
 
     [[nodiscard]] static ContentBounds compute_content_bounds(const QImage& img);
     [[nodiscard]] static ContentFitTarget interpolate_content_fit(
@@ -121,6 +127,8 @@ public:
     void set_color_mode(PdfColorMode mode);
     void set_outline_visible(bool visible);
     void toggle_outline();
+    void reload_document(bool manual = true);
+    void set_auto_reload(bool enabled);
     void apply_ui_font(const QFont& base_font);
 
 signals:
@@ -154,6 +162,11 @@ private:
     void find_next();
     void find_prev();
     void update_find_status();
+    void rearm_file_watcher();
+    void record_file_signature();
+    [[nodiscard]] bool file_signature_changed() const;
+    void on_watched_path_changed(const QString& path, bool from_directory);
+    void start_reload(bool manual);
 
     QString doc_id_;
     QString title_;
@@ -173,7 +186,11 @@ private:
     QToolButton* columns_btn_ = nullptr;
     QToolButton* tone_btn_ = nullptr;
     QToolButton* find_btn_ = nullptr;
+    QToolButton* watch_btn_ = nullptr;
+    QToolButton* reload_btn_ = nullptr;
     QToolButton* open_external_btn_ = nullptr;
+    QScrollArea* toolbar_scroll_ = nullptr;
+    QWidget* toolbar_ = nullptr;
 
     QWidget* find_bar_ = nullptr;
     QLineEdit* find_edit_ = nullptr;
@@ -184,6 +201,14 @@ private:
     QPushButton* find_close_btn_ = nullptr;
     QTimer* find_timer_ = nullptr;
     QTimer* save_state_timer_ = nullptr;
+    QFileSystemWatcher* file_watcher_ = nullptr;
+    QTimer* reload_debounce_timer_ = nullptr;
+    bool auto_reload_enabled_ = false;
+    bool reload_manual_pending_ = false;
+    bool reload_in_flight_ = false;
+    int reload_retry_count_ = 0;
+    qint64 last_file_size_ = -1;
+    qint64 last_file_mtime_ms_ = -1;
 
     int page_count_ = 1;
     int current_page_ = 1;
@@ -228,6 +253,7 @@ private:
     QString last_completed_query_;
     bool search_in_flight_ = false;
     std::shared_ptr<std::atomic<uint64_t>> bounds_probe_generation_;
+    std::shared_ptr<std::atomic<uint64_t>> reload_generation_;
     bool bounds_probe_in_flight_ = false;
     int pending_probe_page_a_ = -1;
     int pending_probe_page_b_ = -1;

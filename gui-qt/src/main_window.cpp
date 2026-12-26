@@ -1348,6 +1348,14 @@ void MainWindow::setup_ui() {
 void MainWindow::setup_menu_bar() {
     file_menu_ = menuBar()->addMenu(QStringLiteral("&File"));
 
+    QAction* open_file_act = file_menu_->addAction(QStringLiteral("Open File..."));
+    open_file_act->setShortcut(QKeySequence(QStringLiteral("Ctrl+O")));
+    open_file_act->setToolTip(
+        QStringLiteral("Open a PDF/DjVu directly without copying it into your library (auto-reloads on save)"));
+    connect(open_file_act, &QAction::triggered, this, &MainWindow::open_file_dialog);
+
+    file_menu_->addSeparator();
+
     QAction* import_pdfs_act = file_menu_->addAction(QStringLiteral("Import File(s)..."));
     import_pdfs_act->setToolTip(QStringLiteral("Copy selected PDF/DjVu files into your library"));
     connect(import_pdfs_act, &QAction::triggered, this, &MainWindow::import_pdfs_dialog);
@@ -1480,7 +1488,15 @@ void MainWindow::setup_menu_bar() {
     QAction* reload_act = library_menu_->addAction(QStringLiteral("Reload Database"));
     reload_act->setShortcuts(
         {QKeySequence(QStringLiteral("Ctrl+R")), QKeySequence(Qt::Key_F5)});
-    connect(reload_act, &QAction::triggered, this, &MainWindow::reload_database);
+    connect(reload_act, &QAction::triggered, this, [this]() {
+        if (workspace_tabs_ != nullptr) {
+            if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
+                pdf_tab->reload_document(true);
+                return;
+            }
+        }
+        reload_database();
+    });
 
     settings_menu_ = menuBar()->addMenu(QStringLiteral("&Settings"));
 
@@ -1651,7 +1667,11 @@ void MainWindow::update_window_controls() {
 }
 
 void MainWindow::toggle_maximize() {
-    if (isMaximized() || isFullScreen()) {
+    const bool currently_maximized =
+        isMaximized() ||
+        (windowHandle() != nullptr &&
+         windowHandle()->windowStates().testFlag(Qt::WindowMaximized));
+    if (currently_maximized || isFullScreen()) {
         showNormal();
     } else {
         showMaximized();
@@ -2692,12 +2712,52 @@ void MainWindow::dropEvent(QDropEvent* event) {
             }
         }
     }
-    if (!paths.isEmpty() && import_activity_ != nullptr) {
-        import_activity_->import_paths(paths, /*move_files=*/false);
-        event->acceptProposedAction();
-        return;
+    if (!paths.isEmpty()) {
+        const bool shift_held = (event->modifiers() & Qt::ShiftModifier) != 0;
+        if (shift_held) {
+            bool opened_any = false;
+            for (const QString& local : paths) {
+                const QFileInfo fi(local);
+                if (fi.isFile()) {
+                    open_standalone_file(local, !opened_any);
+                    opened_any = true;
+                }
+            }
+            if (opened_any) {
+                event->acceptProposedAction();
+                return;
+            }
+        }
+        if (import_activity_ != nullptr) {
+            import_activity_->import_paths(paths, /*move_files=*/false);
+            event->acceptProposedAction();
+            return;
+        }
     }
     QMainWindow::dropEvent(event);
+}
+
+void MainWindow::open_file_dialog() {
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this, QStringLiteral("Open File (Without Importing)"), QString(),
+        QStringLiteral("Documents (*.pdf *.djvu *.djv);;All Files (*)"));
+    for (int i = 0; i < files.size(); ++i) {
+        open_standalone_file(files.at(i), /*switch_to_tab=*/(i == 0));
+    }
+}
+
+void MainWindow::open_standalone_file(const QString& file_path, bool switch_to_tab) {
+    const QString expanded = expand_home_path(file_path);
+    const QFileInfo fi(expanded);
+    if (!fi.exists() || !fi.isFile()) {
+        statusBar()->showMessage(QStringLiteral("File not found: %1").arg(expanded), 5000);
+        return;
+    }
+    const QString doc_id = PdfViewerTab::standalone_doc_id(expanded);
+    const QString canonical =
+        fi.canonicalFilePath().isEmpty() ? fi.absoluteFilePath() : fi.canonicalFilePath();
+    const QString tab_title = fi.fileName().isEmpty() ? canonical : fi.fileName();
+    create_or_focus_pdf_tab(doc_id, tab_title, canonical, switch_to_tab);
 }
 
 void MainWindow::import_pdfs_dialog() {
@@ -3377,16 +3437,22 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress)) {
         auto* w = static_cast<QWidget*>(watched);
         QWidget* win = w->window();
+        // Never hijack clicks/hovers on the frameless window control buttons (min/max/close).
+        const QWidget* corner =
+            (menuBar() != nullptr) ? menuBar()->cornerWidget(Qt::TopRightCorner) : nullptr;
+        const bool on_window_controls =
+            (corner != nullptr && (w == corner || corner->isAncestorOf(w)));
         // Only handle edge resize for MainWindow itself; frameless QDialogs manage their own
         // drag/resize via make_dialog_title_bar() in theme.cpp.
-        if (win == this && !win->isMaximized() && !win->isFullScreen()) {
+        if (win == this && !on_window_controls && !win->isMaximized() && !win->isFullScreen()) {
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
             const QPoint win_pos = w->mapTo(win, mouse_ev->position().toPoint());
             constexpr int kBorder = 6;
+            constexpr int kTopBorder = 3;
             Qt::Edges edges;
             if (win_pos.x() <= kBorder) edges |= Qt::LeftEdge;
             if (win_pos.x() >= win->width() - kBorder) edges |= Qt::RightEdge;
-            if (win_pos.y() <= kBorder) edges |= Qt::TopEdge;
+            if (win_pos.y() <= kTopBorder) edges |= Qt::TopEdge;
             if (win_pos.y() >= win->height() - kBorder) edges |= Qt::BottomEdge;
 
             if (event->type() == QEvent::MouseButtonPress) {
@@ -3443,19 +3509,6 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         } else if (event->type() == QEvent::MouseButtonPress) {
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
             if (mouse_ev->button() == Qt::LeftButton) {
-                if (!isMaximized() && !isFullScreen()) {
-                    constexpr int kBorder = 5;
-                    const QPoint win_pos = menuBar()->mapTo(this, mouse_ev->position().toPoint());
-                    Qt::Edges edges;
-                    if (win_pos.x() <= kBorder) edges |= Qt::LeftEdge;
-                    if (win_pos.x() >= width() - kBorder) edges |= Qt::RightEdge;
-                    if (win_pos.y() <= kBorder) edges |= Qt::TopEdge;
-                    if (edges != Qt::Edges{} && windowHandle() != nullptr) {
-                        title_drag_pending_ = false;
-                        windowHandle()->startSystemResize(edges);
-                        return true;
-                    }
-                }
                 if (menuBar()->actionAt(mouse_ev->position().toPoint()) == nullptr) {
                     title_drag_pending_ = true;
                     title_drag_press_pos_ = mouse_ev->globalPosition().toPoint();
@@ -3463,26 +3516,6 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             }
         } else if (event->type() == QEvent::MouseMove) {
             const auto* mouse_ev = static_cast<const QMouseEvent*>(event);
-            if (!title_drag_pending_ && !isMaximized() && !isFullScreen()) {
-                constexpr int kBorder = 5;
-                const QPoint win_pos = menuBar()->mapTo(this, mouse_ev->position().toPoint());
-                const bool left = win_pos.x() <= kBorder;
-                const bool right = win_pos.x() >= width() - kBorder;
-                const bool top = win_pos.y() <= kBorder;
-                if (left && top) {
-                    menuBar()->setCursor(Qt::SizeFDiagCursor);
-                } else if (right && top) {
-                    menuBar()->setCursor(Qt::SizeBDiagCursor);
-                } else if (left || right) {
-                    menuBar()->setCursor(Qt::SizeHorCursor);
-                } else if (top) {
-                    menuBar()->setCursor(Qt::SizeVerCursor);
-                } else {
-                    menuBar()->unsetCursor();
-                }
-            } else if (!title_drag_pending_) {
-                menuBar()->unsetCursor();
-            }
             if (title_drag_pending_) {
                 if ((mouse_ev->buttons() & Qt::LeftButton) == 0) {
                     title_drag_pending_ = false;

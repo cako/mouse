@@ -1237,6 +1237,62 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
+    // Standalone file doc_id helpers and live auto-reload behavior.
+    {
+        TempDir watch_dir;
+        const auto watched_pdf = watch_dir.path / "draft.pdf";
+        write_minimal_pdf(watched_pdf, "Draft version 1");
+        const QString qpath = QString::fromStdString(watched_pdf.string());
+        const QString standalone_id = mouse::PdfViewerTab::standalone_doc_id(qpath);
+        MOUSE_REQUIRE(mouse::PdfViewerTab::is_standalone_doc_id(standalone_id));
+        MOUSE_REQUIRE(!mouse::PdfViewerTab::is_standalone_doc_id(QStringLiteral("doc-123")));
+
+        // Library tab defaults to auto-reload OFF; standalone tab defaults to ON.
+        {
+            mouse::PdfViewerTab lib_tab(QStringLiteral("doc-123"), QStringLiteral("Lib"), qpath);
+            MOUSE_REQUIRE(!lib_tab.auto_reload());
+            lib_tab.set_auto_reload(true);
+            MOUSE_REQUIRE(lib_tab.auto_reload());
+            lib_tab.set_auto_reload(false);
+            MOUSE_REQUIRE(!lib_tab.auto_reload());
+        }
+
+        mouse::PdfViewerTab live_tab(standalone_id, QStringLiteral("draft.pdf"), qpath);
+        MOUSE_REQUIRE(live_tab.auto_reload());
+        MOUSE_REQUIRE(live_tab.is_document_ready());
+
+        QString last_status;
+        QObject::connect(&live_tab, &mouse::PdfViewerTab::status_message, &live_tab,
+                         [&last_status](const QString& msg) { last_status = msg; });
+
+        // 1. Atomic rename replacement (simulating pdflatex/latexmk) triggers auto-reload.
+        const auto tmp_pdf = watch_dir.path / "draft.tmp.pdf";
+        write_minimal_pdf(tmp_pdf, "Draft version 2 with updated text content");
+        std::filesystem::rename(tmp_pdf, watched_pdf);
+
+        QElapsedTimer wait;
+        wait.start();
+        while (wait.elapsed() < 3000 && !last_status.startsWith(QLatin1String("Reloaded "))) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 25);
+        }
+        MOUSE_REQUIRE(last_status.startsWith(QLatin1String("Reloaded ")));
+        MOUSE_REQUIRE(live_tab.is_document_ready());
+
+        // 2. Manual reload on a corrupt/truncated file keeps the document ready and reports error.
+        last_status.clear();
+        {
+            std::ofstream bad(watched_pdf, std::ios::binary | std::ios::trunc);
+            bad << "not a valid pdf";
+        }
+        live_tab.reload_document(true);
+        wait.restart();
+        while (wait.elapsed() < 3000 && !last_status.startsWith(QLatin1String("Reload failed:"))) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 25);
+        }
+        MOUSE_REQUIRE(last_status.startsWith(QLatin1String("Reload failed:")));
+        MOUSE_REQUIRE(live_tab.is_document_ready());
+    }
+
     std::cout << "All mouse_qt_pdf_viewer_tests passed.\n";
     return 0;
 }

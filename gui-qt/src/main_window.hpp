@@ -69,6 +69,7 @@ public:
 
     void open_onboarding_dialog();
     void apply_target_screen();
+    void open_standalone_file(const QString& file_path, bool switch_to_tab = true);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -87,6 +88,7 @@ protected:
 
 private slots:
     void run_query(bool immediate_sync = false);
+    void open_file_dialog();
     void import_pdfs_dialog();
     void import_folder_dialog();
     void import_bibtex_dialog();

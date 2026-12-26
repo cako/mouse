@@ -12,10 +12,12 @@
 #include <QAbstractSpinBox>
 #include <QAction>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
@@ -134,6 +136,56 @@ void append_outline_items(QStandardItem* parent, const std::vector<PdfOutlineNod
         parent->appendRow(item);
     }
 }
+
+class AsyncDocumentOpenTask final : public QRunnable {
+public:
+    AsyncDocumentOpenTask(QPointer<PdfViewerTab> owner,
+                          QString path,
+                          std::shared_ptr<std::atomic<uint64_t>> gen_counter,
+                          uint64_t gen,
+                          std::function<void(uint64_t, std::shared_ptr<DocumentBackend>, QString)> on_done)
+        : owner_(std::move(owner)),
+          path_(std::move(path)),
+          gen_counter_(std::move(gen_counter)),
+          gen_(gen),
+          on_done_(std::move(on_done)) {
+        setAutoDelete(true);
+    }
+
+    void run() override {
+        if (!gen_counter_ || gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        }
+        QString err;
+        std::shared_ptr<DocumentBackend> doc = open_document_backend(path_, &err);
+        if (gen_counter_->load(std::memory_order_relaxed) != gen_) {
+            return;
+        }
+        auto* app = QCoreApplication::instance();
+        if (app == nullptr) {
+            return;
+        }
+        QPointer<PdfViewerTab> target = owner_;
+        auto cb = std::move(on_done_);
+        const uint64_t g = gen_;
+        // Post via QCoreApplication so `target` is only checked/dereferenced on the GUI thread.
+        QMetaObject::invokeMethod(
+            app,
+            [target, g, doc = std::move(doc), err = std::move(err), cb = std::move(cb)]() mutable {
+                if (!target.isNull() && cb) {
+                    cb(g, std::move(doc), std::move(err));
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+private:
+    QPointer<PdfViewerTab> owner_;
+    QString path_;
+    std::shared_ptr<std::atomic<uint64_t>> gen_counter_;
+    uint64_t gen_ = 0;
+    std::function<void(uint64_t, std::shared_ptr<DocumentBackend>, QString)> on_done_;
+};
 
 class AsyncPdfSearchTask final : public QRunnable {
 public:
@@ -494,10 +546,20 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
-    auto* toolbar = new QFrame(this);
-    toolbar->setObjectName(QStringLiteral("pdfToolbar"));
-    setup_toolbar(toolbar);
-    layout->addWidget(toolbar);
+    toolbar_ = new QFrame(this);
+    toolbar_->setObjectName(QStringLiteral("pdfToolbar"));
+    setup_toolbar(toolbar_);
+
+    toolbar_scroll_ = new QScrollArea(this);
+    toolbar_scroll_->setFrameShape(QFrame::NoFrame);
+    toolbar_scroll_->setWidgetResizable(true);
+    toolbar_scroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    toolbar_scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    toolbar_scroll_->setMinimumWidth(0);
+    toolbar_scroll_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    toolbar_scroll_->setWidget(toolbar_);
+    toolbar_scroll_->setFixedHeight(toolbar_->sizeHint().height());
+    layout->addWidget(toolbar_scroll_);
 
     find_bar_ = new QFrame(this);
     find_bar_->setObjectName(QStringLiteral("pdfFindBar"));
@@ -517,9 +579,34 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
         emit reading_state_changed(doc_id_, reading_state());
     });
 
+    auto_reload_enabled_ = is_standalone_doc_id(doc_id_);
+    if (watch_btn_ != nullptr) {
+        QSignalBlocker block(watch_btn_);
+        watch_btn_->setChecked(auto_reload_enabled_);
+    }
+
+    reload_debounce_timer_ = new QTimer(this);
+    reload_debounce_timer_->setSingleShot(true);
+    reload_debounce_timer_->setInterval(250);
+    connect(reload_debounce_timer_, &QTimer::timeout, this, [this]() {
+        const bool manual = reload_manual_pending_;
+        reload_manual_pending_ = false;
+        start_reload(manual);
+    });
+
+    file_watcher_ = new QFileSystemWatcher(this);
+    connect(file_watcher_, &QFileSystemWatcher::fileChanged, this,
+            [this](const QString& path) { on_watched_path_changed(path, false); });
+    connect(file_watcher_, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString& path) { on_watched_path_changed(path, true); });
+    if (auto_reload_enabled_) {
+        rearm_file_watcher();
+    }
+
 #ifdef MOUSE_HAS_MUPDF
     search_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
     bounds_probe_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
+    reload_generation_ = std::make_shared<std::atomic<uint64_t>>(0);
 
     mupdf_view_ = new MuPdfView(this);
     mupdf_view_->set_color_mode(resolve_pdf_color_mode(color_mode_));
@@ -605,6 +692,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
     mupdf_doc_ = open_document_backend(resolved_path_, &open_err);
     if (mupdf_doc_) {
         doc_ready_ = true;
+        record_file_signature();
         page_count_ = std::max(1, mupdf_doc_->page_count());
         current_page_ = std::clamp(pending_initial_state_.page, 1, page_count_);
         zoom_mode_ = pending_initial_state_.zoom_mode;
@@ -958,12 +1046,21 @@ PdfViewerTab::~PdfViewerTab() {
     if (save_state_timer_ != nullptr) {
         save_state_timer_->stop();
     }
+    if (reload_debounce_timer_ != nullptr) {
+        reload_debounce_timer_->stop();
+    }
+    if (file_watcher_ != nullptr) {
+        disconnect(file_watcher_, nullptr, this, nullptr);
+    }
 #ifdef MOUSE_HAS_MUPDF
     if (search_generation_) {
         search_generation_->fetch_add(1, std::memory_order_relaxed);
     }
     if (bounds_probe_generation_) {
         bounds_probe_generation_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (reload_generation_) {
+        reload_generation_->fetch_add(1, std::memory_order_relaxed);
     }
     if (outline_view_ != nullptr) {
         disconnect(outline_view_, nullptr, this, nullptr);
@@ -1233,6 +1330,16 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     configure_tool_btn(find_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
     find_btn_->setToolTip(QStringLiteral("Find in PDF (Ctrl+F)"));
 
+    watch_btn_ = new QToolButton(parent_bar);
+    watch_btn_->setText(QStringLiteral("Watch"));
+    configure_tool_btn(watch_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon, true);
+    watch_btn_->setToolTip(
+        QStringLiteral("Auto-reload when this file changes on disk (great for LaTeX)"));
+
+    reload_btn_ = new QToolButton(parent_bar);
+    configure_tool_btn(reload_btn_, "pdfToolbarBtn", Qt::ToolButtonIconOnly);
+    reload_btn_->setToolTip(QStringLiteral("Reload PDF from disk (Ctrl+R / F5)"));
+
     open_external_btn_ = new QToolButton(parent_bar);
     open_external_btn_->setText(QStringLiteral("External"));
     configure_tool_btn(open_external_btn_, "pdfToolbarBtn", Qt::ToolButtonTextBesideIcon);
@@ -1246,6 +1353,8 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
     row->addWidget(tone_btn_);
     row->addWidget(find_btn_);
     row->addWidget(make_divider());
+    row->addWidget(watch_btn_);
+    row->addWidget(reload_btn_);
     row->addWidget(open_external_btn_);
 
     connect(outline_btn_, &QToolButton::clicked, this, [this](bool checked) {
@@ -1294,6 +1403,10 @@ void PdfViewerTab::setup_toolbar(QWidget* parent_bar) {
         emit color_mode_changed(next);
     });
     connect(find_btn_, &QToolButton::clicked, this, &PdfViewerTab::open_find_bar);
+    connect(watch_btn_, &QToolButton::clicked, this, [this](bool checked) {
+        set_auto_reload(checked);
+    });
+    connect(reload_btn_, &QToolButton::clicked, this, [this]() { reload_document(true); });
     connect(open_external_btn_, &QToolButton::clicked, this, [this]() {
         emit open_external_requested(file_path_);
     });
@@ -1375,6 +1488,12 @@ void PdfViewerTab::refresh_icons() {
     }
     if (find_btn_ != nullptr) {
         find_btn_->setIcon(icon(IconId::Search, t.text_secondary, 14));
+    }
+    if (watch_btn_ != nullptr) {
+        watch_btn_->setIcon(icon(IconId::Refresh, t.text_secondary, 14));
+    }
+    if (reload_btn_ != nullptr) {
+        reload_btn_->setIcon(icon(IconId::Refresh, t.text_secondary, 14));
     }
     if (open_external_btn_ != nullptr) {
         open_external_btn_->setIcon(icon(IconId::ExternalLink, t.text_secondary, 14));
@@ -2830,6 +2949,12 @@ void PdfViewerTab::apply_ui_font(const QFont& base_font) {
     }
 #endif
     refresh_icons();
+    if (toolbar_ != nullptr && toolbar_scroll_ != nullptr) {
+        if (toolbar_->layout() != nullptr) {
+            toolbar_->layout()->activate();
+        }
+        toolbar_scroll_->setFixedHeight(toolbar_->sizeHint().height());
+    }
 }
 
 void PdfViewerTab::update_nav_state() {
@@ -3163,5 +3288,284 @@ void PdfViewerTab::cancel_processes(bool deleting) {
     stop_proc(text_proc_);
 }
 #endif
+
+QString PdfViewerTab::standalone_doc_id(const QString& file_path) {
+    const QString expanded = expand_home_path(file_path);
+    const QFileInfo fi(expanded);
+    QString canonical = fi.canonicalFilePath();
+    if (canonical.isEmpty()) {
+        canonical = fi.absoluteFilePath();
+    }
+    return QStringLiteral("file:") + canonical;
+}
+
+bool PdfViewerTab::is_standalone_doc_id(const QString& doc_id) {
+    return doc_id.startsWith(QLatin1String("file:"));
+}
+
+void PdfViewerTab::set_auto_reload(bool enabled) {
+    if (auto_reload_enabled_ == enabled) {
+        return;
+    }
+    auto_reload_enabled_ = enabled;
+    if (watch_btn_ != nullptr) {
+        QSignalBlocker block(watch_btn_);
+        watch_btn_->setChecked(enabled);
+    }
+    if (enabled) {
+        record_file_signature();
+        rearm_file_watcher();
+        emit status_message(QStringLiteral("Watching %1 for changes")
+                                .arg(QFileInfo(resolved_path_).fileName()));
+    } else {
+        if (reload_debounce_timer_ != nullptr) {
+            reload_debounce_timer_->stop();
+        }
+        if (file_watcher_ != nullptr) {
+            const QStringList paths = file_watcher_->files() + file_watcher_->directories();
+            if (!paths.isEmpty()) {
+                file_watcher_->removePaths(paths);
+            }
+        }
+        emit status_message(QStringLiteral("Stopped watching %1")
+                                .arg(QFileInfo(resolved_path_).fileName()));
+    }
+}
+
+void PdfViewerTab::reload_document(bool manual) {
+    reload_retry_count_ = 0;
+    if (manual) {
+        if (reload_debounce_timer_ != nullptr) {
+            reload_debounce_timer_->stop();
+        }
+        reload_manual_pending_ = false;
+        start_reload(true);
+    } else {
+        reload_manual_pending_ = false;
+        if (reload_debounce_timer_ != nullptr) {
+            reload_debounce_timer_->start(250);
+        }
+    }
+}
+
+void PdfViewerTab::rearm_file_watcher() {
+    if (file_watcher_ == nullptr || resolved_path_.isEmpty()) {
+        return;
+    }
+    const QStringList existing = file_watcher_->files() + file_watcher_->directories();
+    if (!existing.isEmpty()) {
+        file_watcher_->removePaths(existing);
+    }
+    const QFileInfo fi(resolved_path_);
+    const QString parent_dir = fi.absolutePath();
+    if (!parent_dir.isEmpty() && QFileInfo::exists(parent_dir)) {
+        file_watcher_->addPath(parent_dir);
+    }
+    if (fi.exists()) {
+        file_watcher_->addPath(fi.absoluteFilePath());
+    }
+}
+
+void PdfViewerTab::record_file_signature() {
+    const QFileInfo fi(resolved_path_);
+    if (fi.exists()) {
+        last_file_size_ = fi.size();
+        last_file_mtime_ms_ = fi.lastModified().toMSecsSinceEpoch();
+    } else {
+        last_file_size_ = -1;
+        last_file_mtime_ms_ = -1;
+    }
+}
+
+bool PdfViewerTab::file_signature_changed() const {
+    const QFileInfo fi(resolved_path_);
+    if (!fi.exists()) {
+        return false;
+    }
+    return fi.size() != last_file_size_ ||
+           fi.lastModified().toMSecsSinceEpoch() != last_file_mtime_ms_;
+}
+
+void PdfViewerTab::on_watched_path_changed(const QString& /*path*/, bool from_directory) {
+    if (!auto_reload_enabled_) {
+        return;
+    }
+    // Always re-arm because LaTeX atomic renames replace the watched inode.
+    rearm_file_watcher();
+    // Ignore unrelated .aux/.log/.toc writes in the same directory.
+    if (from_directory && !file_signature_changed()) {
+        return;
+    }
+    reload_retry_count_ = 0;
+    reload_manual_pending_ = false;
+    if (reload_debounce_timer_ != nullptr) {
+        reload_debounce_timer_->start(250);
+    }
+}
+
+void PdfViewerTab::start_reload(bool manual) {
+    if (resolved_path_.isEmpty()) {
+        return;
+    }
+    const QFileInfo fi(resolved_path_);
+    if (!fi.exists()) {
+        if (!manual && reload_retry_count_ < 4) {
+            ++reload_retry_count_;
+            if (reload_debounce_timer_ != nullptr) {
+                reload_debounce_timer_->start(300);
+            }
+            return;
+        }
+        emit status_message(QStringLiteral("File missing: %1").arg(resolved_path_));
+        return;
+    }
+
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ == nullptr || !reload_generation_) {
+        return;
+    }
+    const uint64_t gen = reload_generation_->fetch_add(1, std::memory_order_relaxed) + 1;
+    reload_in_flight_ = true;
+    const QString path = resolved_path_;
+    auto* task = new AsyncDocumentOpenTask(
+        QPointer<PdfViewerTab>(this),
+        path,
+        reload_generation_,
+        gen,
+        [this, manual](uint64_t done_gen, std::shared_ptr<DocumentBackend> new_doc, QString err) {
+            if (!reload_generation_ ||
+                reload_generation_->load(std::memory_order_relaxed) != done_gen) {
+                return;
+            }
+            reload_in_flight_ = false;
+            if (!new_doc) {
+                if (!manual && reload_retry_count_ < 4) {
+                    ++reload_retry_count_;
+                    if (reload_debounce_timer_ != nullptr) {
+                        reload_debounce_timer_->start(300);
+                    }
+                    return;
+                }
+                const QString msg = err.isEmpty()
+                                        ? QStringLiteral("Reload failed: %1")
+                                              .arg(QFileInfo(resolved_path_).fileName())
+                                        : QStringLiteral("Reload failed: %1").arg(err);
+                emit status_message(msg);
+                return;
+            }
+
+            reload_retry_count_ = 0;
+
+            // Cancel any stale search / bounds-probe work against the old document.
+            if (search_generation_) {
+                search_generation_->fetch_add(1, std::memory_order_relaxed);
+            }
+            if (bounds_probe_generation_) {
+                bounds_probe_generation_->fetch_add(1, std::memory_order_relaxed);
+            }
+            search_in_flight_ = false;
+            bounds_probe_in_flight_ = false;
+            pending_probe_page_a_ = -1;
+            pending_probe_page_b_ = -1;
+            content_bounds_cache_.clear();
+            search_hits_.clear();
+            search_result_idx_ = -1;
+            last_completed_query_.clear();
+
+            const std::optional<MuPdfView::ScrollAnchor> anchor = mupdf_view_->scroll_anchor();
+            const PdfZoomMode saved_zoom_mode = zoom_mode_;
+            const double saved_zoom_factor = zoom_factor_;
+            const bool saved_column_mode = column_mode_;
+            const bool saved_content_centering = content_centering_;
+
+            mupdf_doc_ = std::move(new_doc);
+            doc_ready_ = true;
+            record_file_signature();
+            page_count_ = std::max(1, mupdf_doc_->page_count());
+
+            mupdf_view_->set_document(mupdf_doc_);
+            mupdf_view_->set_column_context_visible(saved_content_centering);
+            if (saved_zoom_mode == PdfZoomMode::Custom) {
+                mupdf_view_->set_zoom_factor(saved_zoom_factor);
+            } else {
+                mupdf_view_->set_zoom_mode(PdfZoomMode::FitWidth);
+            }
+            mupdf_view_->set_column_mode(saved_column_mode);
+
+            if (anchor.has_value()) {
+                const int clamped_page = std::clamp(anchor->page, 0, page_count_ - 1);
+                mupdf_view_->restore_scroll_anchor(clamped_page, anchor->y_frac, anchor->x_frac);
+                current_page_ = clamped_page + 1;
+            } else {
+                current_page_ = std::clamp(current_page_, 1, page_count_);
+            }
+
+            populate_outline();
+            update_nav_state();
+            update_zoom_label();
+
+            if (saved_content_centering && !saved_column_mode) {
+                apply_content_centering(false);
+            }
+            if (is_find_bar_visible() && find_edit_ != nullptr &&
+                !find_edit_->text().trimmed().isEmpty()) {
+                run_find();
+            }
+            if (auto_reload_enabled_) {
+                rearm_file_watcher();
+            }
+            emit status_message(QStringLiteral("Reloaded %1")
+                                    .arg(QFileInfo(resolved_path_).fileName()));
+        });
+    QThreadPool::globalInstance()->start(task);
+#elif defined(MOUSE_HAS_QT_PDF)
+    if (pdf_doc_ == nullptr || pdf_view_ == nullptr) {
+        return;
+    }
+    const int saved_page = std::max(0, current_page_ - 1);
+    const int saved_v =
+        pdf_view_->verticalScrollBar() != nullptr ? pdf_view_->verticalScrollBar()->value() : 0;
+    const QPdfDocument::Error err = pdf_doc_->load(resolved_path_);
+    if (err != QPdfDocument::Error::None) {
+        if (!manual && reload_retry_count_ < 4) {
+            ++reload_retry_count_;
+            if (reload_debounce_timer_ != nullptr) {
+                reload_debounce_timer_->start(300);
+            }
+            return;
+        }
+        emit status_message(QStringLiteral("Reload failed: %1")
+                                .arg(QFileInfo(resolved_path_).fileName()));
+        return;
+    }
+    reload_retry_count_ = 0;
+    record_file_signature();
+    content_bounds_cache_.clear();
+    page_count_ = std::max(1, pdf_doc_->pageCount());
+    const int clamped_page = std::clamp(saved_page, 0, page_count_ - 1);
+    current_page_ = clamped_page + 1;
+    if (auto* nav = pdf_view_->pageNavigator()) {
+        nav->jump(clamped_page, {});
+    }
+    if (pdf_view_->verticalScrollBar() != nullptr) {
+        pdf_view_->verticalScrollBar()->setValue(saved_v);
+    }
+    update_nav_state();
+    if (auto_reload_enabled_) {
+        rearm_file_watcher();
+    }
+    emit status_message(QStringLiteral("Reloaded %1")
+                            .arg(QFileInfo(resolved_path_).fileName()));
+#else
+    record_file_signature();
+    probe_page_count();
+    render_current_page();
+    if (auto_reload_enabled_) {
+        rearm_file_watcher();
+    }
+    emit status_message(QStringLiteral("Reloaded %1")
+                            .arg(QFileInfo(resolved_path_).fileName()));
+#endif
+}
 
 }  // namespace mouse

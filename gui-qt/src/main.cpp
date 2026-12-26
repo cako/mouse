@@ -44,6 +44,10 @@ int main(int argc, char* argv[]) {
         QStringLiteral("db"), QStringLiteral("Path to mouse.db SQLite database."),
         QStringLiteral("path"));
     parser.addOption(db_option);
+    parser.addPositionalArgument(
+        QStringLiteral("files"),
+        QStringLiteral("Optional PDF/DjVu file(s) to open directly without importing."),
+        QStringLiteral("[files...]"));
     parser.process(app);
 
     std::filesystem::path db_path = parser.isSet(db_option)
@@ -59,6 +63,15 @@ int main(int argc, char* argv[]) {
         window.showMaximized();
     } else {
         window.show();
+    }
+
+    const QStringList file_args = parser.positionalArguments();
+    if (!file_args.isEmpty()) {
+        QTimer::singleShot(0, &window, [&window, file_args]() {
+            for (int i = 0; i < file_args.size(); ++i) {
+                window.open_standalone_file(file_args.at(i), /*switch_to_tab=*/(i == 0));
+            }
+        });
     }
 
     if (!settings.onboarding_completed &&
