@@ -746,6 +746,15 @@ fn test_book_filename_fallback_and_toc_index_snippets() {
     assert_eq!(a5.len(), 1);
     assert_eq!(a5[0].last_name, "Sasane");
 
+    let (t6, a6) = parse_book_filename_fallback(
+        "Petkovšek, Marko; Wilf, Herbert S.; Zeilberger, Doron - A=B - noisbn",
+    );
+    assert_eq!(t6.as_deref(), Some("A=B"));
+    assert_eq!(a6.len(), 3);
+    assert_eq!(a6[0].last_name, "Petkovšek");
+    assert_eq!(a6[1].last_name, "Wilf");
+    assert_eq!(a6[2].last_name, "Zeilberger");
+
     let toc_text = "Preface\nThanks to everyone.\n\nContents\n\n1. Metric Spaces ........... 1\n2. Normed Spaces ........... 45\n";
     let toc = extract_toc_snippet_from_text(toc_text).expect("toc found");
     assert!(toc.starts_with("Contents"));

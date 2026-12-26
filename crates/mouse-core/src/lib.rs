@@ -31,8 +31,9 @@ pub use citation_parser::{parse_citation_string, ParsedCitation};
 pub use taxonomy::{Taxonomy, GLOBAL_TAXONOMY};
 pub use text_utils::{
     clean_author_raw_str, clean_author_token, clean_title_html, contains_unprintable_or_control,
-    html_to_bibtex, is_plausible_author_name, is_plausible_title, parse_title_tokens,
-    strip_control_and_unprintable, strip_html_tags, unescape_html, TitleToken,
+    html_to_bibtex, is_plausible_author_name, is_plausible_title, normalize_all_caps_author,
+    normalize_all_caps_title, parse_title_tokens, strip_control_and_unprintable, strip_html_tags,
+    strip_trailing_title_footnote, unescape_html, TitleToken,
 };
 
 pub use bibtex::{generate_bibtex, generate_formatted_citation};

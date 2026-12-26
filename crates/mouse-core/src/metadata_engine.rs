@@ -1164,24 +1164,34 @@ impl MetadataEngine {
         }
 
         let is_book_hint = is_likely_book_path(path) || updated.isbn.is_some();
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let (fn_title, fn_authors) = if is_book_hint {
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
             parse_book_filename_fallback(&stem)
         } else {
             (None, Vec::new())
         };
 
-        if updated.title.is_empty()
-            || updated.title == "Untitled"
-            || !crate::text_utils::is_plausible_title(&updated.title)
-            || updated
-                .title
-                .to_lowercase()
-                .starts_with("unknown - unknown")
-            || crate::model::is_raw_hash_filename(&updated.file_name)
+        let is_raw_book_stem = is_book_hint
+            && !fn_authors.is_empty()
+            && fn_title.is_some()
+            && updated.title == clean_title(&stem);
+        let matches_parsed_book_title = is_book_hint
+            && !fn_authors.is_empty()
+            && fn_title.as_deref() == Some(updated.title.as_str());
+
+        if !matches_parsed_book_title
+            && (is_raw_book_stem
+                || updated.title.is_empty()
+                || updated.title == "Untitled"
+                || !crate::text_utils::is_plausible_title(&updated.title)
+                || updated
+                    .title
+                    .to_lowercase()
+                    .starts_with("unknown - unknown")
+                || crate::model::is_raw_hash_filename(&updated.file_name))
         {
             if let Some(ref t) = embedded_title.filter(|t| is_valid_embedded_title(t)) {
                 updated.title = clean_title(t);
@@ -3607,7 +3617,8 @@ pub fn clean_title(title: &str) -> String {
         result = result[..m.start()].trim().to_string();
     }
 
-    result
+    let without_footnote = crate::text_utils::strip_trailing_title_footnote(&result);
+    crate::text_utils::normalize_all_caps_title(without_footnote)
 }
 
 pub fn compute_path_hash(path: &Path) -> u64 {

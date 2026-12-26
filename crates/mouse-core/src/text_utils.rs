@@ -267,13 +267,15 @@ pub fn clean_author_token(s: &str) -> String {
 
     let without_paren = SPEAKER_PAREN_RE.replace_all(&unescaped, "");
 
-    without_paren
+    let cleaned = without_paren
         .replace(['*', '∗', '†', '‡', '♯', '§', '¶', '¹', '²', '³', '⁴'], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .trim_matches(|c: char| c.is_whitespace() || c == ',' || c == ';')
-        .to_string()
+        .to_string();
+
+    normalize_all_caps_author(&cleaned)
 }
 
 /// Cleans a full author raw string before splitting into First/Last names,
@@ -317,6 +319,190 @@ pub enum TitleToken {
     Bold(String),
     Superscript(String),
     Subscript(String),
+}
+
+/// Strips bare trailing footnote markers (e.g. `*`, `∗`, `†`, `‡`, `§`, `#`) from the end of a title.
+/// Mid-title symbols (e.g. in formulas like `C*`) are preserved.
+pub fn strip_trailing_title_footnote(s: &str) -> &str {
+    s.trim_end()
+        .trim_end_matches(['*', '∗', '†', '‡', '§', '#'])
+        .trim_end()
+}
+
+fn is_roman_numeral(word: &str) -> bool {
+    matches!(
+        word,
+        "I" | "II" | "III" | "IV" | "V" | "VI" | "VII" | "VIII" | "IX" | "X" | "XI" | "XII"
+    )
+}
+
+fn title_case_author_word(word: &str) -> String {
+    // Never alter dotted initials (e.g. "A.P.E.", "J.P.M.", "G.J.A.")
+    if word.contains('.') {
+        return word.to_string();
+    }
+    let alpha_count = word.chars().filter(|c| c.is_alphabetic()).count();
+    if alpha_count < 3
+        || !word
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .all(|c| c.is_uppercase())
+    {
+        return word.to_string();
+    }
+    let clean_alpha: String = word.chars().filter(|c| c.is_alphabetic()).collect();
+    if is_roman_numeral(&clean_alpha) {
+        return word.to_string();
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut capitalize_next = true;
+    for ch in word.chars() {
+        if ch.is_alphabetic() {
+            if capitalize_next {
+                out.extend(ch.to_uppercase());
+                capitalize_next = false;
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        } else {
+            out.push(ch);
+            if ch == '-' || ch == '\'' || ch == '’' {
+                capitalize_next = true;
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes ALL-CAPS words in an author name token (e.g. `LANDA` -> `Landa`,
+/// `SHTIVELMAN` -> `Shtivelman`, `O'BRIEN` -> `O'Brien`) while preserving initials,
+/// 2-letter abbreviations, Roman numerals, and mixed-case names (`McDonald`, `da Costa Filho`).
+pub fn normalize_all_caps_author(s: &str) -> String {
+    let has_all_caps_word = s.split_whitespace().any(|w| {
+        let alphas: Vec<char> = w.chars().filter(|c| c.is_alphabetic()).collect();
+        alphas.len() >= 3 && alphas.iter().all(|c| c.is_uppercase())
+    });
+    if !has_all_caps_word {
+        return s.to_string();
+    }
+    s.split_whitespace()
+        .map(title_case_author_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Normalizes an ALL-CAPS paper title into sentence case while preserving:
+/// - Capitalization at the start of the title and after `: `, `. `, `? `, `! `
+/// - HTML tags verbatim (and single-letter italic/math variables like `<i>P</i>`)
+/// - Letters attached to digits (e.g. `2D`, `3D`, `2-D`, `3-D`)
+/// - Roman numerals following `Part ` (e.g. `Part I`, `Part II`)
+///
+/// Mixed-case titles, single-word titles, and very short titles (< 10 letters) are returned unchanged.
+pub fn normalize_all_caps_title(s: &str) -> String {
+    let mut alpha_count = 0usize;
+    let mut has_lower = false;
+    let mut in_tag = false;
+    let mut word_count = 0usize;
+    let mut in_word = false;
+
+    for ch in s.chars() {
+        if ch == '<' {
+            in_tag = true;
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            word_count += 1;
+        }
+        if ch.is_alphabetic() {
+            alpha_count += 1;
+            if ch.is_lowercase() {
+                has_lower = true;
+                break;
+            }
+        }
+    }
+
+    if has_lower || alpha_count < 10 || word_count < 2 {
+        return s.to_string();
+    }
+
+    // Walk segments: HTML tags kept verbatim; text segments lowercased to sentence case.
+    let mut out = String::with_capacity(s.len());
+    let mut capitalize_next = true;
+    let mut prev_was_part = false;
+    let mut prev_was_digit_or_digit_dash = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '<' {
+            let start = i;
+            while i < chars.len() && chars[i] != '>' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            let tag: String = chars[start..i].iter().collect();
+            out.push_str(&tag);
+            continue;
+        }
+
+        if chars[i].is_whitespace() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+
+        // Collect a contiguous non-whitespace, non-tag run (a word with attached punctuation)
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '<' {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
+        let trimmed_alpha: String = token.trim_matches(|c: char| !c.is_alphabetic()).to_string();
+
+        let keep_roman = prev_was_part && is_roman_numeral(&trimmed_alpha);
+        let word_has_digit = token.chars().any(|c| c.is_ascii_digit());
+        let mut saw_alpha = false;
+
+        for ch in token.chars() {
+            if ch.is_alphabetic() {
+                saw_alpha = true;
+                if capitalize_next || keep_roman || word_has_digit || prev_was_digit_or_digit_dash {
+                    out.extend(ch.to_uppercase());
+                    if !keep_roman && !word_has_digit {
+                        capitalize_next = false;
+                    }
+                } else {
+                    out.extend(ch.to_lowercase());
+                }
+                prev_was_digit_or_digit_dash = false;
+            } else {
+                out.push(ch);
+                if matches!(ch, '.' | ':' | '?' | '!') {
+                    capitalize_next = true;
+                }
+                prev_was_digit_or_digit_dash = ch.is_ascii_digit();
+            }
+        }
+
+        if (keep_roman || (word_has_digit && saw_alpha)) && !token.ends_with(['.', ':', '?', '!']) {
+            capitalize_next = false;
+        }
+        prev_was_part = trimmed_alpha.eq_ignore_ascii_case("PART");
+    }
+
+    out
 }
 
 /// Normalizes and cleans HTML formatting in a paper title:
@@ -383,8 +569,9 @@ pub fn clean_title_html(s: &str) -> String {
     let fixed_inner_open = INNER_OPEN_WS_RE.replace_all(&fixed_sup, "$1");
     let fixed_inner = INNER_CLOSE_WS_RE.replace_all(&fixed_inner_open, "$1");
 
-    // Collapse multiple whitespace
-    fixed_inner.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Collapse multiple whitespace and strip bare trailing footnote markers
+    let collapsed = fixed_inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    strip_trailing_title_footnote(&collapsed).to_string()
 }
 
 /// Strips all HTML/XML tags from a title string, returning clean plain text.

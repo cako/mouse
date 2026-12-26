@@ -405,6 +405,11 @@ mod tests {
             clean_title("Multiple attenuation Recent advances and the road ahead (2011)"),
             "Multiple attenuation Recent advances and the road ahead (2011)"
         );
+        // Strips bare trailing footnote markers and normalizes ALL-CAPS titles
+        assert_eq!(
+            clean_title("A METHOD FOR DETECTION OF DIFFRACTED WAVES ON COMMON-OFFSET SECTIONS*"),
+            "A method for detection of diffracted waves on common-offset sections"
+        );
     }
 
     #[test]

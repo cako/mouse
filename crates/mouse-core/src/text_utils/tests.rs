@@ -177,3 +177,74 @@ fn test_parse_title_tokens() {
         ]
     );
 }
+
+#[test]
+fn test_strip_trailing_title_footnote_bare() {
+    assert_eq!(
+        strip_trailing_title_footnote(
+            "A METHOD FOR DETECTION OF DIFFRACTED WAVES ON COMMON-OFFSET SECTIONS*"
+        ),
+        "A METHOD FOR DETECTION OF DIFFRACTED WAVES ON COMMON-OFFSET SECTIONS"
+    );
+    assert_eq!(
+        strip_trailing_title_footnote("Some paper title *†"),
+        "Some paper title"
+    );
+    assert_eq!(clean_title_html("Some paper title**"), "Some paper title");
+    // Mid-title symbol is preserved
+    assert_eq!(
+        strip_trailing_title_footnote("Properties of C* algebras"),
+        "Properties of C* algebras"
+    );
+}
+
+#[test]
+fn test_normalize_all_caps_title() {
+    assert_eq!(
+        normalize_all_caps_title(
+            "A METHOD FOR DETECTION OF DIFFRACTED WAVES ON COMMON-OFFSET SECTIONS"
+        ),
+        "A method for detection of diffracted waves on common-offset sections"
+    );
+    assert_eq!(
+        normalize_all_caps_title("BAYESIAN ESTIMATION IN SEISMIC INVERSION. PART I: PRINCIPLES"),
+        "Bayesian estimation in seismic inversion. Part I: Principles"
+    );
+    assert_eq!(
+        normalize_all_caps_title("ESTIMATION OF MULTIVALUED ARRIVALS IN 3D MODELS"),
+        "Estimation of multivalued arrivals in 3D models"
+    );
+    assert_eq!(
+        normalize_all_caps_title("2-D DECONVOLUTION IMAGING CONDITION FOR SHOT-PROFILE MIGRATION"),
+        "2-D deconvolution imaging condition for shot-profile migration"
+    );
+    assert_eq!(
+        normalize_all_caps_title("<i>P</i>-WAVE SIGNATURES AND NOTATION"),
+        "<i>P</i>-wave signatures and notation"
+    );
+    // Mixed-case, short, and single-word titles are untouched
+    assert_eq!(
+        normalize_all_caps_title("DINOv2 Learning Robust Visual Features"),
+        "DINOv2 Learning Robust Visual Features"
+    );
+    assert_eq!(normalize_all_caps_title("FWI 2025"), "FWI 2025");
+    assert_eq!(normalize_all_caps_title("SEISMIC"), "SEISMIC");
+}
+
+#[test]
+fn test_normalize_all_caps_author() {
+    assert_eq!(clean_author_token("LANDA"), "Landa");
+    assert_eq!(clean_author_token("SHTIVELMAN"), "Shtivelman");
+    assert_eq!(clean_author_token("GELCHINSKY"), "Gelchinsky");
+    assert_eq!(clean_author_token("E. LANDA"), "E. Landa");
+    assert_eq!(clean_author_token("O'BRIEN"), "O'Brien");
+    assert_eq!(clean_author_token("JEAN-PIERRE"), "Jean-Pierre");
+    // Initials, Roman numerals, and mixed-case names are untouched
+    assert_eq!(clean_author_token("E."), "E.");
+    assert_eq!(clean_author_token("E. R."), "E. R.");
+    assert_eq!(clean_author_token("A.P.E."), "A.P.E.");
+    assert_eq!(clean_author_token("Tim J.P.M."), "Tim J.P.M.");
+    assert_eq!(clean_author_token("III"), "III");
+    assert_eq!(clean_author_token("McDonald"), "McDonald");
+    assert_eq!(clean_author_token("da Costa Filho"), "da Costa Filho");
+}
