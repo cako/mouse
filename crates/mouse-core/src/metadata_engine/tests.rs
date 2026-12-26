@@ -1058,3 +1058,76 @@ fn test_clean_title_and_guards_for_bad_imports() {
         "Institute of Mathematical Statistics is collaborating with JSTOR to digitize, preserve, and extend access"
     ));
 }
+
+#[test]
+fn test_general_journal_masthead_and_copyright_skipping() {
+    // Generic journal mastheads across publishers/disciplines
+    for header in [
+        "ULTRASONIC IMAGING 12, 245-267 (1990)",
+        "J. Acoust. Soc. Am. 78(2), 871-876 (1985)",
+        "Phys. Rev. E 71, 016706 (2005)",
+        "Nature 489, 123–128, 2012",
+        "Signal Processing 24 (1991) 1-10",
+        "Journal of Sound and Vibration (1998) 215(3), 451–468",
+        "Petroleum Science (2020) 17:334–351",
+        "J Nondestruct Eval (2010) 29: 222–232",
+        "Tectonophysics 532–535 (2012) 1–26",
+        "J. Geophys. Eng. 15 (2018) 461–477 (17pp)",
+        "Geophysical Prospecting, 2012, 60, 681–695",
+        "Geophys. J. Int. (2007) 168, 182–196 doi: 10.1111/j.1365-246X.2006.03146.x",
+        "Geophys. J. Int. (2024) 238, 109–131 https://doi.org/10.1093/gji/ggae148",
+        "IEEE TRANSACTIONS ON VISUALIZATION AND COMPUTER GRAPHICS, VOL. 25,",
+        "Ultrasound in Med. & Biol., Vol. 14, No. 5, pp. 377–385, 1988",
+        "IEEE Trans. Med. Imaging, vol. 23, no. 4, pp. 425-433, Apr. 2004",
+        "864   The Leading Edge   August 2011",
+        "0 1990 0161-7346/90 by Academic Press. Inc.",
+        "0161-7346/90 $3.00",
+        "0018-9294/81/0200-0100$00.75 © 1981 IEEE",
+        "© 1990 Academic Press, Inc.",
+        "Copyright 1990 by Academic Press, Inc.",
+        "(c) 1998 Springer-Verlag",
+    ] {
+        assert!(
+            is_header_or_skip_line(header),
+            "expected header to be skipped: {header}"
+        );
+    }
+
+    // Real titles must NOT be falsely skipped
+    for title in [
+        "Parametric Ultrasound Imaging from Backscatter Coefficient Measurements",
+        "Multiple attenuation: Recent advances and the road ahead (2011)",
+        "Copyright Law in the Digital Age",
+        "Handbook of Optics, Vol. 1",
+    ] {
+        assert!(
+            !is_header_or_skip_line(title),
+            "expected title NOT to be skipped: {title}"
+        );
+    }
+
+    // Full regression: scanned Ultrasonic Imaging paper with interleaved OCR'd copyright line
+    let insana_text = "\
+ULTRASONIC IMAGING 12, 245-267 (1990)
+
+PARAMETRIC ULTRASOUND IMAGING FROM BACKSCATTER
+
+0 1990 0161-7346/90 by Academic Press. Inc.
+
+COEFFICIENT MEASUREMENTS: IMAGE FORMATION AND
+INTERPRETATION
+
+Michael F. Insana and Timothy J. Hall
+
+Department of Diagnostic Radiology
+University of Kansas Medical Center
+";
+    assert_eq!(
+        extract_candidate_title_from_text(insana_text).as_deref(),
+        Some("Parametric ultrasound imaging from backscatter coefficient measurements: Image formation and interpretation")
+    );
+    let authors = extract_candidate_authors_from_text(insana_text);
+    assert_eq!(authors.len(), 2);
+    assert_eq!(authors[0].last_name, "Insana");
+    assert_eq!(authors[1].last_name, "Hall");
+}

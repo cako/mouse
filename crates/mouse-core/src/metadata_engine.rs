@@ -3694,6 +3694,16 @@ pub fn clean_spaced_letters(s: &str) -> String {
     SINGLE_AND_SINGLE.replace_all(&s1, "$1$2").to_string()
 }
 
+fn is_copyright_or_issn_line(trimmed: &str) -> bool {
+    static COPYRIGHT_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^\s*(?:©|\(c\)|copyright\s+(?:©|\(c\)|by\b|(?:19|20)\d{2}\b))|^[0oO©]\s+(?:19|20)\d{2}\b|\b\d{4}-\d{3}[\dXx]/\d{2,4}\b|\b\d{4}-\d{3}[\dXx]\s*\$)",
+        )
+        .unwrap()
+    });
+    COPYRIGHT_LINE_RE.is_match(trimmed)
+}
+
 fn is_header_or_skip_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.len() < 4 {
@@ -3860,6 +3870,81 @@ fn is_header_or_skip_line(line: &str) -> bool {
     if SESSION_CODE_RE.is_match(trimmed) {
         return true;
     }
+
+    // Copyright notices (including OCR'd '0' for '©') and ISSN/fee stamps
+    if is_copyright_or_issn_line(trimmed) {
+        return true;
+    }
+
+    // General journal citation mastheads (journal-agnostic):
+    // Any line containing an inline DOI stamp (e.g. "... 168, 182–196 doi: 10.1111/...")
+    static INLINE_DOI_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\bdoi\s*:\s*10\.\d{4,}/|doi\.org/10\.\d{4,}/)").unwrap()
+    });
+    if INLINE_DOI_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // e.g. "ULTRASONIC IMAGING 12, 245-267 (1990)", "J. Acoust. Soc. Am. 78(2), 871-876 (1985)",
+    //      "Phys. Rev. E 71, 016706 (2005)", "Nature 489, 123–128, 2012"
+    static BIB_VOL_PAGES_YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^[a-z][\w\s.&,'/:-]{1,90}?\s+\d{1,4}(?:\s*[-–—]\s*\d{1,4})?(?:\s*\(\s*\d{1,4}\s*\))?\s*,\s*(?:pp?\.?\s*)?\d{1,7}(?:\s*[-–—]\s*\d{1,7})?\s*(?:\(\s*(?:19|20)\d{2}\s*\)|,\s*(?:19|20)\d{2})\s*\.?$",
+        )
+        .unwrap()
+    });
+    if BIB_VOL_PAGES_YEAR_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // e.g. "Signal Processing 24 (1991) 1-10", "Tectonophysics 532–535 (2012) 1–26",
+    //      "Journal of Sound and Vibration (1998) 215(3), 451–468",
+    //      "Petroleum Science (2020) 17:334–351", "J. Geophys. Eng. 15 (2018) 461–477 (17pp)"
+    static BIB_VOL_YEAR_PAGES_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^[a-z][\w\s.&,'/:-]{1,90}?\s+(?:\d{1,4}(?:\s*[-–—]\s*\d{1,4})?(?:\s*\(\s*\d{1,4}\s*\))?\s*\(\s*(?:19|20)\d{2}\s*\)\s*[,:]?\s*(?:pp?\.?\s*)?[a-z]?\d{1,7}(?:\s*[-–—]\s*[a-z]?\d{1,7})?|\(\s*(?:19|20)\d{2}\s*\)\s*\d{1,4}(?:\s*[-–—]\s*\d{1,4})?(?:\s*\(\s*\d{1,4}\s*\))?\s*[,:]?\s*(?:pp?\.?\s*)?[a-z]?\d{1,7}(?:\s*[-–—]\s*[a-z]?\d{1,7})?)(?:\s*\(\d+\s*pp\.?\)|\s+\d{1,4})?\s*\.?$",
+        )
+        .unwrap()
+    });
+    if BIB_VOL_YEAR_PAGES_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // e.g. "Geophysical Prospecting, 2012, 60, 681–695"
+    static BIB_YEAR_VOL_PAGES_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^[a-z][\w\s.&,'/:-]{1,90}?,\s*(?:19|20)\d{2}\s*,\s*\d{1,4}(?:\s*\(\s*\d{1,4}\s*\))?\s*,\s*(?:pp?\.?\s*)?\d{1,7}(?:\s*[-–—]\s*\d{1,7})?\s*\.?$",
+        )
+        .unwrap()
+    });
+    if BIB_YEAR_VOL_PAGES_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // e.g. "Ultrasound in Med. & Biol., Vol. 14, No. 5, pp. 377–385, 1988",
+    //      "IEEE Trans. Med. Imaging, vol. 23, no. 4, pp. 425-433, Apr. 2004",
+    //      "IEEE TRANSACTIONS ON VISUALIZATION AND COMPUTER GRAPHICS, VOL. 25,"
+    static BIB_VOL_ISSUE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:\bvol(?:ume)?\.?\s*\d{1,4}\b.*\b(?:no\.?|num\.?|issue|pp?\.?|(?:19|20)\d{2})\b|\bvol(?:ume)?\.?\s*\d{1,4}\s*,$)",
+        )
+        .unwrap()
+    });
+    if trimmed.len() <= 140 && BIB_VOL_ISSUE_HEADER_RE.is_match(trimmed) {
+        return true;
+    }
+
+    // e.g. "864   The Leading Edge   August 2011"
+    static PAGE_JOURNAL_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^\d{1,5}\s+[a-z][a-z\s.&,'-]{2,60}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(?:19|20)\d{2}$",
+        )
+        .unwrap()
+    });
+    if PAGE_JOURNAL_DATE_RE.is_match(trimmed) {
+        return true;
+    }
+
     false
 }
 
@@ -4019,6 +4104,10 @@ pub fn extract_candidate_title_from_text(text: &str) -> Option<String> {
             started = true;
             cand_lines.push(l.clone());
         } else {
+            // Skip floating copyright/ISSN stamps interleaved between wrapped title lines
+            if is_copyright_or_issn_line(l.trim()) {
+                continue;
+            }
             if is_author_or_stop_line(l) {
                 break;
             }
