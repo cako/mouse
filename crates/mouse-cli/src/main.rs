@@ -310,6 +310,29 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
+    /// Download arXiv PDF and LaTeX (.tex) source for an existing library document
+    #[command(name = "fetch-arxiv")]
+    FetchArxiv {
+        /// Document ID in the library database
+        id: String,
+
+        /// Skip downloading the PDF (fetch only .tex source)
+        #[arg(long)]
+        tex_only: bool,
+
+        /// Re-download even if a local PDF or .tex source already exists
+        #[arg(short, long)]
+        force: bool,
+
+        /// Emit JSON-lines progress events (used by the desktop Activity drawer)
+        #[arg(long)]
+        progress_json: bool,
+
+        /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// Watch the configured Inbox folder and move/rename incoming papers into the library
     Watch {
         /// Run a single sweep of the Inbox folder and exit
@@ -1416,6 +1439,210 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     summary.duplicates,
                     summary.failed
                 );
+            }
+        }
+
+        Commands::FetchArxiv {
+            id,
+            tex_only,
+            force,
+            progress_json,
+            db,
+        } => {
+            let database = open_db(db.as_deref())?;
+            let Some(mut doc) = database.get_document(&id)? else {
+                let msg = format!("Document not found: {id}");
+                if progress_json {
+                    import_pipeline::emit_event(
+                        true,
+                        &import_pipeline::ProgressEvent {
+                            stage: "needs_review".into(),
+                            file: None,
+                            dest: None,
+                            doc_id: Some(id.clone()),
+                            title: None,
+                            message: Some(msg.clone()),
+                        },
+                    );
+                }
+                return Err(msg.into());
+            };
+
+            let raw_arxiv = doc
+                .arxiv_id
+                .clone()
+                .map(|s| {
+                    s.trim()
+                        .trim_start_matches("arXiv:")
+                        .trim_start_matches("arxiv:")
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty());
+
+            let Some(arxiv_id) = raw_arxiv else {
+                let msg = format!("Document has no arXiv ID: {}", doc.title);
+                if progress_json {
+                    import_pipeline::emit_event(
+                        true,
+                        &import_pipeline::ProgressEvent {
+                            stage: "needs_review".into(),
+                            file: None,
+                            dest: None,
+                            doc_id: Some(doc.id.clone()),
+                            title: Some(doc.title.clone()),
+                            message: Some(msg.clone()),
+                        },
+                    );
+                }
+                return Err(msg.into());
+            };
+
+            if progress_json {
+                import_pipeline::emit_event(
+                    true,
+                    &import_pipeline::ProgressEvent {
+                        stage: "queued".into(),
+                        file: Some(arxiv_id.clone()),
+                        dest: None,
+                        doc_id: Some(doc.id.clone()),
+                        title: Some(doc.title.clone()),
+                        message: Some(format!("Downloading arXiv {arxiv_id}…")),
+                    },
+                );
+            } else {
+                println!(
+                    "{} Downloading arXiv {} for '{}'...",
+                    "🐭 Mouse:".cyan().bold(),
+                    arxiv_id.cyan(),
+                    doc.title
+                );
+            }
+
+            let cfg = mouse_core::load_config();
+            cfg.ensure_dirs()?;
+
+            let has_local_pdf = !doc.file_path.as_os_str().is_empty() && doc.file_path.exists();
+            let need_pdf = !tex_only && (!has_local_pdf || force);
+            let need_tex = doc.tex_content.is_none() || force;
+
+            let mut pdf_downloaded = false;
+            let mut pdf_err: Option<String> = None;
+            let mut dest_path: Option<PathBuf> = None;
+
+            if need_pdf {
+                let desired =
+                    mouse_core::format_canonical_filename(&doc, &cfg.filename_template, "pdf");
+                let dest = mouse_core::resolve_collision_safe_path(
+                    &cfg.resolved_library_dir(),
+                    &desired,
+                    None,
+                );
+                let dl_id = arxiv_id.clone();
+                let dl_dest = dest.clone();
+                let dl_res = tokio::task::spawn_blocking(move || {
+                    let client = mouse_core::arxiv::ArxivClient::new();
+                    client.download_pdf(&dl_id, &dl_dest)
+                })
+                .await
+                .unwrap_or_else(|e| Err(mouse_core::arxiv::ArxivError::Network(e.to_string())));
+
+                match dl_res {
+                    Ok(bytes_written) => {
+                        doc.file_path = dest.clone();
+                        doc.file_name = dest
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        doc.file_size_bytes = bytes_written;
+                        pdf_downloaded = true;
+                        dest_path = Some(dest);
+                    }
+                    Err(e) => {
+                        pdf_err = Some(e.to_string());
+                    }
+                }
+            }
+
+            let mut tex_downloaded = false;
+            if need_tex {
+                let tex_id = arxiv_id.clone();
+                let (tex_opt, refs) = tokio::task::spawn_blocking(move || {
+                    let client = mouse_core::arxiv::ArxivClient::new();
+                    client.download_latex_source(&tex_id)
+                })
+                .await
+                .unwrap_or((None, Vec::new()));
+
+                if let Some(tex) = tex_opt {
+                    doc.tex_content = Some(tex.clone());
+                    doc.fulltext_content = Some(tex);
+                    doc.fulltext_format = FulltextFormat::Tex;
+                    tex_downloaded = true;
+                }
+                if doc.references.is_empty() && !refs.is_empty() {
+                    doc.references = refs;
+                }
+            }
+
+            if pdf_downloaded || tex_downloaded {
+                database.upsert_document(&doc)?;
+            }
+
+            if !pdf_downloaded && !tex_downloaded && !has_local_pdf {
+                let msg = match pdf_err {
+                    Some(e) => format!("Failed to download arXiv PDF/TeX for {arxiv_id}: {e}"),
+                    None => format!("No arXiv PDF or .tex available for {arxiv_id}"),
+                };
+                if progress_json {
+                    import_pipeline::emit_event(
+                        true,
+                        &import_pipeline::ProgressEvent {
+                            stage: "needs_review".into(),
+                            file: Some(arxiv_id),
+                            dest: None,
+                            doc_id: Some(doc.id.clone()),
+                            title: Some(doc.title.clone()),
+                            message: Some(msg.clone()),
+                        },
+                    );
+                }
+                return Err(msg.into());
+            }
+
+            let summary_msg = match (pdf_downloaded, tex_downloaded) {
+                (true, true) => "Downloaded arXiv PDF + .tex".to_string(),
+                (true, false) => match &pdf_err {
+                    Some(e) => format!("Downloaded arXiv PDF ({e})"),
+                    None => "Downloaded arXiv PDF".to_string(),
+                },
+                (false, true) => {
+                    if let Some(ref e) = pdf_err {
+                        format!("Downloaded arXiv .tex (PDF failed: {e})")
+                    } else {
+                        "Downloaded arXiv .tex".to_string()
+                    }
+                }
+                (false, false) => "arXiv PDF already present".to_string(),
+            };
+
+            if progress_json {
+                import_pipeline::emit_event(
+                    true,
+                    &import_pipeline::ProgressEvent {
+                        stage: "enriched".into(),
+                        file: Some(arxiv_id),
+                        dest: dest_path.as_ref().map(|p| p.display().to_string()),
+                        doc_id: Some(doc.id.clone()),
+                        title: Some(doc.title.clone()),
+                        message: Some(summary_msg),
+                    },
+                );
+            } else {
+                println!("{} {summary_msg}", "✓".green().bold());
+                if let Some(p) = dest_path {
+                    println!("  • Saved PDF: {}", p.display());
+                }
             }
         }
 

@@ -370,6 +370,25 @@ void ImportActivityWidget::add_by_identifier(const QString& query) {
     start_cli(args, QStringLiteral("Looking up %1…").arg(trimmed), /*quiet=*/false);
 }
 
+void ImportActivityWidget::fetch_arxiv_document(const QString& doc_id, bool force) {
+    const QString trimmed = doc_id.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    QStringList args = {
+        QStringLiteral("fetch-arxiv"),
+        QStringLiteral("--progress-json"),
+    };
+    if (force) {
+        args << QStringLiteral("--force");
+    }
+    if (!db_path_.empty()) {
+        args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
+    }
+    args << trimmed;
+    start_cli(args, QStringLiteral("Downloading arXiv PDF & .tex…"), /*quiet=*/false);
+}
+
 void ImportActivityWidget::import_bibtex(const QString& bib_path, bool groups_as_tags) {
     const QString trimmed = bib_path.trimmed();
     if (trimmed.isEmpty()) {

@@ -49,6 +49,9 @@ public:
     /// Add a metadata-only entry (no PDF required) by resolving a DOI or ISBN via `mouse lookup --add`.
     void add_by_identifier(const QString& query);
 
+    /// Download arXiv PDF and LaTeX (.tex) source for an existing document via `mouse fetch-arxiv`.
+    void fetch_arxiv_document(const QString& doc_id, bool force = false);
+
     /// Import metadata-only entries from a BibTeX (.bib) file via `mouse import-bibtex`.
     void import_bibtex(const QString& bib_path, bool groups_as_tags = false);
 

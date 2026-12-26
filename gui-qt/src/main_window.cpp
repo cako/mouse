@@ -3680,8 +3680,14 @@ void MainWindow::on_search_finished(std::uint64_t gen,
         header->setSortIndicatorShown(false);
     } else if (header != nullptr && !filter_unresolved) {
         const QSignalBlocker blocker(header);
-        model_->sort(PaperTableModel::ColAdded, Qt::DescendingOrder);
-        header->setSortIndicator(PaperTableModel::ColAdded, Qt::DescendingOrder);
+        const int restore_col =
+            (sort_col > PaperTableModel::ColSimilarity && sort_col < PaperTableModel::ColCount)
+                ? sort_col
+                : PaperTableModel::ColAdded;
+        const Qt::SortOrder restore_order =
+            (restore_col == sort_col) ? sort_order : Qt::DescendingOrder;
+        model_->sort(restore_col, restore_order);
+        header->setSortIndicator(restore_col, restore_order);
         header->setSortIndicatorShown(true);
     }
     if (count > 0) {
@@ -5278,6 +5284,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     const QString paper_id = paper->id;
     const QString paper_title = paper->title;
     const QString paper_file_path = paper->file_path;
+    QString paper_arxiv_id;
     const EnrichmentStatus paper_enrichment = paper->enrichment_status;
 
     int refs_count = 0;
@@ -5291,6 +5298,9 @@ void MainWindow::show_context_menu(const QPoint& pos) {
             cited_by_count = (*details_res)->in_library_cited_by_count;
             total_refs_count = (*details_res)->total_references_count;
             has_embedding = (*details_res)->has_embedding;
+            if (paper_arxiv_id.isEmpty()) {
+                paper_arxiv_id = (*details_res)->arxiv_id.trimmed();
+            }
         }
     }
 
@@ -5305,6 +5315,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     open_ext_action->setEnabled(file_exists);
     QAction* attach_action = nullptr;
     QAction* relocate_action = nullptr;
+    QAction* download_arxiv_action = nullptr;
     QAction* rename_action = nullptr;
     if (!has_path) {
         attach_action = menu.addAction(QStringLiteral("Attach PDF..."));
@@ -5312,6 +5323,9 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         relocate_action = menu.addAction(QStringLiteral("Relocate File..."));
     } else {
         rename_action = menu.addAction(QStringLiteral("Rename from Metadata"));
+    }
+    if (!file_exists && !paper_arxiv_id.isEmpty() && import_activity_ != nullptr) {
+        download_arxiv_action = menu.addAction(QStringLiteral("Download arXiv PDF && .tex"));
     }
 
     QMenu* cite_menu = menu.addMenu(QStringLiteral("Copy Citation"));
@@ -5370,6 +5384,10 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         attach_or_relocate_file_for_row(row, false);
     } else if (relocate_action != nullptr && chosen == relocate_action) {
         attach_or_relocate_file_for_row(row, true);
+    } else if (download_arxiv_action != nullptr && chosen == download_arxiv_action) {
+        if (import_activity_ != nullptr) {
+            import_activity_->fetch_arxiv_document(paper_id, false);
+        }
     } else if (rename_action != nullptr && chosen == rename_action) {
         rename_file_from_metadata_for_row(row);
     } else if (chosen == cite_bib_action) {
