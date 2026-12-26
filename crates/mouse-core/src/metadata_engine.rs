@@ -3614,7 +3614,17 @@ pub fn clean_title(title: &str) -> String {
     static DUP_COUNTER_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\s*\((?:copy|[1-9]\d{0,2})\)$").unwrap());
     while let Some(m) = DUP_COUNTER_RE.find(&result) {
-        result = result[..m.start()].trim().to_string();
+        let matched = m.as_str();
+        let prefix = &result[..m.start()];
+        // Do not strip numeric arguments of short uppercase math/Lie groups like SO(3), SE(3), SU(2), U(1)
+        if !matched.starts_with(char::is_whitespace) && !matched.to_lowercase().contains("copy") {
+            let last_tok = prefix.split_whitespace().next_back().unwrap_or("");
+            if (1..=3).contains(&last_tok.len()) && last_tok.chars().all(|c| c.is_ascii_uppercase())
+            {
+                break;
+            }
+        }
+        result = prefix.trim().to_string();
     }
 
     let without_footnote = crate::text_utils::strip_trailing_title_footnote(&result);
@@ -3917,9 +3927,10 @@ fn is_author_or_stop_line(line: &str) -> bool {
         return true;
     }
 
-    // Affiliation superscript numbers on words: e.g. "Zhou1", "Caron1,2", "Darcet1,2", "Xie1"
+    // Affiliation superscript numbers on author surnames: e.g. "Zhou1", "Caron1,2", "Darcet1,2", "Xie1", "ZHOU1"
+    // Require capitalized surname (>= 2 letters, or >= 3 if all-caps) so math tokens like "S3", "R3", "L2", "SE3", "CO2" don't truncate titles.
     static AFFIL_NUM_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b\p{L}+[1-9](?:,[1-9])*\b").unwrap());
+        LazyLock::new(|| Regex::new(r"\b(?:\p{Lu}\p{Ll}+|\p{Lu}{3,})[1-9](?:,[1-9])*\b").unwrap());
     if AFFIL_NUM_RE.is_match(trimmed) {
         return true;
     }

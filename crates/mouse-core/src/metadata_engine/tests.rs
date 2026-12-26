@@ -1012,3 +1012,18 @@ fn test_apply_openalex_s2_and_grounded_helpers() {
     );
     assert_eq!(doc_grounded.year, Some(1983));
 }
+
+#[test]
+fn test_affil_num_does_not_truncate_math_title() {
+    let header = "A unified approach to scattered data\napproximation on S3 and SO(3)\nManuel Gräf*\n\nIn this paper we use the connection...";
+    assert_eq!(
+        extract_candidate_title_from_text(header).as_deref(),
+        Some("A unified approach to scattered data approximation on S3 and SO(3)")
+    );
+    // Still stops on real affiliation superscripts on author surnames
+    let header_affil = "Some Paper Title\nZhou1, Caron1,2, Xie1\nAbstract";
+    assert_eq!(
+        extract_candidate_title_from_text(header_affil).as_deref(),
+        Some("Some Paper Title")
+    );
+}
