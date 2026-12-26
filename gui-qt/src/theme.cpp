@@ -813,7 +813,10 @@ QWidget* make_dialog_title_bar(QDialog* dialog, const QString& title) {
     if (dialog == nullptr) {
         return nullptr;
     }
-    dialog->setWindowFlags(dialog->windowFlags() | Qt::FramelessWindowHint);
+    // Use Qt::Window (not Qt::Dialog) so GNOME Mutter/Wayland does not glue modal
+    // frameless dialogs to MainWindow when attach-modal-dialogs is enabled.
+    dialog->setWindowFlags((dialog->windowFlags() & ~Qt::Dialog) | Qt::Window |
+                           Qt::FramelessWindowHint);
     dialog->setMouseTracking(true);
     dialog->setSizeGripEnabled(true);
 
