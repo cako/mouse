@@ -1479,6 +1479,63 @@ void MainWindow::setup_menu_bar() {
         }
     });
 
+    QAction* about_act = settings_menu_->addAction(QStringLiteral("About Mouse..."));
+    connect(about_act, &QAction::triggered, this, [this]() {
+        QDialog dialog(this);
+        dialog.setWindowTitle(QStringLiteral("About Mouse"));
+        dialog.setMinimumWidth(420);
+
+        auto* outer = new QVBoxLayout(&dialog);
+        outer->setContentsMargins(0, 0, 0, 0);
+        outer->setSpacing(0);
+        outer->addWidget(make_dialog_title_bar(&dialog, QStringLiteral("About Mouse")));
+
+        auto* body = new QVBoxLayout();
+        body->setContentsMargins(24, 22, 24, 20);
+        body->setSpacing(12);
+
+        auto* header = new QHBoxLayout();
+        header->setSpacing(12);
+        auto* icon_lbl = new QLabel(&dialog);
+        icon_lbl->setPixmap(app_icon().pixmap(40, 40));
+        icon_lbl->setFixedSize(40, 40);
+        header->addWidget(icon_lbl, 0, Qt::AlignTop);
+
+        auto* title_col = new QVBoxLayout();
+        title_col->setSpacing(2);
+        auto* name_lbl = new QLabel(
+            QStringLiteral("<b>Mouse</b> v%1").arg(QCoreApplication::applicationVersion()),
+            &dialog);
+        auto* desc_lbl = new QLabel(
+            QStringLiteral("Local-first research paper manager, PDF/DjVu reader, and citation graph."),
+            &dialog);
+        desc_lbl->setWordWrap(true);
+        title_col->addWidget(name_lbl);
+        title_col->addWidget(desc_lbl);
+        header->addLayout(title_col, 1);
+        body->addLayout(header);
+
+        auto* meta_lbl = new QLabel(
+            QStringLiteral("License: AGPL-3.0-or-later<br>"
+                           "Repository: <a href=\"https://github.com/cako/mouse\">"
+                           "https://github.com/cako/mouse</a>"),
+            &dialog);
+        meta_lbl->setTextFormat(Qt::RichText);
+        meta_lbl->setOpenExternalLinks(true);
+        body->addWidget(meta_lbl);
+
+        auto* btn_row = new QHBoxLayout();
+        btn_row->addStretch(1);
+        auto* close_btn = new QPushButton(QStringLiteral("Close"), &dialog);
+        close_btn->setDefault(true);
+        connect(close_btn, &QPushButton::clicked, &dialog, &QDialog::accept);
+        btn_row->addWidget(close_btn);
+        body->addLayout(btn_row);
+
+        outer->addLayout(body);
+        dialog.exec();
+    });
+
     settings_menu_->addSeparator();
     fullscreen_act_ = settings_menu_->addAction(QStringLiteral("Toggle Fullscreen\tF11"));
     fullscreen_act_->setCheckable(true);

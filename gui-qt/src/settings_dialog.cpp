@@ -50,7 +50,7 @@ QString expand_tilde_qstring(const QString& raw) {
 SettingsDialog::SettingsDialog(const AppSettings& current_settings, QWidget* parent)
     : QDialog(parent), config_path_(default_config_path()) {
     setWindowTitle(QStringLiteral("Settings"));
-    setMinimumSize(940, 580);
+    setMinimumSize(1034, 580);
     setup_ui(current_settings);
     load_library_config();
     update_filename_preview();
