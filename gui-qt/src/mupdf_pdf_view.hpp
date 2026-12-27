@@ -134,6 +134,7 @@ signals:
     void search_in_library_requested(const QString& text);
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void scrollContentsBy(int dx, int dy) override;
@@ -294,6 +295,7 @@ private:
     std::optional<ScrollAnchor> pending_restore_anchor_;
     bool programmatic_scroll_ = false;
     bool rebuilding_layout_ = false;
+    bool shift_held_ = false;
     bool applying_content_frame_ = false;
     double content_shift_x_ = 0.0;
 

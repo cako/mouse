@@ -500,9 +500,15 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
             stop_smooth_scroll();
         });
     }
+    if (auto* app = QCoreApplication::instance()) {
+        app->installEventFilter(this);
+    }
 }
 
 MuPdfView::~MuPdfView() {
+    if (auto* app = QCoreApplication::instance()) {
+        app->removeEventFilter(this);
+    }
     if (link_preview_popup_ != nullptr) {
         link_preview_popup_->set_callbacks({}, {}, {});
     }
@@ -2695,6 +2701,40 @@ void MuPdfView::scrollContentsBy(int dx, int dy) {
     }
 }
 
+bool MuPdfView::eventFilter(QObject* watched, QEvent* event) {
+    if (event != nullptr) {
+        switch (event->type()) {
+            case QEvent::KeyPress: {
+                auto* key = static_cast<QKeyEvent*>(event);
+                if (key->key() == Qt::Key_Shift) {
+                    shift_held_ = true;
+                }
+                break;
+            }
+            case QEvent::KeyRelease: {
+                auto* key = static_cast<QKeyEvent*>(event);
+                if (key->key() == Qt::Key_Shift && !key->isAutoRepeat()) {
+                    shift_held_ = false;
+                }
+                break;
+            }
+            case QEvent::ApplicationStateChange:
+                if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
+                    shift_held_ = false;
+                }
+                break;
+            case QEvent::WindowDeactivate:
+                if (watched == window()) {
+                    shift_held_ = false;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    return QAbstractScrollArea::eventFilter(watched, event);
+}
+
 void MuPdfView::wheelEvent(QWheelEvent* event) {
     hide_link_preview();
     if ((event->modifiers() & Qt::ControlModifier) != 0) {
@@ -2719,8 +2759,7 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
 
     const QPoint px_delta = event->pixelDelta();
     if (!px_delta.isNull()) {
-        const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0 &&
-                           (QGuiApplication::queryKeyboardModifiers() & Qt::ShiftModifier) != 0;
+        const bool shift = shift_held_ && (event->modifiers() & Qt::ShiftModifier) != 0;
         const int dx = shift && px_delta.x() == 0 ? px_delta.y() : px_delta.x();
         const int dy = shift && px_delta.x() == 0 ? 0 : px_delta.y();
         if (column_mode_ && dy != 0 && try_advance_column(dy < 0 ? 1 : -1)) {
@@ -2751,8 +2790,7 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
         return;
     }
 
-    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0 &&
-                       (QGuiApplication::queryKeyboardModifiers() & Qt::ShiftModifier) != 0;
+    const bool shift = shift_held_ && (event->modifiers() & Qt::ShiftModifier) != 0;
     const double delta_x =
         shift && ang.x() == 0 ? static_cast<double>(ang.y()) : static_cast<double>(ang.x());
     const double delta_y =
