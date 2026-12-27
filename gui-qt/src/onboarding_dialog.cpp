@@ -710,7 +710,7 @@ QWidget* OnboardingDialog::build_folders_page() {
         browse->setFocusPolicy(Qt::NoFocus);
         connect(browse, &QPushButton::clicked, this, [this, edit, title]() {
             const QString start = expand_tilde_qstring(edit->text().trimmed());
-            const QString picked = QFileDialog::getExistingDirectory(this, title, start);
+            const QString picked = QFileDialog::getExistingDirectory(nullptr, title, start);
             if (!picked.isEmpty()) {
                 edit->setText(picked);
             }
