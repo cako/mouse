@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.13] - 2026-12-27
+
+### Added
+- **Scanned PDF column detection fallback (`gui-qt`)**: Added a pure-C++ GBDT image-only column detection fallback for scanned PDFs without embedded text layers.
+- **Sentence selection on triple-click (`gui-qt`)**: Select the enclosing sentence when triple-clicking in the built-in PDF viewer.
+
+### Fixed
+- **Auto-rename managed files on metadata edit (`gui-qt`)**: Automatically rename files inside `library_dir` to match the canonical `{author} - {year} - {title}` template when saving manual metadata edits or applying DOI/arXiv/ISBN lookups, keep open PDF tabs pointed at the renamed path, and align **Rename from Metadata** with `mouse-core` surname formatting.
+- **PDF viewer scrolling & centering (`gui-qt`)**: Track real `Shift` key state to ignore stale Wayland modifiers on wheel scroll, restore content centering on `Alt+Left` back navigation, and keep `smooth_target_shift_x_` synced during content centering.
+- **PDF tab bar sizing (`gui-qt`)**: Dynamically size PDF tabs while locking tab width during consecutive closes.
+- **Metadata extraction (`mouse-core`)**: Generalize journal masthead and copyright header skipping when extracting titles and authors.
+
 ## [0.1.12] - 2026-12-26
 
 ### Added
