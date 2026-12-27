@@ -45,6 +45,12 @@ bool try_open_document(fz_context* ctx,
         count = 0;
     }
 
+    if (opened != nullptr && count <= 0) {
+        fz_drop_document(ctx, opened);
+        opened = nullptr;
+        count = 0;
+    }
+
     *doc_out = opened;
     *pages_out = count;
     *err_out = err;

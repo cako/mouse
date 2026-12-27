@@ -11,6 +11,7 @@
 #include <QApplication>
 #include <QColor>
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QGraphicsEffect>
 #include <QGuiApplication>
@@ -1393,6 +1394,39 @@ int main(int argc, char* argv[]) {
         }
         MOUSE_REQUIRE(last_status.startsWith(QLatin1String("Reload failed:")));
         MOUSE_REQUIRE(live_tab.is_document_ready());
+
+#if defined(__linux__) && defined(MOUSE_HAS_MUPDF)
+        // 3. Repeatedly opening a valid 0-page PDF must not leak MuPDF document FDs.
+        {
+            const auto zero_page_pdf = watch_dir.path / "empty_pages.pdf";
+            {
+                std::ofstream f(zero_page_pdf, std::ios::binary | std::ios::trunc);
+                f << "%PDF-1.4\n"
+                     "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+                     "2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n"
+                     "xref\n0 3\n"
+                     "0000000000 65535 f \n"
+                     "0000000009 00000 n \n"
+                     "0000000058 00000 n \n"
+                     "trailer << /Size 3 /Root 1 0 R >>\n"
+                     "startxref\n115\n%%EOF\n";
+            }
+            const auto count_open_fds = []() -> int {
+                return static_cast<int>(
+                    QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::NoDotAndDotDot |
+                                                                    QDir::AllEntries).size());
+            };
+            const QString zero_path = QString::fromStdString(zero_page_pdf.string());
+            const int fds_before = count_open_fds();
+            for (int i = 0; i < 16; ++i) {
+                QString err;
+                auto doc = mouse::MuPdfDocument::open(zero_path, &err);
+                MOUSE_REQUIRE(!doc);
+            }
+            const int fds_after = count_open_fds();
+            MOUSE_REQUIRE(fds_after <= fds_before + 1);
+        }
+#endif
     }
 
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
