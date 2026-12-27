@@ -278,6 +278,10 @@ private:
     int anchor_page_ = -1;
     QPointF anchor_pt_;
     bool dragging_ = false;
+    QElapsedTimer double_click_timer_;
+    int double_click_page_ = -1;
+    QPointF double_click_pos_vp_;
+    bool just_triple_clicked_ = false;
     std::vector<PageSelection> selections_;
 
     std::vector<PdfSearchHit> search_hits_;

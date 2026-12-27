@@ -11,6 +11,7 @@
 #include <QString>
 #include <atomic>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace mouse {
@@ -53,6 +54,11 @@ struct PageHorizontalBox {
     double bottom_frac = 1.0;
 };
 
+/// Returns the [start, end) UTF-16 code-unit range (trimmed of leading/trailing whitespace)
+/// of the sentence containing `anchor_idx` within `text`.
+/// Returns `{0, 0}` if `text` is empty or `anchor_idx` is out of range.
+[[nodiscard]] std::pair<int, int> find_sentence_bounds(const QString& text, int anchor_idx);
+
 /// Applies a reading tone (Sepia or hue-preserving Dark inversion) in-place on ARGB32 images.
 void apply_pdf_color_mode(QImage& img, PdfColorMode mode);
 
@@ -81,6 +87,11 @@ public:
                                                          QPointF a_pt,
                                                          QPointF b_pt) const = 0;
     [[nodiscard]] virtual PdfTextSelection select_word_at(int page, QPointF pt) const = 0;
+    [[nodiscard]] virtual PdfTextSelection select_sentence_at(int page, QPointF pt) const {
+        (void)page;
+        (void)pt;
+        return {};
+    }
     [[nodiscard]] virtual PdfTextSelection select_all_text(int page) const = 0;
     [[nodiscard]] virtual std::vector<PdfSearchHit> search_page(int page,
                                                                   const QString& query) const = 0;

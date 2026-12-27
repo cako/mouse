@@ -917,6 +917,165 @@ PdfTextSelection MuPdfDocument::select_word_at(int page, QPointF pt) const {
     return result;
 }
 
+PdfTextSelection MuPdfDocument::select_sentence_at(int page, QPointF pt) const {
+    PdfTextSelection result;
+    if (base_ctx_ == nullptr) {
+        return result;
+    }
+    FzContextPtr ctx(fz_clone_context(base_ctx_));
+    if (!ctx) {
+        return result;
+    }
+
+    FzStextPageGuard st(ctx.get(), retain_stext_page(ctx.get(), page));
+    if (st.page == nullptr) {
+        return result;
+    }
+
+    const QPointF origin = page_origin_pt(page);
+    const fz_point fpt = fz_make_point(static_cast<float>(pt.x() + origin.x()),
+                                       static_cast<float>(pt.y() + origin.y()));
+
+    // Find the text block and character matching (or nearest to) the click point.
+    const fz_stext_block* hit_block = nullptr;
+    const fz_stext_char* hit_char = nullptr;
+    double best_dist_sq = 12.0 * 12.0;
+
+    for (const fz_stext_block* blk = st.page->first_block; blk != nullptr; blk = blk->next) {
+        if (blk->type != FZ_STEXT_BLOCK_TEXT) {
+            continue;
+        }
+        for (const fz_stext_line* ln = blk->u.t.first_line; ln != nullptr; ln = ln->next) {
+            for (const fz_stext_char* ch = ln->first_char; ch != nullptr; ch = ch->next) {
+                if (ch->c <= 0 || ch->c > 0x10FFFF) {
+                    continue;
+                }
+                const fz_rect r = fz_rect_from_quad(ch->quad);
+                if (fpt.x >= r.x0 - 2.0f && fpt.x <= r.x1 + 2.0f &&
+                    fpt.y >= r.y0 - 2.0f && fpt.y <= r.y1 + 2.0f) {
+                    hit_block = blk;
+                    hit_char = ch;
+                    best_dist_sq = -1.0;
+                    break;
+                }
+                const double dx =
+                    std::max({static_cast<double>(r.x0 - fpt.x), 0.0,
+                              static_cast<double>(fpt.x - r.x1)});
+                const double dy =
+                    std::max({static_cast<double>(r.y0 - fpt.y), 0.0,
+                              static_cast<double>(fpt.y - r.y1)});
+                const double dist_sq = dx * dx + dy * dy;
+                if (dist_sq < best_dist_sq) {
+                    best_dist_sq = dist_sq;
+                    hit_block = blk;
+                    hit_char = ch;
+                }
+            }
+            if (best_dist_sq < 0.0) {
+                break;
+            }
+        }
+        if (best_dist_sq < 0.0) {
+            break;
+        }
+    }
+
+    if (hit_block == nullptr || hit_char == nullptr) {
+        return result;
+    }
+
+    struct CharRef {
+        const fz_stext_char* ch = nullptr;
+        const fz_stext_line* line = nullptr;
+    };
+
+    QString block_text;
+    std::vector<CharRef> char_refs;
+    int anchor_idx = -1;
+
+    for (const fz_stext_line* ln = hit_block->u.t.first_line; ln != nullptr; ln = ln->next) {
+        if (!block_text.isEmpty() && !block_text.back().isSpace()) {
+            block_text.append(QLatin1Char(' '));
+            char_refs.push_back(CharRef{});
+        }
+        for (const fz_stext_char* ch = ln->first_char; ch != nullptr; ch = ch->next) {
+            if (ch->c <= 0 || ch->c > 0x10FFFF) {
+                continue;
+            }
+            if (ch == hit_char) {
+                anchor_idx = static_cast<int>(block_text.size());
+            }
+            const char32_t cp = static_cast<char32_t>(ch->c);
+            if (QChar::requiresSurrogates(cp)) {
+                block_text.append(QChar(QChar::highSurrogate(cp)));
+                char_refs.push_back(CharRef{ch, ln});
+                block_text.append(QChar(QChar::lowSurrogate(cp)));
+                char_refs.push_back(CharRef{ch, ln});
+            } else {
+                block_text.append(QChar(static_cast<char16_t>(cp)));
+                char_refs.push_back(CharRef{ch, ln});
+            }
+        }
+    }
+
+    if (block_text.isEmpty() || anchor_idx < 0) {
+        return result;
+    }
+
+    const auto [start, end] = find_sentence_bounds(block_text, anchor_idx);
+    if (end <= start) {
+        return result;
+    }
+
+    result.text = block_text.mid(start, end - start).trimmed();
+
+    // Merge consecutive horizontal characters on the same line into crisp line quads.
+    const fz_stext_line* active_line = nullptr;
+    bool active_horizontal = false;
+    bool has_active_rect = false;
+    fz_rect active_rect = fz_empty_rect;
+    const fz_stext_char* last_ch = nullptr;
+
+    const auto flush_active_rect = [&]() {
+        if (has_active_rect && static_cast<int>(result.quads_pt.size()) < kMaxSelectionQuads) {
+            result.quads_pt.push_back(quad_to_polygon(fz_quad_from_rect(active_rect), origin));
+        }
+        has_active_rect = false;
+        active_line = nullptr;
+    };
+
+    for (int i = start; i < end; ++i) {
+        const CharRef& ref = char_refs[static_cast<std::size_t>(i)];
+        if (ref.ch == nullptr || ref.ch == last_ch) {
+            continue;
+        }
+        last_ch = ref.ch;
+
+        const bool horizontal = (std::abs(ref.line->dir.y) <= 0.01f && ref.line->dir.x >= 0.0f);
+        if (!horizontal) {
+            flush_active_rect();
+            if (static_cast<int>(result.quads_pt.size()) < kMaxSelectionQuads) {
+                result.quads_pt.push_back(quad_to_polygon(ref.ch->quad, origin));
+            }
+            continue;
+        }
+
+        const fz_rect r = fz_rect_from_quad(ref.ch->quad);
+        if (has_active_rect && ref.line == active_line && active_horizontal) {
+            active_rect = fz_union_rect(active_rect, r);
+        } else {
+            flush_active_rect();
+            active_line = ref.line;
+            active_horizontal = true;
+            active_rect = r;
+            has_active_rect = true;
+        }
+    }
+    flush_active_rect();
+
+    return result;
+}
+
 PdfTextSelection MuPdfDocument::select_all_text(int page) const {
     const QSizeF sz = page_point_size(page);
     if (!sz.isValid()) {

@@ -1293,6 +1293,90 @@ int main(int argc, char* argv[]) {
         MOUSE_REQUIRE(live_tab.is_document_ready());
     }
 
+#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
+    // Triple-click sentence boundary helper tests.
+    {
+        auto slice = [](const QString& text, int anchor) {
+            const auto [s, e] = mouse::find_sentence_bounds(text, anchor);
+            return text.mid(s, e - s);
+        };
+
+        MOUSE_REQUIRE(mouse::find_sentence_bounds(QString(), 0) == std::pair(0, 0));
+        MOUSE_REQUIRE(slice(QStringLiteral("Hello"), 2) == QStringLiteral("Hello"));
+
+        const QString two = QStringLiteral("First sentence. Second sentence!");
+        MOUSE_REQUIRE(slice(two, 0) == QStringLiteral("First sentence."));
+        MOUSE_REQUIRE(slice(two, 14) == QStringLiteral("First sentence."));
+        MOUSE_REQUIRE(slice(two, 16) == QStringLiteral("Second sentence!"));
+        MOUSE_REQUIRE(slice(two, 30) == QStringLiteral("Second sentence!"));
+
+        // Academic abbreviations, initials, and decimals must not split sentences.
+        const QString acad = QStringLiteral(
+            "Smith et al. (2024) show e.g. 98.5% accuracy in Fig. 2. Next sentence.");
+        const int acc_idx = static_cast<int>(acad.indexOf(QStringLiteral("accuracy")));
+        MOUSE_REQUIRE(slice(acad, acc_idx) ==
+                      QStringLiteral("Smith et al. (2024) show e.g. 98.5% accuracy in Fig. 2."));
+        const int next_idx = static_cast<int>(acad.indexOf(QStringLiteral("Next")));
+        MOUSE_REQUIRE(slice(acad, next_idx) == QStringLiteral("Next sentence."));
+
+        const QString initial = QStringLiteral("J. Smith proposed this. Another one.");
+        MOUSE_REQUIRE(slice(initial, 10) == QStringLiteral("J. Smith proposed this."));
+
+        const QString quoted = QStringLiteral("He asked \"why?\" Then he left.");
+        MOUSE_REQUIRE(slice(quoted, 3) == QStringLiteral("He asked \"why?\""));
+        MOUSE_REQUIRE(slice(quoted, 20) == QStringLiteral("Then he left."));
+    }
+#endif
+
+#ifdef MOUSE_HAS_MUPDF
+    // End-to-end MuPdfDocument::select_sentence_at and MuPdfView triple-click test.
+    {
+        TempDir sent_dir;
+        const auto sent_pdf = sent_dir.path / "sentences.pdf";
+        write_minimal_pdf(sent_pdf,
+                          "First sentence here. See Fig. 2 for details. Third sentence!");
+        QString err;
+        auto doc = mouse::MuPdfDocument::open(QString::fromStdString(sent_pdf.string()), &err);
+        MOUSE_REQUIRE(doc != nullptr);
+
+        // Text is drawn at (72, 700) in PDF coords (y=92 in top-down pt coords), 18pt Helvetica.
+        const mouse::PdfTextSelection first = doc->select_sentence_at(0, QPointF(85.0, 86.0));
+        MOUSE_REQUIRE(first.text == QStringLiteral("First sentence here."));
+        MOUSE_REQUIRE(!first.quads_pt.empty());
+
+        const mouse::PdfTextSelection second = doc->select_sentence_at(0, QPointF(290.0, 86.0));
+        MOUSE_REQUIRE(second.text == QStringLiteral("See Fig. 2 for details."));
+        MOUSE_REQUIRE(!second.quads_pt.empty());
+
+        // Verify triple-click event sequence on MuPdfView selects the sentence.
+        mouse::MuPdfView view;
+        view.resize(800, 600);
+        view.set_document(doc);
+        view.show();
+        QCoreApplication::processEvents();
+
+        const double scale =
+            (static_cast<double>(view.viewport()->width()) - 32.0) / doc->page_point_size(0).width();
+        const QPointF click_vp(16.0 + 85.0 * scale, 16.0 + 86.0 * scale);
+        auto send_mouse = [&](QEvent::Type type) {
+            QMouseEvent ev(type, click_vp, click_vp, Qt::LeftButton,
+                           type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                           Qt::NoModifier);
+            QApplication::sendEvent(view.viewport(), &ev);
+        };
+        send_mouse(QEvent::MouseButtonPress);
+        send_mouse(QEvent::MouseButtonRelease);
+        send_mouse(QEvent::MouseButtonDblClick);
+        send_mouse(QEvent::MouseButtonRelease);
+        MOUSE_REQUIRE(view.selected_text() == QStringLiteral("First"));
+
+        send_mouse(QEvent::MouseButtonPress);
+        send_mouse(QEvent::MouseButtonRelease);
+        MOUSE_REQUIRE(view.selected_text() == QStringLiteral("First sentence here."));
+        QCoreApplication::processEvents();
+    }
+#endif
+
     std::cout << "All mouse_qt_pdf_viewer_tests passed.\n";
     return 0;
 }

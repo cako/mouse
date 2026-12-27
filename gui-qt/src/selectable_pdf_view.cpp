@@ -1,4 +1,5 @@
 #include "selectable_pdf_view.hpp"
+#include "document_backend.hpp"
 #include "theme.hpp"
 
 #ifdef MOUSE_HAS_QT_PDF
@@ -17,6 +18,7 @@
 #include <QScreen>
 #include <QScrollBar>
 #include <QStringList>
+#include <QStyleHints>
 #include <algorithm>
 #include <cmath>
 
@@ -330,6 +332,43 @@ void SelectablePdfView::mousePressEvent(QMouseEvent* event) {
         setFocus();
         PageHit hit;
         if (hit_test(event->position(), false, hit)) {
+            const int dbl_interval =
+                QGuiApplication::styleHints() != nullptr
+                    ? QGuiApplication::styleHints()->mouseDoubleClickInterval()
+                    : 400;
+            const double max_drift =
+                std::max(6.0, static_cast<double>(QApplication::startDragDistance()));
+            QPdfDocument* doc = document();
+            if (doc != nullptr && doc->status() == QPdfDocument::Status::Ready &&
+                double_click_timer_.isValid() &&
+                double_click_timer_.elapsed() <= dbl_interval &&
+                hit.page == double_click_page_ &&
+                (event->position() - double_click_pos_vp_).manhattanLength() <= max_drift) {
+                double_click_timer_.invalidate();
+                double_click_page_ = -1;
+                anchor_page_ = -1;
+                dragging_ = false;
+                const QPdfSelection probe = doc->getSelection(
+                    hit.page, hit.page_pt - QPointF(2.5, 2.5), hit.page_pt + QPointF(2.5, 2.5));
+                if (probe.isValid() && probe.startIndex() >= 0) {
+                    const QPdfSelection page_all = doc->getAllText(hit.page);
+                    const auto [start, end] =
+                        find_sentence_bounds(page_all.text(), probe.startIndex());
+                    if (end > start) {
+                        const QPdfSelection sentence =
+                            doc->getSelectionAtIndex(hit.page, start, end - start);
+                        selections_.clear();
+                        if (sentence.isValid() && !sentence.text().isEmpty()) {
+                            selections_.push_back(PageSelection{hit.page, sentence});
+                        }
+                        if (viewport() != nullptr) {
+                            viewport()->update();
+                        }
+                    }
+                }
+                event->accept();
+                return;
+            }
             press_pos_vp_ = event->position();
             anchor_page_ = hit.page;
             anchor_pt_ = hit.page_pt;
@@ -429,6 +468,9 @@ void SelectablePdfView::mouseDoubleClickEvent(QMouseEvent* event) {
     if (word.isValid() && !word.text().isEmpty()) {
         selections_.push_back(PageSelection{hit.page, word});
     }
+    double_click_timer_.start();
+    double_click_page_ = hit.page;
+    double_click_pos_vp_ = event->position();
     if (viewport() != nullptr) {
         viewport()->update();
     }

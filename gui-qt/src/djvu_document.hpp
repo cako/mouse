@@ -38,6 +38,7 @@ public:
 
     [[nodiscard]] PdfTextSelection select_range(int page, QPointF a_pt, QPointF b_pt) const override;
     [[nodiscard]] PdfTextSelection select_word_at(int page, QPointF pt) const override;
+    [[nodiscard]] PdfTextSelection select_sentence_at(int page, QPointF pt) const override;
     [[nodiscard]] PdfTextSelection select_all_text(int page) const override;
     [[nodiscard]] std::vector<PdfSearchHit> search_page(int page,
                                                         const QString& query) const override;

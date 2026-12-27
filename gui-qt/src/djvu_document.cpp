@@ -491,6 +491,82 @@ PdfTextSelection DjvuDocument::select_word_at(int page, QPointF pt) const {
     return result;
 }
 
+PdfTextSelection DjvuDocument::select_sentence_at(int page, QPointF pt) const {
+    PdfTextSelection result;
+    std::lock_guard<std::mutex> lock(djvu_mutex_);
+    const auto& words = ensure_words_locked(page);
+    if (words.empty()) {
+        return result;
+    }
+
+    int hit_word = -1;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (words[i].rect_pt.adjusted(-2.0, -2.0, 2.0, 2.0).contains(pt)) {
+            hit_word = static_cast<int>(i);
+            break;
+        }
+    }
+    if (hit_word < 0) {
+        return result;
+    }
+
+    QString page_text;
+    std::vector<int> word_for_utf16;
+    int anchor_idx = -1;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (!page_text.isEmpty()) {
+            page_text.append(words[i - 1].ends_line ? QLatin1Char('\n') : QLatin1Char(' '));
+            word_for_utf16.push_back(-1);
+        }
+        if (static_cast<int>(i) == hit_word) {
+            anchor_idx = static_cast<int>(page_text.size());
+        }
+        page_text.append(words[i].text);
+        word_for_utf16.resize(static_cast<std::size_t>(page_text.size()), static_cast<int>(i));
+    }
+
+    if (page_text.isEmpty() || anchor_idx < 0) {
+        return result;
+    }
+
+    const auto [start, end] = find_sentence_bounds(page_text, anchor_idx);
+    if (end <= start) {
+        return result;
+    }
+
+    result.text = page_text.mid(start, end - start).trimmed();
+
+    int last_word = -1;
+    bool has_line_rect = false;
+    QRectF line_rect;
+    const auto flush_line = [&]() {
+        if (has_line_rect && static_cast<int>(result.quads_pt.size()) < kMaxSelectionQuads) {
+            result.quads_pt.push_back(QPolygonF(line_rect));
+        }
+        has_line_rect = false;
+    };
+
+    for (int i = start; i < end; ++i) {
+        const int wi = word_for_utf16[static_cast<std::size_t>(i)];
+        if (wi < 0 || wi == last_word) {
+            continue;
+        }
+        last_word = wi;
+        const DjvuWord& w = words[static_cast<std::size_t>(wi)];
+        if (has_line_rect) {
+            line_rect = line_rect.united(w.rect_pt);
+        } else {
+            line_rect = w.rect_pt;
+            has_line_rect = true;
+        }
+        if (w.ends_line) {
+            flush_line();
+        }
+    }
+    flush_line();
+    return result;
+}
+
 PdfTextSelection DjvuDocument::select_all_text(int page) const {
     PdfTextSelection result;
     std::lock_guard<std::mutex> lock(djvu_mutex_);

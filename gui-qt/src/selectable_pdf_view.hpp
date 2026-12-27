@@ -7,6 +7,7 @@
 #include <QWidget>
 #endif
 
+#include <QElapsedTimer>
 #include <QPointF>
 #include <QRectF>
 #include <QString>
@@ -76,6 +77,9 @@ private:
     int anchor_page_ = -1;
     QPointF anchor_pt_;
     bool dragging_ = false;
+    QElapsedTimer double_click_timer_;
+    int double_click_page_ = -1;
+    QPointF double_click_pos_vp_;
     std::vector<PageSelection> selections_;
 };
 #else

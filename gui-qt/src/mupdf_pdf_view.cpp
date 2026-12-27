@@ -23,6 +23,7 @@
 #include <QScreen>
 #include <QScrollBar>
 #include <QStringList>
+#include <QStyleHints>
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
@@ -2810,12 +2811,40 @@ void MuPdfView::mousePressEvent(QMouseEvent* event) {
         setFocus();
         PageHit hit;
         if (hit_test(event->position(), false, hit)) {
+            const int dbl_interval =
+                QGuiApplication::styleHints() != nullptr
+                    ? QGuiApplication::styleHints()->mouseDoubleClickInterval()
+                    : 400;
+            const double max_drift =
+                std::max(6.0, static_cast<double>(QApplication::startDragDistance()));
+            if (doc_ && double_click_timer_.isValid() &&
+                double_click_timer_.elapsed() <= dbl_interval &&
+                hit.page == double_click_page_ &&
+                (event->position() - double_click_pos_vp_).manhattanLength() <= max_drift) {
+                double_click_timer_.invalidate();
+                double_click_page_ = -1;
+                just_triple_clicked_ = true;
+                anchor_page_ = -1;
+                dragging_ = false;
+                PdfTextSelection sentence = doc_->select_sentence_at(hit.page, hit.page_pt);
+                selections_.clear();
+                if (!sentence.text.isEmpty() && !sentence.quads_pt.empty()) {
+                    selections_.push_back(PageSelection{hit.page, std::move(sentence)});
+                }
+                if (viewport() != nullptr) {
+                    viewport()->update();
+                }
+                event->accept();
+                return;
+            }
+            just_triple_clicked_ = false;
             press_pos_vp_ = event->position();
             clear_selection();
             anchor_page_ = hit.page;
             anchor_pt_ = hit.page_pt;
             dragging_ = false;
         } else {
+            just_triple_clicked_ = false;
             clear_selection();
         }
         event->accept();
@@ -2898,6 +2927,11 @@ void MuPdfView::mouseReleaseEvent(QMouseEvent* event) {
     }
 
     if (event->button() == Qt::LeftButton) {
+        if (just_triple_clicked_) {
+            just_triple_clicked_ = false;
+            event->accept();
+            return;
+        }
         const bool was_dragging = dragging_;
         dragging_ = false;
         anchor_page_ = -1;
@@ -2935,6 +2969,9 @@ void MuPdfView::mouseDoubleClickEvent(QMouseEvent* event) {
     if (!word.text.isEmpty() && !word.quads_pt.empty()) {
         selections_.push_back(PageSelection{hit.page, std::move(word)});
     }
+    double_click_timer_.start();
+    double_click_page_ = hit.page;
+    double_click_pos_vp_ = event->position();
     if (viewport() != nullptr) {
         viewport()->update();
     }
