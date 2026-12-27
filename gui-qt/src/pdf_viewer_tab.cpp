@@ -3365,6 +3365,20 @@ void PdfViewerTab::rearm_file_watcher() {
     }
 }
 
+void PdfViewerTab::update_file_path(const QString& new_file_path, const QString& new_title) {
+    if (!new_file_path.isEmpty()) {
+        file_path_ = new_file_path;
+        resolved_path_ = expand_home_path(new_file_path);
+        record_file_signature();
+        if (auto_reload_enabled_) {
+            rearm_file_watcher();
+        }
+    }
+    if (!new_title.trimmed().isEmpty()) {
+        title_ = new_title.trimmed();
+    }
+}
+
 void PdfViewerTab::record_file_signature() {
     const QFileInfo fi(resolved_path_);
     if (fi.exists()) {

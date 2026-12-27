@@ -96,6 +96,9 @@ private slots:
     void sync_inbox();
     void attach_or_relocate_file_for_row(int row, bool relocate_mode);
     void rename_file_from_metadata_for_row(int row);
+    QString rename_document_to_canonical(const QString& doc_id,
+                                         bool only_if_managed,
+                                         bool show_dialogs);
     void reload_database();
     void open_selected_paper();
     void close_current_tab();

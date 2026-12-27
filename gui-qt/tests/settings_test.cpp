@@ -273,6 +273,101 @@ void test_crash_logger() {
     assert(content.contains("sample warning line"));
 }
 
+void test_canonical_filename_and_managed_library_helpers() {
+    // 1 author -> surname only (matching mouse-core).
+    {
+        const std::vector<mouse::AuthorName> authors = {
+            {QStringLiteral("Leonid Maksimovich"), QStringLiteral("Brekhovskikh")},
+        };
+        const QString name = mouse::format_canonical_filename(
+            authors, false, 1980, QStringLiteral("Waves in Layered Media"),
+            QStringLiteral("{author} - {year} - {title}"), QStringLiteral("pdf"));
+        assert(name == QStringLiteral("Brekhovskikh - 1980 - Waves in Layered Media.pdf"));
+    }
+
+    // 2 authors -> "Last1 & Last2".
+    {
+        const std::vector<mouse::AuthorName> authors = {
+            {QStringLiteral("L. M."), QStringLiteral("Brekhovskikh")},
+            {QStringLiteral("O. A."), QStringLiteral("Godin")},
+        };
+        const QString name = mouse::format_canonical_filename(
+            authors, false, 1990, QStringLiteral("Acoustics of Layered Media: Part 1"),
+            QStringLiteral("{author} - {year} - {title}"), QStringLiteral(".PDF"));
+        assert(name == QStringLiteral("Brekhovskikh & Godin - 1990 - Acoustics of Layered Media Part 1.pdf"));
+    }
+
+    // 3+ authors or has_et_al -> "Last1 et al.".
+    {
+        const std::vector<mouse::AuthorName> authors = {
+            {QStringLiteral("Ashish"), QStringLiteral("Vaswani")},
+            {QStringLiteral("Noam"), QStringLiteral("Shazeer")},
+            {QStringLiteral("Niki"), QStringLiteral("Parmar")},
+        };
+        const QString name = mouse::format_canonical_filename(
+            authors, false, 2017, QStringLiteral("Attention Is All You Need"),
+            QStringLiteral("{author} - {year} - {title}"), QStringLiteral("pdf"));
+        assert(name == QStringLiteral("Vaswani et al. - 2017 - Attention Is All You Need.pdf"));
+    }
+
+    // Missing year / Unknown author -> clean separators without dangling dashes.
+    {
+        const std::vector<mouse::AuthorName> authors = {
+            {QStringLiteral(""), QStringLiteral("Unknown")},
+        };
+        const QString name = mouse::format_canonical_filename(
+            authors, false, std::nullopt, QStringLiteral("Notes on Scattering"),
+            QStringLiteral("{author} - {year} - {title}"), QStringLiteral("djvu"));
+        assert(name == QStringLiteral("Notes on Scattering.djvu"));
+    }
+
+    // Managed library boundary check (including prefix trap like Mouseion2).
+    TempDir tmp;
+    const auto lib_dir = tmp.path / "Mouseion";
+    const auto sibling_dir = tmp.path / "Mouseion2";
+    const auto sub_dir = lib_dir / "Books";
+    std::filesystem::create_directories(sub_dir);
+    std::filesystem::create_directories(sibling_dir);
+
+    const auto in_lib = lib_dir / "Frenkiel - 1980 - Waves in Layered Media.pdf";
+    const auto in_sub = sub_dir / "paper.pdf";
+    const auto in_sibling = sibling_dir / "external.pdf";
+    for (const auto& p : {in_lib, in_sub, in_sibling}) {
+        QFile f(QString::fromStdString(p.string()));
+        assert(f.open(QIODevice::WriteOnly));
+        f.write("test");
+    }
+
+    const QString lib_q = QString::fromStdString(lib_dir.string());
+    assert(mouse::is_path_inside_library_dir(QString::fromStdString(in_lib.string()), lib_q));
+    assert(mouse::is_path_inside_library_dir(QString::fromStdString(in_sub.string()), lib_q));
+    assert(!mouse::is_path_inside_library_dir(QString::fromStdString(in_sibling.string()), lib_q));
+
+    // Collision-safe path resolution.
+    const QString existing_same = mouse::resolve_collision_safe_path(
+        lib_q, QStringLiteral("Frenkiel - 1980 - Waves in Layered Media.pdf"),
+        QString::fromStdString(in_lib.string()));
+    assert(QFileInfo(existing_same).canonicalFilePath() ==
+           QFileInfo(QString::fromStdString(in_lib.string())).canonicalFilePath());
+
+    const QString collided = mouse::resolve_collision_safe_path(
+        lib_q, QStringLiteral("Frenkiel - 1980 - Waves in Layered Media.pdf"),
+        QString::fromStdString(in_sub.string()));
+    assert(QFileInfo(collided).fileName() ==
+           QStringLiteral("Frenkiel - 1980 - Waves in Layered Media (2).pdf"));
+
+    // load_library_config round-trip.
+    const auto cfg_path = tmp.path / "config.json";
+    {
+        QFile cf(QString::fromStdString(cfg_path.string()));
+        assert(cf.open(QIODevice::WriteOnly));
+        cf.write(R"({"library_dir": "/tmp/MyLib", "filename_template": "{year} - {title}"})");
+    }
+    const mouse::LibraryConfig loaded = mouse::load_library_config(cfg_path);
+    assert(loaded.library_dir == QStringLiteral("/tmp/MyLib"));
+    assert(loaded.filename_template == QStringLiteral("{year} - {title}"));
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +378,7 @@ int main() {
     test_window_geometry_and_layout();
     test_update_checker_helpers();
     test_crash_logger();
+    test_canonical_filename_and_managed_library_helpers();
     std::cout << "All mouse_qt_settings_tests passed.\n";
     return 0;
 }

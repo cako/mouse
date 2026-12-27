@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -626,6 +627,237 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
 
     const QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Indented);
     return file.write(json) == json.size();
+}
+
+namespace {
+
+[[nodiscard]] QString expand_tilde_path(const QString& raw) {
+    const QString trimmed = raw.trimmed();
+    if (trimmed == QLatin1String("~")) {
+        return QDir::homePath();
+    }
+    if (trimmed.startsWith(QLatin1String("~/")) || trimmed.startsWith(QLatin1String("~\\"))) {
+        return QDir::homePath() + trimmed.mid(1);
+    }
+    return trimmed;
+}
+
+[[nodiscard]] QString sanitize_filename_segment(QString s) {
+    static const QRegularExpression bad(QStringLiteral(R"([\\/:*?"<>|\x00-\x1f])"));
+    s.replace(bad, QStringLiteral(" "));
+    return s.simplified();
+}
+
+[[nodiscard]] QString trim_trailing_filename_punct(QString s) {
+    while (!s.isEmpty()) {
+        const QChar c = s.back();
+        if (c == QLatin1Char(' ') || c == QLatin1Char('.') || c == QLatin1Char('-') ||
+            c == QLatin1Char(',')) {
+            s.chop(1);
+        } else {
+            break;
+        }
+    }
+    return s;
+}
+
+[[nodiscard]] QString truncate_clean(const QString& input, qsizetype max_chars) {
+    if (input.size() <= max_chars) {
+        return input;
+    }
+    QString cut = input.left(max_chars);
+    const qsizetype last_space = cut.lastIndexOf(QLatin1Char(' '));
+    if (last_space > max_chars / 2) {
+        cut.truncate(last_space);
+    }
+    return trim_trailing_filename_punct(std::move(cut));
+}
+
+[[nodiscard]] QString filename_author(const std::vector<AuthorName>& authors, bool has_et_al) {
+    if (authors.empty()) {
+        return {};
+    }
+    auto pick_surname = [](const AuthorName& a) {
+        const QString last = a.last_name.trimmed();
+        return sanitize_filename_segment(last.isEmpty() ? a.display_name() : last);
+    };
+
+    const QString first = pick_surname(authors.front());
+    if (first.isEmpty() || first.compare(QLatin1String("unknown"), Qt::CaseInsensitive) == 0) {
+        return {};
+    }
+    if (authors.size() > 2 || has_et_al) {
+        return first + QStringLiteral(" et al.");
+    }
+    if (authors.size() == 2) {
+        const QString second = pick_surname(authors[1]);
+        if (!second.isEmpty() &&
+            second.compare(QLatin1String("unknown"), Qt::CaseInsensitive) != 0) {
+            return first + QStringLiteral(" & ") + second;
+        }
+    }
+    return first;
+}
+
+}  // namespace
+
+std::filesystem::path default_library_config_path() {
+    return default_settings_path().parent_path() / "config.json";
+}
+
+LibraryConfig load_library_config(const std::filesystem::path& config_path) {
+    LibraryConfig cfg;
+    QFile file(QString::fromStdString(config_path.string()));
+    if (!file.open(QIODevice::ReadOnly)) {
+        return cfg;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject()) {
+        return cfg;
+    }
+    const QJsonObject obj = doc.object();
+    const QString raw_lib = obj.value(QStringLiteral("library_dir")).toString().trimmed();
+    if (!raw_lib.isEmpty()) {
+        cfg.library_dir = raw_lib;
+    }
+    const QString raw_tpl = obj.value(QStringLiteral("filename_template")).toString().trimmed();
+    if (!raw_tpl.isEmpty()) {
+        cfg.filename_template = raw_tpl;
+    }
+    return cfg;
+}
+
+QString format_canonical_filename(const std::vector<AuthorName>& authors,
+                                  bool has_et_al,
+                                  std::optional<int> year,
+                                  const QString& title,
+                                  const QString& filename_template,
+                                  const QString& ext,
+                                  const QString& fallback_filename) {
+    const QString author = truncate_clean(filename_author(authors, has_et_al), 50);
+    const QString year_str = year ? QString::number(*year) : QString();
+    const QString clean_title = truncate_clean(sanitize_filename_segment(title), 120);
+
+    QString clean_ext = ext.trimmed().toLower();
+    while (clean_ext.startsWith(QLatin1Char('.'))) {
+        clean_ext.remove(0, 1);
+    }
+    const QString ext_suffix =
+        clean_ext.isEmpty() ? QString() : QStringLiteral(".%1").arg(clean_ext);
+
+    if (clean_title.isEmpty() && author.isEmpty()) {
+        if (!fallback_filename.trimmed().isEmpty()) {
+            return fallback_filename.trimmed();
+        }
+        return QStringLiteral("document") + ext_suffix;
+    }
+
+    const QString tpl = filename_template.trimmed().isEmpty()
+                            ? QString::fromLatin1(LibraryConfig::kDefaultFilenameTemplate)
+                            : filename_template;
+    QString rendered = tpl;
+    rendered.replace(QLatin1String("{author}"), author);
+    rendered.replace(QLatin1String("{year}"), year_str);
+    rendered.replace(QLatin1String("{title}"), clean_title);
+
+    QStringList parts;
+    for (const QString& part : rendered.split(QStringLiteral(" - "))) {
+        const QString clean = sanitize_filename_segment(part);
+        if (!clean.isEmpty()) {
+            parts.push_back(clean);
+        }
+    }
+
+    QString stem = parts.isEmpty() ? (clean_title.isEmpty() ? author : clean_title)
+                                   : parts.join(QStringLiteral(" - "));
+    stem = truncate_clean(stem, 180);
+    while (stem.endsWith(QLatin1Char(' ')) || stem.endsWith(QLatin1Char('.'))) {
+        stem.chop(1);
+    }
+    if (stem.isEmpty()) {
+        if (!fallback_filename.trimmed().isEmpty()) {
+            return fallback_filename.trimmed();
+        }
+        return QStringLiteral("document") + ext_suffix;
+    }
+    return stem + ext_suffix;
+}
+
+bool is_path_inside_library_dir(const QString& file_path, const QString& library_dir) {
+    const QString expanded_file = expand_tilde_path(file_path);
+    const QString expanded_lib = expand_tilde_path(library_dir);
+    if (expanded_file.isEmpty() || expanded_lib.isEmpty()) {
+        return false;
+    }
+
+    const QFileInfo file_info(expanded_file);
+    const QFileInfo lib_info(expanded_lib);
+    QString norm_file = file_info.canonicalFilePath();
+    if (norm_file.isEmpty()) {
+        norm_file = QDir::cleanPath(file_info.absoluteFilePath());
+    }
+    QString norm_lib = lib_info.canonicalFilePath();
+    if (norm_lib.isEmpty()) {
+        norm_lib = QDir::cleanPath(lib_info.absoluteFilePath());
+    }
+    if (norm_file.isEmpty() || norm_lib.isEmpty()) {
+        return false;
+    }
+
+    QString lib_prefix = norm_lib;
+    if (!lib_prefix.endsWith(QLatin1Char('/'))) {
+        lib_prefix.append(QLatin1Char('/'));
+    }
+
+#ifdef Q_OS_WIN
+    return norm_file.startsWith(lib_prefix, Qt::CaseInsensitive);
+#else
+    return norm_file.startsWith(lib_prefix, Qt::CaseSensitive);
+#endif
+}
+
+QString resolve_collision_safe_path(const QString& dir,
+                                    const QString& desired_name,
+                                    const QString& existing_src) {
+    const QDir target_dir(dir);
+    const QString candidate = target_dir.filePath(desired_name);
+    if (!QFileInfo::exists(candidate)) {
+        return candidate;
+    }
+    if (!existing_src.isEmpty()) {
+        const QFileInfo src_fi(existing_src);
+        const QFileInfo cand_fi(candidate);
+        const QString src_canon = src_fi.canonicalFilePath();
+        const QString cand_canon = cand_fi.canonicalFilePath();
+        if (!src_canon.isEmpty() && !cand_canon.isEmpty()) {
+#ifdef Q_OS_WIN
+            if (src_canon.compare(cand_canon, Qt::CaseInsensitive) == 0) {
+                return candidate;
+            }
+#else
+            if (src_canon == cand_canon) {
+                return candidate;
+            }
+#endif
+        } else if (QDir::cleanPath(src_fi.absoluteFilePath()) ==
+                   QDir::cleanPath(cand_fi.absoluteFilePath())) {
+            return candidate;
+        }
+    }
+
+    const QFileInfo desired_fi(desired_name);
+    const QString ext = desired_fi.suffix();
+    const QString stem = desired_fi.completeBaseName();
+    for (int n = 2; n < 10000; ++n) {
+        const QString numbered =
+            ext.isEmpty() ? QStringLiteral("%1 (%2)").arg(stem).arg(n)
+                          : QStringLiteral("%1 (%2).%3").arg(stem).arg(n).arg(ext);
+        const QString next = target_dir.filePath(numbered);
+        if (!QFileInfo::exists(next)) {
+            return next;
+        }
+    }
+    return candidate;
 }
 
 }  // namespace mouse

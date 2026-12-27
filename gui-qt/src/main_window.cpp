@@ -1314,10 +1314,18 @@ void MainWindow::setup_ui() {
                         5000);
                     return;
                 }
+                const QString renamed_to = rename_document_to_canonical(
+                    doc_id, /*only_if_managed=*/true, /*show_dialogs=*/false);
                 last_inspected_key_.clear();
                 reload_database();
                 select_paper_by_id(doc_id);
-                statusBar()->showMessage(QStringLiteral("Saved metadata changes"), 3000);
+                if (!renamed_to.isEmpty()) {
+                    statusBar()->showMessage(
+                        QStringLiteral("Saved metadata changes & renamed to %1").arg(renamed_to),
+                        4000);
+                } else {
+                    statusBar()->showMessage(QStringLiteral("Saved metadata changes"), 3000);
+                }
             });
     connect(details_widget_, &PaperDetailsWidget::mark_resolved_requested, this,
             [this](const QString& doc_id) {
@@ -2908,89 +2916,94 @@ void MainWindow::rename_file_from_metadata_for_row(int row) {
     if (paper == nullptr) {
         return;
     }
-    const QString current = expand_home_path(paper->file_path);
+    const QString doc_id = paper->id;
+    const QString renamed_to = rename_document_to_canonical(
+        doc_id, /*only_if_managed=*/false, /*show_dialogs=*/true);
+    if (!renamed_to.isEmpty()) {
+        last_inspected_key_.clear();
+        reload_database();
+        select_paper_by_id(doc_id);
+        statusBar()->showMessage(QStringLiteral("Renamed to %1").arg(renamed_to), 3500);
+    }
+}
+
+QString MainWindow::rename_document_to_canonical(const QString& doc_id,
+                                                 bool only_if_managed,
+                                                 bool show_dialogs) {
+    if (!db_ || doc_id.isEmpty()) {
+        return {};
+    }
+    const auto details_res = db_->get_paper_details(doc_id.toUtf8().toStdString());
+    if (!details_res || !details_res->has_value()) {
+        return {};
+    }
+    const PaperDetails& details = **details_res;
+    const QString current = expand_home_path(details.file_path);
     if (current.isEmpty() || !QFileInfo::exists(current)) {
-        statusBar()->showMessage(QStringLiteral("No local file found to rename."), 3500);
-        return;
-    }
-
-    QString tpl = QStringLiteral("{author} - {year} - {title}");
-    QFile cfg_file(QDir::homePath() + QStringLiteral("/.mouse/config.json"));
-    if (cfg_file.open(QIODevice::ReadOnly)) {
-        const QJsonDocument doc = QJsonDocument::fromJson(cfg_file.readAll());
-        if (doc.isObject()) {
-            const QString raw_tpl =
-                doc.object().value(QStringLiteral("filename_template")).toString().trimmed();
-            if (!raw_tpl.isEmpty()) {
-                tpl = raw_tpl;
-            }
+        if (show_dialogs) {
+            statusBar()->showMessage(QStringLiteral("No local file found to rename."), 3500);
         }
+        return {};
     }
 
-    auto sanitize = [](QString s) {
-        static const QRegularExpression bad(QStringLiteral(R"([\\/:*?"<>|\x00-\x1f])"));
-        s.replace(bad, QStringLiteral(" "));
-        return s.simplified();
-    };
-
-    const QString year_str = paper->year ? QString::number(*paper->year) : QString();
-    QString rendered = tpl;
-    rendered.replace(QLatin1String("{author}"), sanitize(paper->authors));
-    rendered.replace(QLatin1String("{year}"), year_str);
-    rendered.replace(QLatin1String("{title}"), sanitize(paper->title));
-
-    QStringList parts;
-    for (const QString& part : rendered.split(QStringLiteral(" - "))) {
-        const QString clean = sanitize(part);
-        if (!clean.isEmpty()) {
-            parts.push_back(clean);
-        }
-    }
-    QString stem = parts.isEmpty() ? sanitize(paper->title) : parts.join(QStringLiteral(" - "));
-    if (stem.size() > 180) {
-        stem.truncate(180);
-    }
-    while (stem.endsWith(QLatin1Char('.')) || stem.endsWith(QLatin1Char(' '))) {
-        stem.chop(1);
-    }
-    if (stem.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("Metadata is too sparse to build a filename."),
-                                 3500);
-        return;
+    const LibraryConfig cfg = load_library_config();
+    if (only_if_managed && !is_path_inside_library_dir(current, cfg.library_dir)) {
+        return {};
     }
 
     const QFileInfo fi(current);
     const QString ext = fi.suffix().toLower();
-    const QString dir = fi.absolutePath();
-    QString dest = QDir(dir).filePath(ext.isEmpty() ? stem : QStringLiteral("%1.%2").arg(stem, ext));
-    if (dest == current) {
-        statusBar()->showMessage(QStringLiteral("Filename already matches metadata."), 2500);
-        return;
+    const QString desired = format_canonical_filename(
+        details.authors, details.has_et_al, details.year, details.title, cfg.filename_template, ext,
+        fi.fileName());
+    if (desired.isEmpty()) {
+        if (show_dialogs) {
+            statusBar()->showMessage(QStringLiteral("Metadata is too sparse to build a filename."),
+                                     3500);
+        }
+        return {};
     }
-    for (int n = 2; QFileInfo::exists(dest) && n < 1000; ++n) {
-        dest = QDir(dir).filePath(ext.isEmpty()
-                                      ? QStringLiteral("%1 (%2)").arg(stem).arg(n)
-                                      : QStringLiteral("%1 (%2).%3").arg(stem).arg(n).arg(ext));
+
+    const QString dest = resolve_collision_safe_path(fi.absolutePath(), desired, current);
+    if (QDir::cleanPath(dest) == QDir::cleanPath(current)) {
+        if (show_dialogs) {
+            statusBar()->showMessage(QStringLiteral("Filename already matches metadata."), 2500);
+        }
+        return {};
     }
 
     if (!QFile::rename(current, dest)) {
-        QMessageBox::warning(this, QStringLiteral("Rename Failed"),
-                             QStringLiteral("Could not rename\n%1\nto\n%2").arg(current, dest));
-        return;
+        if (show_dialogs) {
+            QMessageBox::warning(this, QStringLiteral("Rename Failed"),
+                                 QStringLiteral("Could not rename\n%1\nto\n%2").arg(current, dest));
+        }
+        return {};
     }
 
     const auto res = Database::update_document_file_path(
-        db_path_, paper->id.toUtf8().toStdString(), dest.toStdString(),
-        paper->file_path.toStdString());
+        db_path_, doc_id.toUtf8().toStdString(), dest.toStdString(),
+        details.file_path.toStdString());
     if (!res) {
         QFile::rename(dest, current);  // rollback
-        QMessageBox::warning(this, QStringLiteral("Database Update Failed"),
-                             QString::fromStdString(res.error()));
-        return;
+        if (show_dialogs) {
+            QMessageBox::warning(this, QStringLiteral("Database Update Failed"),
+                                 QString::fromStdString(res.error()));
+        }
+        return {};
     }
-    reload_database();
-    statusBar()->showMessage(
-        QStringLiteral("Renamed to %1").arg(QFileInfo(dest).fileName()), 3500);
+
+    // Keep any open PDF viewer tab for this document pointed at the renamed path.
+    if (workspace_tabs_ != nullptr) {
+        for (int i = 0; i < workspace_tabs_->count(); ++i) {
+            if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
+                if (pdf_tab->doc_id() == doc_id) {
+                    pdf_tab->update_file_path(dest, details.title);
+                }
+            }
+        }
+    }
+
+    return QFileInfo(dest).fileName();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -5660,6 +5673,11 @@ void MainWindow::edit_metadata_lookup_for_row(int row,
         return;
     }
 
+    QString renamed_to;
+    if (dlg.outcome() == DoiCrossRefDialog::Outcome::AppliedMetadata) {
+        renamed_to = rename_document_to_canonical(
+            doc_id, /*only_if_managed=*/true, /*show_dialogs=*/false);
+    }
     last_inspected_key_.clear();
     reload_database();
     select_paper_by_id(doc_id);
@@ -5667,7 +5685,13 @@ void MainWindow::edit_metadata_lookup_for_row(int row,
         const QString source = dlg.applied_source_name().isEmpty()
                                    ? QStringLiteral("CrossRef")
                                    : dlg.applied_source_name();
-        statusBar()->showMessage(QStringLiteral("Updated metadata from %1").arg(source), 4000);
+        if (!renamed_to.isEmpty()) {
+            statusBar()->showMessage(
+                QStringLiteral("Updated metadata from %1 & renamed to %2").arg(source, renamed_to),
+                4500);
+        } else {
+            statusBar()->showMessage(QStringLiteral("Updated metadata from %1").arg(source), 4000);
+        }
     } else if (dlg.outcome() == DoiCrossRefDialog::Outcome::SavedDoiOnly) {
         statusBar()->showMessage(QStringLiteral("Saved DOI"), 3000);
     } else if (dlg.outcome() == DoiCrossRefDialog::Outcome::SavedArxivOnly) {

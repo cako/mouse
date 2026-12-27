@@ -129,6 +129,7 @@ public:
     void toggle_outline();
     void reload_document(bool manual = true);
     void set_auto_reload(bool enabled);
+    void update_file_path(const QString& new_file_path, const QString& new_title = {});
     void apply_ui_font(const QFont& base_font);
 
 signals:

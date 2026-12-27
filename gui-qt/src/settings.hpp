@@ -1,5 +1,7 @@
 #pragma once
 
+#include "paper.hpp"
+
 #include <QByteArray>
 #include <QString>
 #include <filesystem>
@@ -128,6 +130,30 @@ struct UrlTemplateVars {
 [[nodiscard]] QString normalize_search_resolver(const QString& raw);
 [[nodiscard]] QString resolve_search_url(const UrlTemplateVars& vars,
                                          const QString& resolver = {});
+
+struct LibraryConfig {
+    static constexpr const char* kDefaultLibraryDir = "~/Mouseion";
+    static constexpr const char* kDefaultFilenameTemplate = "{author} - {year} - {title}";
+
+    QString library_dir = QString::fromLatin1(kDefaultLibraryDir);
+    QString filename_template = QString::fromLatin1(kDefaultFilenameTemplate);
+};
+
+[[nodiscard]] std::filesystem::path default_library_config_path();
+[[nodiscard]] LibraryConfig load_library_config(
+    const std::filesystem::path& config_path = default_library_config_path());
+[[nodiscard]] QString format_canonical_filename(const std::vector<AuthorName>& authors,
+                                                bool has_et_al,
+                                                std::optional<int> year,
+                                                const QString& title,
+                                                const QString& filename_template,
+                                                const QString& ext,
+                                                const QString& fallback_filename = {});
+[[nodiscard]] bool is_path_inside_library_dir(const QString& file_path,
+                                              const QString& library_dir);
+[[nodiscard]] QString resolve_collision_safe_path(const QString& dir,
+                                                  const QString& desired_name,
+                                                  const QString& existing_src = {});
 [[nodiscard]] AppSettings load_settings(const std::filesystem::path& path);
 [[nodiscard]] bool save_settings(const std::filesystem::path& path, const AppSettings& settings);
 
