@@ -767,8 +767,7 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
                             if (gen_counter->load(std::memory_order_relaxed) != gen) {
                                 return;
                             }
-                            const auto boxes = doc->page_horizontal_boxes(p);
-                            auto segs = MuPdfView::detect_page_segments(p, boxes);
+                            auto segs = MuPdfView::probe_page_segments(*doc, p);
                             const bool has_two_col = std::any_of(
                                 segs.begin(), segs.end(),
                                 [](const MuPdfView::ReadingSegment& s) {

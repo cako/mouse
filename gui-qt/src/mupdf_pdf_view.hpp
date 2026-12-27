@@ -90,6 +90,13 @@ public:
     [[nodiscard]] static std::vector<ReadingSegment> detect_page_segments(
         int page,
         const std::vector<PageHorizontalBox>& boxes);
+    [[nodiscard]] static std::vector<ReadingSegment> detect_page_segments_from_image(
+        int page,
+        const QImage& image);
+    [[nodiscard]] static std::vector<ReadingSegment> probe_page_segments(
+        DocumentBackend& doc,
+        int page,
+        std::atomic<bool>* abort_flag = nullptr);
 
     void set_column_mode(bool enabled);
     [[nodiscard]] bool column_mode() const noexcept { return column_mode_; }
@@ -296,6 +303,7 @@ private:
     bool programmatic_scroll_ = false;
     bool rebuilding_layout_ = false;
     bool shift_held_ = false;
+    bool alt_held_ = false;
     bool applying_content_frame_ = false;
     double content_shift_x_ = 0.0;
 

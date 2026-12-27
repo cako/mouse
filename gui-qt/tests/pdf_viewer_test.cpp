@@ -1190,6 +1190,108 @@ int main(int argc, char* argv[]) {
         MOUSE_REQUIRE(segs_ieee[0].column_count == 2 && segs_ieee[0].column_index == 0);
         MOUSE_REQUIRE(segs_ieee[1].column_count == 2 && segs_ieee[1].column_index == 1);
 
+        // 3h. Image-based fallback for scanned PDFs / DjVu without a text layer.
+        auto make_scan_canvas = []() {
+            QImage img(400, 520, QImage::Format_ARGB32);
+            img.fill(Qt::white);
+            return img;
+        };
+        auto draw_lines = [](QImage& img, int x0, int x1, int y0, int y1, int step = 9) {
+            QPainter p(&img);
+            p.setPen(QColor(25, 25, 25));
+            QFont font(QStringLiteral("DejaVu Serif"));
+            font.setPixelSize(7);
+            p.setFont(font);
+            const QString sample = QStringLiteral(
+                "nonstationary linear filtering in the Fourier domain applies time variant "
+                "convolution operators to seismic signals with arbitrary frequency spectra "
+                "across homogeneous and complex heterogeneous media ");
+            int line_idx = 0;
+            for (int y = y0; y + 6 < y1; y += step, ++line_idx) {
+                const int shift = (line_idx * 17) % 60;
+                const QString line = sample.mid(shift) + sample.left(shift);
+                p.drawText(QRect(x0, y, x1 - x0, step),
+                           Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+                           line);
+            }
+        };
+
+        // Synthetic scanned 2-column page.
+        QImage scan_two = make_scan_canvas();
+        draw_lines(scan_two, 30, 188, 50, 460);
+        draw_lines(scan_two, 212, 370, 50, 460);
+        const auto scan_two_segs = MuPdfView::detect_page_segments_from_image(0, scan_two);
+        MOUSE_REQUIRE(scan_two_segs.size() == 2);
+        MOUSE_REQUIRE(scan_two_segs[0].column_count == 2 && scan_two_segs[0].column_index == 0);
+        MOUSE_REQUIRE(scan_two_segs[1].column_count == 2 && scan_two_segs[1].column_index == 1);
+        MOUSE_REQUIRE(scan_two_segs[0].right_frac < 0.52);
+        MOUSE_REQUIRE(scan_two_segs[1].left_frac > 0.48);
+
+        // Synthetic scanned title + bordered abstract box + 2-column body + footnotes.
+        QImage scan_p1 = make_scan_canvas();
+        {
+            QPainter p(&scan_p1);
+            p.setPen(QColor(20, 20, 20));
+            QFont title_font(QStringLiteral("DejaVu Serif"));
+            title_font.setPixelSize(14);
+            title_font.setBold(true);
+            p.setFont(title_font);
+            p.drawText(QRect(40, 68, 320, 24), Qt::AlignCenter,
+                       QStringLiteral("Theory of Nonstationary Linear Filtering"));
+            p.drawText(QRect(40, 96, 320, 24), Qt::AlignCenter,
+                       QStringLiteral("in the Fourier Domain with Application"));
+            p.setPen(QPen(QColor(30, 30, 30), 1));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(30, 170, 160, 150);  // Left abstract box
+            p.drawRect(210, 170, 160, 150); // Right abstract box
+        }
+        draw_lines(scan_p1, 38, 182, 180, 310);
+        draw_lines(scan_p1, 218, 362, 180, 310);
+        draw_lines(scan_p1, 30, 188, 340, 440);
+        draw_lines(scan_p1, 212, 370, 340, 440);
+        draw_lines(scan_p1, 30, 370, 460, 488, 8);  // Footnotes
+        const auto scan_p1_segs = MuPdfView::detect_page_segments_from_image(0, scan_p1);
+        MOUSE_REQUIRE(scan_p1_segs.size() >= 3);
+        MOUSE_REQUIRE(scan_p1_segs[0].column_count == 1);
+        MOUSE_REQUIRE(scan_p1_segs[1].column_count == 2 && scan_p1_segs[1].column_index == 0);
+        MOUSE_REQUIRE(scan_p1_segs[2].column_count == 2 && scan_p1_segs[2].column_index == 1);
+
+        // Synthetic scanned 3-column page.
+        QImage scan_three = make_scan_canvas();
+        draw_lines(scan_three, 24, 126, 60, 460);
+        draw_lines(scan_three, 148, 250, 60, 460);
+        draw_lines(scan_three, 272, 376, 60, 460);
+        const auto scan_three_segs = MuPdfView::detect_page_segments_from_image(0, scan_three);
+        MOUSE_REQUIRE(scan_three_segs.size() == 3);
+        MOUSE_REQUIRE(scan_three_segs[0].column_count == 3 && scan_three_segs[0].column_index == 0);
+        MOUSE_REQUIRE(scan_three_segs[1].column_count == 3 && scan_three_segs[1].column_index == 1);
+        MOUSE_REQUIRE(scan_three_segs[2].column_count == 3 && scan_three_segs[2].column_index == 2);
+
+        // Synthetic scanned single-column page must NOT split.
+        QImage scan_one = make_scan_canvas();
+        draw_lines(scan_one, 45, 355, 50, 460);
+        const auto scan_one_segs = MuPdfView::detect_page_segments_from_image(0, scan_one);
+        MOUSE_REQUIRE(scan_one_segs.size() == 1);
+        MOUSE_REQUIRE(scan_one_segs[0].column_count == 1);
+
+        // Local scanned PDF regression test (skipped when local library file is absent).
+        const std::filesystem::path margrave_pdf =
+            "/home/cdacosta/Mouseion/Margrave - 1998 - Theory of nonstationary linear filtering "
+            "in the Fourier domain with application to time-variant filtering.pdf";
+        if (std::filesystem::exists(margrave_pdf)) {
+            QString m_err;
+            auto m_doc =
+                mouse::open_document_backend(QString::fromStdString(margrave_pdf.string()), &m_err);
+            MOUSE_REQUIRE(m_doc != nullptr);
+            for (int p = 0; p < 3 && p < m_doc->page_count(); ++p) {
+                const auto segs = MuPdfView::probe_page_segments(*m_doc, p);
+                const bool has_two_col = std::any_of(
+                    segs.begin(), segs.end(),
+                    [](const MuPdfView::ReadingSegment& s) { return s.column_count == 2; });
+                MOUSE_REQUIRE(has_two_col);
+            }
+        }
+
         // 4. Enabling column mode keeps intact pages and pans diagonally across columns.
         const auto col_pdf = dir.path / "col_layout.pdf";
         write_minimal_pdf(col_pdf, "Column layout test");

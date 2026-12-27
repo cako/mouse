@@ -1,4 +1,5 @@
 #include "mupdf_pdf_view.hpp"
+#include "image_column_gbdt.hpp"
 #include "theme.hpp"
 
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
@@ -193,12 +194,11 @@ public:
         if (!doc_ || !cancel_token_ || cancel_token_->load(std::memory_order_relaxed)) {
             return;
         }
-        const std::vector<PageHorizontalBox> boxes = doc_->page_horizontal_boxes(page_);
+        std::vector<MuPdfView::ReadingSegment> segments =
+            MuPdfView::probe_page_segments(*doc_, page_, cancel_token_.get());
         if (cancel_token_->load(std::memory_order_relaxed)) {
             return;
         }
-        std::vector<MuPdfView::ReadingSegment> segments =
-            MuPdfView::detect_page_segments(page_, boxes);
         auto* app = QCoreApplication::instance();
         if (app == nullptr) {
             return;
@@ -1112,6 +1112,917 @@ std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments(
     }
 
     return full_page();
+}
+
+std::vector<MuPdfView::ReadingSegment> MuPdfView::detect_page_segments_from_image(
+    int page,
+    const QImage& image) {
+    auto full_page = [page]() {
+        return std::vector<ReadingSegment>{
+            ReadingSegment{page, 0.0, 1.0, 0.0, 1.0, 0, 1},
+        };
+    };
+
+    if (image.isNull() || image.width() < 80 || image.height() < 80) {
+        return full_page();
+    }
+
+    QImage work = image;
+    if (work.format() != QImage::Format_ARGB32 &&
+        work.format() != QImage::Format_ARGB32_Premultiplied &&
+        work.format() != QImage::Format_RGB32) {
+        work = image.convertToFormat(QImage::Format_ARGB32);
+    }
+    const int w = work.width();
+    const int h = work.height();
+
+    // Adaptive luminance threshold from an 85th-percentile background histogram so yellowed scans work.
+    std::array<int64_t, 256> luma_hist{};
+    int64_t sample_total = 0;
+    const int ys = std::max(1, h / 250);
+    const int xs = std::max(1, w / 250);
+    for (int y = 0; y < h; y += ys) {
+        const auto* r = reinterpret_cast<const QRgb*>(work.constScanLine(y));
+        for (int x = 0; x < w; x += xs) {
+            const QRgb px = r[x];
+            const int l = (qRed(px) * 299 + qGreen(px) * 587 + qBlue(px) * 114) / 1000;
+            ++luma_hist[static_cast<std::size_t>(l)];
+            ++sample_total;
+        }
+    }
+    int bg = 255;
+    int64_t acc = 0;
+    for (int l = 0; l < 256; ++l) {
+        acc += luma_hist[static_cast<std::size_t>(l)];
+        if (acc >= (sample_total * 85) / 100) {
+            bg = l;
+            break;
+        }
+    }
+    if (bg < 140) {
+        return full_page();
+    }
+    const int thresh = std::clamp(static_cast<int>(bg * 0.80), 120, 220);
+
+    std::vector<uint8_t> ink(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+    std::vector<int> row_ink(static_cast<std::size_t>(h), 0);
+    std::vector<int> full_col_ink(static_cast<std::size_t>(w), 0);
+    int64_t total_ink = 0;
+    for (int y = 0; y < h; ++y) {
+        const auto* r = reinterpret_cast<const QRgb*>(work.constScanLine(y));
+        uint8_t* dst = ink.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        int c = 0;
+        for (int x = 0; x < w; ++x) {
+            const QRgb px = r[x];
+            const int l = (qRed(px) * 299 + qGreen(px) * 587 + qBlue(px) * 114) / 1000;
+            if (l < thresh) {
+                dst[x] = 1;
+                ++c;
+                ++full_col_ink[static_cast<std::size_t>(x)];
+            }
+        }
+        row_ink[static_cast<std::size_t>(y)] = c;
+        total_ink += c;
+    }
+
+    constexpr double kPadX = 0.025;
+    constexpr double kPadY = 0.015;
+    const int body_lo = std::clamp(static_cast<int>(std::floor(0.05 * h)), 0, h - 1);
+    const int body_hi = std::clamp(static_cast<int>(std::ceil(0.95 * h)), body_lo + 1, h);
+
+    auto r_sum = [&](int y, int x0, int x1) -> int {
+        const uint8_t* r = ink.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        int c = 0;
+        for (int x = x0; x < x1; ++x) {
+            c += r[x];
+        }
+        return c;
+    };
+    auto r_bnd = [&](int y, int x0, int x1, int& ol, int& or_) -> int {
+        const uint8_t* r = ink.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        int c = 0;
+        int l = x1;
+        int rr = -1;
+        for (int x = x0; x < x1; ++x) {
+            if (r[x] != 0) {
+                ++c;
+                if (x < l) {
+                    l = x;
+                }
+                rr = x;
+            }
+        }
+        ol = l;
+        or_ = rr;
+        return c;
+    };
+    auto r_runs = [&](int y, int x0, int x1, int& max_run) -> int {
+        const uint8_t* r = ink.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        int n = 0;
+        int cur = 0;
+        max_run = 0;
+        for (int x = x0; x < x1; ++x) {
+            if (r[x] != 0) {
+                if (cur == 0) {
+                    ++n;
+                }
+                ++cur;
+                if (cur > max_run) {
+                    max_run = cur;
+                }
+            } else {
+                cur = 0;
+            }
+        }
+        return n;
+    };
+    auto vec_std = [](const std::vector<double>& v) -> double {
+        if (v.size() < 3) {
+            return 1.0;
+        }
+        double m = 0.0;
+        for (double x : v) {
+            m += x;
+        }
+        m /= static_cast<double>(v.size());
+        double s = 0.0;
+        for (double x : v) {
+            s += (x - m) * (x - m);
+        }
+        return std::sqrt(s / static_cast<double>(v.size()));
+    };
+    auto pearson = [](const std::vector<double>& a, const std::vector<double>& b) -> double {
+        const std::size_t n = a.size();
+        if (n < 5) {
+            return 0.0;
+        }
+        double ma = 0.0;
+        double mb = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            ma += a[i];
+            mb += b[i];
+        }
+        ma /= static_cast<double>(n);
+        mb /= static_cast<double>(n);
+        double num = 0.0;
+        double da = 0.0;
+        double db = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const double xa = a[i] - ma;
+            const double xb = b[i] - mb;
+            num += xa * xb;
+            da += xa * xa;
+            db += xb * xb;
+        }
+        const double d = std::sqrt(da * db);
+        return (d > 1e-9) ? (num / d) : 0.0;
+    };
+    auto line_stats = [](const std::vector<double>& prof, int& count, double& med_h, double& cv) {
+        std::vector<double> heights;
+        bool in_l = false;
+        std::size_t start = 0;
+        for (std::size_t i = 0; i < prof.size(); ++i) {
+            if (!in_l && prof[i] > 0.0) {
+                in_l = true;
+                start = i;
+            } else if (in_l && prof[i] <= 0.0) {
+                in_l = false;
+                heights.push_back(static_cast<double>(i - start));
+            }
+        }
+        if (in_l) {
+            heights.push_back(static_cast<double>(prof.size() - start));
+        }
+        count = static_cast<int>(heights.size());
+        if (heights.empty()) {
+            med_h = 0.0;
+            cv = 1.0;
+            return;
+        }
+        std::vector<double> s = heights;
+        std::sort(s.begin(), s.end());
+        med_h = s[s.size() / 2];
+        double m = 0.0;
+        for (double x : heights) {
+            m += x;
+        }
+        m /= static_cast<double>(heights.size());
+        double v = 0.0;
+        for (double x : heights) {
+            v += (x - m) * (x - m);
+        }
+        cv = (m > 1e-4) ? (std::sqrt(v / static_cast<double>(heights.size())) / m) : 1.0;
+    };
+
+    // 1. Check 3-column layout first (with 2D column fill verification to avoid table/figure splits).
+    {
+        const int y0 = std::clamp(static_cast<int>(std::floor(0.06 * h)), 0, h - 1);
+        const int y1 = std::clamp(static_cast<int>(std::ceil(0.94 * h)), y0 + 1, h);
+        const int brows = y1 - y0;
+        if (brows >= 24) {
+            std::vector<int> col(static_cast<std::size_t>(w), 0);
+            for (int y = y0; y < y1; ++y) {
+                const uint8_t* r =
+                    ink.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+                for (int x = 0; x < w; ++x) {
+                    col[static_cast<std::size_t>(x)] += r[x];
+                }
+            }
+            const int min_fl = std::max(6, brows / 40);
+            const int gt = std::max(1, static_cast<int>(brows * 0.04));
+            const int min_gw = std::max(3, static_cast<int>(std::round(w * 0.010)));
+            const int max_gw = std::max(min_gw + 2, static_cast<int>(std::round(w * 0.10)));
+            struct TriV { int l; int r; double ratio; };
+            std::vector<TriV> vs;
+            int i = (w * 24) / 100;
+            const int hi = (w * 76) / 100;
+            while (i < hi) {
+                if (col[static_cast<std::size_t>(i)] <= gt) {
+                    const int vs_l = i;
+                    while (i < hi && col[static_cast<std::size_t>(i)] <= gt) {
+                        ++i;
+                    }
+                    const int vs_r = i;
+                    if (vs_r - vs_l < min_gw || vs_r - vs_l > max_gw) {
+                        continue;
+                    }
+                    int lp = 0;
+                    int rp = 0;
+                    for (int j = 0; j < vs_l; ++j) {
+                        lp = std::max(lp, col[static_cast<std::size_t>(j)]);
+                    }
+                    for (int j = vs_r; j < w; ++j) {
+                        rp = std::max(rp, col[static_cast<std::size_t>(j)]);
+                    }
+                    const int fl = std::min(lp, rp);
+                    if (fl < min_fl) {
+                        continue;
+                    }
+                    int vm = col[static_cast<std::size_t>(vs_l)];
+                    for (int j = vs_l + 1; j < vs_r; ++j) {
+                        vm = std::min(vm, col[static_cast<std::size_t>(j)]);
+                    }
+                    if (vm <= std::max(1, static_cast<int>(fl * 0.15))) {
+                        vs.push_back(TriV{vs_l, vs_r, static_cast<double>(vm) / fl});
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            bool found_3 = false;
+            double best_3_score = 1e9;
+            TriV best_va{}, best_vb{};
+            int best3_top = 0;
+            int best3_bot = 0;
+            std::array<int, 3> best3_l{}, best3_r{};
+            for (std::size_t ia = 0; ia < vs.size(); ++ia) {
+                const double gca = 0.5 * (vs[ia].l + vs[ia].r) / static_cast<double>(w);
+                if (gca < 0.25 || gca > 0.42) {
+                    continue;
+                }
+                for (std::size_t ib = ia + 1; ib < vs.size(); ++ib) {
+                    const double gcb = 0.5 * (vs[ib].l + vs[ib].r) / static_cast<double>(w);
+                    if (gcb < 0.58 || gcb > 0.75 || (gcb - gca) < 0.20) {
+                        continue;
+                    }
+                    int sr = 0;
+                    int tt = h;
+                    int tb = -1;
+                    std::array<int, 3> cl{w, w, w};
+                    std::array<int, 3> cr{-1, -1, -1};
+                    std::array<int64_t, 3> si{};
+                    for (int y = body_lo; y < body_hi; ++y) {
+                        if (r_sum(y, vs[ia].l, vs[ia].r) > 1 ||
+                            r_sum(y, vs[ib].l, vs[ib].r) > 1) {
+                            continue;
+                        }
+                        int l0, r0, l1, r1, l2, r2;
+                        const int c0 = r_bnd(y, 0, vs[ia].l, l0, r0);
+                        const int c1 = r_bnd(y, vs[ia].r, vs[ib].l, l1, r1);
+                        const int c2 = r_bnd(y, vs[ib].r, w, l2, r2);
+                        if (c0 > 0 && c1 > 0 && c2 > 0) {
+                            ++sr;
+                            tt = std::min(tt, y);
+                            tb = std::max(tb, y);
+                            cl[0] = std::min(cl[0], l0); cr[0] = std::max(cr[0], r0); si[0] += c0;
+                            cl[1] = std::min(cl[1], l1); cr[1] = std::max(cr[1], r1); si[1] += c1;
+                            cl[2] = std::min(cl[2], l2); cr[2] = std::max(cr[2], r2); si[2] += c2;
+                        }
+                    }
+                    if (sr < 20 || tb <= tt || (tb - tt) < static_cast<int>(0.25 * h)) {
+                        continue;
+                    }
+                    const double w0 = static_cast<double>(cr[0] - cl[0]) / w;
+                    const double w1 = static_cast<double>(cr[1] - cl[1]) / w;
+                    const double w2 = static_cast<double>(cr[2] - cl[2]) / w;
+                    const double minw = std::min({w0, w1, w2});
+                    const double maxw = std::max({w0, w1, w2});
+                    if (minw < 0.16 || maxw / minw > 1.60) {
+                        continue;
+                    }
+                    const int span_r = std::max(1, tb - tt + 1);
+                    const double f0 = static_cast<double>(si[0]) / std::max(1, span_r * std::max(1, cr[0] - cl[0]));
+                    const double f1 = static_cast<double>(si[1]) / std::max(1, span_r * std::max(1, cr[1] - cl[1]));
+                    const double f2 = static_cast<double>(si[2]) / std::max(1, span_r * std::max(1, cr[2] - cl[2]));
+                    if (std::min({f0, f1, f2}) < 0.06) {
+                        continue;
+                    }
+                    int ink_s = 0;
+                    int clr_s = 0;
+                    for (int y = tt; y <= tb; ++y) {
+                        if (row_ink[static_cast<std::size_t>(y)] > 2) {
+                            ++ink_s;
+                            if (r_sum(y, vs[ia].l, vs[ia].r) <= 1 &&
+                                r_sum(y, vs[ib].l, vs[ib].r) <= 1) {
+                                ++clr_s;
+                            }
+                        }
+                    }
+                    if (ink_s == 0 || static_cast<double>(clr_s) / ink_s < 0.80) {
+                        continue;
+                    }
+                    const double sc = 0.5 * (vs[ia].ratio + vs[ib].ratio);
+                    if (!found_3 || sc < best_3_score) {
+                        found_3 = true;
+                        best_3_score = sc;
+                        best_va = vs[ia];
+                        best_vb = vs[ib];
+                        best3_top = tt;
+                        best3_bot = tb;
+                        best3_l = cl;
+                        best3_r = cr;
+                    }
+                }
+            }
+            if (found_3) {
+                const double gca = 0.5 * (best_va.l + best_va.r) / static_cast<double>(w);
+                const double gcb = 0.5 * (best_vb.l + best_vb.r) / static_cast<double>(w);
+                const double three_top = static_cast<double>(best3_top) / static_cast<double>(h);
+                const double three_bot = static_cast<double>(best3_bot) / static_cast<double>(h);
+
+                std::vector<ReadingSegment> out;
+                int top_l = w, top_r = -1, top_t = h, top_bt = -1, top_rows = 0;
+                for (int y = body_lo; y < best3_top; ++y) {
+                    if (r_sum(y, best_va.l, best_va.r) > 1 || r_sum(y, best_vb.l, best_vb.r) > 1) {
+                        int rl, rr;
+                        if (r_bnd(y, 0, w, rl, rr) > 2) {
+                            ++top_rows;
+                            top_l = std::min(top_l, rl);
+                            top_r = std::max(top_r, rr);
+                            top_t = std::min(top_t, y);
+                            top_bt = std::max(top_bt, y);
+                        }
+                    }
+                }
+                if (top_rows >= 4 && top_bt > top_t && (top_bt - top_t) >= static_cast<int>(0.03 * h)) {
+                    const double hl = std::clamp(static_cast<double>(top_l) / w - kPadX, 0.0, 1.0);
+                    const double hr = std::clamp(static_cast<double>(top_r) / w + kPadX, hl + 0.1, 1.0);
+                    const double ht = std::clamp(static_cast<double>(top_t) / h - kPadY, 0.0, 1.0);
+                    const double hbt = std::clamp(
+                        std::min(three_top, static_cast<double>(top_bt) / h + kPadY), ht + 0.02, 1.0);
+                    out.push_back(ReadingSegment{page, hl, hr, ht, hbt, 0, 1});
+                }
+                auto make_col = [&](int lx, int rx, double min_l, double max_r, int idx) {
+                    const double l = std::clamp(static_cast<double>(lx) / w - kPadX, min_l, max_r - 0.1);
+                    const double r = std::clamp(static_cast<double>(rx) / w + kPadX, l + 0.1, max_r);
+                    const double t = std::clamp(three_top - kPadY, 0.0, 1.0);
+                    const double bt = std::clamp(three_bot + kPadY, t + 0.05, 1.0);
+                    return ReadingSegment{page, l, r, t, bt, idx, 3};
+                };
+                out.push_back(make_col(best3_l[0], best3_r[0], 0.0, gca + 0.005, 0));
+                out.push_back(make_col(best3_l[1], best3_r[1], gca - 0.005, gcb + 0.005, 1));
+                out.push_back(make_col(best3_l[2], best3_r[2], gcb - 0.005, 1.0, 2));
+                return out;
+            }
+        }
+    }
+
+    // 2. 2-column detection via v2 image-only feature extraction + embedded pure-C++ GBDT (60 trees, d=3).
+    int y_top = h;
+    int y_bot = -1;
+    int h_rules = 0;
+    for (int y = 0; y < h; ++y) {
+        if (row_ink[static_cast<std::size_t>(y)] > 2) {
+            y_top = std::min(y_top, y);
+            y_bot = std::max(y_bot, y);
+        }
+        if (row_ink[static_cast<std::size_t>(y)] > (w * 55) / 100) {
+            ++h_rules;
+        }
+    }
+    int v_rules = 0;
+    for (int x = 0; x < w; ++x) {
+        if (full_col_ink[static_cast<std::size_t>(x)] > (h * 45) / 100) {
+            ++v_rules;
+        }
+    }
+    int mid_min = h;
+    int mid_max = 1;
+    int64_t l_ink = 0;
+    int64_t r_ink = 0;
+    for (int x = (w * 42) / 100; x < (w * 58) / 100; ++x) {
+        mid_min = std::min(mid_min, full_col_ink[static_cast<std::size_t>(x)]);
+    }
+    for (int x = 0; x < w; ++x) {
+        mid_max = std::max(mid_max, full_col_ink[static_cast<std::size_t>(x)]);
+        if (x < w / 2) {
+            l_ink += full_col_ink[static_cast<std::size_t>(x)];
+        } else {
+            r_ink += full_col_ink[static_cast<std::size_t>(x)];
+        }
+    }
+
+    struct BandStats {
+        bool valid = false;
+        int v_left = 0;
+        int v_right = 0;
+        int two_top = 0;
+        int two_bot = -1;
+        int ll = 0;
+        int lr = -1;
+        int rl = 0;
+        int rr = -1;
+        double gc_off = 0.5, gw = 0.0, v_ratio = 1.0, flank = 0.0;
+        double col_w_min = 0.0, col_w_ratio = 10.0;
+        double split_frac = 0.0, clear_ratio = 0.0, span_frac = 0.0;
+        double avg_lc = 0.0, avg_rc = 0.0;
+        double longest_clear = 0.0, lr_corr = 0.0, line_diff = 1.0;
+        double gutter_mean = 1.0, edge_sharp = 0.0;
+        int n_val_mid = 0, n_val_all = 0;
+        double lo_std = 1.0, li_std = 1.0, ri_std = 1.0, ro_std = 1.0;
+        int lines_l = 0, lines_r = 0;
+        double med_lh_l = 0.0, med_lh_r = 0.0, lh_cv_l = 1.0, lh_cv_r = 1.0;
+        double avg_runs_l = 0.0, avg_runs_r = 0.0, max_run_l = 0.0, max_run_r = 0.0;
+        double fill_l = 0.0, fill_r = 0.0, both_fill_frac = 0.0;
+        double cross_frac = 0.0, cross_in_span = 0.0;
+    };
+
+    auto eval_band = [&](double y0f, double y1f, double gt_frac) -> BandStats {
+        BandStats st;
+        const int y0 = std::clamp(static_cast<int>(y0f * h), 0, h - 1);
+        const int y1 = std::clamp(static_cast<int>(y1f * h), y0 + 1, h);
+        const int brows = y1 - y0;
+        if (brows < 20) {
+            return st;
+        }
+        std::vector<int> col(static_cast<std::size_t>(w), 0);
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* r =
+                ink.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                col[static_cast<std::size_t>(x)] += r[x];
+            }
+        }
+        const int min_fl = std::max(4, brows / 40);
+        const int gt = std::max(1, static_cast<int>(brows * gt_frac));
+        const int min_gw = std::max(3, static_cast<int>(std::round(w * 0.010)));
+        const int max_gw = std::max(min_gw + 2, static_cast<int>(std::round(w * 0.12)));
+
+        struct CandV { int l; int r; double ratio; int fl; };
+        auto fv = [&](int slo, int shi) {
+            std::vector<CandV> res;
+            int i = slo;
+            while (i < shi) {
+                if (col[static_cast<std::size_t>(i)] <= gt) {
+                    const int vs_l = i;
+                    while (i < shi && col[static_cast<std::size_t>(i)] <= gt) {
+                        ++i;
+                    }
+                    const int vs_r = i;
+                    if (vs_r - vs_l < min_gw || vs_r - vs_l > max_gw) {
+                        continue;
+                    }
+                    int lp = 0;
+                    int rp = 0;
+                    for (int j = 0; j < vs_l; ++j) {
+                        lp = std::max(lp, col[static_cast<std::size_t>(j)]);
+                    }
+                    for (int j = vs_r; j < w; ++j) {
+                        rp = std::max(rp, col[static_cast<std::size_t>(j)]);
+                    }
+                    const int fl = std::min(lp, rp);
+                    if (fl < min_fl) {
+                        continue;
+                    }
+                    int vm = col[static_cast<std::size_t>(vs_l)];
+                    for (int j = vs_l + 1; j < vs_r; ++j) {
+                        vm = std::min(vm, col[static_cast<std::size_t>(j)]);
+                    }
+                    res.push_back(CandV{vs_l, vs_r, static_cast<double>(vm) / fl, fl});
+                } else {
+                    ++i;
+                }
+            }
+            return res;
+        };
+        const auto all_v = fv((w * 18) / 100, (w * 82) / 100);
+        const auto mid_v = fv((w * 36) / 100, (w * 64) / 100);
+        st.n_val_all = static_cast<int>(all_v.size());
+        st.n_val_mid = static_cast<int>(mid_v.size());
+        if (mid_v.empty()) {
+            return st;
+        }
+        const CandV* best_v = nullptr;
+        double bsc = 1e9;
+        for (const auto& v : mid_v) {
+            const double gc = 0.5 * (v.l + v.r) / static_cast<double>(w);
+            const double sc = v.ratio + std::abs(gc - 0.5) * 0.5 -
+                              (static_cast<double>(v.r - v.l) / w) * 0.4;
+            if (best_v == nullptr || sc < bsc) {
+                bsc = sc;
+                best_v = &v;
+            }
+        }
+        st.valid = true;
+        st.v_left = best_v->l;
+        st.v_right = best_v->r;
+        st.gc_off = std::abs(0.5 * (best_v->l + best_v->r) / static_cast<double>(w) - 0.5);
+        st.gw = static_cast<double>(best_v->r - best_v->l) / w;
+        st.v_ratio = best_v->ratio;
+        st.flank = static_cast<double>(best_v->fl) / brows;
+
+        int gsum = 0;
+        for (int x = best_v->l; x < best_v->r; ++x) {
+            gsum += col[static_cast<std::size_t>(x)];
+        }
+        st.gutter_mean = static_cast<double>(gsum) / std::max(1, (best_v->r - best_v->l) * brows);
+        const int le = (best_v->l > 1) ? col[static_cast<std::size_t>(best_v->l - 1)] : 0;
+        const int re = (best_v->r < w) ? col[static_cast<std::size_t>(best_v->r)] : 0;
+        st.edge_sharp = static_cast<double>(std::min(le, re)) / std::max(1, best_v->fl);
+
+        int sr = 0, tt = h, tb = -1, ll = w, lr = -1, rl = w, rr = -1;
+        int total_ir = 0, cross_all = 0;
+        int64_t slc = 0, src = 0, s_run_l = 0, s_run_r = 0, s_mrun_l = 0, s_mrun_r = 0;
+        std::vector<double> los, lis, ris, ros;
+        for (int y = body_lo; y < body_hi; ++y) {
+            const bool is_ink = row_ink[static_cast<std::size_t>(y)] > 2;
+            if (is_ink) {
+                ++total_ir;
+            }
+            if (r_sum(y, best_v->l, best_v->r) > 1) {
+                if (is_ink) {
+                    ++cross_all;
+                }
+                continue;
+            }
+            int lx0, lx1, rx0, rx1;
+            const int lc = r_bnd(y, 0, best_v->l, lx0, lx1);
+            const int rc = r_bnd(y, best_v->r, w, rx0, rx1);
+            if (lc > 0 && rc > 0) {
+                ++sr;
+                slc += lc;
+                src += rc;
+                tt = std::min(tt, y);
+                tb = std::max(tb, y);
+                ll = std::min(ll, lx0); lr = std::max(lr, lx1);
+                rl = std::min(rl, rx0); rr = std::max(rr, rx1);
+                los.push_back(static_cast<double>(lx0) / w);
+                lis.push_back(static_cast<double>(lx1) / w);
+                ris.push_back(static_cast<double>(rx0) / w);
+                ros.push_back(static_cast<double>(rx1) / w);
+                int mrl = 0, mrr = 0;
+                s_run_l += r_runs(y, 0, best_v->l, mrl);
+                s_run_r += r_runs(y, best_v->r, w, mrr);
+                s_mrun_l += mrl;
+                s_mrun_r += mrr;
+            }
+        }
+        st.cross_frac = static_cast<double>(cross_all) / std::max(1, total_ir);
+        st.two_top = tt;
+        st.two_bot = tb;
+        st.ll = ll;
+        st.lr = lr;
+        st.rl = rl;
+        st.rr = rr;
+        if (sr > 0 && tb > tt) {
+            const double w0 = static_cast<double>(lr - ll) / w;
+            const double w1 = static_cast<double>(rr - rl) / w;
+            st.col_w_min = std::min(w0, w1);
+            st.col_w_ratio = (st.col_w_min > 1e-4) ? (std::max(w0, w1) / st.col_w_min) : 10.0;
+            st.split_frac = static_cast<double>(sr) / std::max(1, total_ir);
+            st.span_frac = static_cast<double>(tb - tt) / h;
+            st.avg_lc = static_cast<double>(slc) / (static_cast<double>(sr) * w);
+            st.avg_rc = static_cast<double>(src) / (static_cast<double>(sr) * w);
+            st.lo_std = vec_std(los);
+            st.li_std = vec_std(lis);
+            st.ri_std = vec_std(ris);
+            st.ro_std = vec_std(ros);
+            st.avg_runs_l = static_cast<double>(s_run_l) / sr;
+            st.avg_runs_r = static_cast<double>(s_run_r) / sr;
+            st.max_run_l = static_cast<double>(s_mrun_l) / (static_cast<double>(sr) * w);
+            st.max_run_r = static_cast<double>(s_mrun_r) / (static_cast<double>(sr) * w);
+
+            int ink_s = 0, clr_s = 0, cur = 0, mrun = 0, both_f = 0, cross_s = 0;
+            std::vector<double> pl, pr;
+            pl.reserve(static_cast<std::size_t>(tb - tt + 1));
+            pr.reserve(static_cast<std::size_t>(tb - tt + 1));
+            for (int y = tt; y <= tb; ++y) {
+                const int gi = r_sum(y, best_v->l, best_v->r);
+                const int lc = r_sum(y, 0, best_v->l);
+                const int rc = r_sum(y, best_v->r, w);
+                pl.push_back(static_cast<double>(lc));
+                pr.push_back(static_cast<double>(rc));
+                if (gi <= 1) {
+                    ++cur;
+                    mrun = std::max(mrun, cur);
+                } else {
+                    cur = 0;
+                }
+                if (row_ink[static_cast<std::size_t>(y)] > 2) {
+                    ++ink_s;
+                    if (gi <= 1) {
+                        ++clr_s;
+                    } else {
+                        ++cross_s;
+                    }
+                    if (lc > 0 && rc > 0) {
+                        ++both_f;
+                    }
+                }
+            }
+            st.clear_ratio = static_cast<double>(clr_s) / std::max(1, ink_s);
+            st.cross_in_span = static_cast<double>(cross_s) / std::max(1, ink_s);
+            st.both_fill_frac = static_cast<double>(both_f) / std::max(1, ink_s);
+            st.longest_clear = static_cast<double>(mrun) / h;
+            st.lr_corr = pearson(pl, pr);
+            line_stats(pl, st.lines_l, st.med_lh_l, st.lh_cv_l);
+            line_stats(pr, st.lines_r, st.med_lh_r, st.lh_cv_r);
+            st.med_lh_l /= h;
+            st.med_lh_r /= h;
+            st.line_diff = static_cast<double>(std::abs(st.lines_l - st.lines_r)) /
+                           std::max(1, std::max(st.lines_l, st.lines_r));
+            const int span_r = std::max(1, tb - tt + 1);
+            st.fill_l = static_cast<double>(slc) /
+                        std::max(1, span_r * std::max(1, lr - ll));
+            st.fill_r = static_cast<double>(src) /
+                        std::max(1, span_r * std::max(1, rr - rl));
+        }
+        return st;
+    };
+
+    const BandStats full = eval_band(0.06, 0.94, 0.04);
+    const BandStats z_top = eval_band(0.06, 0.48, 0.05);
+    const BandStats z_mid = eval_band(0.30, 0.72, 0.05);
+    const BandStats z_bot = eval_band(0.55, 0.94, 0.05);
+
+    const std::array<std::pair<double, double>, 6> sbs{{
+        {0.33, 0.83}, {0.32, 0.92}, {0.40, 0.85},
+        {0.58, 0.94}, {0.20, 0.80}, {0.06, 0.55},
+    }};
+    BandStats best;
+    int npass = 0;
+    double best_sc = -1.0;
+    for (const auto& [y0, y1] : sbs) {
+        const BandStats s = eval_band(y0, y1, 0.06);
+        if (!s.valid) {
+            continue;
+        }
+        if (s.clear_ratio >= 0.80 && s.span_frac >= 0.18 && s.col_w_min >= 0.20) {
+            ++npass;
+        }
+        const double sc = s.clear_ratio * s.span_frac * std::min(1.0, s.col_w_min / 0.25) *
+                          std::min(1.0, std::min(s.avg_lc, s.avg_rc) / 0.035);
+        if (sc > best_sc) {
+            best_sc = sc;
+            best = s;
+        }
+    }
+
+    if (!best.valid || best.two_bot <= best.two_top) {
+        return full_page();
+    }
+
+    const double page_span = (y_bot > y_top) ? (static_cast<double>(y_bot - y_top) / h) : 0.0;
+    const std::array<double, 74> features{{
+        static_cast<double>(bg) / 255.0,
+        static_cast<double>(total_ink) / (static_cast<double>(w) * h),
+        (y_top < h) ? static_cast<double>(y_top) / h : 1.0,
+        (y_bot >= 0) ? static_cast<double>(y_bot) / h : 0.0,
+        page_span,
+        static_cast<double>(h_rules) / h,
+        static_cast<double>(v_rules) / w,
+        static_cast<double>(mid_min) / h,
+        static_cast<double>(mid_min) / std::max(1, mid_max),
+        static_cast<double>(std::min(l_ink, r_ink)) /
+            static_cast<double>(std::max<int64_t>(1, std::max(l_ink, r_ink))),
+        // full
+        full.valid ? 1.0 : 0.0, full.gc_off, full.gw, full.v_ratio, full.flank,
+        full.col_w_min, std::min(10.0, full.col_w_ratio), full.split_frac, full.clear_ratio,
+        full.span_frac, full.avg_lc, full.avg_rc, std::min(full.avg_lc, full.avg_rc),
+        full.longest_clear, full.lr_corr, full.line_diff, full.gutter_mean,
+        static_cast<double>(full.n_val_mid), static_cast<double>(full.n_val_all),
+        // best sub
+        best.clear_ratio, best.span_frac, best.gc_off, best.gw, best.v_ratio,
+        best.col_w_min, std::min(10.0, best.col_w_ratio), best.split_frac,
+        best.avg_lc, best.avg_rc, std::min(best.avg_lc, best.avg_rc),
+        best.longest_clear, best.lr_corr, best.gutter_mean, best.edge_sharp,
+        static_cast<double>(npass),
+        // margin & line stats
+        best.lo_std, best.li_std, best.ri_std, best.ro_std,
+        std::min(best.li_std, best.ri_std),
+        static_cast<double>(best.lines_l), static_cast<double>(best.lines_r),
+        static_cast<double>(std::min(best.lines_l, best.lines_r)),
+        static_cast<double>(std::min(best.lines_l, best.lines_r)) /
+            std::max(1, std::max(best.lines_l, best.lines_r)),
+        best.med_lh_l, best.med_lh_r, best.lh_cv_l, best.lh_cv_r,
+        best.avg_runs_l, best.avg_runs_r, best.max_run_l, best.max_run_r,
+        best.fill_l, best.fill_r, std::min(best.fill_l, best.fill_r),
+        best.both_fill_frac,
+        // explicit zones
+        z_top.clear_ratio, std::min(z_top.avg_lc, z_top.avg_rc),
+        z_mid.clear_ratio, std::min(z_mid.avg_lc, z_mid.avg_rc),
+        z_bot.clear_ratio, std::min(z_bot.avg_lc, z_bot.avg_rc),
+        // crossing
+        best.cross_frac, best.cross_in_span,
+    }};
+
+    const double prob_two_col = detail::eval_image_gbdt_proba(features);
+    if (prob_two_col < 0.5) {
+        return full_page();
+    }
+
+    // Trim leading/trailing isolated split rows (e.g., an ascender row inside a spanning title
+    // or footnote) so page-1 headers/footers become clean 1-column segments.
+    const int trim_win = std::max(10, h / 22);
+    while (best.two_top + trim_win < best.two_bot &&
+           (best.two_bot - best.two_top) > static_cast<int>(0.25 * h)) {
+        bool has_cross = false;
+        for (int y = best.two_top; y <= best.two_top + trim_win; ++y) {
+            if (row_ink[static_cast<std::size_t>(y)] > 2 &&
+                r_sum(y, best.v_left, best.v_right) > 1) {
+                has_cross = true;
+                break;
+            }
+        }
+        if (!has_cross) {
+            break;
+        }
+        ++best.two_top;
+    }
+    while (best.two_top < best.two_bot &&
+           (row_ink[static_cast<std::size_t>(best.two_top)] <= 2 ||
+            r_sum(best.two_top, best.v_left, best.v_right) > 1)) {
+        ++best.two_top;
+    }
+    while (best.two_bot - trim_win > best.two_top &&
+           (best.two_bot - best.two_top) > static_cast<int>(0.25 * h)) {
+        bool has_cross = false;
+        for (int y = best.two_bot - trim_win; y <= best.two_bot; ++y) {
+            if (row_ink[static_cast<std::size_t>(y)] > 2 &&
+                r_sum(y, best.v_left, best.v_right) > 1) {
+                has_cross = true;
+                break;
+            }
+        }
+        if (!has_cross) {
+            break;
+        }
+        --best.two_bot;
+    }
+    while (best.two_bot > best.two_top &&
+           (row_ink[static_cast<std::size_t>(best.two_bot)] <= 2 ||
+            r_sum(best.two_bot, best.v_left, best.v_right) > 1)) {
+        --best.two_bot;
+    }
+
+    // Expand column bounds to include trailing single-column continuation lines with a clear gutter.
+    int c0_top = best.two_top;
+    int c0_bot = best.two_bot;
+    int c1_top = best.two_top;
+    int c1_bot = best.two_bot;
+    for (int y = best.two_bot + 1; y < body_hi; ++y) {
+        if (row_ink[static_cast<std::size_t>(y)] <= 2) {
+            continue;
+        }
+        if (r_sum(y, best.v_left, best.v_right) > 1) {
+            break;
+        }
+        if (r_sum(y, 0, best.v_left) > 0) {
+            c0_bot = y;
+        }
+        if (r_sum(y, best.v_right, w) > 0) {
+            c1_bot = y;
+        }
+    }
+
+    const double gutter_center = 0.5 * (best.v_left + best.v_right) / static_cast<double>(w);
+    const double two_top_f = static_cast<double>(best.two_top) / static_cast<double>(h);
+    const double two_bot_f = static_cast<double>(std::max(c0_bot, c1_bot)) / static_cast<double>(h);
+
+    std::vector<ReadingSegment> out;
+
+    // Top spanning header (title/author/abstract).
+    int top_l = w, top_r = -1, top_t = h, top_bt = -1, top_rows = 0;
+    for (int y = body_lo; y < best.two_top; ++y) {
+        if (r_sum(y, best.v_left, best.v_right) > 1) {
+            int rl, rr;
+            if (r_bnd(y, 0, w, rl, rr) > 2) {
+                ++top_rows;
+                top_l = std::min(top_l, rl);
+                top_r = std::max(top_r, rr);
+                top_t = std::min(top_t, y);
+                top_bt = std::max(top_bt, y);
+            }
+        }
+    }
+    if (top_rows >= 4 && top_bt > top_t && (top_bt - top_t) >= static_cast<int>(0.03 * h)) {
+        const double hl = std::clamp(static_cast<double>(top_l) / w - kPadX, 0.0, 1.0);
+        const double hr = std::clamp(static_cast<double>(top_r) / w + kPadX, hl + 0.1, 1.0);
+        const double ht = std::clamp(static_cast<double>(top_t) / h - kPadY, 0.0, 1.0);
+        const double hbt = std::clamp(
+            std::min(two_top_f, static_cast<double>(top_bt) / h + kPadY), ht + 0.02, 1.0);
+        out.push_back(ReadingSegment{page, hl, hr, ht, hbt, 0, 1});
+    }
+
+    const double col0_l = std::clamp(static_cast<double>(best.ll) / w - kPadX, 0.0, gutter_center);
+    const double col0_r = std::clamp(
+        static_cast<double>(best.lr) / w + kPadX, col0_l + 0.1, gutter_center + 0.005);
+    const double col1_l = std::clamp(
+        static_cast<double>(best.rl) / w - kPadX, gutter_center - 0.005, 1.0);
+    const double col1_r = std::clamp(static_cast<double>(best.rr) / w + kPadX, col1_l + 0.1, 1.0);
+
+    const double c0t = std::clamp(static_cast<double>(c0_top) / h - kPadY, 0.0, 1.0);
+    const double c0b = std::clamp(static_cast<double>(c0_bot) / h + kPadY, c0t + 0.05, 1.0);
+    const double c1t = std::clamp(static_cast<double>(c1_top) / h - kPadY, 0.0, 1.0);
+    const double c1b = std::clamp(static_cast<double>(c1_bot) / h + kPadY, c1t + 0.05, 1.0);
+    out.push_back(ReadingSegment{page, col0_l, col0_r, c0t, c0b, 0, 2});
+    out.push_back(ReadingSegment{page, col1_l, col1_r, c1t, c1b, 1, 2});
+
+    // Bottom spanning content (footnotes).
+    int bot_l = w, bot_r = -1, bot_t = h, bot_bt = -1, bot_rows = 0;
+    const int bot_start = std::max(c0_bot, c1_bot) + 1;
+    for (int y = bot_start; y < body_hi; ++y) {
+        if (r_sum(y, best.v_left, best.v_right) > 1) {
+            int rl, rr;
+            if (r_bnd(y, 0, w, rl, rr) > 2) {
+                ++bot_rows;
+                bot_l = std::min(bot_l, rl);
+                bot_r = std::max(bot_r, rr);
+                bot_t = std::min(bot_t, y);
+                bot_bt = std::max(bot_bt, y);
+            }
+        }
+    }
+    if (bot_rows >= 4 && bot_bt > bot_t && (bot_bt - bot_t) >= static_cast<int>(0.03 * h)) {
+        const double fl = std::clamp(static_cast<double>(bot_l) / w - kPadX, 0.0, 1.0);
+        const double fr = std::clamp(static_cast<double>(bot_r) / w + kPadX, fl + 0.1, 1.0);
+        const double ft = std::clamp(
+            std::max(two_bot_f, static_cast<double>(bot_t) / h - kPadY), 0.0, 1.0);
+        const double fbt = std::clamp(static_cast<double>(bot_bt) / h + kPadY, ft + 0.02, 1.0);
+        out.push_back(ReadingSegment{page, fl, fr, ft, fbt, 0, 1});
+    }
+    return out;
+}
+
+std::vector<MuPdfView::ReadingSegment> MuPdfView::probe_page_segments(
+    DocumentBackend& doc,
+    int page,
+    std::atomic<bool>* abort_flag) {
+    auto full_page = [page]() {
+        return std::vector<ReadingSegment>{
+            ReadingSegment{page, 0.0, 1.0, 0.0, 1.0, 0, 1},
+        };
+    };
+    if (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed)) {
+        return full_page();
+    }
+
+    const std::vector<PageHorizontalBox> boxes = doc.page_horizontal_boxes(page);
+    int text_line_count = 0;
+    for (const PageHorizontalBox& b : boxes) {
+        if (!b.is_rotated && !b.is_image && !b.text.isEmpty() &&
+            b.right_frac > b.left_frac && b.bottom_frac > b.top_frac) {
+            ++text_line_count;
+            if (text_line_count >= 8) {
+                break;
+            }
+        }
+    }
+    if (text_line_count >= 8) {
+        return detect_page_segments(page, boxes);
+    }
+
+    // Fallback for scanned PDFs / DjVu pages without an embedded text layer.
+    if (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed)) {
+        return full_page();
+    }
+    const QSizeF pt = doc.page_point_size(page);
+    constexpr int kProbeWidth = 400;
+    int probe_h = 520;
+    if (pt.width() > 1.0 && pt.height() > 1.0) {
+        probe_h = std::clamp(
+            static_cast<int>(std::round(kProbeWidth * (pt.height() / pt.width()))),
+            160, 800);
+    }
+    const QImage img = doc.render_page(page, QSize(kProbeWidth, probe_h),
+                                       PdfColorMode::Normal, abort_flag);
+    if (abort_flag != nullptr && abort_flag->load(std::memory_order_relaxed)) {
+        return full_page();
+    }
+    if (img.isNull()) {
+        return full_page();
+    }
+    return detect_page_segments_from_image(page, img);
 }
 
 void MuPdfView::set_column_mode(bool enabled) {
@@ -2708,24 +3619,32 @@ bool MuPdfView::eventFilter(QObject* watched, QEvent* event) {
                 auto* key = static_cast<QKeyEvent*>(event);
                 if (key->key() == Qt::Key_Shift) {
                     shift_held_ = true;
+                } else if (key->key() == Qt::Key_Alt) {
+                    alt_held_ = true;
                 }
                 break;
             }
             case QEvent::KeyRelease: {
                 auto* key = static_cast<QKeyEvent*>(event);
-                if (key->key() == Qt::Key_Shift && !key->isAutoRepeat()) {
-                    shift_held_ = false;
+                if (!key->isAutoRepeat()) {
+                    if (key->key() == Qt::Key_Shift) {
+                        shift_held_ = false;
+                    } else if (key->key() == Qt::Key_Alt) {
+                        alt_held_ = false;
+                    }
                 }
                 break;
             }
             case QEvent::ApplicationStateChange:
                 if (QGuiApplication::applicationState() != Qt::ApplicationActive) {
                     shift_held_ = false;
+                    alt_held_ = false;
                 }
                 break;
             case QEvent::WindowDeactivate:
                 if (watched == window()) {
                     shift_held_ = false;
+                    alt_held_ = false;
                 }
                 break;
             default:
@@ -2757,11 +3676,17 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
     last_jump_page_ = -1;
     last_jump_pt_ = QPointF{};
 
+    const bool stale_alt = !alt_held_ && (event->modifiers() & Qt::AltModifier) != 0;
     const QPoint px_delta = event->pixelDelta();
     if (!px_delta.isNull()) {
+        // Qt Wayland/XCB transposes vertical wheel deltas into X when Alt is active; undo if Alt
+        // is stale after Alt+Tab.
+        const int raw_dx = (stale_alt && px_delta.x() != 0 && px_delta.y() == 0) ? 0 : px_delta.x();
+        const int raw_dy =
+            (stale_alt && px_delta.x() != 0 && px_delta.y() == 0) ? px_delta.x() : px_delta.y();
         const bool shift = shift_held_ && (event->modifiers() & Qt::ShiftModifier) != 0;
-        const int dx = shift && px_delta.x() == 0 ? px_delta.y() : px_delta.x();
-        const int dy = shift && px_delta.x() == 0 ? 0 : px_delta.y();
+        const int dx = shift && raw_dx == 0 ? raw_dy : raw_dx;
+        const int dy = shift && raw_dx == 0 ? 0 : raw_dy;
         if (column_mode_ && dy != 0 && try_advance_column(dy < 0 ? 1 : -1)) {
             event->accept();
             return;
@@ -2790,11 +3715,13 @@ void MuPdfView::wheelEvent(QWheelEvent* event) {
         return;
     }
 
+    const int raw_ang_x = (stale_alt && ang.x() != 0 && ang.y() == 0) ? 0 : ang.x();
+    const int raw_ang_y = (stale_alt && ang.x() != 0 && ang.y() == 0) ? ang.x() : ang.y();
     const bool shift = shift_held_ && (event->modifiers() & Qt::ShiftModifier) != 0;
     const double delta_x =
-        shift && ang.x() == 0 ? static_cast<double>(ang.y()) : static_cast<double>(ang.x());
+        shift && raw_ang_x == 0 ? static_cast<double>(raw_ang_y) : static_cast<double>(raw_ang_x);
     const double delta_y =
-        shift && ang.x() == 0 ? 0.0 : static_cast<double>(ang.y());
+        shift && raw_ang_x == 0 ? 0.0 : static_cast<double>(raw_ang_y);
 
     if (column_mode_ && delta_y != 0.0 && try_advance_column(delta_y < 0.0 ? 1 : -1)) {
         event->accept();
