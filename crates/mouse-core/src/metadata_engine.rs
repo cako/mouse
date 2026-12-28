@@ -991,7 +991,7 @@ impl MetadataEngine {
         let mut final_publisher = enriched_publisher;
 
         if let Some(ref v) = final_venue {
-            let norm_v = crate::venue::normalize_venue(v);
+            let norm_v = crate::venue::normalize_venue_with_year(v, final_year);
             final_venue = Some(norm_v.name);
             final_venue_short = norm_v.short_name;
             if final_publisher.is_none() {
@@ -1016,16 +1016,7 @@ impl MetadataEngine {
         }
 
         // Normalize references and calculate reference simhashes
-        for r in &mut references {
-            if let Some(ref v) = r.venue {
-                let norm_v = crate::venue::normalize_venue(v);
-                r.venue = Some(norm_v.name);
-                r.venue_short = norm_v.short_name;
-            }
-            if r.simhash.is_none() {
-                r.simhash = Some(r.calculate_simhash());
-            }
-        }
+        normalize_reference_nodes(&mut references);
 
         let first_author = enriched_authors.first().map(|a| a.last_name.as_str());
         let simhash = Some(crate::simhash::compute_paper_simhash(
@@ -1706,7 +1697,7 @@ impl MetadataEngine {
 
         // Normalize venue & publisher
         if let Some(ref v) = updated.venue {
-            let norm_v = crate::venue::normalize_venue(v);
+            let norm_v = crate::venue::normalize_venue_with_year(v, updated.year);
             updated.venue = Some(norm_v.name);
             updated.venue_short = norm_v.short_name;
             if updated.publisher.is_none() {
@@ -1790,7 +1781,7 @@ impl MetadataEngine {
             let mut venue = raw_venue;
             let mut publisher = raw_publisher;
             if let Some(ref v) = venue {
-                let norm_v = crate::venue::normalize_venue(v);
+                let norm_v = crate::venue::normalize_venue_with_year(v, year);
                 venue = Some(norm_v.name);
                 if publisher.is_none() {
                     publisher = norm_v.publisher;
@@ -2078,7 +2069,7 @@ impl MetadataEngine {
 
         // Normalize venue & publisher
         if let Some(ref v) = updated.venue {
-            let norm_v = crate::venue::normalize_venue(v);
+            let norm_v = crate::venue::normalize_venue_with_year(v, updated.year);
             updated.venue = Some(norm_v.name);
             updated.venue_short = norm_v.short_name;
             if updated.publisher.is_none() {
@@ -2095,16 +2086,7 @@ impl MetadataEngine {
             }
         }
 
-        for r in &mut updated.references {
-            if let Some(ref v) = r.venue {
-                let norm_v = crate::venue::normalize_venue(v);
-                r.venue = Some(norm_v.name);
-                r.venue_short = norm_v.short_name;
-            }
-            if r.simhash.is_none() {
-                r.simhash = Some(r.calculate_simhash());
-            }
-        }
+        normalize_reference_nodes(&mut updated.references);
 
         let first_author = updated.authors.first().map(|a| a.last_name.as_str());
         updated.simhash = Some(crate::simhash::compute_paper_simhash(
