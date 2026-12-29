@@ -45,6 +45,7 @@ public:
     void set_edit_unlocked(bool unlocked);
     [[nodiscard]] bool is_edit_unlocked() const noexcept;
 
+    [[nodiscard]] static QString format_authors_for_edit(const PaperDetails& details);
     [[nodiscard]] static std::vector<AuthorName> parse_authors_text(const QString& raw,
                                                                     bool& has_et_al_out);
     [[nodiscard]] static std::optional<int> extract_year(const QString& raw_date);

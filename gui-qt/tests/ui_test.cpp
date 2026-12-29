@@ -1616,6 +1616,54 @@ void test_onboarding_dialog(QApplication& app) {
     MOUSE_CHECK(QDir(inbox_path).exists());
 }
 
+void test_author_edit_roundtrip_multiword_surname(QApplication& /*app*/) {
+    bool has_et_al = false;
+    const QString braced_input = QStringLiteral(
+        "Carlos Alberto {da Costa Filho}, Sergio Barragan, Benjamin Huard");
+    const auto parsed_braced =
+        mouse::PaperDetailsWidget::parse_authors_text(braced_input, has_et_al);
+    MOUSE_CHECK(!has_et_al);
+    MOUSE_CHECK(parsed_braced.size() == 3);
+    MOUSE_CHECK(parsed_braced[0].first_name == QStringLiteral("Carlos Alberto"));
+    MOUSE_CHECK(parsed_braced[0].last_name == QStringLiteral("da Costa Filho"));
+    MOUSE_CHECK(parsed_braced[1].first_name == QStringLiteral("Sergio"));
+    MOUSE_CHECK(parsed_braced[1].last_name == QStringLiteral("Barragan"));
+    MOUSE_CHECK(parsed_braced[2].first_name == QStringLiteral("Benjamin"));
+    MOUSE_CHECK(parsed_braced[2].last_name == QStringLiteral("Huard"));
+
+    // Formatting for edit preserves the multi-word surname boundary and round-trips cleanly.
+    mouse::PaperDetails d;
+    d.authors = parsed_braced;
+    const QString formatted = mouse::PaperDetailsWidget::format_authors_for_edit(d);
+    MOUSE_CHECK(formatted == braced_input);
+
+    const auto reparsed = mouse::PaperDetailsWidget::parse_authors_text(formatted, has_et_al);
+    MOUSE_CHECK(reparsed.size() == 3);
+    MOUSE_CHECK(reparsed[0].first_name == QStringLiteral("Carlos Alberto"));
+    MOUSE_CHECK(reparsed[0].last_name == QStringLiteral("da Costa Filho"));
+
+    // Semicolon + Last, First format also continues to work and preserves on round-trip.
+    const QString semi_input =
+        QStringLiteral("da Costa Filho, Carlos Alberto; Sergio Barragan");
+    const auto parsed_semi = mouse::PaperDetailsWidget::parse_authors_text(semi_input, has_et_al);
+    MOUSE_CHECK(parsed_semi.size() == 2);
+    MOUSE_CHECK(parsed_semi[0].first_name == QStringLiteral("Carlos Alberto"));
+    MOUSE_CHECK(parsed_semi[0].last_name == QStringLiteral("da Costa Filho"));
+    MOUSE_CHECK(parsed_semi[1].first_name == QStringLiteral("Sergio"));
+    MOUSE_CHECK(parsed_semi[1].last_name == QStringLiteral("Barragan"));
+
+    mouse::PaperDetails single;
+    single.authors = {mouse::AuthorName{QStringLiteral("Carlos Alberto"),
+                                        QStringLiteral("da Costa Filho")}};
+    const QString single_formatted = mouse::PaperDetailsWidget::format_authors_for_edit(single);
+    MOUSE_CHECK(single_formatted == QStringLiteral("Carlos Alberto {da Costa Filho}"));
+    const auto single_reparsed =
+        mouse::PaperDetailsWidget::parse_authors_text(single_formatted, has_et_al);
+    MOUSE_CHECK(single_reparsed.size() == 1);
+    MOUSE_CHECK(single_reparsed[0].first_name == QStringLiteral("Carlos Alberto"));
+    MOUSE_CHECK(single_reparsed[0].last_name == QStringLiteral("da Costa Filho"));
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1629,6 +1677,7 @@ int main(int argc, char* argv[]) {
     test_paper_references_lazy_hidden_build(app);
     test_paper_details_doi_fetching_state(app);
     test_paper_details_global_edit_lock(app);
+    test_author_edit_roundtrip_multiword_surname(app);
     test_table_model_no_tooltips(app);
     test_paper_details_arxiv_fetching_state(app);
     test_paper_details_similar_button_label(app);

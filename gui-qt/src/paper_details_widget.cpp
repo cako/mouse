@@ -113,26 +113,66 @@ namespace {
     return row;
 }
 
-[[nodiscard]] QString join_authors_for_edit(const PaperDetails& details) {
-    QString out;
-    if (!details.authors.empty()) {
-        QStringList parts;
-        parts.reserve(static_cast<qsizetype>(details.authors.size()));
-        for (const AuthorName& a : details.authors) {
-            const QString disp = a.display_name();
-            if (!disp.isEmpty()) {
-                parts.append(disp);
+[[nodiscard]] QString strip_matching_braces(const QString& s) {
+    if (s.size() < 2 || !s.startsWith(QLatin1Char('{')) || !s.endsWith(QLatin1Char('}'))) {
+        return s;
+    }
+    int depth = 0;
+    for (qsizetype i = 0; i < s.size(); ++i) {
+        if (s[i] == QLatin1Char('{')) {
+            ++depth;
+        } else if (s[i] == QLatin1Char('}')) {
+            --depth;
+            if (depth == 0 && i < s.size() - 1) {
+                return s;
             }
         }
-        out = parts.join(QStringLiteral(", "));
-    } else {
-        out = details.full_authors.trimmed();
     }
-    if (details.has_et_al && !out.isEmpty() &&
-        !out.endsWith(QStringLiteral("et al."), Qt::CaseInsensitive)) {
-        out.append(QStringLiteral(" et al."));
+    return depth == 0 ? s.mid(1, s.size() - 2).simplified() : s;
+}
+
+[[nodiscard]] qsizetype index_of_outside_braces(const QString& s, QChar target) {
+    int depth = 0;
+    for (qsizetype i = 0; i < s.size(); ++i) {
+        const QChar ch = s[i];
+        if (ch == QLatin1Char('{')) {
+            ++depth;
+        } else if (ch == QLatin1Char('}') && depth > 0) {
+            --depth;
+        } else if (ch == target && depth == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+[[nodiscard]] QStringList split_outside_braces(const QString& s, QChar sep) {
+    QStringList out;
+    int depth = 0;
+    qsizetype start = 0;
+    for (qsizetype i = 0; i < s.size(); ++i) {
+        const QChar ch = s[i];
+        if (ch == QLatin1Char('{')) {
+            ++depth;
+        } else if (ch == QLatin1Char('}') && depth > 0) {
+            --depth;
+        } else if (ch == sep && depth == 0) {
+            const QString part = s.mid(start, i - start).simplified();
+            if (!part.isEmpty()) {
+                out.append(part);
+            }
+            start = i + 1;
+        }
+    }
+    const QString tail = s.mid(start).simplified();
+    if (!tail.isEmpty()) {
+        out.append(tail);
     }
     return out;
+}
+
+[[nodiscard]] QString join_authors_for_edit(const PaperDetails& details) {
+    return PaperDetailsWidget::format_authors_for_edit(details);
 }
 
 [[nodiscard]] QString join_keywords_for_edit(const PaperDetails& details) {
@@ -168,19 +208,48 @@ namespace {
     if (clean.isEmpty()) {
         return {};
     }
-    if (allow_comma_last_first && clean.contains(QLatin1Char(','))) {
-        const qsizetype comma = clean.indexOf(QLatin1Char(','));
-        const QString last = clean.left(comma).simplified();
-        const QString first = clean.mid(comma + 1).simplified();
-        if (!last.isEmpty() || !first.isEmpty()) {
-            return AuthorName{first, last};
+    if (allow_comma_last_first) {
+        const qsizetype comma = index_of_outside_braces(clean, QLatin1Char(','));
+        if (comma >= 0) {
+            const QString last = strip_matching_braces(clean.left(comma).simplified());
+            const QString first = strip_matching_braces(clean.mid(comma + 1).simplified());
+            if (!last.isEmpty() || !first.isEmpty()) {
+                return AuthorName{first, last};
+            }
+        }
+    }
+    // Support BibTeX-style braced last names, e.g. "Carlos Alberto {da Costa Filho}"
+    // or "{da Costa Filho}".
+    if (clean.endsWith(QLatin1Char('}'))) {
+        int depth = 0;
+        qsizetype open_idx = -1;
+        for (qsizetype i = clean.size() - 1; i >= 0; --i) {
+            const QChar ch = clean[i];
+            if (ch == QLatin1Char('}')) {
+                ++depth;
+            } else if (ch == QLatin1Char('{')) {
+                --depth;
+                if (depth == 0) {
+                    open_idx = i;
+                    break;
+                }
+            }
+        }
+        if (open_idx >= 0) {
+            const QString first = strip_matching_braces(clean.left(open_idx).simplified());
+            const QString last =
+                clean.mid(open_idx + 1, clean.size() - open_idx - 2).simplified();
+            if (!last.isEmpty() || !first.isEmpty()) {
+                return AuthorName{first, last};
+            }
         }
     }
     const qsizetype sp = clean.lastIndexOf(QLatin1Char(' '));
     if (sp > 0) {
-        return AuthorName{clean.left(sp).simplified(), clean.mid(sp + 1).simplified()};
+        return AuthorName{strip_matching_braces(clean.left(sp).simplified()),
+                          strip_matching_braces(clean.mid(sp + 1).simplified())};
     }
-    return AuthorName{{}, clean};
+    return AuthorName{{}, strip_matching_braces(clean)};
 }
 
 class FlowLayout final : public QLayout {
@@ -326,6 +395,45 @@ void invalidate_layout_tree(QLayout* lay) {
 
 }  // namespace
 
+QString PaperDetailsWidget::format_authors_for_edit(const PaperDetails& details) {
+    QString out;
+    if (!details.authors.empty()) {
+        QStringList parts;
+        parts.reserve(static_cast<qsizetype>(details.authors.size()));
+        for (const AuthorName& a : details.authors) {
+            QString first = a.first_name.trimmed();
+            QString last = a.last_name.trimmed();
+            if (first.isEmpty() && last.isEmpty()) {
+                continue;
+            }
+            const bool last_needs_braces = last.contains(QLatin1Char(' ')) ||
+                                           last.contains(QLatin1Char(',')) ||
+                                           last.contains(QLatin1Char(';'));
+            if (last_needs_braces && strip_matching_braces(last) == last) {
+                last = QStringLiteral("{%1}").arg(last);
+            }
+            const bool first_needs_braces =
+                first.contains(QLatin1Char(',')) || first.contains(QLatin1Char(';'));
+            if (first_needs_braces && strip_matching_braces(first) == first) {
+                first = QStringLiteral("{%1}").arg(first);
+            }
+            if (!first.isEmpty() && !last.isEmpty()) {
+                parts.append(first + QLatin1Char(' ') + last);
+            } else {
+                parts.append(!last.isEmpty() ? last : first);
+            }
+        }
+        out = parts.join(QStringLiteral(", "));
+    } else {
+        out = details.full_authors.trimmed();
+    }
+    if (details.has_et_al && !out.isEmpty() &&
+        !out.endsWith(QStringLiteral("et al."), Qt::CaseInsensitive)) {
+        out.append(QStringLiteral(" et al."));
+    }
+    return out;
+}
+
 std::vector<AuthorName> PaperDetailsWidget::parse_authors_text(const QString& raw,
                                                                  bool& has_et_al_out) {
     has_et_al_out = false;
@@ -343,9 +451,9 @@ std::vector<AuthorName> PaperDetailsWidget::parse_authors_text(const QString& ra
         return {};
     }
 
-    const bool has_semicolon = text.contains(QLatin1Char(';'));
+    const bool has_semicolon = index_of_outside_braces(text, QLatin1Char(';')) >= 0;
     const QStringList parts =
-        text.split(has_semicolon ? QLatin1Char(';') : QLatin1Char(','), Qt::SkipEmptyParts);
+        split_outside_braces(text, has_semicolon ? QLatin1Char(';') : QLatin1Char(','));
     std::vector<AuthorName> out;
     out.reserve(static_cast<std::size_t>(parts.size()));
     for (const QString& part : parts) {
