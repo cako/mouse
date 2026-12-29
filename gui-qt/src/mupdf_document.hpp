@@ -2,6 +2,7 @@
 
 #include "document_backend.hpp"
 
+#include <QByteArray>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -66,6 +67,7 @@ private:
     mutable std::mutex stext_mutex_;
 
     QString file_path_;
+    QByteArray file_bytes_;
     fz_context* base_ctx_ = nullptr;
     fz_document* doc_ = nullptr;
     int page_count_ = 0;

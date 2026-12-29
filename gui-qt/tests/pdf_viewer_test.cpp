@@ -1377,7 +1377,12 @@ int main(int argc, char* argv[]) {
         // 1. Atomic rename replacement (simulating pdflatex/latexmk) triggers auto-reload.
         const auto tmp_pdf = watch_dir.path / "draft.tmp.pdf";
         write_minimal_pdf(tmp_pdf, "Draft version 2 with updated text content");
-        std::filesystem::rename(tmp_pdf, watched_pdf);
+        std::error_code rename_ec;
+        std::filesystem::rename(tmp_pdf, watched_pdf, rename_ec);
+        if (rename_ec) {
+            std::cerr << "rename failed: " << rename_ec.message() << "\n";
+        }
+        MOUSE_REQUIRE(!rename_ec);
 
         QElapsedTimer wait;
         wait.start();

@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QColor>
+#include <QFile>
 #ifdef MOUSE_HAS_QT_PDF_FALLBACK
 #include <QPainter>
 #include <QPdfDocument>
@@ -35,6 +36,51 @@ bool try_open_document(fz_context* ctx,
         fz_register_document_handlers(ctx);
         opened = fz_open_document(ctx, utf8_path);
         count = fz_count_pages(ctx, opened);
+    }
+    fz_catch(ctx) {
+        err = fz_caught_message(ctx);
+        if (opened != nullptr) {
+            fz_drop_document(ctx, opened);
+            opened = nullptr;
+        }
+        count = 0;
+    }
+
+    if (opened != nullptr && count <= 0) {
+        fz_drop_document(ctx, opened);
+        opened = nullptr;
+        count = 0;
+    }
+
+    *doc_out = opened;
+    *pages_out = count;
+    *err_out = err;
+    return opened != nullptr && count > 0;
+}
+
+[[maybe_unused]] bool try_open_document_from_memory(fz_context* ctx,
+                                                    const char* magic,
+                                                    const unsigned char* data,
+                                                    size_t len,
+                                                    fz_document** doc_out,
+                                                    int* pages_out,
+                                                    const char** err_out) {
+    fz_stream* volatile stream = nullptr;
+    fz_document* volatile opened = nullptr;
+    int volatile count = 0;
+    const char* volatile err = nullptr;
+
+    fz_try(ctx) {
+        fz_register_document_handlers(ctx);
+        stream = fz_open_memory(ctx, data, len);
+        opened = fz_open_document_with_stream(ctx, magic, stream);
+        count = fz_count_pages(ctx, opened);
+    }
+    fz_always(ctx) {
+        if (stream != nullptr) {
+            fz_drop_stream(ctx, stream);
+            stream = nullptr;
+        }
     }
     fz_catch(ctx) {
         err = fz_caught_message(ctx);
@@ -598,8 +644,40 @@ std::shared_ptr<MuPdfDocument> MuPdfDocument::open(const QString& file_path, QSt
     const char* err_msg = nullptr;
     fz_document* opened_doc = nullptr;
     int pages = 0;
+    bool open_attempted = false;
 
-    if (!try_open_document(instance->base_ctx_, utf8_path.constData(), &opened_doc, &pages, &err_msg)) {
+#ifdef _WIN32
+    // On Windows, holding an open OS file handle via fz_open_document prevents
+    // atomic rename/overwrite (e.g. LaTeX live-reload or library file renames).
+    // Buffer reasonably sized PDFs into memory and close the OS handle immediately.
+    constexpr qint64 kMaxInMemoryPdfBytes = 64LL * 1024 * 1024;
+    QFile file(file_path);
+    const qint64 file_size = file.size();
+    if (file_size > 0 && file_size <= kMaxInMemoryPdfBytes && file.open(QIODevice::ReadOnly)) {
+        instance->file_bytes_ = file.readAll();
+        file.close();
+        if (!instance->file_bytes_.isEmpty()) {
+            open_attempted = true;
+            if (!try_open_document_from_memory(
+                    instance->base_ctx_,
+                    utf8_path.constData(),
+                    reinterpret_cast<const unsigned char*>(instance->file_bytes_.constData()),
+                    static_cast<size_t>(instance->file_bytes_.size()),
+                    &opened_doc,
+                    &pages,
+                    &err_msg)) {
+                if (error_out != nullptr) {
+                    *error_out = err_msg ? QString::fromUtf8(err_msg)
+                                         : QStringLiteral("Document has no pages");
+                }
+                return nullptr;
+            }
+        }
+    }
+#endif
+
+    if (!open_attempted &&
+        !try_open_document(instance->base_ctx_, utf8_path.constData(), &opened_doc, &pages, &err_msg)) {
         if (error_out != nullptr) {
             *error_out = err_msg ? QString::fromUtf8(err_msg)
                                  : QStringLiteral("Document has no pages");
