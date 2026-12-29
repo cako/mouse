@@ -22,6 +22,14 @@
   <img src="https://img.shields.io/badge/MCP-ready-6f42c1" alt="MCP ready" />
 </p>
 
+<p align="center">
+  <a href="#getting-started">Getting Started</a> &middot;
+  <a href="#features">Features</a> &middot;
+  <a href="#installation">Installation</a> &middot;
+  <a href="#advanced--developer-guide">Advanced &amp; CLI / MCP</a> &middot;
+  <a href="#build-from-source">Build from Source</a>
+</p>
+
 ---
 
 ## Gallery
@@ -32,32 +40,19 @@
 
 ---
 
-## Components
+## Getting Started
 
-| Component | Description |
-| --- | --- |
-| **`mouse-qt`** | Desktop GUI built with Qt6: searchable library, built-in PDF/DjVu reader, interactive topic map, citation/reference explorer, unified Preferences dialog, and live Import Activity drawer. |
-| **`mouse`** | Command-line engine for importing files/folders, watching your Inbox, batch arXiv/CrossRef/OpenAlex/Semantic Scholar enrichment, reference extraction, LaTeX `.tex` fulltext retrieval, embeddings, and 2D projections. |
-| **`mouse-mcp`** | Read-only stdio [Model Context Protocol](https://modelcontextprotocol.io) server so AI agents can search your library, read paper text, and traverse citations. |
-| **`mouse-core`** | Shared Rust library containing data models, SQLite + FTS5 storage, duplicate detection, resolvers, embeddings, and projection logic. |
+### Features
 
----
+- **Fast Import & Inbox**: Drag-and-drop files or folders into your library, or drop into `~/Mouseion/Inbox` to auto-move and rename as `{author} - {year} - {title}.pdf`. Editing metadata or applying lookups in `mouse-qt` automatically keeps managed filenames in sync.
+- **Built-in Reader**: Fast in-app PDF reader on Linux and Windows (Auto, Normal, Sepia, Dark; DjVu on Linux) with double-column reading mode (including scanned-PDF detection), interactive citation hover previews, triple-click sentence selection, `Alt+Left`/`Alt+Right` navigation history, and live auto-reload for standalone PDFs.
+- **Add by Identifier**: Add DOIs/ISBNs as metadata-only entries (attach PDFs later), or pull PDFs + `.tex` sources directly from arXiv.
+- **One-Click Citations & Safe Cleanup**: Copy BibTeX, APA, or IEEE citations from any paper, and move flagged Inbox duplicates to OS Trash with **Clean Duplicates**.
+- **Opt-in AI & Embeddings**: Metadata enrichment (`auto_enrich`) is on by default; paid embeddings (`auto_embed`) stay off unless you enable them.
 
-## Features
+### Installation
 
-- **Fast Import & Inbox**: Drag-and-drop or copy files/folders into your library; drop into `~/Mouseion/Inbox` to auto-move and rename as `{author} - {year} - {title}.pdf`.
-- **Add by Identifier**: Add DOIs/ISBNs as metadata-only entries (attach PDFs later), or pull PDFs + `.tex` straight from arXiv.
-- **Rate-Limit Compliant**: Strictly respects API limits — arXiv 3s spacing with batched `id_list` calls (50/req) and local source caching, CrossRef Polite Pool, and backoff for OpenAlex/Semantic Scholar.
-- **Opt-in Embeddings**: `auto_enrich` is on by default; `auto_embed` is off by default to avoid unexpected API spend.
-- **Safe Duplicate Cleanup**: Move flagged Inbox duplicates to OS Trash with one click (**Clean Duplicates**).
-- **One-Click Citations**: Copy BibTeX, APA, or IEEE citations from any paper.
-- **Built-in Reader**: View PDFs in-app on Linux and Windows (Auto, Normal, Sepia, Dark) or in your system viewer. DjVu support is currently Linux-only.
-
----
-
-## Installation
-
-### Linux (`x86_64`)
+#### Linux (`x86_64`)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cako/mouse/main/install.sh | sh
 ```
@@ -75,8 +70,63 @@ sudo dnf install poppler-utils tesseract djvulibre
 sudo pacman -S poppler tesseract tesseract-data-eng djvulibre
 ```
 
-### Windows (`x86_64`)
+#### Windows (`x86_64`)
 Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](https://github.com/cako/mouse/releases/latest) page. It installs `mouse-qt`, `mouse`, and `mouse-mcp` with optional Start Menu/Desktop shortcuts and `PATH` integration. Local OCR uses the built-in Windows OCR API (`Windows.Media.Ocr` + `Windows.Data.Pdf`) with no extra installs.
+
+### First-Time Setup
+
+Open `mouse-qt` and configure folders and optional API keys in **Settings → Preferences…** (`Ctrl+,`):
+- **Library & Inbox**: Defaults to `~/Mouseion` and `~/Mouseion/Inbox`.
+- **API Keys (Optional)**: Stored in your OS keyring — add `OPENROUTER_API_KEY` or `GEMINI_API_KEY` for LLM fallback, AI search, and embeddings, and `OPENALEX_API_KEY` / `SEMANTIC_SCHOLAR_API_KEY` for higher metadata rate limits.
+
+---
+
+## Advanced & Developer Guide
+
+### Components
+
+| Component | Description |
+| --- | --- |
+| **`mouse-qt`** | Desktop GUI built with Qt6: searchable library, built-in PDF/DjVu reader, interactive topic map, citation/reference explorer, unified Preferences dialog, and live Import Activity drawer. |
+| **`mouse`** | Command-line engine for importing files/folders, watching your Inbox, batch arXiv/CrossRef/OpenAlex/Semantic Scholar enrichment, reference extraction, LaTeX `.tex` fulltext retrieval, embeddings, and 2D projections. |
+| **`mouse-mcp`** | Stdio [Model Context Protocol](https://modelcontextprotocol.io) server so AI agents can search your library, read paper text, traverse citations, and add/update papers (`--read-only` disables write tools). |
+| **`mouse-core`** | Shared Rust library containing data models, SQLite + FTS5 storage, duplicate detection, cross-process rate-limited resolvers, embeddings, and projection logic. |
+
+### Configuration & Storage
+
+Both `mouse-qt` and `mouse` share `~/.mouse/config.json` (editable via `Ctrl+,` or `mouse config`):
+
+```json
+{
+  "library_dir": "~/Mouseion",
+  "inbox_dir": "~/Mouseion/Inbox",
+  "filename_template": "{author} - {year} - {title}",
+  "auto_enrich": true,
+  "auto_embed": false,
+  "watch_inbox": true
+}
+```
+
+- **Database**: `~/.mouse/mouse.db` (keep local rather than inside cloud-synced folders).
+- **Environment keys**: API keys can also be set via `.env` (see [`.env.example`](./.env.example)) instead of the OS keyring.
+- **API Rate Limits**: Enforced cross-process across `mouse`, `mouse-mcp`, and `mouse-qt` (arXiv 3s spacing with batched `id_list` calls and local source caching, CrossRef Polite Pool, and backoff for OpenAlex/Semantic Scholar).
+
+### CLI & MCP Commands
+
+Most everyday workflows are also available directly in `mouse-qt`:
+
+| Task | CLI | GUI (`mouse-qt`) |
+| --- | --- | --- |
+| Init config & folders | `mouse config --init` | **Settings → Preferences → Library & Inbox** |
+| Import files / folders | `mouse import <paths...>` | **File → Import File(s)… / Import Folder…** or drag & drop |
+| Import BibTeX | `mouse import-bibtex <file.bib>` | CLI only |
+| Watch / sync Inbox | `mouse watch` | Automatic while open, or **File → Sync Inbox Now** |
+| Add DOI / arXiv / ISBN | `mouse lookup <id> --add` | **File → Add by DOI / arXiv / ISBN…** |
+| Enrich pending | `mouse enrich --references` | **Import Activity → Enrich Pending** |
+| Embed pending | `mouse embed` | **Import Activity → Embed Pending** |
+| Recompute 2D map | `mouse project` | CLI only *(Map tab auto-groups on load)* |
+| Library stats | `mouse status` | Status bar count *(CLI for full breakdown)* |
+| Start MCP server | `mouse mcp [--read-only]` | CLI only (stdio) |
 
 ### Build from Source
 
@@ -84,7 +134,7 @@ Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](
 - **Rust** 1.80+ (stable)
 - **Qt 6.8+** (with `Qt6::Pdf` / `Qt6::Network` / `Qt6::Widgets`)
 - **CMake** 3.24+ and **Ninja**
-- **SQLite3** development headers
+- **SQLite3** development headers (on Windows via `vcpkg`: `sqlite3[core,fts5]:x64-windows` and `libmupdf:x64-windows`)
 - *(Optional on Linux)* `libmupdf-dev`, `libdjvulibre-dev`, `libdbus-1-dev`
 
 #### Build & Install CLI / MCP
@@ -100,51 +150,7 @@ cmake --build build --parallel
 ./build/mouse-qt
 ```
 
----
-
-## Configuration
-
-Both `mouse-qt` and `mouse` share `~/.mouse/config.json` (editable via **Settings → Preferences…** (`Ctrl+,`) or `mouse config`):
-
-```json
-{
-  "library_dir": "~/Mouseion",
-  "inbox_dir": "~/Mouseion/Inbox",
-  "filename_template": "{author} - {year} - {title}",
-  "auto_enrich": true,
-  "auto_embed": false,
-  "watch_inbox": true
-}
-```
-
-The SQLite database lives at `~/.mouse/mouse.db` (keep it local rather than inside cloud-synced folders).
-
-### API Keys (Optional)
-Configure credentials in **Settings → Preferences → API Keys** (stored in your OS keyring) or via `.env` (see `.env.example`):
-- `GEMINI_API_KEY` / `OPENROUTER_API_KEY` — optional LLM fallback, AI search, and embeddings.
-- `OPENALEX_API_KEY` / `SEMANTIC_SCHOLAR_API_KEY` — higher rate limits for scholarly metadata.
-
----
-
-## Common Commands
-
-Most everyday workflows are also available directly in `mouse-qt`:
-
-| Task | CLI | GUI (`mouse-qt`) |
-| --- | --- | --- |
-| Init config & folders | `mouse config --init` | **Settings → Preferences → Library & Inbox** |
-| Import files / folders | `mouse import <paths...>` | **File → Import File(s)… / Import Folder…** or drag & drop |
-| Watch / sync Inbox | `mouse watch` | Automatic while open, or **File → Sync Inbox Now** |
-| Add DOI / arXiv / ISBN | `mouse lookup <id> --add` | **File → Add by DOI / arXiv / ISBN…** |
-| Enrich pending | `mouse enrich --references` | **Import Activity → Enrich Pending** |
-| Embed pending | `mouse embed` | **Import Activity → Embed Pending** |
-| Recompute 2D map | `mouse project` | CLI only *(Map tab auto-groups on load)* |
-| Library stats | `mouse status` | Status bar count *(CLI for full breakdown)* |
-| Start MCP server | `mouse mcp` | CLI only (stdio) |
-
----
-
-## Testing
+### Testing
 
 ```bash
 # Rust workspace
@@ -160,8 +166,6 @@ ctest --test-dir build --output-on-failure
 ## Contributing
 
 This project is currently **not accepting contributions**. Issues, Pull Requests, Discussions, and Projects are disabled on this repository for now.
-
----
 
 ## License
 

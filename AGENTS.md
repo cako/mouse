@@ -17,7 +17,7 @@ This document serves as the primary guidance file for AI agents working on this 
 - **`mouse-cli`** (`crates/mouse-cli`, binary: **`mouse`**):
   - `import`, `watch` (`--once`, `--progress-json`), `ingest`, `enrich`, `references`, `fulltext`, `embed`, `project`, `lookup` (`--add` for DOI/arXiv/ISBN), `config`, `status`, `mcp`.
 - **`mouse-mcp`** (`crates/mouse-mcp`):
-  - Read-only stdio MCP server for AI agents.
+  - Stdio MCP server for AI agents (with serialized write tools `add_paper` / `update_paper_metadata`, and `--read-only` to disable writes).
 - **`mouse-qt`** (`gui-qt/`):
   - Desktop GUI built with Qt6 (C++23, CMake/Ninja, CTest): Library, built-in PDF/DjVu viewer (`Qt6::Pdf` on Windows, MuPDF/DjVuLibre on Linux), Topic Map, Import Activity drawer (with built-in `QFileSystemWatcher` Inbox watcher and **Clean Duplicates**), and unified sidebar Preferences dialog (`Ctrl+,`).
 - *Archived*: `mouse-gui-dioxus` and `mouse-gui-eframe` live on branches `archive/gui-dioxus` and `archive/gui-eframe` (no longer on `main`).
