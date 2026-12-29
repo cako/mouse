@@ -193,7 +193,7 @@ impl GeminiEmbeddingClient {
                 if openrouter_auth {
                     req = req
                         .bearer_auth(&api_key)
-                        .header("HTTP-Referer", "https://github.com/mouse-app/mouse")
+                        .header("HTTP-Referer", "https://github.com/cako/mouse")
                         .header("X-Title", "Mouse");
                 }
                 let resp = match req.send() {

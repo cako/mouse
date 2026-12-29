@@ -293,7 +293,7 @@ namespace {
     }
     req.setRawHeader("Authorization",
                      QStringLiteral("Bearer %1").arg(api_key).toUtf8());
-    req.setRawHeader("HTTP-Referer", "https://github.com/mouse-app/mouse");
+    req.setRawHeader("HTTP-Referer", "https://github.com/cako/mouse");
     req.setRawHeader("X-Title", "Mouse");
     req.setTransferTimeout(timeout_ms);
     return req;
