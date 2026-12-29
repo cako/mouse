@@ -1,4 +1,4 @@
-use crate::http_client::send_with_backoff;
+use crate::http_client::send_with_global_backoff;
 use crate::model::{Author, ReferenceNode};
 use crate::publisher::normalize_publisher;
 use serde_json::Value;
@@ -67,7 +67,8 @@ impl CrossRefClient {
         let client = self.client.clone();
 
         crate::run_blocking_safe(move || {
-            let resp = send_with_backoff(
+            let resp = send_with_global_backoff(
+                "crossref",
                 &LAST_CROSSREF_REQ,
                 CROSSREF_MIN_SPACING,
                 CROSSREF_MAX_RETRIES,
@@ -120,7 +121,8 @@ impl CrossRefClient {
 
             let search_with_author =
                 |auth_opt: Option<&str>| -> Result<Option<Value>, CrossRefError> {
-                    let resp = send_with_backoff(
+                    let resp = send_with_global_backoff(
+                        "crossref",
                         &LAST_CROSSREF_REQ,
                         CROSSREF_MIN_SPACING,
                         CROSSREF_MAX_RETRIES,
@@ -206,7 +208,8 @@ impl CrossRefClient {
             let filter_val = format!(
                 "isbn:{clean_isbn},type:book,type:monograph,type:edited-book,type:reference-book,type:book-series,type:book-set"
             );
-            let resp = send_with_backoff(
+            let resp = send_with_global_backoff(
+                "crossref",
                 &LAST_CROSSREF_REQ,
                 CROSSREF_MIN_SPACING,
                 CROSSREF_MAX_RETRIES,
@@ -894,6 +897,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "hits live CrossRef API"]
     fn test_fetch_by_isbn_rejects_book_chapters() {
         let client = CrossRefClient::new();
         // Vermeer 9781560803034 only has SEG chapter entries ("References") on CrossRef

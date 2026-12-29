@@ -1,12 +1,21 @@
 use mouse_core::test_utils::{mock_author, mock_document, mock_reference};
 use mouse_core::{compute_pseudo_embedding, Database, FulltextFormat, EMBEDDING_MODEL_ID};
 use mouse_mcp::server::{
-    FindSimilarPapersParams, GetCitationParams, GetCitationsParams, GetLandmarkReferencesParams,
-    GetPaperParams, ReadPaperTextParams, SearchPapersParams,
+    AddPaperParams, FindSimilarPapersParams, GetCitationParams, GetCitationsParams,
+    GetLandmarkReferencesParams, GetPaperParams, ReadPaperTextParams, SearchPapersParams,
+    UpdatePaperMetadataParams,
 };
 use mouse_mcp::MouseMcpServer;
 
 fn seed_test_db() -> (tempfile::NamedTempFile, MouseMcpServer) {
+    seed_test_db_with_mode(true)
+}
+
+fn seed_test_db_rw() -> (tempfile::NamedTempFile, MouseMcpServer) {
+    seed_test_db_with_mode(false)
+}
+
+fn seed_test_db_with_mode(read_only: bool) -> (tempfile::NamedTempFile, MouseMcpServer) {
     let tmp = tempfile::NamedTempFile::new().expect("create temp db");
     let db = Database::open(tmp.path()).expect("open db");
 
@@ -69,30 +78,55 @@ fn seed_test_db() -> (tempfile::NamedTempFile, MouseMcpServer) {
     .unwrap();
 
     drop(db);
-    let ro_db = Database::open_read_only(tmp.path()).expect("open read-only db");
-    (tmp, MouseMcpServer::new(ro_db))
+    if read_only {
+        let ro_db = Database::open_read_only(tmp.path()).expect("open read-only db");
+        (tmp, MouseMcpServer::new_read_only(ro_db))
+    } else {
+        let rw_db = Database::open(tmp.path()).expect("open rw db");
+        (tmp, MouseMcpServer::new(rw_db))
+    }
 }
 
 #[tokio::test]
 async fn test_mcp_tool_registry_and_read_only_tools() {
     let (_tmp, server) = seed_test_db();
 
-    // 1. Verify all 9 tools are registered with read_only_hint = true
+    // 1. Verify all 11 tools are registered with proper read_only / destructive hints
     let tools = server.list_tools();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
+    let write_tools = ["add_paper", "update_paper_metadata"];
     for tool in &tools {
         let ann = tool
             .annotations
             .as_ref()
             .expect("tool should have annotations");
+        let expected_ro = !write_tools.contains(&tool.name.as_ref());
         assert_eq!(
             ann.read_only_hint,
-            Some(true),
-            "tool {} must be read-only",
+            Some(expected_ro),
+            "tool {} read_only_hint mismatch",
             tool.name
         );
         assert_eq!(ann.destructive_hint, Some(false));
     }
+
+    // 1b. Read-only server must reject write calls
+    assert!(server.is_read_only());
+    assert!(server
+        .add_paper_impl(AddPaperParams {
+            title: Some("Should Fail".to_string()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert!(server
+        .update_paper_metadata_impl(UpdatePaperMetadataParams {
+            document_id: "paper-1".to_string(),
+            title: Some("Should Fail".to_string()),
+            ..Default::default()
+        })
+        .await
+        .is_err());
 
     // 2. library_stats
     let stats = server.library_stats_impl().await.unwrap();
@@ -274,4 +308,148 @@ async fn test_mcp_tool_registry_and_read_only_tools() {
         .await
         .unwrap();
     assert!(paper["added_at"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn test_mcp_write_tools_add_update_and_serialization() {
+    let (_tmp, server) = seed_test_db_rw();
+    assert!(!server.is_read_only());
+
+    // 1. Duplicate fast-path by existing DOI / arXiv ID returns already_exists without network I/O
+    let dup_doi = server
+        .add_paper_impl(AddPaperParams {
+            doi: Some("10.1234/iclr.2023.1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(dup_doi["status"], "already_exists");
+    assert_eq!(dup_doi["document_id"], "paper-1");
+
+    let dup_arxiv = server
+        .add_paper_impl(AddPaperParams {
+            arxiv_id: Some("https://arxiv.org/abs/2301.00001v2".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(dup_arxiv["status"], "already_exists");
+    assert_eq!(dup_arxiv["document_id"], "paper-1");
+
+    // 2. Manual metadata-only add_paper + FTS5 visibility + idempotency
+    let added = server
+        .add_paper_impl(AddPaperParams {
+            title: Some("Sparse Autoencoders for Mechanistic Interpretability".to_string()),
+            authors: Some(vec!["Dana Lin".to_string(), "Rivera, Marco".to_string()]),
+            year: Some(2025),
+            venue_short: Some("ICML".to_string()),
+            document_type: Some("conference_proceedings".to_string()),
+            tags: Some(vec!["mech-interp".to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(added["status"], "added");
+    assert_eq!(added["is_metadata_only"], true);
+    let new_id = added["document_id"].as_str().unwrap().to_string();
+
+    let search = server
+        .search_papers_impl(SearchPapersParams {
+            query: Some("Sparse Autoencoders".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(search["total"], 1);
+    assert_eq!(search["results"][0]["id"], new_id);
+
+    // Adding the exact same manual paper again returns already_exists
+    let added_again = server
+        .add_paper_impl(AddPaperParams {
+            title: Some("Sparse Autoencoders for Mechanistic Interpretability".to_string()),
+            authors: Some(vec!["Dana Lin".to_string()]),
+            year: Some(2025),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(added_again["status"], "already_exists");
+    assert_eq!(added_again["document_id"], new_id);
+
+    // 3. update_paper_metadata edits metadata & tags while preserving fulltext and embeddings
+    let updated = server
+        .update_paper_metadata_impl(UpdatePaperMetadataParams {
+            document_id: "paper-1".to_string(),
+            venue_short: Some("ICLR 2023".to_string()),
+            add_tags: Some(vec!["reading-list".to_string(), "GRAPH".to_string()]),
+            remove_tags: Some(vec!["vectorized".to_string()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated["document_id"], "paper-1");
+    let tags: Vec<&str> = updated["paper"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(tags.contains(&"graph"));
+    assert!(tags.contains(&"reading-list"));
+    assert!(!tags.contains(&"vectorized"));
+
+    // Verify fulltext and chunk embeddings were untouched
+    let inspected = server
+        .get_paper_impl(GetPaperParams {
+            id: Some("paper-1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(inspected["fulltext"]["has_tex"], true);
+    assert_eq!(inspected["embedded_chunk_count"], 1);
+
+    // 4. Parallel concurrent writes on the same paper are serialized without lost updates
+    let s1 = server.clone();
+    let s2 = server.clone();
+    let id1 = new_id.clone();
+    let id2 = new_id.clone();
+    let (r1, r2) = tokio::join!(
+        async move {
+            s1.update_paper_metadata_impl(UpdatePaperMetadataParams {
+                document_id: id1,
+                add_tags: Some(vec!["concurrent-a".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        },
+        async move {
+            s2.update_paper_metadata_impl(UpdatePaperMetadataParams {
+                document_id: id2,
+                add_tags: Some(vec!["concurrent-b".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }
+    );
+    let _ = (r1, r2);
+
+    let after_concurrent = server
+        .get_paper_impl(GetPaperParams {
+            id: Some(new_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let final_tags: Vec<&str> = after_concurrent["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(final_tags.contains(&"mech-interp"));
+    assert!(final_tags.contains(&"concurrent-a"));
+    assert!(final_tags.contains(&"concurrent-b"));
 }

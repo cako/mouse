@@ -75,14 +75,11 @@ static JOURNAL_RE: LazyLock<Regex> =
 fn wait_for_arxiv_rate_limit() {
     static LAST_ARXIV_REQ: std::sync::Mutex<Option<std::time::Instant>> =
         std::sync::Mutex::new(None);
-    let mut last = LAST_ARXIV_REQ.lock().unwrap();
-    if let Some(t) = *last {
-        let elapsed = t.elapsed();
-        if elapsed < std::time::Duration::from_millis(3000) {
-            std::thread::sleep(std::time::Duration::from_millis(3000) - elapsed);
-        }
-    }
-    *last = Some(std::time::Instant::now());
+    crate::http_client::wait_for_global_rate_limit(
+        "arxiv",
+        &LAST_ARXIV_REQ,
+        std::time::Duration::from_millis(3000),
+    );
 }
 
 /// Strips a trailing version suffix (e.g. `1706.03762v7` -> `1706.03762`).

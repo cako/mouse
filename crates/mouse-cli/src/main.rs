@@ -219,11 +219,15 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Start the read-only MCP server over stdio for AI agents
+    /// Start the MCP server over stdio for AI agents
     Mcp {
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
+
+        /// Open the database in strictly read-only mode (disables `add_paper` and `update_paper_metadata`)
+        #[arg(long)]
+        read_only: bool,
     },
 
     /// Look up metadata for a single DOI or ISBN (CrossRef, OpenAlex, Semantic Scholar, Open Library, Google Books)
@@ -415,59 +419,6 @@ fn truncate_msg(s: &str, max_len: usize) -> String {
     } else {
         let truncated: String = s.chars().take(max_len.saturating_sub(1)).collect();
         format!("{truncated}…")
-    }
-}
-
-fn extract_arxiv_query(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    let candidate = if let Some(idx) = lowered.find("arxiv.org/abs/") {
-        &trimmed[idx + "arxiv.org/abs/".len()..]
-    } else if let Some(idx) = lowered.find("arxiv.org/pdf/") {
-        &trimmed[idx + "arxiv.org/pdf/".len()..]
-    } else if let Some(rest) = lowered
-        .strip_prefix("arxiv:")
-        .map(|_| &trimmed["arxiv:".len()..])
-    {
-        rest
-    } else {
-        trimmed
-    };
-    let clean = candidate
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(candidate)
-        .trim()
-        .trim_end_matches(".pdf");
-    // Never treat DOIs (10.xxxx/...) or doi: strings as legacy arXiv IDs.
-    let clean_low = clean.to_ascii_lowercase();
-    if clean_low.starts_with("10.")
-        || clean_low.starts_with("doi:")
-        || clean_low.contains("doi.org/")
-    {
-        return None;
-    }
-    // Only treat as arXiv if it matches modern (YYMM.NNNNN[vN]) or legacy (cat/YYMMNNN[vN]) format.
-    let bytes = clean.as_bytes();
-    let is_modern = bytes.len() >= 9
-        && bytes[..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[4] == b'.'
-        && bytes[5..9].iter().all(|b| b.is_ascii_digit());
-    let is_legacy = clean.split_once('/').is_some_and(|(cat, num)| {
-        !cat.is_empty()
-            && cat
-                .chars()
-                .all(|c| c.is_ascii_alphabetic() || c == '-' || c == '.')
-            && num.len() >= 7
-            && num.chars().take(7).all(|c| c.is_ascii_digit())
-    });
-    if (is_modern || is_legacy) && !mouse_core::normalize_arxiv_id(clean).is_empty() {
-        Some(clean.to_string())
-    } else {
-        None
     }
 }
 
@@ -946,10 +897,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print_status(&database)?;
         }
 
-        Commands::Mcp { db } => {
+        Commands::Mcp { db, read_only } => {
             mouse_mcp::init_stderr_tracing();
             let expanded = db.as_deref().map(expand_tilde);
-            mouse_mcp::serve_stdio(expanded.as_deref()).await?;
+            if read_only {
+                mouse_mcp::serve_stdio_read_only(expanded.as_deref()).await?;
+            } else {
+                mouse_mcp::serve_stdio(expanded.as_deref()).await?;
+            }
         }
 
         Commands::Lookup {
@@ -978,7 +933,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let engine = MetadataEngine::new(db);
             let is_isbn = isbn || mouse_core::normalize_isbn(&query).is_some();
             let arxiv_query = if !is_isbn {
-                extract_arxiv_query(&query)
+                mouse_core::extract_arxiv_query(&query)
             } else {
                 None
             };
@@ -995,68 +950,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match res {
                     Ok((raw_id, meta)) => {
                         let cfg = mouse_core::load_config();
-                        let mut doc = Document::new_metadata_only(
-                            format!(
-                                "{:016x}",
-                                mouse_core::compute_path_hash(Path::new(&format!(
-                                    "arxiv:{}",
-                                    meta.arxiv_id.to_ascii_lowercase()
-                                )))
-                            ),
-                            meta.title.clone(),
-                        );
-                        doc.authors = meta.authors.clone();
-                        doc.year = meta.year;
-                        doc.publication_date = meta.publication_date.clone();
-                        doc.venue = meta.venue.clone();
-                        doc.publisher = meta.publisher.clone();
-                        doc.doi = meta.doi.clone();
-                        doc.arxiv_id = Some(meta.arxiv_id.clone());
-                        doc.abstract_text = meta.abstract_text.clone();
-                        doc.author_keywords = meta.author_keywords.clone();
-                        doc.references = meta.references.clone();
-                        if let Some(ref tex) = meta.tex_source {
-                            doc.tex_content = Some(tex.clone());
-                            doc.fulltext_content = Some(tex.clone());
-                            doc.fulltext_format = FulltextFormat::Tex;
-                        }
+                        let mut doc = mouse_core::build_document_from_arxiv(&meta);
 
                         if add {
-                            cfg.ensure_dirs()?;
-                            let desired = mouse_core::format_canonical_filename(
-                                &doc,
-                                &cfg.filename_template,
-                                "pdf",
-                            );
-                            let dest = mouse_core::resolve_collision_safe_path(
-                                &cfg.resolved_library_dir(),
-                                &desired,
-                                None,
-                            );
                             let dl_id = raw_id.clone();
-                            let dl_dest = dest.clone();
+                            let dl_cfg = cfg.clone();
+                            let mut dl_doc = doc.clone();
                             let dl_res = tokio::task::spawn_blocking(move || {
-                                let client = mouse_core::arxiv::ArxivClient::new();
-                                client.download_pdf(&dl_id, &dl_dest)
-                            })
-                            .await
-                            .unwrap_or_else(|e| {
-                                Err(mouse_core::arxiv::ArxivError::Network(e.to_string()))
-                            });
-
-                            if let Ok(bytes_written) = dl_res {
-                                doc.file_path = dest.clone();
-                                doc.file_name = dest
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                doc.file_size_bytes = bytes_written;
-                                doc.id = format!(
-                                    "{:016x}",
-                                    mouse_core::compute_path_hash(
-                                        &std::fs::canonicalize(&dest).unwrap_or(dest.clone())
-                                    )
+                                let res = mouse_core::download_arxiv_pdf_into_library(
+                                    &dl_id,
+                                    &mut dl_doc,
+                                    &dl_cfg,
                                 );
+                                (res, dl_doc)
+                            })
+                            .await;
+
+                            if let Ok((Ok(_), updated_doc)) = dl_res {
+                                doc = updated_doc;
                             }
 
                             let target_db = open_db(db_path.as_deref())?;
@@ -1184,23 +1095,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(meta) => {
                         if add {
                             let target_db = open_db(db_path.as_deref())?;
-                            let id = format!(
-                                "{:016x}",
-                                mouse_core::compute_path_hash(Path::new(&format!(
-                                    "isbn:{}",
-                                    meta.isbn
-                                )))
-                            );
-                            let mut doc = Document::new_metadata_only(id, meta.title.clone());
-                            doc.authors = meta.authors.clone();
-                            doc.year = meta.year;
-                            doc.publication_date = meta.publication_date.clone();
-                            doc.publisher = meta.publisher.clone();
-                            doc.isbn = Some(meta.isbn.clone());
-                            doc.doi = meta.doi.clone();
-                            doc.abstract_text = meta.abstract_text.clone();
-                            doc.author_keywords = meta.subjects.clone();
-                            doc.document_type = DocumentType::Book;
+                            let doc = mouse_core::build_document_from_isbn(&meta);
                             target_db.upsert_document(&doc)?;
                             if progress_json {
                                 import_pipeline::emit_event(
@@ -1277,23 +1172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(meta) => {
                         if add {
                             let target_db = open_db(db_path.as_deref())?;
-                            let id = format!(
-                                "{:016x}",
-                                mouse_core::compute_path_hash(Path::new(&format!(
-                                    "doi:{}",
-                                    meta.doi.to_ascii_lowercase()
-                                )))
-                            );
-                            let mut doc = Document::new_metadata_only(id, meta.title.clone());
-                            doc.authors = meta.authors.clone();
-                            doc.year = meta.year;
-                            doc.publication_date = meta.publication_date.clone();
-                            doc.venue = meta.venue.clone();
-                            doc.publisher = meta.publisher.clone();
-                            doc.doi = Some(meta.doi.clone());
-                            doc.arxiv_id = meta.arxiv_id.clone();
-                            doc.abstract_text = meta.abstract_text.clone();
-                            doc.references = meta.references.clone();
+                            let doc = mouse_core::build_document_from_doi(&meta);
                             target_db.upsert_document(&doc)?;
                             if progress_json {
                                 import_pipeline::emit_event(
@@ -3065,6 +2944,7 @@ fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mouse_core::extract_arxiv_query;
     use mouse_core::test_utils::{mock_author, mock_document, mock_reference};
 
     #[test]

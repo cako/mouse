@@ -65,15 +65,11 @@ impl Default for OpenAlexClient {
 
 fn wait_for_openalex_rate_limit() {
     static LAST_OPENALEX_REQ: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST_OPENALEX_REQ.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = *last {
-        let elapsed = t.elapsed();
-        let min_spacing = Duration::from_millis(120);
-        if elapsed < min_spacing {
-            std::thread::sleep(min_spacing - elapsed);
-        }
-    }
-    *last = Some(Instant::now());
+    crate::http_client::wait_for_global_rate_limit(
+        "openalex",
+        &LAST_OPENALEX_REQ,
+        Duration::from_millis(120),
+    );
 }
 
 impl OpenAlexClient {

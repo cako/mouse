@@ -67,15 +67,11 @@ impl Default for SemanticScholarClient {
 
 fn wait_for_s2_rate_limit() {
     static LAST_S2_REQ: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST_S2_REQ.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = *last {
-        let elapsed = t.elapsed();
-        let min_spacing = Duration::from_millis(1100);
-        if elapsed < min_spacing {
-            std::thread::sleep(min_spacing - elapsed);
-        }
-    }
-    *last = Some(Instant::now());
+    crate::http_client::wait_for_global_rate_limit(
+        "semantic_scholar",
+        &LAST_S2_REQ,
+        Duration::from_millis(1100),
+    );
 }
 
 fn strip_arxiv_version(id: &str) -> &str {

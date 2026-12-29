@@ -1,5 +1,5 @@
 use crate::crossref::CrossRefClient;
-use crate::http_client::{find_env_var, send_with_backoff};
+use crate::http_client::{find_env_var, send_with_global_backoff};
 use crate::model::Author;
 use crate::publisher::normalize_publisher;
 use regex::Regex;
@@ -373,7 +373,8 @@ impl IsbnClient {
         let isbn_owned = isbn.to_string();
 
         crate::run_blocking_safe(move || {
-            let resp = send_with_backoff(
+            let resp = send_with_global_backoff(
+                "open_library",
                 &LAST_OPEN_LIBRARY_REQ,
                 OPEN_LIBRARY_MIN_SPACING,
                 ISBN_API_MAX_RETRIES,
@@ -399,7 +400,8 @@ impl IsbnClient {
         let api_key = self.google_books_api_key.clone();
 
         crate::run_blocking_safe(move || {
-            let resp = send_with_backoff(
+            let resp = send_with_global_backoff(
+                "google_books",
                 &LAST_GOOGLE_BOOKS_REQ,
                 GOOGLE_BOOKS_MIN_SPACING,
                 ISBN_API_MAX_RETRIES,

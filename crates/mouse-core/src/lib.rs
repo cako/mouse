@@ -12,6 +12,7 @@ pub mod isbn;
 #[cfg(feature = "keyring")]
 pub mod keyring;
 pub mod llm_extractor;
+pub mod lookup;
 pub mod metadata_engine;
 pub mod model;
 pub mod ocr;
@@ -59,6 +60,10 @@ pub use isbn::{
 };
 pub use llm_extractor::{
     find_gemini_api_key, find_llm_credential, find_openrouter_api_key, LlmCredential, LlmProvider,
+};
+pub use lookup::{
+    build_document_from_arxiv, build_document_from_doi, build_document_from_isbn,
+    download_arxiv_pdf_into_library, extract_arxiv_query, find_existing_by_identifiers,
 };
 pub use metadata_engine::{
     compute_path_hash, estimate_reference_count, extract_fulltext_detailed,

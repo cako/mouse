@@ -17,14 +17,29 @@ pub fn init_stderr_tracing() {
         .try_init();
 }
 
-/// Opens the Mouse SQLite database in strictly read-only mode and serves MCP over stdio.
+/// Opens the Mouse SQLite database in read-write mode (WAL + busy_timeout) and serves MCP over stdio.
 pub async fn serve_stdio(db_path: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let db = match db_path {
+        Some(p) => Database::open(p)?,
+        None => Database::open_default()?,
+    };
+
+    let server = MouseMcpServer::new(db);
+    let service = server.serve(rmcp::transport::io::stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
+
+/// Opens the Mouse SQLite database in strictly read-only mode and serves MCP over stdio.
+pub async fn serve_stdio_read_only(
+    db_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db = match db_path {
         Some(p) => Database::open_read_only(p)?,
         None => Database::open_default_read_only()?,
     };
 
-    let server = MouseMcpServer::new(db);
+    let server = MouseMcpServer::new_read_only(db);
     let service = server.serve(rmcp::transport::io::stdio()).await?;
     service.waiting().await?;
     Ok(())
