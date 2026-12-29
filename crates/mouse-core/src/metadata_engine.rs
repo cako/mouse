@@ -316,7 +316,7 @@ pub(crate) fn apply_openalex_metadata_to_doc(
 
 /// Returns `true` when `refs` is empty or mostly bare stubs lacking both a title
 /// and meaningful `raw_citation` text (common with older IOP/CrossRef deposits).
-pub(crate) fn references_are_sparse(refs: &[ReferenceNode]) -> bool {
+pub fn references_are_sparse(refs: &[ReferenceNode]) -> bool {
     if refs.is_empty() {
         return true;
     }
@@ -2363,7 +2363,11 @@ impl MetadataEngine {
         }
 
         // Non-regressing guard: don't replace an existing larger reference list unless forced
+        // or the existing list is mostly bare stubs while the new extraction is rich.
+        let replacing_sparse =
+            references_are_sparse(&doc.references) && !references_are_sparse(&extracted_refs);
         if !force_replace
+            && !replacing_sparse
             && !doc.references.is_empty()
             && extracted_refs.len() <= doc.references.len()
         {

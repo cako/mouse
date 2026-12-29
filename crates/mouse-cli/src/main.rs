@@ -2376,7 +2376,9 @@ async fn run_references_step(
             let zero_with_bib =
                 doc.references.is_empty() && !no_refs_tagged && (est >= 2 || has_arxiv);
             let sparse_vs_est = est >= 6 && doc.references.len() * 2 < est;
-            zero_with_bib || sparse_vs_est || unparsed_arxiv
+            let sparse_stubs = !doc.references.is_empty()
+                && mouse_core::metadata_engine::references_are_sparse(&doc.references);
+            zero_with_bib || sparse_vs_est || unparsed_arxiv || sparse_stubs
         } else if opts.max_refs.is_some() {
             opts.force || !no_refs_tagged
         } else if opts.force {
