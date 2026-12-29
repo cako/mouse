@@ -1199,21 +1199,24 @@ int main(int argc, char* argv[]) {
         };
         auto draw_lines = [](QImage& img, int x0, int x1, int y0, int y1, int step = 9) {
             QPainter p(&img);
-            p.setPen(QColor(25, 25, 25));
-            QFont font(QStringLiteral("DejaVu Serif"));
-            font.setPixelSize(7);
-            p.setFont(font);
-            const QString sample = QStringLiteral(
-                "nonstationary linear filtering in the Fourier domain applies time variant "
-                "convolution operators to seismic signals with arbitrary frequency spectra "
-                "across homogeneous and complex heterogeneous media ");
+            const QColor ink(25, 25, 25);
+            // Draw font-independent pseudo-glyph strokes so offscreen CI runners
+            // without DejaVu Serif installed produce deterministic ink patterns.
             int line_idx = 0;
             for (int y = y0; y + 6 < y1; y += step, ++line_idx) {
-                const int shift = (line_idx * 17) % 60;
-                const QString line = sample.mid(shift) + sample.left(shift);
-                p.drawText(QRect(x0, y, x1 - x0, step),
-                           Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
-                           line);
+                int x = x0 + (line_idx % 3);
+                int word_idx = line_idx * 5;
+                while (x + 2 < x1) {
+                    const int glyphs = 3 + ((word_idx * 7 + line_idx * 3) % 6);
+                    for (int g = 0; g < glyphs && x + 2 <= x1; ++g) {
+                        const int gw = ((g + word_idx) % 3 == 0) ? 2 : 1;
+                        const int h = ((g + word_idx) % 4 == 0) ? 5 : 4;
+                        p.fillRect(x, y + (5 - h), gw, h, ink);
+                        x += gw + 1;
+                    }
+                    x += 3;  // word space
+                    ++word_idx;
+                }
             }
         };
 
@@ -1232,15 +1235,18 @@ int main(int argc, char* argv[]) {
         QImage scan_p1 = make_scan_canvas();
         {
             QPainter p(&scan_p1);
-            p.setPen(QColor(20, 20, 20));
-            QFont title_font(QStringLiteral("DejaVu Serif"));
-            title_font.setPixelSize(14);
-            title_font.setBold(true);
-            p.setFont(title_font);
-            p.drawText(QRect(40, 68, 320, 24), Qt::AlignCenter,
-                       QStringLiteral("Theory of Nonstationary Linear Filtering"));
-            p.drawText(QRect(40, 96, 320, 24), Qt::AlignCenter,
-                       QStringLiteral("in the Fourier Domain with Application"));
+            const QColor title_ink(20, 20, 20);
+            for (int y : {72, 100}) {
+                // Ensure continuous title glyph strokes cross the page center so
+                // the title is recognized as a full-width 1-column header band.
+                for (int x = 52; x + 3 <= 348; x += 4) {
+                    const bool in_center = (x >= 175 && x <= 225);
+                    if (!in_center && ((x / 4 + y) % 9 == 0)) {
+                        continue;  // word space away from center
+                    }
+                    p.fillRect(x, y, 2, 10, title_ink);
+                }
+            }
             p.setPen(QPen(QColor(30, 30, 30), 1));
             p.setBrush(Qt::NoBrush);
             p.drawRect(30, 170, 160, 150);  // Left abstract box

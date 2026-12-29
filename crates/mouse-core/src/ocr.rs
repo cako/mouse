@@ -577,7 +577,7 @@ mod winrt_ocr {
                 let Ok(bitmap) = decoder.GetSoftwareBitmapAsync().and_then(|op| op.get()) else {
                     continue;
                 };
-                let img_w = bitmap.PixelWidth().ok().unwrap_or(target_w) as f64;
+                let img_w = bitmap.PixelWidth().ok().unwrap_or(target_w as i32) as f64;
                 let img_h = bitmap.PixelHeight().ok().unwrap_or(0) as f64;
                 let Ok(ocr_result) = engine.RecognizeAsync(&bitmap).and_then(|op| op.get()) else {
                     continue;
