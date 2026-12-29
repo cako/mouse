@@ -59,6 +59,9 @@ Specialized rules are defined in `.agents/rules/`:
    - **C-FFI Safety**: Never run MuPDF operations on shared `base_ctx_` after `open()` (clone per-call `FzContextPtr`); keep C++ allocations/exceptions out of `fz_try` and C callbacks; evaluate `sqlite3_column_blob()` before `sqlite3_column_bytes()`.
    - **Latency & Memory Footprint**: Keep GUI-thread work under ~8–16 ms (no blocking I/O or per-cell `QObject`/font allocations in `paint()`); bound every `QPixmap`/`QImage`/elide cache with explicit eviction; separate `doc_epoch_` from `render_epoch_`; verify ownership/threading changes with `-DMOUSE_ENABLE_SANITIZERS=ON` (ASan + UBSan).
 
+6. **[Release Procedure](file:///.agents/rules/releasing.md)** (`.agents/rules/releasing.md`):
+   - **Versioning & Tagging**: Verify CI is green, bump `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock` (`cargo check --workspace --all-targets`), update `CHANGELOG.md`, commit `Bump version to X.Y.Z`, and push an annotated `vX.Y.Z` tag to trigger `.github/workflows/release.yml`.
+
 ---
 
 ## 3. Historical Design Artifacts
