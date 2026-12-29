@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-29
+
+### Added
+- **MCP write tools & cross-process rate limiting (`mouse-mcp`, `mouse-core`)**: Added serialized write tools to `mouse-mcp` and cross-process API rate limiting across external metadata resolvers.
+- **Interactive citation hover preview (`gui-qt`)**: Added citation hover preview with clickable embedded/text links, sparse reference fallback, incoming edge resolution, and switching to Details on reference double-click.
+- **Paper navigation history (`gui-qt`)**: Added `Alt+Left` / `Alt+Right` paper navigation history in the desktop reader.
+- **Reference DOI hydration (`mouse-core`)**: Prefer CrossRef + OpenAlex DOI hydration and hardened LLM extraction guards when resolving references.
+
+### Fixed
+- **Windows PDF live-reload & rename locking (`gui-qt`)**: Buffer PDFs up to 64 MiB into memory on Windows via `fz_open_memory` so open PDFs no longer lock files against atomic renames, live-reload, or metadata auto-rename.
+- **Zero-page MuPDF FD leak (`gui-qt`)**: Drop zero-page MuPDF documents immediately to stop file descriptor leaks during PDF reloads.
+- **Author & venue metadata handling (`gui-qt`, `mouse-core`)**: Preserve multi-word surnames with braces when editing authors, pass publication year when normalizing venues, tighten CrossRef bibliographic title matching, and detect/replace sparse reference stub lists in `--under-extracted`.
+- **CI & headers (`mouse-core`, `gui-qt`)**: Fixed Windows OCR `PixelWidth` type, font-independent offscreen `pdf_viewer_test` strokes, ignored live CrossRef ISBN network test, and updated the OpenRouter `HTTP-Referer` header.
+
 ## [0.1.13] - 2026-12-27
 
 ### Added
