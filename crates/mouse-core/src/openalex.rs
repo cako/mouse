@@ -124,6 +124,79 @@ impl OpenAlexClient {
         })
     }
 
+    /// Batch-fetches work metadata for up to many DOIs in chunks of 50 using
+    /// OpenAlex's `filter=doi:...|...` endpoint. Keys in the returned map are
+    /// lowercased normalized DOIs.
+    pub fn fetch_works_by_dois(
+        &self,
+        dois: &[String],
+    ) -> std::collections::HashMap<String, OpenAlexMetadata> {
+        let mut out = std::collections::HashMap::new();
+        let mut unique = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for d in dois {
+            let norm = normalize_doi(d);
+            if !norm.is_empty() && norm.starts_with("10.") && seen.insert(norm.clone()) {
+                unique.push(norm);
+            }
+        }
+        if unique.is_empty() {
+            return out;
+        }
+
+        const BATCH_SIZE: usize = 50;
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+
+        for chunk in unique.chunks(BATCH_SIZE) {
+            let filter_val = format!("doi:{}", chunk.join("|"));
+            let client_c = client.clone();
+            let api_key_c = api_key.clone();
+            let per_page = chunk.len().to_string();
+
+            let res: Result<Value, OpenAlexError> = crate::run_blocking_safe(move || {
+                wait_for_openalex_rate_limit();
+                let mut req = client_c.get("https://api.openalex.org/works").query(&[
+                    ("filter", filter_val.as_str()),
+                    ("per-page", per_page.as_str()),
+                    ("select", OPENALEX_SELECT_FIELDS),
+                ]);
+                if let Some(ref key) = api_key_c {
+                    req = req.query(&[("api_key", key.as_str())]);
+                }
+                let resp = req.send()?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().unwrap_or_default();
+                    return Err(OpenAlexError::Status(status.as_u16(), body));
+                }
+                resp.json().map_err(|e| OpenAlexError::Json(e.to_string()))
+            });
+
+            match res {
+                Ok(body) => {
+                    if let Some(results) = body.get("results").and_then(|r| r.as_array()) {
+                        for work in results {
+                            if let Ok(meta) = parse_openalex_work(work) {
+                                if let Some(ref d) = meta.doi {
+                                    let key = normalize_doi(d);
+                                    if !key.is_empty() {
+                                        out.insert(key, meta);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("OpenAlex batch DOI hydration failed: {e}");
+                }
+            }
+        }
+
+        out
+    }
+
     /// Searches OpenAlex by title (`filter=title.search:...`) and verifies candidate match against `title` and `author`.
     pub fn search_bibliographic(
         &self,

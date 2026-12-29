@@ -653,6 +653,21 @@ fn test_apply_arxiv_tex_fulltext_upgrades_sparse_refs_without_regression() {
 }
 
 #[test]
+fn test_references_are_complete_requires_title_and_authors() {
+    assert!(!references_are_complete(&[]));
+
+    let mut authorless = crate::test_utils::mock_reference("r1", "A title");
+    authorless.authors.clear();
+    assert!(!references_are_complete(&[authorless]));
+
+    let mut complete = crate::test_utils::mock_reference("r2", "A title");
+    complete
+        .authors
+        .push(crate::test_utils::mock_author("Jane", "Doe"));
+    assert!(references_are_complete(&[complete]));
+}
+
+#[test]
 fn test_estimate_reference_count_brackets_and_paragraphs() {
     let bracketed = "\
 References
@@ -663,6 +678,14 @@ References
 [5] E. Author. Fifth paper. 2019.
 ";
     assert_eq!(estimate_reference_count(bracketed), 5);
+
+    let aps_body = "Intro paragraph.\n".repeat(40);
+    let aps_doc = format!(
+        "{aps_body}\nACKNOWLEDGMENTS\nThanks to everyone.\n\n@1# G. L. Lamb, Jr., Elements of Soliton Theory (Wiley, New York, 1980).\n@2# R. Burridge, Wave Motion 2, 305 (1980).\n@3# V. A. Marchenko, Dokl. Akad. Nauk SSSR 104, 695 (1955).\n"
+    );
+    let aps_snippet = extract_references_snippet_from_text(&aps_doc).expect("APS @1# snippet");
+    assert!(aps_snippet.starts_with("@1#"));
+    assert!(!aps_snippet.contains("Intro paragraph"));
 
     let author_year = "\
 REFERENCES

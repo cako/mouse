@@ -202,6 +202,9 @@ static APP_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
 static REF_BRACKET_ITEM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*\[(\d{1,3})\]\s+\S").unwrap());
 
+static APS_REF_START_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*@1#\s+\S").unwrap());
+
 static REF_YEAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(19\d{2}|20[0-2]\d)\b").unwrap());
 
@@ -314,14 +317,9 @@ pub(crate) fn apply_openalex_metadata_to_doc(
     }
 }
 
-/// Returns `true` when `refs` is empty or mostly bare stubs lacking both a title
-/// and meaningful `raw_citation` text (common with older IOP/CrossRef deposits).
-pub fn references_are_sparse(refs: &[ReferenceNode]) -> bool {
-    if refs.is_empty() {
-        return true;
-    }
-    let rich = refs
-        .iter()
+/// Counts references that have a non-empty title or meaningful `raw_citation` text.
+fn count_rich_references(refs: &[ReferenceNode]) -> usize {
+    refs.iter()
         .filter(|r| {
             r.title
                 .as_deref()
@@ -332,8 +330,36 @@ pub fn references_are_sparse(refs: &[ReferenceNode]) -> bool {
                     .map(|s| s.trim().len() > 10)
                     .unwrap_or(false)
         })
+        .count()
+}
+
+/// Returns `true` when `refs` is empty or mostly bare stubs lacking both a title
+/// and meaningful `raw_citation` text (common with older IOP/CrossRef deposits).
+pub fn references_are_sparse(refs: &[ReferenceNode]) -> bool {
+    if refs.is_empty() {
+        return true;
+    }
+    count_rich_references(refs) * 10 < refs.len() * 3
+}
+
+/// Returns `true` when `refs` is non-empty and at least 70% of entries have both
+/// a non-empty `title` and at least one author — strong enough to accept directly
+/// from CrossRef + OpenAlex without calling an LLM.
+pub fn references_are_complete(refs: &[ReferenceNode]) -> bool {
+    if refs.is_empty() {
+        return false;
+    }
+    let complete = refs
+        .iter()
+        .filter(|r| {
+            r.title
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+                && !r.authors.is_empty()
+        })
         .count();
-    rich * 10 < refs.len() * 3
+    complete * 10 >= refs.len() * 7
 }
 
 pub(crate) fn apply_s2_metadata_to_doc(
@@ -2205,6 +2231,85 @@ impl MetadataEngine {
     /// - `force_replace`: replace existing references even if the new count is not strictly larger
     ///
     /// Returns `(updated_document, source_label)`.
+    /// Batch-hydrates bare reference stubs that carry a DOI but lack a title or authors
+    /// using OpenAlex (`filter=doi:...|...`, 50 DOIs per request). Returns the number of
+    /// reference rows enriched.
+    pub fn hydrate_sparse_doi_references(&self, refs: &mut [ReferenceNode]) -> usize {
+        let missing_dois: Vec<String> = refs
+            .iter()
+            .filter(|r| {
+                let needs_title = r
+                    .title
+                    .as_deref()
+                    .map(|t| t.trim().is_empty())
+                    .unwrap_or(true);
+                let needs_authors = r.authors.is_empty();
+                (needs_title || needs_authors)
+                    && r.doi
+                        .as_deref()
+                        .map(|d| !d.trim().is_empty())
+                        .unwrap_or(false)
+            })
+            .filter_map(|r| r.doi.clone())
+            .collect();
+
+        if missing_dois.is_empty() {
+            return 0;
+        }
+
+        let hydrated_map = self.openalex.fetch_works_by_dois(&missing_dois);
+        if hydrated_map.is_empty() {
+            return 0;
+        }
+
+        let mut updated_count = 0usize;
+        for r in refs.iter_mut() {
+            let Some(ref doi) = r.doi else {
+                continue;
+            };
+            let key = crate::model::normalize_doi(doi);
+            let Some(meta) = hydrated_map.get(&key) else {
+                continue;
+            };
+            let mut changed = false;
+            if r.title
+                .as_deref()
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(true)
+                && !meta.title.trim().is_empty()
+                && meta.title != "Untitled"
+            {
+                r.title = Some(meta.title.clone());
+                changed = true;
+            }
+            if r.authors.is_empty() && !meta.authors.is_empty() {
+                r.authors = meta.authors.clone();
+                changed = true;
+            }
+            if r.year.is_none() && meta.year.is_some() {
+                r.year = meta.year;
+                changed = true;
+            }
+            if r.venue
+                .as_deref()
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+                && meta.venue.is_some()
+            {
+                r.venue = meta.venue.clone();
+                changed = true;
+            }
+            if r.global_citations.is_none() && meta.global_citations.is_some() {
+                r.global_citations = meta.global_citations;
+            }
+            if changed {
+                r.simhash = Some(r.calculate_simhash());
+                updated_count += 1;
+            }
+        }
+        updated_count
+    }
+
     pub fn enrich_document_references_with_options(
         &self,
         doc: &Document,
@@ -2241,7 +2346,45 @@ impl MetadataEngine {
             )));
         }
 
-        // 2. Smart bibliography locator + chunked Gemini text extraction
+        // 2. CrossRef DOI + OpenAlex batch DOI hydration (free, ~1s, verified DOIs).
+        //    Accept directly when >=70% of refs have both title and authors (e.g. IEEE, AGU,
+        //    Royal Society). Otherwise stash as a fallback and fall through to LLM extraction
+        //    (e.g. SEG/APS deposits that lack authors/DOIs).
+        let mut crossref_fallback: Option<(Vec<ReferenceNode>, String)> = None;
+        if extracted_refs.is_empty() {
+            let mut candidate_refs = Vec::new();
+            let mut candidate_label = String::new();
+            if let Some(ref doc_doi) = updated.doi.clone().filter(|d| !d.trim().is_empty()) {
+                match self.crossref.fetch_by_doi(doc_doi) {
+                    Ok(cr) if !cr.references.is_empty() => {
+                        candidate_refs = cr.references;
+                        candidate_label = "CrossRef DOI".to_string();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!("CrossRef DOI ref lookup failed for {doc_doi}: {e}");
+                    }
+                }
+            }
+            if candidate_refs.is_empty() && !doc.references.is_empty() {
+                candidate_refs = doc.references.clone();
+                candidate_label = "OpenAlex DOI hydrate".to_string();
+            }
+            if !candidate_refs.is_empty() {
+                let hydrated = self.hydrate_sparse_doi_references(&mut candidate_refs);
+                if hydrated > 0 && !candidate_label.contains("OpenAlex") {
+                    candidate_label = format!("{candidate_label} +{hydrated} OpenAlex");
+                }
+                if references_are_complete(&candidate_refs) {
+                    extracted_refs = candidate_refs;
+                    source_label = candidate_label;
+                } else {
+                    crossref_fallback = Some((candidate_refs, candidate_label));
+                }
+            }
+        }
+
+        // 3. Smart bibliography locator + chunked LLM text extraction
         let mut last_llm_err: Option<String> = None;
         let is_rate_limit_msg = |msg: &str| {
             let low = msg.to_lowercase();
@@ -2251,7 +2394,19 @@ impl MetadataEngine {
                 || low.contains("quota")
         };
 
-        if extracted_refs.is_empty() {
+        let has_local_source = updated.file_path.exists()
+            || updated
+                .fulltext_content
+                .as_deref()
+                .map(|s| s.len() > 80)
+                .unwrap_or(false)
+            || updated
+                .pdftotext_content
+                .as_deref()
+                .map(|s| s.len() > 80)
+                .unwrap_or(false);
+
+        if extracted_refs.is_empty() && has_local_source {
             let llm = self.llm.as_ref().ok_or_else(|| {
                 EngineError::Extractor(
                     "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, or .env"
@@ -2345,6 +2500,27 @@ impl MetadataEngine {
             }
         }
 
+        // 4. Use the stashed CrossRef/OpenAlex fallback when local extraction yielded nothing
+        //    (e.g. metadata-only documents with no PDF/fulltext, or failed local extraction).
+        if extracted_refs.is_empty() {
+            if let Some((fb_refs, fb_label)) = crossref_fallback {
+                extracted_refs = fb_refs;
+                source_label = fb_label;
+            }
+        }
+
+        // Hydrate any remaining bare DOI-bearing reference stubs (missing title or authors) via OpenAlex.
+        if !extracted_refs.is_empty() && !source_label.contains("OpenAlex") {
+            let hydrated = self.hydrate_sparse_doi_references(&mut extracted_refs);
+            if hydrated > 0 {
+                if source_label.is_empty() {
+                    source_label = format!("OpenAlex ({hydrated} hydrated)");
+                } else {
+                    source_label = format!("{source_label} +{hydrated} OpenAlex");
+                }
+            }
+        }
+
         if extracted_refs.is_empty() {
             if let Some(err) = last_llm_err {
                 return Err(EngineError::Extractor(format!(
@@ -2362,23 +2538,57 @@ impl MetadataEngine {
             )));
         }
 
-        // Non-regressing guard: don't replace an existing larger reference list unless forced
-        // or the existing list is mostly bare stubs while the new extraction is rich.
-        let replacing_sparse =
-            references_are_sparse(&doc.references) && !references_are_sparse(&extracted_refs);
+        // Quality & non-regressing guards:
+        // - Don't replace a rich existing list with a sparse/hallucinated one.
+        // - Don't replace even a sparse list with a wildly inflated sparse LLM loop.
+        // - Don't replace a larger list with a smaller one unless forced or upgrading sparse -> rich.
+        let old_sparse = references_are_sparse(&doc.references);
+        let new_sparse = references_are_sparse(&extracted_refs);
+        if !force_replace && !doc.references.is_empty() {
+            if !old_sparse && new_sparse {
+                return Ok((
+                    doc.clone(),
+                    format!(
+                        "kept existing (new {} refs were sparse/low-quality)",
+                        extracted_refs.len()
+                    ),
+                ));
+            }
+            if old_sparse
+                && new_sparse
+                && extracted_refs.len() > doc.references.len().saturating_mul(3)
+                && extracted_refs.len() > 25
+            {
+                return Ok((
+                    doc.clone(),
+                    format!(
+                        "kept existing (rejected inflated sparse output: {} -> {})",
+                        doc.references.len(),
+                        extracted_refs.len()
+                    ),
+                ));
+            }
+        }
+
+        let replacing_sparse = old_sparse && !new_sparse;
         if !force_replace
             && !replacing_sparse
             && !doc.references.is_empty()
             && extracted_refs.len() <= doc.references.len()
         {
-            return Ok((
-                doc.clone(),
-                format!(
-                    "kept existing ({} >= {})",
-                    doc.references.len(),
-                    extracted_refs.len()
-                ),
-            ));
+            // Still persist OpenAlex hydration improvements if any titles/authors were filled in.
+            let old_rich = count_rich_references(&doc.references);
+            let new_rich = count_rich_references(&extracted_refs);
+            if new_rich <= old_rich {
+                return Ok((
+                    doc.clone(),
+                    format!(
+                        "kept existing ({} >= {})",
+                        doc.references.len(),
+                        extracted_refs.len()
+                    ),
+                ));
+            }
         }
 
         normalize_reference_nodes(&mut extracted_refs);
@@ -2826,18 +3036,25 @@ pub fn locate_and_extract_references_text(path: &Path, fulltext: Option<&str>) -
 /// Helper: isolates bibliography from text by slicing between the reference heading and the next appendix.
 pub fn extract_references_snippet_from_text(text: &str) -> Option<String> {
     let matches: Vec<_> = REF_SECTION_RE.find_iter(text).collect();
-    if matches.is_empty() {
+    let start_pos = if !matches.is_empty() {
+        // Skip occurrences in the first 25% of the document (e.g. Table of Contents or intro citations)
+        let threshold = text.len() / 4;
+        matches
+            .iter()
+            .find(|m| m.start() >= threshold)
+            .or_else(|| matches.last())?
+            .start()
+    } else if let Some(m) = APS_REF_START_RE.find(text) {
+        // Legacy APS/Physical Review papers omit a "References" heading and start with `@1# ...`.
+        if m.start() >= text.len() / 2 {
+            m.start()
+        } else {
+            return None;
+        }
+    } else {
         return None;
-    }
+    };
 
-    // Skip occurrences in the first 25% of the document (e.g. Table of Contents or intro citations)
-    let threshold = text.len() / 4;
-    let chosen = matches
-        .iter()
-        .find(|m| m.start() >= threshold)
-        .or_else(|| matches.last())?;
-
-    let start_pos = chosen.start();
     let remaining = &text[start_pos..];
 
     // Check where the references end (e.g. an Appendix or Author Biography)

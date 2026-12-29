@@ -365,6 +365,23 @@ PAPER TEXT:\n\
         for (idx, chunk) in chunks.iter().enumerate() {
             match self.extract_references_chunk(chunk) {
                 Ok(refs) => {
+                    // Reject degenerate LLM loops (e.g. >150 entries in a single ~8k-char chunk
+                    // is <53 chars/entry and indicates body prose was hallucinated as citations).
+                    const MAX_REFS_PER_CHUNK: usize = 150;
+                    if refs.len() > MAX_REFS_PER_CHUNK {
+                        tracing::warn!(
+                            "Bibliography chunk {}/{} returned {} entries (> {MAX_REFS_PER_CHUNK}); rejecting likely LLM loop",
+                            idx + 1,
+                            chunks.len(),
+                            refs.len()
+                        );
+                        last_err = Some(LlmError::Json(format!(
+                            "Rejected degenerate chunk output ({} refs in {} chars)",
+                            refs.len(),
+                            chunk.len()
+                        )));
+                        continue;
+                    }
                     any_ok = true;
                     for r in refs {
                         let key = if let Some(ref d) = r.doi {
@@ -378,8 +395,15 @@ PAPER TEXT:\n\
                                 .filter(|c| c.is_alphanumeric())
                                 .collect();
                             format!("t:{}:{}", r.year.unwrap_or(0), norm_t)
+                        } else if let Some(ref raw) = r.raw_citation {
+                            let norm_r: String = raw
+                                .to_lowercase()
+                                .chars()
+                                .filter(|c| c.is_alphanumeric())
+                                .collect();
+                            format!("raw:{norm_r}")
                         } else {
-                            format!("id:{}", r.id)
+                            continue;
                         };
                         if seen.insert(key) {
                             merged.push(r);
@@ -408,12 +432,16 @@ PAPER TEXT:\n\
 
     fn extract_references_chunk(&self, clean: &str) -> Result<Vec<ReferenceNode>, LlmError> {
         let prompt = format!(
-            "You are an expert academic reference and citation extractor. Analyze the following bibliography / references section from a research paper or thesis.\n\
-Extract EVERY cited reference into a clean JSON array.\n\
+            "You are an expert academic reference and citation extractor. Analyze the following text from the end of a research paper or thesis.\n\
+Extract ONLY actual bibliographic reference entries into a clean JSON array.\n\
+IMPORTANT:\n\
+- IGNORE body prose, equations, figures, tables, acknowledgments, section headings, running headers/footers (e.g. 'PHYSICAL REVIEW A 65 012707'), and internal cross-references such as 'See Eq. (13).', 'See Sec. IV', or 'Fig. 2'.\n\
+- If the text contains NO actual bibliographic reference entries, return ONLY: []\n\
+- Only use a 4-digit publication year (1500-2030) or null; never use a journal volume number as the year.\n\
 Strictly return ONLY a valid JSON array matching this schema:\n\
 [\n\
   {{\n\
-    \"title\": \"Cited title\",\n\
+    \"title\": \"Cited title or null\",\n\
     \"authors\": [{{\"first_name\": \"First Middle\", \"last_name\": \"Last\"}}],\n\
     \"year\": 2015,\n\
     \"venue\": \"Cited journal or conference name\",\n\
@@ -1065,6 +1093,64 @@ fn parse_llm_json(parsed: &Value) -> Result<LlmExtractedMetadata, LlmError> {
     })
 }
 
+/// Returns `true` when an LLM-extracted reference entry is clearly bogus prose,
+/// an internal cross-reference (`"See Eq. (13)."`), or a bare running header.
+fn is_bogus_llm_reference(
+    title: Option<&str>,
+    authors: &[Author],
+    year: Option<i32>,
+    venue: Option<&str>,
+    doi: Option<&str>,
+    arxiv_id: Option<&str>,
+    raw_citation: Option<&str>,
+) -> bool {
+    if doi.is_some() || arxiv_id.is_some() {
+        return false;
+    }
+
+    let raw_lower = raw_citation
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_internal_ptr = [
+        "see eq",
+        "see sec",
+        "see fig",
+        "see table",
+        "see ref",
+        "see appendix",
+        "eq. (",
+        "eq.(",
+        "sec. ",
+        "fig. ",
+        "table ",
+    ]
+    .iter()
+    .any(|p| raw_lower.starts_with(p));
+
+    let has_title = title.map(|t| !t.trim().is_empty()).unwrap_or(false);
+    let has_authors = !authors.is_empty();
+
+    // No title, no authors, no DOI/arXiv: reject internal pointers and very short fragments.
+    if !has_title && !has_authors {
+        if is_internal_ptr || raw_lower.len() < 25 {
+            return true;
+        }
+    }
+
+    // Running-header-only junk: e.g. title="PHYSICAL REVIEW A", no authors/year/venue/DOI.
+    if has_title && !has_authors && year.is_none() && venue.is_none() {
+        let t = title.unwrap_or("").trim();
+        let all_upper_or_punct = t
+            .chars()
+            .all(|c| !c.is_alphabetic() || c.is_ascii_uppercase());
+        if all_upper_or_punct && t.len() <= 35 {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Parses an array of JSON reference objects into normalized `ReferenceNode` structs.
 pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
     let mut references = Vec::new();
@@ -1072,17 +1158,23 @@ pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
         let ref_title = r_val
             .get("title")
             .and_then(|t| t.as_str())
-            .map(|s| s.trim().to_string());
-        let ref_year = r_val.get("year").and_then(|y| y.as_i64()).map(|n| n as i32);
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
+        let ref_year = r_val
+            .get("year")
+            .and_then(|y| y.as_i64())
+            .map(|n| n as i32)
+            .filter(|&y| (1500..=2030).contains(&y));
         let ref_venue = r_val
             .get("venue")
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
         let raw_citation = r_val
             .get("raw_citation")
             .and_then(|c| c.as_str())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"));
 
         let ref_doi = r_val
             .get("doi")
@@ -1131,6 +1223,18 @@ pub fn parse_reference_array(ref_arr: &[Value]) -> Vec<ReferenceNode> {
                     }
                 }
             }
+        }
+
+        if is_bogus_llm_reference(
+            ref_title.as_deref(),
+            &ref_authors,
+            ref_year,
+            ref_venue.as_deref(),
+            ref_doi.as_deref(),
+            ref_arxiv.as_deref(),
+            raw_citation.as_deref(),
+        ) {
+            continue;
         }
 
         let id = if let Some(d) = &ref_doi {
@@ -1637,5 +1741,51 @@ mod tests {
             extract_openrouter_content(&err_resp),
             Err(LlmError::Status(402, _))
         ));
+    }
+
+    #[test]
+    fn test_parse_reference_array_filters_bogus_entries_and_clamps_year() {
+        let arr = serde_json::json!([
+            {
+                "title": "PHYSICAL REVIEW A",
+                "authors": [],
+                "year": 65,
+                "venue": null,
+                "doi": null,
+                "raw_citation": "PHYSICAL REVIEW A 65 012707"
+            },
+            {
+                "title": null,
+                "authors": [],
+                "year": null,
+                "raw_citation": "See Eq. (13)."
+            },
+            {
+                "title": null,
+                "authors": [],
+                "year": null,
+                "raw_citation": "See Sec. IV"
+            },
+            {
+                "title": "Elements of Soliton Theory",
+                "authors": [{"first_name": "G. L.", "last_name": "Lamb"}],
+                "year": 1980,
+                "venue": "Wiley",
+                "doi": null,
+                "raw_citation": "G. L. Lamb, Jr., Elements of Soliton Theory (Wiley, New York, 1980)."
+            },
+            {
+                "title": null,
+                "authors": [],
+                "year": 2001,
+                "doi": "10.1103/PhysRevA.65.012707",
+                "raw_citation": null
+            }
+        ]);
+        let refs = parse_reference_array(arr.as_array().unwrap());
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].title.as_deref(), Some("Elements of Soliton Theory"));
+        assert_eq!(refs[0].year, Some(1980));
+        assert_eq!(refs[1].doi.as_deref(), Some("10.1103/physreva.65.012707"));
     }
 }
