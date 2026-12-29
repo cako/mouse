@@ -620,8 +620,6 @@ PdfViewerTab::PdfViewerTab(QString doc_id,
             [this](const QString& text) { find_and_jump(text); });
     connect(mupdf_view_, &MuPdfView::search_in_library_requested, this,
             &PdfViewerTab::search_in_library_requested);
-    connect(mupdf_view_, &MuPdfView::open_paper_in_background_requested, this,
-            &PdfViewerTab::open_paper_in_background_requested);
     connect(mupdf_view_, &MuPdfView::zoom_by_wheel_requested, this,
             &PdfViewerTab::apply_anchored_zoom);
     connect(mupdf_view_, &MuPdfView::current_page_changed, this, [this](int zero_page) {
@@ -3365,26 +3363,6 @@ void PdfViewerTab::rearm_file_watcher() {
     if (fi.exists()) {
         file_watcher_->addPath(fi.absoluteFilePath());
     }
-}
-
-void PdfViewerTab::set_references(std::vector<PaperReference> refs) {
-#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
-    if (mupdf_view_ != nullptr) {
-        mupdf_view_->set_references(std::move(refs));
-    }
-#else
-    (void)refs;
-#endif
-}
-
-void PdfViewerTab::set_library_papers(std::vector<PreviewLibraryPaper> papers) {
-#if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
-    if (mupdf_view_ != nullptr) {
-        mupdf_view_->set_library_papers(std::move(papers));
-    }
-#else
-    (void)papers;
-#endif
 }
 
 void PdfViewerTab::set_doi_resolver(const QString& resolver) {
