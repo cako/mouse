@@ -314,6 +314,28 @@ pub(crate) fn apply_openalex_metadata_to_doc(
     }
 }
 
+/// Returns `true` when `refs` is empty or mostly bare stubs lacking both a title
+/// and meaningful `raw_citation` text (common with older IOP/CrossRef deposits).
+pub(crate) fn references_are_sparse(refs: &[ReferenceNode]) -> bool {
+    if refs.is_empty() {
+        return true;
+    }
+    let rich = refs
+        .iter()
+        .filter(|r| {
+            r.title
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+                || r.raw_citation
+                    .as_deref()
+                    .map(|s| s.trim().len() > 10)
+                    .unwrap_or(false)
+        })
+        .count();
+    rich * 10 < refs.len() * 3
+}
+
 pub(crate) fn apply_s2_metadata_to_doc(
     doc: &mut Document,
     s2: SemanticScholarMetadata,
@@ -350,8 +372,9 @@ pub(crate) fn apply_s2_metadata_to_doc(
     if doc.abstract_text.is_none() && s2.abstract_text.is_some() {
         doc.abstract_text = s2.abstract_text;
     }
-    if (doc.references.is_empty() || s2.references.len() > doc.references.len())
-        && !s2.references.is_empty()
+    if !s2.references.is_empty()
+        && ((references_are_sparse(&doc.references) && !references_are_sparse(&s2.references))
+            || s2.references.len() > doc.references.len())
     {
         doc.references = s2.references;
     }
@@ -403,7 +426,8 @@ pub(crate) fn apply_arxiv_tex_fulltext(
     doc.fulltext_format = FulltextFormat::Tex;
     doc.pdftotext_content = None;
     doc.tags.retain(|t| t != "arxiv:no_tex");
-    if !bbl_refs.is_empty() && (doc.references.is_empty() || bbl_refs.len() > doc.references.len())
+    if !bbl_refs.is_empty()
+        && (references_are_sparse(&doc.references) || bbl_refs.len() > doc.references.len())
     {
         normalize_reference_nodes(&mut bbl_refs);
         doc.references = bbl_refs;
@@ -670,7 +694,10 @@ impl MetadataEngine {
                         if s2_meta.venue.is_some() {
                             enriched_venue = s2_meta.venue;
                         }
-                        if references.is_empty() && !s2_meta.references.is_empty() {
+                        if references_are_sparse(&references)
+                            && !s2_meta.references.is_empty()
+                            && !references_are_sparse(&s2_meta.references)
+                        {
                             references = s2_meta.references;
                         }
                         if abstract_text.is_none() && s2_meta.abstract_text.is_some() {
@@ -778,7 +805,10 @@ impl MetadataEngine {
                         if enriched_arxiv.is_none() {
                             enriched_arxiv = s2_meta.arxiv_id;
                         }
-                        if !s2_meta.references.is_empty() && references.is_empty() {
+                        if !s2_meta.references.is_empty()
+                            && references_are_sparse(&references)
+                            && !references_are_sparse(&s2_meta.references)
+                        {
                             references = s2_meta.references;
                         }
                         if abstract_text.is_none() {

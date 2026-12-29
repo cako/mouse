@@ -185,7 +185,8 @@ private:
     void open_paper_by_id_in_tab(const QString& doc_id,
                                  const QString& jump_search_term = {},
                                  int target_occurrence = 0,
-                                 const QString& context_hint = {});
+                                 const QString& context_hint = {},
+                                 bool switch_to_tab = true);
     void open_paper_by_id_external(const QString& doc_id);
     void select_paper_by_id(const QString& doc_id);
     void open_path_external(const QString& raw_path);

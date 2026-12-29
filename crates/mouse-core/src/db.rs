@@ -1366,11 +1366,14 @@ impl Database {
         Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash)
     }
 
-    /// Resolves reference graph edges for a single document against local library documents
-    /// using matching DOI, arXiv ID, and 64-bit SimHash Hamming distance.
+    /// Resolves both outgoing and incoming reference graph edges for a single document
+    /// against local library documents using matching DOI, arXiv ID, and 64-bit SimHash
+    /// Hamming distance.
     pub fn resolve_reference_edges_for_doc(&self, doc_id: &str) -> Result<usize, DbError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // --- Outgoing edges (from `doc_id` to other library documents) ---
 
         // 1. Link references by matching DOI
         let resolved_by_doi = tx.execute(
@@ -1448,8 +1451,81 @@ impl Database {
             )?;
         }
 
+        // --- Incoming edges (from already-ingested papers that cite `doc_id`) ---
+
+        let mut incoming_resolved = 0usize;
+        let doc_keys: Option<(Option<String>, Option<String>, Option<i64>)> = tx
+            .query_row(
+                "SELECT doi, arxiv_id, simhash FROM documents WHERE id = ?1",
+                params![doc_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok();
+
+        if let Some((doc_doi, doc_arxiv, doc_simhash)) = doc_keys {
+            if let Some(doi) = doc_doi.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                incoming_resolved += tx.execute(
+                    "UPDATE references_graph
+                     SET resolved_document_id = ?1
+                     WHERE source_document_id != ?1
+                       AND resolved_document_id IS NULL
+                       AND doi IS NOT NULL
+                       AND LOWER(doi) = LOWER(?2)",
+                    params![doc_id, doi],
+                )?;
+            }
+            if let Some(arxiv) = doc_arxiv
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                incoming_resolved += tx.execute(
+                    "UPDATE references_graph
+                     SET resolved_document_id = ?1
+                     WHERE source_document_id != ?1
+                       AND resolved_document_id IS NULL
+                       AND arxiv_id IS NOT NULL
+                       AND LOWER(arxiv_id) = LOWER(?2)",
+                    params![doc_id, arxiv],
+                )?;
+            }
+            if let Some(hash_i64) = doc_simhash {
+                let target_hash = hash_i64 as u64;
+                let mut incoming_simhash_ids = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, simhash FROM references_graph
+                         WHERE source_document_id != ?1
+                           AND resolved_document_id IS NULL
+                           AND simhash IS NOT NULL",
+                    )?;
+                    let rows = stmt.query_map(params![doc_id], |row| {
+                        let id: String = row.get(0)?;
+                        let ref_hash: i64 = row.get(1)?;
+                        Ok((id, ref_hash as u64))
+                    })?;
+                    const MAX_HAMMING_DISTANCE: u32 = 5;
+                    for row in rows.flatten() {
+                        if crate::simhash::hamming_distance(row.1, target_hash)
+                            <= MAX_HAMMING_DISTANCE
+                        {
+                            incoming_simhash_ids.push(row.0);
+                        }
+                    }
+                }
+                for ref_id in incoming_simhash_ids {
+                    incoming_resolved += tx.execute(
+                        "UPDATE references_graph
+                         SET resolved_document_id = ?1
+                         WHERE id = ?2 AND resolved_document_id IS NULL",
+                        params![doc_id, ref_id],
+                    )?;
+                }
+            }
+        }
+
         tx.commit()?;
-        Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash)
+        Ok(resolved_by_doi + resolved_by_arxiv + resolved_by_simhash + incoming_resolved)
     }
 
     /// Reparses references in `references_graph` that have unstructured `raw_citation`

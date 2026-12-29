@@ -1,4 +1,5 @@
 #include "main_window.hpp"
+#include "mupdf_pdf_view.hpp"
 
 #include "api_keys_dialog.hpp"
 #include "onboarding_dialog.hpp"
@@ -4309,7 +4310,29 @@ PdfViewerTab* MainWindow::create_or_focus_pdf_tab(const QString& doc_id,
     auto* tab = new PdfViewerTab(doc_id, title, file_path, saved_state, settings_.pdf_color_mode,
                                  settings_.pdf_outline_visible, auto_detect_columns, workspace_tabs_);
     tab->apply_ui_font(font());
+    tab->set_doi_resolver(settings_.doi_resolver);
+    if (db_ && !PdfViewerTab::is_standalone_doc_id(doc_id)) {
+        const QString base_id = doc_id.section(QStringLiteral("::"), 0, 0);
+        if (auto refs_res = db_->get_paper_references(base_id.toUtf8().toStdString())) {
+            tab->set_references(std::move(*refs_res));
+        }
+        if (auto all_res = db_->list_all()) {
+            std::vector<PreviewLibraryPaper> lib_papers;
+            lib_papers.reserve(all_res->size());
+            for (const Paper& p : *all_res) {
+                if (p.id == base_id || p.title.trimmed().isEmpty()) {
+                    continue;
+                }
+                lib_papers.push_back(PreviewLibraryPaper{p.id, p.title, p.authors, p.year});
+            }
+            tab->set_library_papers(std::move(lib_papers));
+        }
+    }
     connect(tab, &PdfViewerTab::open_external_requested, this, &MainWindow::open_path_external);
+    connect(tab, &PdfViewerTab::open_paper_in_background_requested, this,
+            [this](const QString& target_doc_id) {
+                open_paper_by_id_in_tab(target_doc_id, {}, 0, {}, false);
+            });
     connect(tab, &PdfViewerTab::status_message, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 4000); });
     connect(tab, &PdfViewerTab::reading_state_changed, this,
@@ -4407,14 +4430,24 @@ void MainWindow::open_paper_in_tab(int row,
 void MainWindow::open_paper_by_id_in_tab(const QString& doc_id,
                                          const QString& jump_search_term,
                                          int target_occurrence,
-                                         const QString& context_hint) {
+                                         const QString& context_hint,
+                                         bool switch_to_tab) {
     if (doc_id.isEmpty() || !db_) {
         return;
     }
     for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
         if (auto* existing = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
             if (existing->doc_id() == doc_id) {
-                workspace_tabs_->setCurrentIndex(i);
+                if (switch_to_tab) {
+                    workspace_tabs_->setCurrentIndex(i);
+                } else {
+                    const QString tab_tip = workspace_tabs_->pdf_tab_bar()->tabToolTip(
+                        i - workspace_tabs_->pdf_tab_offset());
+                    statusBar()->showMessage(
+                        QStringLiteral("Already open in tab: %1")
+                            .arg(tab_tip.isEmpty() ? doc_id : tab_tip),
+                        3000);
+                }
                 if (!jump_search_term.trimmed().isEmpty()) {
                     existing->find_and_jump(jump_search_term, target_occurrence, context_hint);
                 }
@@ -4429,7 +4462,11 @@ void MainWindow::open_paper_by_id_in_tab(const QString& doc_id,
         return;
     }
     const PaperDetails& d = **details_res;
-    if (PdfViewerTab* tab = create_or_focus_pdf_tab(d.id, d.title, d.file_path, true)) {
+    if (PdfViewerTab* tab = create_or_focus_pdf_tab(d.id, d.title, d.file_path, switch_to_tab)) {
+        if (!switch_to_tab) {
+            statusBar()->showMessage(
+                QStringLiteral("Opened in background: %1").arg(d.title), 3500);
+        }
         if (!jump_search_term.trimmed().isEmpty()) {
             tab->find_and_jump(jump_search_term, target_occurrence, context_hint);
         }
@@ -5275,6 +5312,13 @@ void MainWindow::set_doi_resolver(const QString& resolver) {
     }
     if (references_widget_ != nullptr) {
         references_widget_->set_doi_resolver(normalized);
+    }
+    if (workspace_tabs_ != nullptr) {
+        for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
+            if (auto* tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
+                tab->set_doi_resolver(normalized);
+            }
+        }
     }
     persist_settings();
 }

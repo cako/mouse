@@ -943,3 +943,52 @@ fn test_vector_search_maxsim_similar_fts_and_stats() {
     assert_eq!(stats.embedded_documents, 3);
     assert_eq!(stats.total_chunks, 5);
 }
+
+#[test]
+fn test_resolve_reference_edges_for_doc_updates_incoming() {
+    use crate::test_utils::mock_reference;
+    let db = Database::open_in_memory().unwrap();
+
+    // Insert a citing paper first whose references are unresolved.
+    let mut citing = mock_document("citing_first", "Citing Paper");
+    let mut ref_doi = mock_reference("ref_doi", "Target DOI Paper");
+    ref_doi.doi = Some("10.1234/target.2020".into());
+    let mut ref_arxiv = mock_reference("ref_arxiv", "Target arXiv Paper");
+    ref_arxiv.arxiv_id = Some("2001.09999".into());
+    let mut ref_sim = mock_reference("ref_sim", "Exact SimHash Target Title");
+    ref_sim.simhash = Some(0xABCD_1234_5678_0001);
+    citing.references = vec![ref_doi, ref_arxiv, ref_sim];
+    db.upsert_document(&citing).unwrap();
+
+    // Now add the cited papers *after* the citing paper and resolve each single doc.
+    let mut target_doi = mock_document("target_doi", "Target DOI Paper");
+    target_doi.doi = Some("10.1234/TARGET.2020".into());
+    db.upsert_document(&target_doi).unwrap();
+    assert_eq!(db.resolve_reference_edges_for_doc("target_doi").unwrap(), 1);
+
+    let mut target_arxiv = mock_document("target_arxiv", "Target arXiv Paper");
+    target_arxiv.arxiv_id = Some("2001.09999".into());
+    db.upsert_document(&target_arxiv).unwrap();
+    assert_eq!(
+        db.resolve_reference_edges_for_doc("target_arxiv").unwrap(),
+        1
+    );
+
+    let mut target_sim = mock_document("target_sim", "Exact SimHash Target Title");
+    target_sim.simhash = Some(0xABCD_1234_5678_0003); // Hamming distance 1 <= 5
+    db.upsert_document(&target_sim).unwrap();
+    assert_eq!(db.resolve_reference_edges_for_doc("target_sim").unwrap(), 1);
+
+    // Reload the already-ingested citing paper: all 3 incoming edges should now be linked!
+    let reloaded = db.get_document("citing_first").unwrap().unwrap();
+    let find_resolved = |suffix: &str| {
+        reloaded
+            .references
+            .iter()
+            .find(|r| r.id.ends_with(suffix))
+            .and_then(|r| r.resolved_document_id.as_deref())
+    };
+    assert_eq!(find_resolved("ref_doi"), Some("target_doi"));
+    assert_eq!(find_resolved("ref_arxiv"), Some("target_arxiv"));
+    assert_eq!(find_resolved("ref_sim"), Some("target_sim"));
+}

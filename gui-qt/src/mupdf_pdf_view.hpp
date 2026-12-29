@@ -1,6 +1,7 @@
 #pragma once
 
 #include "document_backend.hpp"
+#include "paper.hpp"
 #include "settings.hpp"
 
 #include <QAbstractScrollArea>
@@ -35,6 +36,51 @@ namespace mouse {
 
 class LinkPreviewPopup;
 
+/// Interactive link target rendered as a hoverable overlay inside `LinkPreviewPopup`.
+struct PreviewInteractiveLink {
+    QRectF rect_pt;
+    QString uri;
+    QString label;
+};
+
+/// Matched bibliography entry inside a previewed page for per-entry background open.
+struct PreviewReferenceTarget {
+    QRectF rect_pt;
+    QString resolved_document_id;
+    QString title;
+    QString external_uri;
+};
+
+/// Extracts plain-text URLs, DOIs, and arXiv IDs from line boxes on a page.
+[[nodiscard]] std::vector<PreviewInteractiveLink> extract_preview_text_links(
+    const std::vector<PageHorizontalBox>& boxes,
+    const QSizeF& page_pt_size,
+    const QString& doi_resolver = {});
+
+/// Merges embedded PDF external links with plain-text detected links (embedded links win).
+[[nodiscard]] std::vector<PreviewInteractiveLink> merge_preview_links(
+    const std::vector<PdfPageLink>& page_links,
+    const std::vector<PreviewInteractiveLink>& text_links);
+
+/// Lightweight library document metadata used as a fallback when `references_graph`
+/// is missing or contains sparse stubs (e.g. CrossRef entries without titles).
+struct PreviewLibraryPaper {
+    QString id;
+    QString title;
+    QString authors;
+    std::optional<int> year;
+};
+
+/// Groups text lines into reference entries and matches them against a paper's bibliography
+/// and (as a fallback for sparse/missing entries) directly against library papers.
+[[nodiscard]] std::vector<PreviewReferenceTarget> match_preview_references(
+    const std::vector<PageHorizontalBox>& boxes,
+    const std::vector<PdfPageLink>& page_links,
+    const QSizeF& page_pt_size,
+    const std::vector<PaperReference>& refs,
+    const QString& doi_resolver = {},
+    const std::vector<PreviewLibraryPaper>& library_papers = {});
+
 #if defined(MOUSE_HAS_MUPDF) || defined(MOUSE_HAS_DJVU)
 /// High-performance, multi-threaded MuPDF viewport with 200 MB LRU page cache,
 /// ±2 page prefetching, baked reading tones, smooth wheel scrolling, text selection,
@@ -48,6 +94,9 @@ public:
 
     void set_document(std::shared_ptr<DocumentBackend> doc);
     [[nodiscard]] std::shared_ptr<DocumentBackend> document() const noexcept { return doc_; }
+    void set_references(std::vector<PaperReference> refs);
+    void set_library_papers(std::vector<PreviewLibraryPaper> papers);
+    void set_doi_resolver(const QString& resolver);
 
     struct ScrollTransition {
         int page_a = 0;
@@ -139,6 +188,7 @@ signals:
     void status_message(const QString& msg);
     void find_in_pdf_requested(const QString& text);
     void search_in_library_requested(const QString& text);
+    void open_paper_in_background_requested(const QString& doc_id);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -316,6 +366,11 @@ private:
     QPoint hovered_link_global_pos_;
     uint64_t link_preview_epoch_ = 1;
     std::vector<PreviewPageCacheEntry> preview_page_cache_;
+    std::vector<PaperReference> references_;
+    std::vector<PreviewLibraryPaper> library_papers_;
+    QString doi_resolver_;
+    std::unordered_map<int, std::vector<PageHorizontalBox>> preview_boxes_by_page_;
+    std::unordered_set<int> preview_boxes_in_flight_;
 };
 #else
 class MuPdfView final : public QAbstractScrollArea {

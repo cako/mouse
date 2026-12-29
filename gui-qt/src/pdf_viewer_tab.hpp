@@ -46,6 +46,7 @@ namespace mouse {
 
 class MuPdfView;
 class PdfToneEffect;
+struct PreviewLibraryPaper;
 class SelectablePdfView;
 
 /// In-app PDF reader tab (uses native Qt6::PdfWidgets when available, else async pdftoppm).
@@ -131,10 +132,14 @@ public:
     void set_auto_reload(bool enabled);
     void update_file_path(const QString& new_file_path, const QString& new_title = {});
     void apply_ui_font(const QFont& base_font);
+    void set_references(std::vector<PaperReference> refs);
+    void set_library_papers(std::vector<PreviewLibraryPaper> papers);
+    void set_doi_resolver(const QString& resolver);
 
 signals:
     void open_external_requested(const QString& file_path);
     void search_in_library_requested(const QString& text);
+    void open_paper_in_background_requested(const QString& doc_id);
     void status_message(const QString& msg);
     void reading_state_changed(const QString& doc_id, PdfReadingState state);
     void zoom_state_changed(PdfZoomMode mode, double zoom_factor);

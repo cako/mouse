@@ -1513,6 +1513,109 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
+    // Citation hover preview link extraction, merging, and multi-entry reference matching.
+    {
+        using mouse::PageHorizontalBox;
+        using mouse::PaperReference;
+        using mouse::PdfPageLink;
+        using mouse::extract_preview_text_links;
+        using mouse::match_preview_references;
+        using mouse::merge_preview_links;
+
+        const QSizeF page_sz(600.0, 800.0);
+        std::vector<PageHorizontalBox> boxes;
+        boxes.push_back(PageHorizontalBox{
+            0.08, 0.90, false, false,
+            QStringLiteral("[28] A. Smith, Attention Mechanisms in Vision Transformers, 2021. doi: 10.1000/xyz123."),
+            0.10, 0.115});
+        boxes.push_back(PageHorizontalBox{
+            0.08, 0.90, false, false,
+            QStringLiteral("[29] B. Jones, Deep Residual Learning for Image Recognition, arXiv:2301.04567v2."),
+            0.125, 0.140});
+        boxes.push_back(PageHorizontalBox{
+            0.08, 0.90, false, false,
+            QStringLiteral("[30] C. Lee, Graph Neural Networks for Citation Analysis, https://example.org/paper30."),
+            0.150, 0.165});
+
+        const auto text_links = extract_preview_text_links(boxes, page_sz, QStringLiteral("https://doi.org/"));
+        MOUSE_REQUIRE(text_links.size() == 3);
+        MOUSE_REQUIRE(text_links[0].uri == QStringLiteral("https://doi.org/10.1000/xyz123"));
+        MOUSE_REQUIRE(text_links[0].label == QStringLiteral("Open DOI"));
+        MOUSE_REQUIRE(text_links[1].uri == QStringLiteral("https://arxiv.org/abs/2301.04567v2"));
+        MOUSE_REQUIRE(text_links[1].label == QStringLiteral("Open arXiv"));
+        MOUSE_REQUIRE(text_links[2].uri == QStringLiteral("https://example.org/paper30"));
+
+        // Embedded PDF link overlapping the DOI span should win over the text-detected span.
+        std::vector<PdfPageLink> embedded;
+        embedded.push_back(PdfPageLink{
+            text_links[0].rect_pt,
+            -1,
+            QPointF{},
+            QStringLiteral("https://custom.resolver/10.1000/xyz123"),
+        });
+        const auto merged = merge_preview_links(embedded, text_links);
+        MOUSE_REQUIRE(merged.size() == 3);
+        MOUSE_REQUIRE(merged[0].uri == QStringLiteral("https://custom.resolver/10.1000/xyz123"));
+
+        // Match each entry [28], [29], [30] independently so compressed ranges [28-30] all work.
+        std::vector<PaperReference> refs;
+        PaperReference r28;
+        r28.id = QStringLiteral("ref-28");
+        r28.title = QStringLiteral("Attention Mechanisms in Vision Transformers");
+        r28.doi = QStringLiteral("10.1000/xyz123");
+        r28.resolved_document_id = QStringLiteral("doc-28");
+        refs.push_back(r28);
+
+        PaperReference r29;
+        r29.id = QStringLiteral("ref-29");
+        r29.title = QStringLiteral("Deep Residual Learning for Image Recognition");
+        r29.arxiv_id = QStringLiteral("2301.04567v2");
+        r29.resolved_document_id = QStringLiteral("doc-29");
+        refs.push_back(r29);
+
+        PaperReference r30;
+        r30.id = QStringLiteral("ref-30");
+        r30.title = QStringLiteral("Graph Neural Networks for Citation Analysis");
+        r30.doi = QStringLiteral("10.9999/gnn2022");
+        // External-only (not in local library)
+        refs.push_back(r30);
+
+        const auto matched = match_preview_references(boxes, embedded, page_sz, refs);
+        MOUSE_REQUIRE(matched.size() == 3);
+        MOUSE_REQUIRE(matched[0].resolved_document_id == QStringLiteral("doc-28"));
+        MOUSE_REQUIRE(matched[1].resolved_document_id == QStringLiteral("doc-29"));
+        MOUSE_REQUIRE(matched[2].resolved_document_id.isEmpty());
+        MOUSE_REQUIRE(matched[2].external_uri == QStringLiteral("https://dx.doi.org/10.9999/gnn2022"));
+
+        // Author-year hanging-indent bibliography (e.g. IOP) with sparse CrossRef stubs
+        // should still match directly against library_papers.
+        std::vector<PageHorizontalBox> iop_boxes;
+        iop_boxes.push_back(PageHorizontalBox{
+            0.16, 0.78, false, false,
+            QStringLiteral("Bleistein N 2003 A proposal for full waveform Kirchhoff inversion Internal Report"),
+            0.14, 0.15});
+        iop_boxes.push_back(PageHorizontalBox{
+            0.16, 0.78, false, false,
+            QStringLiteral("Bleistein N and Gray S H 2002 A proposal for common-opening-angle migration/inversion"),
+            0.153, 0.163});
+        iop_boxes.push_back(PageHorizontalBox{
+            0.19, 0.40, false, false,
+            QStringLiteral("Phenomena Research Report CWP-420"),
+            0.166, 0.176});
+        std::vector<mouse::PreviewLibraryPaper> lib_papers;
+        lib_papers.push_back(mouse::PreviewLibraryPaper{
+            QStringLiteral("bb74f55179680d31"),
+            QStringLiteral("A proposal for common-opening-angle migration/inversion"),
+            QStringLiteral("Bleistein, Gray"),
+            2002,
+        });
+        const auto iop_matched =
+            match_preview_references(iop_boxes, {}, page_sz, {}, {}, lib_papers);
+        MOUSE_REQUIRE(iop_matched.size() == 1);
+        MOUSE_REQUIRE(iop_matched[0].resolved_document_id == QStringLiteral("bb74f55179680d31"));
+        MOUSE_REQUIRE(iop_matched[0].rect_pt.top() < 0.16 * page_sz.height());
+    }
+
     std::cout << "All mouse_qt_pdf_viewer_tests passed.\n";
     return 0;
 }

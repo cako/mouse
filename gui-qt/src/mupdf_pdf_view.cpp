@@ -19,6 +19,7 @@
 #include <QPainterPath>
 #include <QPaintEvent>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QRunnable>
 #include <QScreen>
@@ -47,7 +48,7 @@ constexpr double kSmoothWheelStepPx = 120.0;
 constexpr double kSmoothScrollRate = 18.0;
 constexpr int kLinkHoverDelayMs = 110;
 constexpr int kLinkHideGraceMs = 380;
-constexpr double kPreviewMaxHeightPt = 75.0;
+constexpr double kPreviewMaxHeightPt = 220.0;
 constexpr std::size_t kMaxPreviewPageCache = 4;
 constexpr std::size_t kMaxFallbackCachePages = 24;
 
@@ -228,9 +229,582 @@ private:
     std::function<void(uint64_t, int, std::vector<MuPdfView::ReadingSegment>)> cb_;
 };
 
+class PageBoxesTask final : public QRunnable {
+public:
+    PageBoxesTask(QPointer<MuPdfView> view,
+                  std::shared_ptr<DocumentBackend> doc,
+                  std::shared_ptr<std::atomic<bool>> cancel_token,
+                  uint64_t doc_epoch,
+                  int page,
+                  std::function<void(uint64_t, int, std::vector<PageHorizontalBox>)> cb)
+        : view_(std::move(view)),
+          doc_(std::move(doc)),
+          cancel_token_(std::move(cancel_token)),
+          doc_epoch_(doc_epoch),
+          page_(page),
+          cb_(std::move(cb)) {
+        setAutoDelete(true);
+    }
+
+    void run() override {
+        if (!doc_ || view_.isNull() ||
+            (cancel_token_ && cancel_token_->load(std::memory_order_relaxed))) {
+            return;
+        }
+        std::vector<PageHorizontalBox> boxes = doc_->page_horizontal_boxes(page_);
+        if (cancel_token_ && cancel_token_->load(std::memory_order_relaxed)) {
+            return;
+        }
+        QPointer<MuPdfView> target = view_;
+        if (target.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            target.data(),
+            [target,
+             epoch = doc_epoch_,
+             page = page_,
+             boxes = std::move(boxes),
+             callback = std::move(cb_)]() mutable {
+                if (!target.isNull() && callback) {
+                    callback(epoch, page, std::move(boxes));
+                }
+            },
+            Qt::QueuedConnection);
+    }
+
+private:
+    QPointer<MuPdfView> view_;
+    std::shared_ptr<DocumentBackend> doc_;
+    std::shared_ptr<std::atomic<bool>> cancel_token_;
+    uint64_t doc_epoch_ = 0;
+    int page_ = 0;
+    std::function<void(uint64_t, int, std::vector<PageHorizontalBox>)> cb_;
+};
+
+QString strip_trailing_punct(QString s) {
+    while (!s.isEmpty()) {
+        const QChar c = s.back();
+        if (c == QLatin1Char('.') || c == QLatin1Char(',') || c == QLatin1Char(';') ||
+            c == QLatin1Char(':') || c == QLatin1Char(')') || c == QLatin1Char(']') ||
+            c == QLatin1Char('>')) {
+            s.chop(1);
+        } else {
+            break;
+        }
+    }
+    return s;
+}
+
+QString normalize_doi_token(QString s) {
+    s = strip_trailing_punct(s.trimmed());
+    static const QRegularExpression kDoiPrefixRe(
+        QStringLiteral(R"(^(?:https?://(?:dx\.)?doi\.org/|doi:\s*))"),
+        QRegularExpression::CaseInsensitiveOption);
+    s.remove(kDoiPrefixRe);
+    return s.trimmed().toLower();
+}
+
+QString normalize_arxiv_token(QString s) {
+    s = strip_trailing_punct(s.trimmed());
+    static const QRegularExpression kArxivPrefixRe(
+        QStringLiteral(R"(^(?:https?://arxiv\.org/(?:abs|pdf)/|arxiv:\s*))"),
+        QRegularExpression::CaseInsensitiveOption);
+    s.remove(kArxivPrefixRe);
+    if (s.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
+        s.chop(4);
+    }
+    return s.trimmed().toLower();
+}
+
+QString normalize_match_text(const QString& input) {
+    QString out;
+    out.reserve(input.size());
+    bool prev_space = true;
+    for (QChar ch : input) {
+        if (ch.isLetterOrNumber()) {
+            out.append(ch.toLower());
+            prev_space = false;
+        } else if (!prev_space) {
+            out.append(QLatin1Char(' '));
+            prev_space = true;
+        }
+    }
+    if (out.endsWith(QLatin1Char(' '))) {
+        out.chop(1);
+    }
+    return out;
+}
+
+std::vector<QString> significant_tokens(const QString& normalized) {
+    static const QRegularExpression kSpaceRe(QStringLiteral(R"(\s+)"));
+    std::vector<QString> out;
+    for (const QString& tok : normalized.split(kSpaceRe, Qt::SkipEmptyParts)) {
+        if (tok.size() >= 4) {
+            out.push_back(tok);
+        }
+    }
+    return out;
+}
+
+QString short_link_label(const QString& uri) {
+    const QString doi = normalize_doi_token(uri);
+    if (uri.contains(QStringLiteral("doi.org/"), Qt::CaseInsensitive) &&
+        doi.startsWith(QStringLiteral("10."))) {
+        return QStringLiteral("Open DOI");
+    }
+    if (uri.contains(QStringLiteral("arxiv.org/"), Qt::CaseInsensitive)) {
+        return QStringLiteral("Open arXiv");
+    }
+    return QStringLiteral("Open link");
+}
+
+bool rects_substantially_overlap(const QRectF& a, const QRectF& b) {
+    const QRectF inter = a.intersected(b);
+    if (inter.isEmpty()) {
+        return false;
+    }
+    const double inter_area = inter.width() * inter.height();
+    const double min_area = std::min(a.width() * a.height(), b.width() * b.height());
+    return min_area > 0.0 && (inter_area / min_area) >= 0.45;
+}
+
+bool looks_like_ref_entry_start(const QString& text) {
+    static const QRegularExpression kBracketNumRe(
+        QStringLiteral(R"(^\s*\[\s*\d{1,4}\s*\]\s+\S)"));
+    static const QRegularExpression kDotNumRe(
+        QStringLiteral(R"(^\s*\d{1,4}\.\s+[A-Z\"'\(\[])"));
+    return kBracketNumRe.match(text).hasMatch() || kDotNumRe.match(text).hasMatch();
+}
+
 }  // namespace
 
+std::vector<PreviewInteractiveLink> extract_preview_text_links(
+    const std::vector<PageHorizontalBox>& boxes,
+    const QSizeF& page_pt_size,
+    const QString& doi_resolver) {
+    std::vector<PreviewInteractiveLink> out;
+    if (page_pt_size.width() <= 0.0 || page_pt_size.height() <= 0.0) {
+        return out;
+    }
+
+    static const QRegularExpression kUrlRe(
+        QStringLiteral(R"(https?://[^\s<>\[\]"'(),;]+)"));
+    static const QRegularExpression kDoiRe(
+        QStringLiteral(R"((?:doi:\s*)?(10\.\d{4,9}/[^\s<>\[\]"',;]+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kArxivRe(
+        QStringLiteral(R"(\barXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/\d{7}))"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    const double page_w = page_pt_size.width();
+    const double page_h = page_pt_size.height();
+
+    for (const PageHorizontalBox& box : boxes) {
+        if (box.is_image || box.is_rotated || box.text.isEmpty()) {
+            continue;
+        }
+        const QString& text = box.text;
+        const double line_len = static_cast<double>(text.size());
+        if (line_len <= 0.0) {
+            continue;
+        }
+        const double x0_pt = box.left_frac * page_w;
+        const double w_pt = (box.right_frac - box.left_frac) * page_w;
+        const double y0_pt = box.top_frac * page_h;
+        const double h_pt = std::max(6.0, (box.bottom_frac - box.top_frac) * page_h);
+
+        auto push_span = [&](qsizetype start, qsizetype len, const QString& uri, const QString& label) {
+            if (uri.isEmpty() || len <= 0) {
+                return;
+            }
+            const double rx = x0_pt + (static_cast<double>(start) / line_len) * w_pt;
+            const double rw = std::max(8.0, (static_cast<double>(len) / line_len) * w_pt);
+            const QRectF r(rx, y0_pt, rw, h_pt);
+            for (const PreviewInteractiveLink& existing : out) {
+                if (rects_substantially_overlap(existing.rect_pt, r)) {
+                    return;
+                }
+            }
+            out.push_back(PreviewInteractiveLink{r, uri, label});
+        };
+
+        auto url_it = kUrlRe.globalMatch(text);
+        while (url_it.hasNext()) {
+            const auto m = url_it.next();
+            const QString clean = strip_trailing_punct(m.captured(0));
+            if (!clean.isEmpty()) {
+                push_span(m.capturedStart(0), clean.size(), clean, short_link_label(clean));
+            }
+        }
+
+        auto doi_it = kDoiRe.globalMatch(text);
+        while (doi_it.hasNext()) {
+            const auto m = doi_it.next();
+            const QString raw_doi = strip_trailing_punct(m.captured(1));
+            if (raw_doi.size() >= 6) {
+                const QString uri = resolve_doi_url(raw_doi, doi_resolver);
+                push_span(m.capturedStart(0), m.capturedLength(0), uri, QStringLiteral("Open DOI"));
+            }
+        }
+
+        auto arxiv_it = kArxivRe.globalMatch(text);
+        while (arxiv_it.hasNext()) {
+            const auto m = arxiv_it.next();
+            const QString raw_id = strip_trailing_punct(m.captured(1));
+            if (!raw_id.isEmpty()) {
+                push_span(m.capturedStart(0),
+                          m.capturedLength(0),
+                          QStringLiteral("https://arxiv.org/abs/") + raw_id,
+                          QStringLiteral("Open arXiv"));
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<PreviewInteractiveLink> merge_preview_links(
+    const std::vector<PdfPageLink>& page_links,
+    const std::vector<PreviewInteractiveLink>& text_links) {
+    std::vector<PreviewInteractiveLink> out;
+    out.reserve(page_links.size() + text_links.size());
+    for (const PdfPageLink& link : page_links) {
+        if (!link.external_uri.isEmpty() && !link.rect_pt.isEmpty()) {
+            out.push_back(PreviewInteractiveLink{
+                link.rect_pt,
+                link.external_uri,
+                short_link_label(link.external_uri),
+            });
+        }
+    }
+    for (const PreviewInteractiveLink& tl : text_links) {
+        bool overlaps = false;
+        for (const PreviewInteractiveLink& existing : out) {
+            if (rects_substantially_overlap(existing.rect_pt, tl.rect_pt)) {
+                overlaps = true;
+                break;
+            }
+        }
+        if (!overlaps) {
+            out.push_back(tl);
+        }
+    }
+    return out;
+}
+
+std::vector<PreviewReferenceTarget> match_preview_references(
+    const std::vector<PageHorizontalBox>& boxes,
+    const std::vector<PdfPageLink>& page_links,
+    const QSizeF& page_pt_size,
+    const std::vector<PaperReference>& refs,
+    const QString& doi_resolver,
+    const std::vector<PreviewLibraryPaper>& library_papers) {
+    std::vector<PreviewReferenceTarget> out;
+    if ((refs.empty() && library_papers.empty()) ||
+        page_pt_size.width() <= 0.0 || page_pt_size.height() <= 0.0) {
+        return out;
+    }
+
+    const double page_w = page_pt_size.width();
+    const double page_h = page_pt_size.height();
+
+    struct LineItem {
+        QRectF rect_pt;
+        QString text;
+        int col = 0;
+    };
+
+    std::vector<LineItem> lines;
+    lines.reserve(boxes.size());
+    for (const PageHorizontalBox& b : boxes) {
+        if (b.is_image || b.is_rotated || b.text.trimmed().isEmpty()) {
+            continue;
+        }
+        const QRectF r(b.left_frac * page_w,
+                       b.top_frac * page_h,
+                       std::max(1.0, (b.right_frac - b.left_frac) * page_w),
+                       std::max(1.0, (b.bottom_frac - b.top_frac) * page_h));
+        // Simple 2-column bucket: treat lines entirely on right half as column 1.
+        const int col = (b.left_frac >= 0.46) ? 1 : 0;
+        lines.push_back(LineItem{r, b.text.trimmed(), col});
+    }
+    if (lines.empty()) {
+        return out;
+    }
+
+    // Group lines within each column in reading order.
+    std::stable_sort(lines.begin(), lines.end(), [](const LineItem& a, const LineItem& b) {
+        if (a.col != b.col) {
+            return a.col < b.col;
+        }
+        if (std::abs(a.rect_pt.top() - b.rect_pt.top()) > 1.5) {
+            return a.rect_pt.top() < b.rect_pt.top();
+        }
+        return a.rect_pt.left() < b.rect_pt.left();
+    });
+
+    struct RefCluster {
+        QRectF rect_pt;
+        QString text;
+    };
+    std::vector<RefCluster> clusters;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const LineItem& ln = lines[i];
+        bool start_new = clusters.empty();
+        if (!start_new) {
+            const LineItem& prev = lines[i - 1];
+            const double prev_h = std::max(6.0, prev.rect_pt.height());
+            const double gap = ln.rect_pt.top() - prev.rect_pt.bottom();
+            const double first_left = clusters.back().rect_pt.left();
+            const bool outdented_to_margin =
+                (prev.rect_pt.left() - ln.rect_pt.left()) > 6.0 &&
+                std::abs(ln.rect_pt.left() - first_left) <= 4.0;
+            static const QRegularExpression kAuthorYearStartRe(
+                QStringLiteral(R"(^[A-Z][a-zA-Z\-']{1,24}\s+[A-Z]\b.*\b(19|20)\d{2}\b)"));
+            const bool starts_author_year =
+                looks_like_ref_entry_start(ln.text) ||
+                ((ln.rect_pt.left() <= first_left + 4.0) &&
+                 kAuthorYearStartRe.match(ln.text).hasMatch());
+            if (ln.col != prev.col || starts_author_year || outdented_to_margin ||
+                gap > prev_h * 0.55) {
+                start_new = true;
+            }
+        }
+        if (start_new) {
+            clusters.push_back(RefCluster{ln.rect_pt, ln.text});
+        } else {
+            clusters.back().rect_pt = clusters.back().rect_pt.united(ln.rect_pt);
+            clusters.back().text.append(QLatin1Char(' '));
+            clusters.back().text.append(ln.text);
+        }
+    }
+
+    // Precompute normalized metadata for each PaperReference.
+    struct IndexedRef {
+        const PaperReference* ref = nullptr;
+        QString doi_norm;
+        QString arxiv_norm;
+        QString title_norm;
+        std::vector<QString> title_tokens;
+        QString external_uri;
+    };
+    std::vector<IndexedRef> indexed;
+    indexed.reserve(refs.size());
+    for (const PaperReference& r : refs) {
+        QString ext;
+        if (!r.doi.trimmed().isEmpty()) {
+            ext = resolve_doi_url(r.doi.trimmed(), doi_resolver);
+        } else if (!r.arxiv_id.trimmed().isEmpty()) {
+            ext = QStringLiteral("https://arxiv.org/abs/") + r.arxiv_id.trimmed();
+        }
+        if (r.resolved_document_id.isEmpty() && ext.isEmpty()) {
+            continue;
+        }
+        const QString tn = normalize_match_text(r.title);
+        indexed.push_back(IndexedRef{
+            &r,
+            normalize_doi_token(r.doi),
+            normalize_arxiv_token(r.arxiv_id),
+            tn,
+            significant_tokens(tn),
+            std::move(ext),
+        });
+    }
+    // Precompute normalized metadata for direct library fallback matching.
+    struct IndexedLib {
+        const PreviewLibraryPaper* paper = nullptr;
+        QString title_norm;
+        std::vector<QString> title_tokens;
+        QString year_str;
+        QString first_author_token;
+    };
+    std::vector<IndexedLib> indexed_lib;
+    indexed_lib.reserve(library_papers.size());
+    for (const PreviewLibraryPaper& lp : library_papers) {
+        if (lp.id.isEmpty() || lp.title.trimmed().isEmpty()) {
+            continue;
+        }
+        const QString tn = normalize_match_text(lp.title);
+        if (tn.size() < 12) {
+            continue;
+        }
+        QString first_author_tok;
+        const QString first_author = lp.authors.section(QLatin1Char(','), 0, 0)
+                                         .section(QLatin1Char(';'), 0, 0)
+                                         .trimmed();
+        const QStringList ap = normalize_match_text(first_author)
+                                   .split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (!ap.isEmpty()) {
+            first_author_tok = ap.last();
+        }
+        indexed_lib.push_back(IndexedLib{
+            &lp,
+            tn,
+            significant_tokens(tn),
+            lp.year.has_value() ? QString::number(*lp.year) : QString{},
+            std::move(first_author_tok),
+        });
+    }
+
+    if (indexed.empty() && indexed_lib.empty()) {
+        return out;
+    }
+
+    static const QRegularExpression kClusterDoiRe(
+        QStringLiteral(R"((10\.\d{4,9}/[^\s<>\[\]"',;]+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kClusterArxivRe(
+        QStringLiteral(R"(\barXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/\d{7}))"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    for (const RefCluster& cl : clusters) {
+        const QString cluster_lower = cl.text.toLower();
+        const QString cluster_norm = normalize_match_text(cl.text);
+
+        // Collect DOIs / arXiv IDs from cluster text and intersecting PDF links.
+        std::vector<QString> cl_dois;
+        std::vector<QString> cl_arxivs;
+        auto dm = kClusterDoiRe.globalMatch(cl.text);
+        while (dm.hasNext()) {
+            cl_dois.push_back(normalize_doi_token(dm.next().captured(1)));
+        }
+        auto am = kClusterArxivRe.globalMatch(cl.text);
+        while (am.hasNext()) {
+            cl_arxivs.push_back(normalize_arxiv_token(am.next().captured(1)));
+        }
+        for (const PdfPageLink& link : page_links) {
+            if (!link.external_uri.isEmpty() && cl.rect_pt.intersects(link.rect_pt)) {
+                const QString d = normalize_doi_token(link.external_uri);
+                if (d.startsWith(QStringLiteral("10."))) {
+                    cl_dois.push_back(d);
+                }
+                const QString a = normalize_arxiv_token(link.external_uri);
+                if (!a.isEmpty() &&
+                    link.external_uri.contains(QStringLiteral("arxiv.org"), Qt::CaseInsensitive)) {
+                    cl_arxivs.push_back(a);
+                }
+            }
+        }
+
+        const IndexedRef* best = nullptr;
+        int best_score = 0;
+
+        for (const IndexedRef& ir : indexed) {
+            int score = 0;
+            // Exact DOI match
+            if (!ir.doi_norm.isEmpty()) {
+                for (const QString& d : cl_dois) {
+                    if (d == ir.doi_norm) {
+                        score = 1000;
+                        break;
+                    }
+                }
+            }
+            // Exact arXiv match
+            if (score == 0 && !ir.arxiv_norm.isEmpty()) {
+                for (const QString& a : cl_arxivs) {
+                    if (a == ir.arxiv_norm) {
+                        score = 900;
+                        break;
+                    }
+                }
+            }
+            // Exact normalized title substring
+            if (score == 0 && ir.title_norm.size() >= 16 &&
+                cluster_norm.contains(ir.title_norm)) {
+                score = 500 + static_cast<int>(std::min<qsizetype>(200, ir.title_norm.size()));
+            }
+            // Word-token overlap fallback
+            if (score == 0 && ir.title_tokens.size() >= 4) {
+                std::size_t hits = 0;
+                for (const QString& tok : ir.title_tokens) {
+                    if (cluster_lower.contains(tok)) {
+                        ++hits;
+                    }
+                }
+                const double ratio =
+                    static_cast<double>(hits) / static_cast<double>(ir.title_tokens.size());
+                if (ratio >= 0.72) {
+                    score = static_cast<int>(ratio * 300.0);
+                }
+            }
+
+            if (score > 0 && !ir.ref->resolved_document_id.isEmpty()) {
+                score += 5;  // Prefer in-library matches on ties.
+            }
+            if (score > best_score) {
+                best_score = score;
+                best = &ir;
+            }
+        }
+
+        const IndexedLib* best_lib = nullptr;
+        int best_lib_score = 0;
+        if ((best == nullptr || best->ref->resolved_document_id.isEmpty()) &&
+            !indexed_lib.empty()) {
+            for (const IndexedLib& il : indexed_lib) {
+                int score = 0;
+                if (il.title_norm.size() >= 16 && cluster_norm.contains(il.title_norm)) {
+                    score = 500 + static_cast<int>(std::min<qsizetype>(200, il.title_norm.size()));
+                } else if (il.title_tokens.size() >= 4) {
+                    std::size_t hits = 0;
+                    for (const QString& tok : il.title_tokens) {
+                        if (cluster_lower.contains(tok)) {
+                            ++hits;
+                        }
+                    }
+                    const double ratio =
+                        static_cast<double>(hits) / static_cast<double>(il.title_tokens.size());
+                    const bool year_hit =
+                        !il.year_str.isEmpty() && cluster_lower.contains(il.year_str);
+                    const bool author_hit =
+                        il.first_author_token.size() >= 3 &&
+                        cluster_lower.contains(il.first_author_token);
+                    if (ratio >= 0.72 || (year_hit && author_hit && ratio >= 0.60)) {
+                        score = static_cast<int>(ratio * 300.0) + (year_hit ? 40 : 0) +
+                                (author_hit ? 40 : 0);
+                    }
+                }
+                if (score > best_lib_score) {
+                    best_lib_score = score;
+                    best_lib = &il;
+                }
+            }
+        }
+
+        if (best_lib != nullptr && best_lib->paper != nullptr) {
+            QString ext = (best != nullptr) ? best->external_uri : QString{};
+            if (ext.isEmpty() && !cl_dois.empty()) {
+                ext = resolve_doi_url(cl_dois.front(), doi_resolver);
+            } else if (ext.isEmpty() && !cl_arxivs.empty()) {
+                ext = QStringLiteral("https://arxiv.org/abs/") + cl_arxivs.front();
+            }
+            out.push_back(PreviewReferenceTarget{
+                cl.rect_pt.adjusted(-2.0, -1.0, 2.0, 1.0),
+                best_lib->paper->id,
+                best_lib->paper->title.trimmed(),
+                ext,
+            });
+        } else if (best != nullptr && best->ref != nullptr) {
+            QString display_title = best->ref->title.trimmed();
+            if (display_title.isEmpty()) {
+                display_title = best->ref->raw_citation.simplified().left(80);
+            }
+            out.push_back(PreviewReferenceTarget{
+                cl.rect_pt.adjusted(-2.0, -1.0, 2.0, 1.0),
+                best->ref->resolved_document_id,
+                display_title,
+                best->external_uri,
+            });
+        }
+    }
+
+    return out;
+}
+
 /// Floating Evince-style popup showing a cropped preview of an internal PDF link destination.
+/// Supports hovering/clicking embedded & plain-text links, per-entry background tab opening
+/// for matched bibliography references, and mouse-wheel scrolling through the cached page.
 class LinkPreviewPopup final : public QWidget {
 public:
     explicit LinkPreviewPopup(QWidget* parent = nullptr)
@@ -246,33 +820,64 @@ public:
     }
 
     void set_callbacks(std::function<void(int, QPointF, QPointF)> on_clicked,
+                       std::function<void(const QString&)> on_open_uri,
+                       std::function<void(const PreviewReferenceTarget&)> on_open_ref_bg,
                        std::function<void()> on_enter,
                        std::function<void()> on_leave) {
         on_clicked_ = std::move(on_clicked);
+        on_open_uri_ = std::move(on_open_uri);
+        on_open_ref_bg_ = std::move(on_open_ref_bg);
         on_enter_ = std::move(on_enter);
         on_leave_ = std::move(on_leave);
     }
 
-    void show_preview(const QPixmap& pixmap,
+    void set_overlays(std::vector<PreviewInteractiveLink> links,
+                      std::vector<PreviewReferenceTarget> refs) {
+        links_ = std::move(links);
+        refs_ = std::move(refs);
+        hovered_link_idx_ = -1;
+        hovered_ref_idx_ = -1;
+        hovered_pill_ = false;
+        hovered_pill_rect_ = QRectF{};
+        update_hover_state(last_cursor_local_);
+        update();
+    }
+
+    void show_preview(const QImage& full_page_img,
+                      qreal dpr,
+                      const QSizeF& page_pt_size,
                       int dest_page,
                       const QPointF& dest_pt,
-                      const QPointF& crop_origin_pt,
-                      double logical_scale_x,
-                      double logical_scale_y,
-                      const QPointF& marker_rel,
+                      double crop_y_pt,
+                      double crop_h_pt,
                       const QPoint& global_cursor_pos,
-                      const QWidget* anchor_widget) {
-        if (pixmap.isNull()) {
+                      const QWidget* anchor_widget,
+                      std::vector<PreviewInteractiveLink> links,
+                      std::vector<PreviewReferenceTarget> refs) {
+        if (full_page_img.isNull() || page_pt_size.width() <= 0.0 || page_pt_size.height() <= 0.0) {
             hide();
             return;
         }
-        pixmap_ = pixmap;
+        full_page_img_ = full_page_img;
+        dpr_ = std::max(1.0, dpr);
+        page_pt_size_ = page_pt_size;
         dest_page_ = dest_page;
         dest_pt_ = dest_pt;
-        crop_origin_pt_ = crop_origin_pt;
-        logical_scale_x_ = logical_scale_x;
-        logical_scale_y_ = logical_scale_y;
-        marker_rel_ = marker_rel;
+        crop_origin_pt_ = QPointF(0.0, crop_y_pt);
+        crop_h_pt_ = std::min(page_pt_size.height(), crop_h_pt);
+        links_ = std::move(links);
+        refs_ = std::move(refs);
+        hovered_link_idx_ = -1;
+        hovered_ref_idx_ = -1;
+        hovered_pill_ = false;
+        hovered_pill_rect_ = QRectF{};
+
+        phys_scale_x_ = static_cast<double>(full_page_img_.width()) / page_pt_size_.width();
+        phys_scale_y_ = static_cast<double>(full_page_img_.height()) / page_pt_size_.height();
+        logical_scale_x_ = phys_scale_x_ / dpr_;
+        logical_scale_y_ = phys_scale_y_ / dpr_;
+
+        rebuild_crop_pixmap();
 
         const QSizeF img_logical = pixmap_.deviceIndependentSize();
         const int w = std::max(160, static_cast<int>(std::ceil(img_logical.width())) + 2);
@@ -306,6 +911,8 @@ public:
         raise();
         update();
     }
+
+    [[nodiscard]] int dest_page() const noexcept { return dest_page_; }
 
 protected:
     void paintEvent(QPaintEvent* /*event*/) override {
@@ -344,17 +951,32 @@ protected:
         title_font.setWeight(QFont::DemiBold);
         p.setFont(title_font);
         p.setPen(fg);
-        p.drawText(QRect(10, 0, width() - 100, kHeaderHeightPx),
+        p.drawText(QRect(10, 0, width() - 160, kHeaderHeightPx),
                    Qt::AlignVCenter | Qt::AlignLeft,
                    QStringLiteral("Page %1").arg(dest_page_ + 1));
+
+        QString hint_text = QStringLiteral("Click to jump");
+        if (hovered_link_idx_ >= 0 &&
+            static_cast<std::size_t>(hovered_link_idx_) < links_.size()) {
+            hint_text = links_[static_cast<std::size_t>(hovered_link_idx_)].label;
+        } else if (hovered_ref_idx_ >= 0 &&
+                   static_cast<std::size_t>(hovered_ref_idx_) < refs_.size()) {
+            const PreviewReferenceTarget& ref = refs_[static_cast<std::size_t>(hovered_ref_idx_)];
+            hint_text = !ref.resolved_document_id.isEmpty()
+                            ? (hovered_pill_ ? QStringLiteral("Open in background tab")
+                                             : QStringLiteral("Middle-click or pill → bg tab"))
+                            : QStringLiteral("Click pill to open online");
+        } else if (can_scroll()) {
+            hint_text = QStringLiteral("Scroll to browse · Click to jump");
+        }
 
         QFont hint_font = font();
         hint_font.setPixelSize(10);
         p.setFont(hint_font);
-        p.setPen(muted);
+        p.setPen((hovered_link_idx_ >= 0 || hovered_pill_) ? accent : muted);
         p.drawText(QRect(10, 0, width() - 20, kHeaderHeightPx),
                    Qt::AlignVCenter | Qt::AlignRight,
-                   QStringLiteral("Click to jump"));
+                   hint_text);
 
         p.setPen(divider);
         p.drawLine(QPointF(1.0, kHeaderHeightPx - 0.5), QPointF(width() - 1.0, kHeaderHeightPx - 0.5));
@@ -363,8 +985,11 @@ protected:
         const QRectF img_rect(1.0, kHeaderHeightPx, width() - 2.0, height() - kHeaderHeightPx - 1.0);
         p.drawPixmap(img_rect.topLeft(), pixmap_);
 
+        p.save();
+        p.setClipRect(img_rect);
+
         // Subtle target indicator when destination point is known
-        if (marker_rel_.y() >= 0.0) {
+        if (marker_rel_.y() >= 0.0 && marker_rel_.y() <= img_rect.height() + 14.0) {
             const qreal band_y =
                 std::clamp(img_rect.top() + marker_rel_.y() - 2.0, img_rect.top(), img_rect.bottom() - 14.0);
             const qreal bar_x = (marker_rel_.x() >= 0.0)
@@ -376,13 +1001,73 @@ protected:
                                      ? std::min(img_rect.right() - bar_x, img_rect.width() * 0.48)
                                      : img_rect.width();
             QColor band_col = accent;
-            band_col.setAlpha(20);
+            band_col.setAlpha(18);
             p.fillRect(QRectF(bar_x, band_y, band_w, 16.0), band_col);
 
             p.setPen(Qt::NoPen);
             p.setBrush(accent);
             p.drawRoundedRect(QRectF(bar_x, band_y + 1.0, 3.0, 14.0), 1.5, 1.5);
         }
+
+        // Hovered reference entry subtle highlight + inline floating action pill
+        if (hovered_ref_idx_ >= 0 &&
+            static_cast<std::size_t>(hovered_ref_idx_) < refs_.size()) {
+            const PreviewReferenceTarget& ref = refs_[static_cast<std::size_t>(hovered_ref_idx_)];
+            const QRectF entry_r = page_rect_to_widget(ref.rect_pt).intersected(img_rect);
+            if (!entry_r.isEmpty()) {
+                QColor tint = !ref.resolved_document_id.isEmpty() ? accent : muted;
+                tint.setAlpha(tokens.is_dark ? 28 : 20);
+                p.setPen(Qt::NoPen);
+                p.setBrush(tint);
+                p.drawRoundedRect(entry_r.adjusted(-2.0, -1.0, 2.0, 1.0), 4.0, 4.0);
+
+                if (!hovered_pill_rect_.isEmpty()) {
+                    const bool in_lib = !ref.resolved_document_id.isEmpty();
+                    const QString pill_text = in_lib
+                                                  ? QStringLiteral("Open in bg")
+                                                  : short_link_label(ref.external_uri);
+                    QColor pill_bg = in_lib ? accent : (tokens.is_dark ? QColor(60, 66, 82) : QColor(225, 230, 240));
+                    if (!hovered_pill_) {
+                        pill_bg.setAlpha(in_lib ? 225 : 235);
+                    }
+                    const QColor pill_fg = in_lib ? QColor(255, 255, 255) : fg;
+                    p.setPen(hovered_pill_ ? QPen(pill_fg.lighter(110), 1.0) : Qt::NoPen);
+                    p.setBrush(pill_bg);
+                    p.drawRoundedRect(hovered_pill_rect_, 9.0, 9.0);
+
+                    QFont pill_font = font();
+                    pill_font.setPixelSize(10);
+                    pill_font.setWeight(QFont::DemiBold);
+                    p.setFont(pill_font);
+                    p.setPen(pill_fg);
+                    p.drawText(hovered_pill_rect_, Qt::AlignCenter, pill_text);
+                }
+            }
+        }
+
+        // Subtle underline/tint for interactive links visible in the viewport; stronger on hover
+        for (std::size_t i = 0; i < links_.size(); ++i) {
+            const QRectF lr = page_rect_to_widget(links_[i].rect_pt);
+            if (!lr.intersects(img_rect)) {
+                continue;
+            }
+            const bool is_hovered = (static_cast<int>(i) == hovered_link_idx_);
+            if (is_hovered) {
+                QColor lbg = accent;
+                lbg.setAlpha(45);
+                p.setPen(QPen(accent, 1.0));
+                p.setBrush(lbg);
+                p.drawRoundedRect(lr.adjusted(-1.0, -1.0, 1.0, 1.0), 2.5, 2.5);
+            } else {
+                QColor ucol = accent;
+                ucol.setAlpha(85);
+                p.setPen(QPen(ucol, 1.0));
+                const qreal y_line = lr.bottom();
+                p.drawLine(QPointF(lr.left(), y_line), QPointF(lr.right(), y_line));
+            }
+        }
+
+        p.restore();
         p.restore();
 
         p.setPen(QPen(border, 1.0));
@@ -398,14 +1083,94 @@ protected:
     }
 
     void leaveEvent(QEvent* event) override {
+        hovered_link_idx_ = -1;
+        hovered_ref_idx_ = -1;
+        hovered_pill_ = false;
+        hovered_pill_rect_ = QRectF{};
+        QToolTip::hideText();
+        update();
         if (on_leave_) {
             on_leave_();
         }
         QWidget::leaveEvent(event);
     }
 
+    void mouseMoveEvent(QMouseEvent* event) override {
+        last_cursor_local_ = event->position();
+        update_hover_state(event->position(), event->globalPosition().toPoint());
+        event->accept();
+    }
+
+    void wheelEvent(QWheelEvent* event) override {
+        if (!can_scroll()) {
+            event->ignore();
+            return;
+        }
+        const double delta_y = event->angleDelta().y();
+        if (std::abs(delta_y) < 0.01) {
+            event->ignore();
+            return;
+        }
+        const double step_pt = (-delta_y / 120.0) * 28.0;
+        const double max_y = std::max(0.0, page_pt_size_.height() - crop_h_pt_);
+        const double next_y = std::clamp(crop_origin_pt_.y() + step_pt, 0.0, max_y);
+        if (std::abs(next_y - crop_origin_pt_.y()) > 0.1) {
+            crop_origin_pt_.setY(next_y);
+            rebuild_crop_pixmap();
+            update_hover_state(last_cursor_local_, event->globalPosition().toPoint());
+            update();
+        }
+        event->accept();
+    }
+
     void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton && dest_page_ >= 0) {
+        if (dest_page_ < 0) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+        update_hover_state(event->position(), event->globalPosition().toPoint());
+
+        // Middle-click anywhere on a matched reference opens it in a background tab.
+        if (event->button() == Qt::MiddleButton && hovered_ref_idx_ >= 0 &&
+            static_cast<std::size_t>(hovered_ref_idx_) < refs_.size()) {
+            const PreviewReferenceTarget ref = refs_[static_cast<std::size_t>(hovered_ref_idx_)];
+            if (!ref.resolved_document_id.isEmpty() && on_open_ref_bg_) {
+                on_open_ref_bg_(ref);
+                event->accept();
+                return;
+            }
+            if (!ref.external_uri.isEmpty() && on_open_uri_) {
+                on_open_uri_(ref.external_uri);
+                event->accept();
+                return;
+            }
+        }
+
+        if (event->button() == Qt::LeftButton) {
+            // 1. Direct click on the floating reference action pill
+            if (hovered_pill_ && hovered_ref_idx_ >= 0 &&
+                static_cast<std::size_t>(hovered_ref_idx_) < refs_.size()) {
+                const PreviewReferenceTarget ref =
+                    refs_[static_cast<std::size_t>(hovered_ref_idx_)];
+                if (!ref.resolved_document_id.isEmpty() && on_open_ref_bg_) {
+                    on_open_ref_bg_(ref);
+                } else if (!ref.external_uri.isEmpty() && on_open_uri_) {
+                    on_open_uri_(ref.external_uri);
+                }
+                event->accept();
+                return;
+            }
+
+            // 2. Direct click on an embedded or text-detected link (DOI / arXiv / URL)
+            if (hovered_link_idx_ >= 0 &&
+                static_cast<std::size_t>(hovered_link_idx_) < links_.size() && on_open_uri_) {
+                const QString uri = links_[static_cast<std::size_t>(hovered_link_idx_)].uri;
+                on_open_uri_(uri);
+                event->accept();
+                return;
+            }
+
+            // 3. Default click anywhere else jumps to the destination page
             if (on_clicked_) {
                 const qreal img_x = event->position().x() - 1.0;
                 const qreal img_y = event->position().y() - kHeaderHeightPx;
@@ -426,14 +1191,170 @@ protected:
 private:
     static constexpr int kHeaderHeightPx = 24;
 
+    [[nodiscard]] bool can_scroll() const noexcept {
+        return page_pt_size_.height() > crop_h_pt_ + 1.0;
+    }
+
+    [[nodiscard]] QRectF page_rect_to_widget(const QRectF& pt) const {
+        return QRectF(1.0 + (pt.left() - crop_origin_pt_.x()) * logical_scale_x_,
+                      kHeaderHeightPx + (pt.top() - crop_origin_pt_.y()) * logical_scale_y_,
+                      pt.width() * logical_scale_x_,
+                      pt.height() * logical_scale_y_);
+    }
+
+    [[nodiscard]] QPointF widget_to_page_pt(const QPointF& pos) const {
+        return QPointF(crop_origin_pt_.x() + (pos.x() - 1.0) / logical_scale_x_,
+                       crop_origin_pt_.y() + (pos.y() - kHeaderHeightPx) / logical_scale_y_);
+    }
+
+    [[nodiscard]] QRectF compute_pill_rect(const PreviewReferenceTarget& ref) const {
+        const QRectF img_rect(1.0, kHeaderHeightPx, width() - 2.0, height() - kHeaderHeightPx - 1.0);
+        const QRectF entry_r = page_rect_to_widget(ref.rect_pt).intersected(img_rect);
+        if (entry_r.isEmpty()) {
+            return {};
+        }
+        const bool in_lib = !ref.resolved_document_id.isEmpty();
+        const QString pill_text = in_lib ? QStringLiteral("Open in bg")
+                                         : short_link_label(ref.external_uri);
+        QFont pill_font = font();
+        pill_font.setPixelSize(10);
+        pill_font.setWeight(QFont::DemiBold);
+        const QFontMetricsF fm(pill_font);
+        const qreal pw = std::max(56.0, fm.horizontalAdvance(pill_text) + 16.0);
+        const qreal ph = 18.0;
+        const qreal px = std::clamp(entry_r.right() - pw - 4.0, img_rect.left() + 4.0,
+                                    img_rect.right() - pw - 4.0);
+        const qreal py = std::clamp(entry_r.top() + 2.0, img_rect.top() + 2.0,
+                                    img_rect.bottom() - ph - 2.0);
+        return QRectF(px, py, pw, ph);
+    }
+
+    void rebuild_crop_pixmap() {
+        if (full_page_img_.isNull() || page_pt_size_.width() <= 0.0 ||
+            page_pt_size_.height() <= 0.0) {
+            return;
+        }
+        const double crop_x_pt = 0.0;
+        const double crop_w_pt = page_pt_size_.width();
+        const double crop_y_pt = std::clamp(crop_origin_pt_.y(),
+                                            0.0,
+                                            std::max(0.0, page_pt_size_.height() - crop_h_pt_));
+        crop_origin_pt_.setY(crop_y_pt);
+
+        const int src_x = std::clamp(static_cast<int>(std::floor(crop_x_pt * phys_scale_x_)),
+                                     0,
+                                     full_page_img_.width() - 1);
+        const int src_y = std::clamp(static_cast<int>(std::floor(crop_y_pt * phys_scale_y_)),
+                                     0,
+                                     full_page_img_.height() - 1);
+        const int src_w = std::clamp(static_cast<int>(std::ceil(crop_w_pt * phys_scale_x_)),
+                                     1,
+                                     full_page_img_.width() - src_x);
+        const int src_h = std::clamp(static_cast<int>(std::ceil(crop_h_pt_ * phys_scale_y_)),
+                                     1,
+                                     full_page_img_.height() - src_y);
+
+        const QImage cropped = full_page_img_.copy(src_x, src_y, src_w, src_h);
+        pixmap_ = QPixmap::fromImage(cropped);
+        pixmap_.setDevicePixelRatio(dpr_);
+
+        marker_rel_ = QPointF(-1.0, -1.0);
+        if (dest_pt_.x() > 0.5 || dest_pt_.y() > 0.5) {
+            marker_rel_.setY((dest_pt_.y() - crop_y_pt) * logical_scale_y_);
+            if (dest_pt_.x() > 0.5) {
+                marker_rel_.setX((dest_pt_.x() - crop_x_pt) * logical_scale_x_);
+            }
+        }
+    }
+
+    void update_hover_state(const QPointF& local_pos, const QPoint& global_pos = {}) {
+        const int prev_link = hovered_link_idx_;
+        const int prev_ref = hovered_ref_idx_;
+        const bool prev_pill = hovered_pill_;
+
+        hovered_link_idx_ = -1;
+        hovered_ref_idx_ = -1;
+        hovered_pill_ = false;
+        hovered_pill_rect_ = QRectF{};
+
+        if (local_pos.y() < kHeaderHeightPx || logical_scale_x_ <= 0.0 || logical_scale_y_ <= 0.0) {
+            if (prev_link != -1 || prev_ref != -1 || prev_pill) {
+                QToolTip::hideText();
+                update();
+            }
+            return;
+        }
+
+        const QPointF pt = widget_to_page_pt(local_pos);
+
+        // Check reference entry under cursor first so we can keep its pill active when hovering it
+        for (std::size_t i = 0; i < refs_.size(); ++i) {
+            if (refs_[i].rect_pt.contains(pt)) {
+                hovered_ref_idx_ = static_cast<int>(i);
+                hovered_pill_rect_ = compute_pill_rect(refs_[i]);
+                hovered_pill_ = hovered_pill_rect_.contains(local_pos);
+                break;
+            }
+        }
+
+        // Direct link hits take priority unless the cursor is directly over the floating pill
+        if (!hovered_pill_) {
+            for (std::size_t i = 0; i < links_.size(); ++i) {
+                if (links_[i].rect_pt.contains(pt)) {
+                    hovered_link_idx_ = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+
+        if (hovered_link_idx_ != prev_link || hovered_ref_idx_ != prev_ref ||
+            hovered_pill_ != prev_pill) {
+            if (!global_pos.isNull()) {
+                if (hovered_pill_ && hovered_ref_idx_ >= 0) {
+                    const PreviewReferenceTarget& ref =
+                        refs_[static_cast<std::size_t>(hovered_ref_idx_)];
+                    const QString tip = !ref.resolved_document_id.isEmpty()
+                                            ? QStringLiteral("Open in background tab: %1").arg(ref.title)
+                                            : ref.external_uri;
+                    QToolTip::showText(global_pos, tip, this);
+                } else if (hovered_link_idx_ >= 0) {
+                    QToolTip::showText(
+                        global_pos,
+                        links_[static_cast<std::size_t>(hovered_link_idx_)].uri,
+                        this);
+                } else {
+                    QToolTip::hideText();
+                }
+            }
+            update();
+        }
+    }
+
+    QImage full_page_img_;
+    qreal dpr_ = 1.0;
+    QSizeF page_pt_size_;
     QPixmap pixmap_;
     int dest_page_ = 0;
     QPointF dest_pt_;
     QPointF crop_origin_pt_;
+    double crop_h_pt_ = kPreviewMaxHeightPt;
+    double phys_scale_x_ = 1.0;
+    double phys_scale_y_ = 1.0;
     double logical_scale_x_ = 1.0;
     double logical_scale_y_ = 1.0;
     QPointF marker_rel_{-1.0, -1.0};
+    QPointF last_cursor_local_{-1.0, -1.0};
+
+    std::vector<PreviewInteractiveLink> links_;
+    std::vector<PreviewReferenceTarget> refs_;
+    int hovered_link_idx_ = -1;
+    int hovered_ref_idx_ = -1;
+    bool hovered_pill_ = false;
+    QRectF hovered_pill_rect_;
+
     std::function<void(int, QPointF, QPointF)> on_clicked_;
+    std::function<void(const QString&)> on_open_uri_;
+    std::function<void(const PreviewReferenceTarget&)> on_open_ref_bg_;
     std::function<void()> on_enter_;
     std::function<void()> on_leave_;
 };
@@ -468,6 +1389,20 @@ MuPdfView::MuPdfView(QWidget* parent) : QAbstractScrollArea(parent) {
                 }
             }
             jump_to(dest_page, dest_pt, true);
+        },
+        [this](const QString& uri) {
+            hide_link_preview();
+            if (!uri.isEmpty()) {
+                QDesktopServices::openUrl(QUrl(uri));
+            }
+        },
+        [this](const PreviewReferenceTarget& ref) {
+            hide_link_preview();
+            if (!ref.resolved_document_id.isEmpty()) {
+                emit open_paper_in_background_requested(ref.resolved_document_id);
+            } else if (!ref.external_uri.isEmpty()) {
+                QDesktopServices::openUrl(QUrl(ref.external_uri));
+            }
         },
         [this]() {
             if (link_hide_timer_ != nullptr && link_hide_timer_->isActive()) {
@@ -510,7 +1445,7 @@ MuPdfView::~MuPdfView() {
         app->removeEventFilter(this);
     }
     if (link_preview_popup_ != nullptr) {
-        link_preview_popup_->set_callbacks({}, {}, {});
+        link_preview_popup_->set_callbacks({}, {}, {}, {}, {});
     }
     hide_link_preview();
     stop_smooth_scroll();
@@ -542,6 +1477,8 @@ void MuPdfView::set_document(std::shared_ptr<DocumentBackend> doc) {
     segment_probes_in_flight_.clear();
     fallback_cache_.clear();
     preview_page_cache_.clear();
+    preview_boxes_by_page_.clear();
+    preview_boxes_in_flight_.clear();
     invalidate_renders();
     ScopedFlag guard(programmatic_scroll_);
     rebuild_layout();
@@ -4188,6 +5125,18 @@ void MuPdfView::show_link_preview_now() {
     mupdf_render_pool()->start(task, 2);
 }
 
+void MuPdfView::set_references(std::vector<PaperReference> refs) {
+    references_ = std::move(refs);
+}
+
+void MuPdfView::set_library_papers(std::vector<PreviewLibraryPaper> papers) {
+    library_papers_ = std::move(papers);
+}
+
+void MuPdfView::set_doi_resolver(const QString& resolver) {
+    doi_resolver_ = resolver;
+}
+
 void MuPdfView::present_link_preview_image(const QImage& full_page_img,
                                            const PdfPageLink& link,
                                            const QPoint& global_pos) {
@@ -4202,50 +5151,60 @@ void MuPdfView::present_link_preview_image(const QImage& full_page_img,
     }
 
     const qreal dpr = std::max(1.0, devicePixelRatioF());
-    const double phys_scale_x = static_cast<double>(full_page_img.width()) / pt_sz.width();
-    const double phys_scale_y = static_cast<double>(full_page_img.height()) / pt_sz.height();
-    const double logical_scale_x = phys_scale_x / dpr;
-    const double logical_scale_y = phys_scale_y / dpr;
-
-    const double crop_w_pt = pt_sz.width();
     const double crop_h_pt = std::min(pt_sz.height(), kPreviewMaxHeightPt);
-
-    const double crop_x_pt = 0.0;
     const double crop_y_pt =
         std::clamp(link.dest_pt.y() - 12.0, 0.0, std::max(0.0, pt_sz.height() - crop_h_pt));
 
-    const int src_x =
-        std::clamp(static_cast<int>(std::floor(crop_x_pt * phys_scale_x)), 0, full_page_img.width() - 1);
-    const int src_y =
-        std::clamp(static_cast<int>(std::floor(crop_y_pt * phys_scale_y)), 0, full_page_img.height() - 1);
-    const int src_w = std::clamp(static_cast<int>(std::ceil(crop_w_pt * phys_scale_x)),
-                                 1,
-                                 full_page_img.width() - src_x);
-    const int src_h = std::clamp(static_cast<int>(std::ceil(crop_h_pt * phys_scale_y)),
-                                 1,
-                                 full_page_img.height() - src_y);
+    const std::vector<PdfPageLink> page_links = doc_->page_links(link.dest_page);
+    std::vector<PreviewInteractiveLink> merged_links = merge_preview_links(page_links, {});
+    std::vector<PreviewReferenceTarget> matched_refs;
 
-    const QImage cropped = full_page_img.copy(src_x, src_y, src_w, src_h);
-    QPixmap pm = QPixmap::fromImage(cropped);
-    pm.setDevicePixelRatio(dpr);
-
-    QPointF marker_rel(-1.0, -1.0);
-    if (link.dest_pt.x() > 0.5 || link.dest_pt.y() > 0.5) {
-        marker_rel.setY((link.dest_pt.y() - crop_y_pt) * logical_scale_y);
-        if (link.dest_pt.x() > 0.5) {
-            marker_rel.setX((link.dest_pt.x() - crop_x_pt) * logical_scale_x);
-        }
+    const auto boxes_it = preview_boxes_by_page_.find(link.dest_page);
+    if (boxes_it != preview_boxes_by_page_.end()) {
+        const std::vector<PreviewInteractiveLink> text_links =
+            extract_preview_text_links(boxes_it->second, pt_sz, doi_resolver_);
+        merged_links = merge_preview_links(page_links, text_links);
+        matched_refs = match_preview_references(
+            boxes_it->second, page_links, pt_sz, references_, doi_resolver_, library_papers_);
+    } else if (preview_boxes_in_flight_.insert(link.dest_page).second) {
+        auto* task = new PageBoxesTask(
+            this,
+            doc_,
+            cancel_token_,
+            doc_epoch_,
+            link.dest_page,
+            [this](uint64_t epoch, int page, std::vector<PageHorizontalBox> boxes) {
+                preview_boxes_in_flight_.erase(page);
+                if (epoch != doc_epoch_ || !doc_) {
+                    return;
+                }
+                const auto [it, _] = preview_boxes_by_page_.insert_or_assign(page, std::move(boxes));
+                if (link_preview_popup_ != nullptr && link_preview_popup_->isVisible() &&
+                    link_preview_popup_->dest_page() == page) {
+                    const QSizeF sz = doc_->page_point_size(page);
+                    const std::vector<PdfPageLink> pl = doc_->page_links(page);
+                    const std::vector<PreviewInteractiveLink> tl =
+                        extract_preview_text_links(it->second, sz, doi_resolver_);
+                    link_preview_popup_->set_overlays(
+                        merge_preview_links(pl, tl),
+                        match_preview_references(
+                            it->second, pl, sz, references_, doi_resolver_, library_papers_));
+                }
+            });
+        mupdf_render_pool()->start(task, 1);
     }
 
-    link_preview_popup_->show_preview(pm,
+    link_preview_popup_->show_preview(full_page_img,
+                                      dpr,
+                                      pt_sz,
                                       link.dest_page,
                                       link.dest_pt,
-                                      QPointF(crop_x_pt, crop_y_pt),
-                                      logical_scale_x,
-                                      logical_scale_y,
-                                      marker_rel,
+                                      crop_y_pt,
+                                      crop_h_pt,
                                       global_pos,
-                                      this);
+                                      this,
+                                      std::move(merged_links),
+                                      std::move(matched_refs));
 }
 
 }  // namespace mouse

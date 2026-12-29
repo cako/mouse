@@ -1131,3 +1131,28 @@ University of Kansas Medical Center
     assert_eq!(authors[0].last_name, "Insana");
     assert_eq!(authors[1].last_name, "Hall");
 }
+
+#[test]
+fn test_references_are_sparse() {
+    use crate::test_utils::mock_reference;
+
+    assert!(references_are_sparse(&[]));
+
+    // Bare CrossRef stubs (like older IOP deposits with year/DOI only) are sparse.
+    let stubs = vec![
+        mock_reference("r0", ""),
+        mock_reference("r1", ""),
+        mock_reference("r2", ""),
+    ];
+    assert!(references_are_sparse(&stubs));
+
+    // References with actual titles are rich (not sparse).
+    let rich = vec![
+        mock_reference(
+            "r0",
+            "A proposal for common-opening-angle migration/inversion",
+        ),
+        mock_reference("r1", "Mathematics of Multidimensional Seismic Imaging"),
+    ];
+    assert!(!references_are_sparse(&rich));
+}
