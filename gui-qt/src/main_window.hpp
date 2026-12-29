@@ -188,6 +188,10 @@ private:
                                  const QString& context_hint = {});
     void open_paper_by_id_external(const QString& doc_id);
     void select_paper_by_id(const QString& doc_id);
+    void record_paper_navigation(const QString& doc_id);
+    void navigate_paper_history(int delta);
+    void navigate_paper_back();
+    void navigate_paper_forward();
     void open_path_external(const QString& raw_path);
     void copy_citation_for_row(int row, CitationFormat fmt);
     void copy_citation_for_current(CitationFormat fmt);
@@ -254,6 +258,9 @@ private:
     QString last_inspected_key_;
     QString preserve_selection_id_;
     int preserve_scroll_value_ = -1;
+    std::vector<QString> paper_nav_history_;
+    int paper_nav_index_ = -1;
+    bool suppress_paper_nav_record_ = false;
     bool focus_table_on_search_done_ = false;
     double base_font_pt_ = 10.0;
     bool restoring_layout_ = true;

@@ -1171,6 +1171,14 @@ void PdfViewerTab::select_current_page_text() {
 #endif
 }
 
+void PdfViewerTab::navigate_back() {
+#ifdef MOUSE_HAS_MUPDF
+    if (mupdf_view_ != nullptr) {
+        mupdf_view_->navigate_back();
+    }
+#endif
+}
+
 PdfReadingState PdfViewerTab::reading_state() const noexcept {
     PdfReadingState state{
         std::max(1, current_page_),

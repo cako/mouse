@@ -124,6 +124,7 @@ public:
                        const QString& context_hint = {});
     void clear_text_selection();
     void select_current_page_text();
+    void navigate_back();
     void set_color_mode(PdfColorMode mode);
     void set_outline_visible(bool visible);
     void toggle_outline();

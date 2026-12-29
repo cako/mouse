@@ -58,6 +58,7 @@
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QRunnable>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QShortcut>
 #include <QShowEvent>
@@ -1256,10 +1257,20 @@ void MainWindow::setup_ui() {
         focus_table_on_search_done_ = true;
         run_query(false);
     });
+    connect(table_view_, &QTableView::clicked, this, [this](const QModelIndex& idx) {
+        if (const Paper* paper = model_->paper_at(idx.row())) {
+            record_paper_navigation(paper->id);
+        }
+    });
     connect(table_view_, &QTableView::doubleClicked, this,
             [this](const QModelIndex& idx) { open_paper_row(idx.row()); });
     connect(table_view_->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
             [this](const QModelIndex& current, const QModelIndex&) {
+                if (current.isValid()) {
+                    if (const Paper* paper = model_->paper_at(current.row())) {
+                        record_paper_navigation(paper->id);
+                    }
+                }
                 update_inspector_for_row(current.isValid() ? current.row() : -1);
                 update_merge_action_state();
             });
@@ -1965,6 +1976,26 @@ void MainWindow::setup_shortcuts() {
 
     auto* fullscreen_shortcut = new QShortcut(QKeySequence(Qt::Key_F11), this);
     connect(fullscreen_shortcut, &QShortcut::activated, this, &MainWindow::toggle_fullscreen);
+
+    auto* nav_back_shortcut = new QShortcut(QKeySequence(Qt::ALT | Qt::Key_Left), this);
+    connect(nav_back_shortcut, &QShortcut::activated, this, [this]() {
+        if (workspace_tabs_->currentIndex() > 0) {
+            if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget())) {
+                pdf_tab->navigate_back();
+                return;
+            }
+        }
+        navigate_paper_back();
+    });
+
+    auto* nav_forward_shortcut = new QShortcut(QKeySequence(Qt::ALT | Qt::Key_Right), this);
+    connect(nav_forward_shortcut, &QShortcut::activated, this, [this]() {
+        if (workspace_tabs_->currentIndex() > 0 &&
+            qobject_cast<PdfViewerTab*>(workspace_tabs_->currentWidget()) != nullptr) {
+            return;
+        }
+        navigate_paper_forward();
+    });
 }
 
 void MainWindow::set_theme_id(const QString& theme_id) {
@@ -3394,6 +3425,7 @@ void MainWindow::apply_relation_results(RelationMode mode,
     model_->set_papers(std::move(papers));
     sync_library_filter_to_map();
     if (count > 0) {
+        const QScopedValueRollback<bool> nav_guard(suppress_paper_nav_record_, true);
         table_view_->selectRow(0);
         update_inspector_for_row(0);
     } else {
@@ -3847,7 +3879,10 @@ void MainWindow::on_search_finished(std::uint64_t gen,
             }
             preserve_selection_id_.clear();
         }
-        table_view_->selectRow(target_row);
+        {
+            const QScopedValueRollback<bool> nav_guard(suppress_paper_nav_record_, true);
+            table_view_->selectRow(target_row);
+        }
         update_inspector_for_row(target_row);
         if (restoring && preserve_scroll_value_ >= 0 && table_view_->verticalScrollBar() != nullptr) {
             table_view_->verticalScrollBar()->setValue(preserve_scroll_value_);
@@ -4161,6 +4196,7 @@ void MainWindow::delete_selected_papers() {
 
     if (model_->rowCount() > 0) {
         const int next_row = std::min(first_row, model_->rowCount() - 1);
+        const QScopedValueRollback<bool> nav_guard(suppress_paper_nav_record_, true);
         table_view_->selectRow(next_row);
         update_inspector_for_row(next_row);
         update_merge_action_state();
@@ -4473,6 +4509,8 @@ void MainWindow::select_paper_by_id(const QString& doc_id) {
     }
 
     if (row >= 0) {
+        record_paper_navigation(doc_id);
+        const QScopedValueRollback<bool> nav_guard(suppress_paper_nav_record_, true);
         table_view_->selectRow(row);
         table_view_->scrollTo(model_->index(row, PaperTableModel::ColTitle),
                               QAbstractItemView::PositionAtCenter);
@@ -4481,6 +4519,58 @@ void MainWindow::select_paper_by_id(const QString& doc_id) {
     } else {
         statusBar()->showMessage(QStringLiteral("Document not found in database"), 3000);
     }
+}
+
+void MainWindow::record_paper_navigation(const QString& doc_id) {
+    if (suppress_paper_nav_record_ || doc_id.isEmpty()) {
+        return;
+    }
+    if (paper_nav_index_ >= 0 &&
+        paper_nav_index_ < static_cast<int>(paper_nav_history_.size()) &&
+        paper_nav_history_[static_cast<std::size_t>(paper_nav_index_)] == doc_id) {
+        return;
+    }
+    if (paper_nav_index_ + 1 < static_cast<int>(paper_nav_history_.size())) {
+        paper_nav_history_.erase(paper_nav_history_.begin() + paper_nav_index_ + 1,
+                                 paper_nav_history_.end());
+    }
+    paper_nav_history_.push_back(doc_id);
+    constexpr std::size_t kMaxHistory = 100;
+    if (paper_nav_history_.size() > kMaxHistory) {
+        paper_nav_history_.erase(paper_nav_history_.begin());
+    }
+    paper_nav_index_ = static_cast<int>(paper_nav_history_.size()) - 1;
+}
+
+void MainWindow::navigate_paper_history(int delta) {
+    if (delta == 0 || paper_nav_history_.empty() || paper_nav_index_ < 0) {
+        return;
+    }
+    const int step = (delta < 0) ? -1 : 1;
+    int candidate = paper_nav_index_ + step;
+    while (candidate >= 0 && candidate < static_cast<int>(paper_nav_history_.size())) {
+        const QString target_id = paper_nav_history_[static_cast<std::size_t>(candidate)];
+        bool exists = (model_->row_for_id(target_id) >= 0);
+        if (!exists && db_) {
+            const auto details_res = db_->get_paper_details(target_id.toUtf8().toStdString());
+            exists = details_res.has_value() && details_res->has_value();
+        }
+        if (exists) {
+            paper_nav_index_ = candidate;
+            const QScopedValueRollback<bool> nav_guard(suppress_paper_nav_record_, true);
+            select_paper_by_id(target_id);
+            return;
+        }
+        candidate += step;
+    }
+}
+
+void MainWindow::navigate_paper_back() {
+    navigate_paper_history(-1);
+}
+
+void MainWindow::navigate_paper_forward() {
+    navigate_paper_history(1);
 }
 
 void MainWindow::open_paper_external(int row) {
@@ -5153,6 +5243,7 @@ void MainWindow::on_ai_hybrid_search_finished(std::uint64_t gen,
     model_->set_papers(std::move(res->papers));
     sync_library_filter_to_map();
     if (count > 0) {
+        const QScopedValueRollback<bool> nav_guard(suppress_paper_nav_record_, true);
         table_view_->selectRow(0);
         update_inspector_for_row(0);
     } else {
