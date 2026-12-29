@@ -383,10 +383,10 @@ fn select_best_crossref_candidate<'a>(
             if !author_matched {
                 false
             } else {
-                score >= 20.0 && (valid_substring || dice >= 0.65)
+                score >= 20.0 && (valid_substring || dice >= 0.85)
             }
         } else {
-            score >= 25.0 && ((valid_substring && dice >= 0.70) || dice >= 0.80)
+            score >= 25.0 && ((valid_substring && dice >= 0.70) || dice >= 0.85)
         };
 
         if is_valid {
@@ -863,6 +863,34 @@ mod tests {
         )
         .expect("should match Hörmander when query author is ASCII Hormander");
         assert_eq!(best["DOI"], "10.1007/bf02392052");
+    }
+
+    #[test]
+    fn test_select_best_crossref_candidate_rejects_scale_vs_monoscale() {
+        let items = vec![serde_json::json!({
+            "DOI": "10.1029/2001gl013020",
+            "type": "journal-article",
+            "title": ["Seismic facies characterization by monoscale analysis"],
+            "author": [
+                {"given": "Felix J.", "family": "Herrmann"},
+                {"given": "William J.", "family": "Lyons"},
+                {"given": "Colin P.", "family": "Stark"}
+            ],
+            "score": 85.0
+        })];
+
+        let best = select_best_crossref_candidate(
+            &items,
+            "Seismic Facies Characterization By Scale Analysis",
+            "Herrmann",
+            true,
+            false,
+        );
+        assert!(
+            best.is_none(),
+            "Expected scale vs monoscale title mismatch to be rejected, got: {:?}",
+            best
+        );
     }
 
     #[test]
