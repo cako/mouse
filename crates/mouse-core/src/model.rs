@@ -127,11 +127,40 @@ impl Author {
     }
 
     /// Verifies whether this author object represents a plausible human/academic name,
-    /// rejecting sentence fragments, affiliation lines, and corrupt text.
+    /// rejecting sentence fragments, affiliation lines, section headings, and corrupt text.
     pub fn is_plausible(&self) -> bool {
         let last = self.last_name.trim();
         if last.is_empty() || last.eq_ignore_ascii_case("unknown") {
             return false;
+        }
+        if self.first_name.trim().is_empty() {
+            const SECTION_HEADERS: &[&str] = &[
+                "abstract",
+                "summary",
+                "introduction",
+                "keywords",
+                "references",
+                "bibliography",
+                "conclusion",
+                "conclusions",
+                "acknowledgment",
+                "acknowledgments",
+                "acknowledgement",
+                "acknowledgements",
+                "appendix",
+                "discussion",
+                "methods",
+                "methodology",
+                "results",
+                "background",
+                "overview",
+                "contents",
+                "preface",
+                "foreword",
+            ];
+            if SECTION_HEADERS.iter().any(|h| last.eq_ignore_ascii_case(h)) {
+                return false;
+            }
         }
         if !crate::text_utils::is_plausible_author_name(last) {
             return false;

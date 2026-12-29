@@ -1156,6 +1156,40 @@ University of Kansas Medical Center
 }
 
 #[test]
+fn test_extract_authors_seg_inline_affiliation_and_summary_header() {
+    let seg_text = "\
+An initial study to quantify the resolution difference between an industry leading-edge migration,
+RTM, and the first migration method that is equally effective at all frequencies at the target
+Qiang Fu, Yanglei Zou, and Arthur B. Weglein, M-OSRP/Physics Dept./University of Houston
+
+SUMMARY
+
+There is an industry-wide interest in acquiring lower-frequency seismic data.
+";
+    let authors = extract_candidate_authors_from_text(seg_text);
+    assert_eq!(authors.len(), 3);
+    assert_eq!(authors[0].first_name, "Qiang");
+    assert_eq!(authors[0].last_name, "Fu");
+    assert_eq!(authors[1].first_name, "Yanglei");
+    assert_eq!(authors[1].last_name, "Zou");
+    assert_eq!(authors[2].first_name, "Arthur B.");
+    assert_eq!(authors[2].last_name, "Weglein");
+
+    // When no author line precedes SUMMARY, SUMMARY itself must never be parsed as an author.
+    let no_author_text = "\
+A Short Paper Title
+Department of Physics, University of Houston
+
+SUMMARY
+
+Body text here.
+";
+    assert!(extract_candidate_authors_from_text(no_author_text).is_empty());
+    assert!(!Author::parse("SUMMARY").is_plausible());
+    assert!(!Author::parse("Abstract").is_plausible());
+}
+
+#[test]
 fn test_references_are_sparse() {
     use crate::test_utils::mock_reference;
 

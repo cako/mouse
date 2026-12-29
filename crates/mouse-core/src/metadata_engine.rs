@@ -4410,6 +4410,7 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
     for line in lines.iter().take(30) {
         let lower = line.to_lowercase();
         if lower.starts_with("abstract")
+            || lower.starts_with("summary")
             || lower.starts_with("keywords")
             || lower.starts_with("introduction")
         {
@@ -4440,6 +4441,8 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
                 "@",
                 "university",
                 "department",
+                "dept.",
+                "dept ",
                 "institute",
                 "laboratory",
                 "school of",
@@ -4452,6 +4455,28 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
                 "college",
             ];
             if affil_keywords.iter().any(|k| lower.contains(k)) {
+                // Handle inline author + affiliation lines (e.g. SEG Expanded Abstracts:
+                // "Qiang Fu, Yanglei Zou, and Arthur B. Weglein, M-OSRP/Physics Dept./University of Houston").
+                let author_prefix: Vec<&str> = line
+                    .split(',')
+                    .take_while(|seg| {
+                        let s_low = seg.to_lowercase();
+                        !seg.contains('/') && !affil_keywords.iter().any(|k| s_low.contains(k))
+                    })
+                    .map(|seg| seg.trim())
+                    .filter(|seg| !seg.is_empty())
+                    .collect();
+                if !author_prefix.is_empty() {
+                    let candidate = author_prefix.join(", ");
+                    let parsed = crate::scanner::parse_authors_string(&candidate);
+                    if !parsed.is_empty()
+                        && parsed
+                            .iter()
+                            .all(|a| a.is_plausible() && !a.first_name.trim().is_empty())
+                    {
+                        return parsed;
+                    }
+                }
                 continue;
             }
         }
