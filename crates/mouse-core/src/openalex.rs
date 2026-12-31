@@ -74,11 +74,9 @@ fn wait_for_openalex_rate_limit() {
 
 impl OpenAlexClient {
     pub fn new() -> Self {
-        let mut api_key = crate::http_client::find_env_var(&["OPENALEX_API_KEY"]);
+        let api_key = crate::http_client::find_env_var(&["OPENALEX_API_KEY"]);
         #[cfg(feature = "keyring")]
-        if api_key.is_none() {
-            api_key = crate::keyring::read_keyring_openalex_key();
-        }
+        let api_key = api_key.or_else(crate::keyring::read_keyring_openalex_key);
         Self::with_api_key(api_key)
     }
 
