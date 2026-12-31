@@ -29,6 +29,7 @@ public:
         setUsesScrollButtons(true);
         setElideMode(Qt::ElideRight);
         setTabsClosable(false);
+        setMovable(true);
         setMinimumWidth(0);
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
         setProperty("pdfActive", false);
@@ -209,7 +210,7 @@ WorkspaceTabWidget::WorkspaceTabWidget(QWidget* parent) : QWidget(parent) {
         }
     });
     connect(pdf_tab_bar_, &QTabBar::currentChanged, this, [this](int pdf_idx) {
-        if (pdf_idx >= 0) {
+        if (pdf_idx >= 0 && pdf_tab_bar_->is_selection_active()) {
             setCurrentIndex(pdf_idx + pdf_tab_offset());
         }
     });
@@ -217,6 +218,36 @@ WorkspaceTabWidget::WorkspaceTabWidget(QWidget* parent) : QWidget(parent) {
         if (pdf_idx >= 0) {
             emit tabCloseRequested(pdf_idx + pdf_tab_offset());
         }
+    });
+    connect(pdf_tab_bar_, &QTabBar::tabMoved, this, [this](int from, int to) {
+        const int offset = pdf_tab_offset();
+        const int stack_from = from + offset;
+        const int stack_to = to + offset;
+        if (from == to || stack_from < offset || stack_to < offset ||
+            stack_from >= stack_->count() || stack_to >= stack_->count()) {
+            return;
+        }
+        QWidget* page = stack_->widget(stack_from);
+        if (page == nullptr) {
+            return;
+        }
+        {
+            const QSignalBlocker blocker(stack_);
+            stack_->removeWidget(page);
+            stack_->insertWidget(stack_to, page);
+
+            if (current_index_ == stack_from) {
+                current_index_ = stack_to;
+            } else if (stack_from < current_index_ && current_index_ <= stack_to) {
+                --current_index_;
+            } else if (stack_to <= current_index_ && current_index_ < stack_from) {
+                ++current_index_;
+            }
+            if (current_index_ >= 0 && current_index_ < stack_->count()) {
+                stack_->setCurrentIndex(current_index_);
+            }
+        }
+        emit tabMoved(stack_from, stack_to);
     });
 
     update_pinned_tab_metrics();

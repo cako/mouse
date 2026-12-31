@@ -50,6 +50,7 @@ public:
 signals:
     void currentChanged(int index);
     void tabCloseRequested(int index);
+    void tabMoved(int from, int to);
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
