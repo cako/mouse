@@ -127,6 +127,10 @@ enum Commands {
         #[arg(long)]
         min_year: Option<i32>,
 
+        /// Free single-record OpenAlex `referenced_works` expansion from library papers with DOIs
+        #[arg(long)]
+        expand_graph: bool,
+
         /// Include books and presentations in batch sweeps (skipped by default)
         #[arg(long)]
         include_books: bool,
@@ -844,6 +848,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             s2_only,
             resolve_dois,
             min_year,
+            expand_graph,
             include_books,
             retry_no_refs,
             dry_run,
@@ -856,6 +861,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_hydrate_ref_abstracts_step(&database, &engine, limit, dry_run, s2_only)?;
             } else if resolve_dois {
                 run_resolve_external_dois_step(&database, &engine, min_year, limit, dry_run)?;
+            } else if expand_graph {
+                run_expand_graph_step(&database, &engine, limit, dry_run)?;
             } else {
                 run_references_step(
                     &database,
@@ -2443,6 +2450,125 @@ fn run_resolve_external_dois_step(
         with_abs,
         rows_updated,
         errors
+    );
+    Ok(())
+}
+
+fn normalize_title_for_match(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_expand_graph_step(
+    database: &Database,
+    engine: &MetadataEngine,
+    limit: Option<usize>,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let docs = database.list_documents_for_graph_expansion(limit)?;
+    if docs.is_empty() {
+        println!(
+            "{} No library documents with DOIs have external references needing metadata.",
+            "✓".green().bold()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{} Expanding {} library paper(s) via free OpenAlex single-record referenced_works lookups.",
+        "→".cyan().bold(),
+        docs.len()
+    );
+    if dry_run {
+        println!(
+            "{} Dry run — no API calls or database updates made.",
+            "ℹ".cyan()
+        );
+        return Ok(());
+    }
+
+    let mut work_cache: std::collections::HashMap<
+        String,
+        Option<mouse_core::openalex::OpenAlexMetadata>,
+    > = std::collections::HashMap::new();
+    let mut total_matched = 0usize;
+    let mut total_updated = 0usize;
+    let mut total_fetched = 0usize;
+
+    for (idx, (doc_id, doc_doi, _missing_cnt)) in docs.iter().enumerate() {
+        let local_refs = database.list_external_refs_needing_metadata(doc_id)?;
+        if local_refs.is_empty() {
+            continue;
+        }
+        let ref_ids = match engine.fetch_openalex_referenced_work_ids(doc_doi) {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::debug!("referenced_works failed for {doc_doi}: {e}");
+                continue;
+            }
+        };
+        if ref_ids.is_empty() {
+            continue;
+        }
+
+        // Build normalized title -> metadata map for this paper's OpenAlex references
+        let mut by_norm_title: std::collections::HashMap<
+            String,
+            &mouse_core::openalex::OpenAlexMetadata,
+        > = std::collections::HashMap::new();
+        for wid in &ref_ids {
+            if !work_cache.contains_key(wid) {
+                let fetched = engine.fetch_openalex_work_by_id(wid).ok();
+                total_fetched += 1;
+                work_cache.insert(wid.clone(), fetched);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        }
+        for wid in &ref_ids {
+            if let Some(Some(meta)) = work_cache.get(wid) {
+                let norm = normalize_title_for_match(&meta.title);
+                if norm.len() >= 8 {
+                    by_norm_title.entry(norm).or_insert(meta);
+                }
+            }
+        }
+
+        for (ref_id, title, _year) in &local_refs {
+            let norm = normalize_title_for_match(title);
+            if let Some(meta) = by_norm_title.get(&norm) {
+                total_matched += 1;
+                total_updated += database.update_external_reference_by_id(doc_id, ref_id, meta)?;
+            }
+        }
+
+        if (idx + 1) % 10 == 0 || idx + 1 == docs.len() {
+            println!(
+                "  [{}/{}] works_fetched={} matched={} rows_updated={}",
+                idx + 1,
+                docs.len(),
+                total_fetched,
+                total_matched,
+                total_updated
+            );
+        }
+    }
+
+    println!(
+        "\n{} Graph expansion complete: {} unique OpenAlex works fetched (free), {} local refs matched, {} rows updated.",
+        "✓".green().bold(),
+        total_fetched,
+        total_matched,
+        total_updated
     );
     Ok(())
 }

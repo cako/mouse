@@ -2351,6 +2351,22 @@ impl MetadataEngine {
         self.openalex.search_bibliographic(title, author)
     }
 
+    /// Fetches `referenced_works` OpenAlex IDs (`W...`) for a single DOI (free single-record call).
+    pub fn fetch_openalex_referenced_work_ids(
+        &self,
+        doi: &str,
+    ) -> Result<Vec<String>, crate::openalex::OpenAlexError> {
+        self.openalex.fetch_referenced_work_ids(doi)
+    }
+
+    /// Fetches a single OpenAlex work by ID (`W...`) (free single-record call).
+    pub fn fetch_openalex_work_by_id(
+        &self,
+        openalex_id: &str,
+    ) -> Result<OpenAlexMetadata, crate::openalex::OpenAlexError> {
+        self.openalex.fetch_work_by_id(openalex_id)
+    }
+
     pub fn hydrate_sparse_doi_references(&self, refs: &mut [ReferenceNode]) -> usize {
         let missing_dois: Vec<String> = refs
             .iter()

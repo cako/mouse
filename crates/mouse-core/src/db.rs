@@ -3201,6 +3201,106 @@ impl Database {
         Ok(changes)
     }
 
+    /// Lists library documents that have a DOI and at least one external reference missing a DOI
+    /// or abstract, ordered by how many such references they have (highest impact first).
+    pub fn list_documents_for_graph_expansion(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<(String, String, usize)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.doi, COUNT(r.id) AS missing_cnt
+             FROM documents d
+             JOIN references_graph r ON r.source_document_id = d.id
+             WHERE d.doi IS NOT NULL AND TRIM(d.doi) != ''
+               AND r.resolved_document_id IS NULL
+               AND (
+                   r.doi IS NULL OR TRIM(r.doi) = ''
+                   OR r.abstract_text IS NULL OR TRIM(r.abstract_text) = ''
+               )
+             GROUP BY d.id, d.doi
+             ORDER BY missing_cnt DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+            if let Some(max) = limit {
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists external references for `source_doc_id` that are missing a DOI or abstract.
+    /// Returns `(ref_id, title, year)`.
+    pub fn list_external_refs_needing_metadata(
+        &self,
+        source_doc_id: &str,
+    ) -> Result<Vec<(String, String, Option<i32>)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(title, ''), year
+             FROM references_graph
+             WHERE source_document_id = ?1
+               AND resolved_document_id IS NULL
+               AND title IS NOT NULL AND LENGTH(TRIM(title)) >= 8
+               AND (
+                   doi IS NULL OR TRIM(doi) = ''
+                   OR abstract_text IS NULL OR TRIM(abstract_text) = ''
+               )",
+        )?;
+        let rows = stmt.query_map(params![source_doc_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i32>>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Updates `doi`, `abstract_text`, and `global_citations` (only where currently empty/NULL)
+    /// for a single `references_graph` row identified by `(source_doc_id, ref_id)`.
+    pub fn update_external_reference_by_id(
+        &self,
+        source_doc_id: &str,
+        ref_id: &str,
+        meta: &crate::openalex::OpenAlexMetadata,
+    ) -> Result<usize, DbError> {
+        let doi = meta
+            .doi
+            .as_deref()
+            .map(crate::model::normalize_doi)
+            .filter(|d| d.starts_with("10."));
+        let abs = meta
+            .abstract_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if doi.is_none() && abs.is_none() && meta.global_citations.is_none() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let changes = conn.execute(
+            "UPDATE references_graph
+             SET doi = COALESCE(NULLIF(TRIM(doi), ''), ?3),
+                 abstract_text = COALESCE(NULLIF(TRIM(abstract_text), ''), ?4),
+                 global_citations = COALESCE(global_citations, ?5)
+             WHERE source_document_id = ?1 AND id = ?2",
+            params![source_doc_id, ref_id, doi, abs, meta.global_citations],
+        )?;
+        Ok(changes)
+    }
+
     /// Updates a document's `created_at` timestamp (e.g. to preserve the original "Added" date when merging records).
     pub fn set_created_at(&self, id: &str, created_at: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
