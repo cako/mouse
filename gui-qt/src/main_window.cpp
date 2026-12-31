@@ -1118,6 +1118,7 @@ void MainWindow::setup_ui() {
             QMenu menu(this);
             QAction* reveal_lib_act = menu.addAction(QStringLiteral("Reveal in Library"));
             QAction* show_map_act = menu.addAction(QStringLiteral("Show on Topic Map"));
+            QAction* family_act = menu.addAction(QStringLiteral("Family Tree"));
             menu.addSeparator();
             QAction* close_act = menu.addAction(QStringLiteral("Close Tab"));
             QAction* close_others_act = nullptr;
@@ -1134,6 +1135,8 @@ void MainWindow::setup_ui() {
                 select_paper_by_id(base_id);
             } else if (chosen == show_map_act) {
                 show_on_topic_map(base_id);
+            } else if (chosen == family_act) {
+                open_family_tree(base_id);
             } else if (chosen == close_act) {
                 if (!pdf_tab.isNull()) {
                     const int cur_idx = workspace_tabs_->indexOf(pdf_tab.data());
@@ -1398,6 +1401,8 @@ void MainWindow::setup_ui() {
                     statusBar()->showMessage(QStringLiteral("Saved metadata changes"), 3000);
                 }
             });
+    connect(details_widget_, &PaperDetailsWidget::family_tree_requested, this,
+            &MainWindow::open_family_tree);
     connect(details_widget_, &PaperDetailsWidget::mark_resolved_requested, this,
             [this](const QString& doc_id) {
                 mark_documents_resolved({doc_id.toUtf8().toStdString()}, doc_id);
@@ -5873,6 +5878,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     open_ext_action->setEnabled(file_exists);
     QAction* show_map_action = menu.addAction(QStringLiteral("Show on Topic Map"));
     show_map_action->setEnabled(map_tab_ != nullptr);
+    QAction* family_action = menu.addAction(QStringLiteral("Family Tree"));
     menu.addSeparator();
 
     QMenu* related_menu = menu.addMenu(QStringLiteral("Find Related"));
@@ -5891,7 +5897,6 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     QAction* cited_by_action =
         related_menu->addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
-    QAction* family_action = related_menu->addAction(QStringLiteral("Family Tree"));
 
     QMenu* copy_menu = menu.addMenu(QStringLiteral("Copy"));
     QAction* cite_bib_action = copy_menu->addAction(QStringLiteral("BibTeX (Ctrl+Shift+C)"));

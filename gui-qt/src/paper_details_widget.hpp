@@ -68,6 +68,7 @@ signals:
     void isbn_search_requested(const QString& candidate_isbn);
     void metadata_save_requested(const QString& doc_id, const EditablePaperMetadata& metadata);
     void mark_resolved_requested(const QString& doc_id);
+    void family_tree_requested(const QString& doc_id);
     void status_message(const QString& msg);
 
 protected:
@@ -154,6 +155,7 @@ private:
     QToolButton* reveal_btn_ = nullptr;
     QToolButton* copy_path_btn_ = nullptr;
 
+    QPushButton* family_btn_ = nullptr;
     QPushButton* cite_btn_ = nullptr;
     QPushButton* similar_btn_ = nullptr;
     QPushButton* references_btn_ = nullptr;

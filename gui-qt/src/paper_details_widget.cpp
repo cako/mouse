@@ -587,6 +587,16 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
     edit_lock_btn_->setFixedSize(26, 26);
     edit_lock_btn_->setToolTip(QStringLiteral("Unlock all metadata fields to edit"));
 
+    family_btn_ = new QPushButton(QStringLiteral("Family Tree"), details_body_);
+    family_btn_->setObjectName(QStringLiteral("secondaryButton"));
+    family_btn_->setFocusPolicy(Qt::NoFocus);
+    family_btn_->setToolTip(QStringLiteral("See the papers this one builds on, and those that build on it"));
+    connect(family_btn_, &QPushButton::clicked, this, [this]() {
+        if (current_details_.has_value()) {
+            emit family_tree_requested(current_details_->id);
+        }
+    });
+
     cite_btn_ = new QPushButton(QStringLiteral("Cite"), details_body_);
     cite_btn_->setObjectName(QStringLiteral("secondaryButton"));
     cite_btn_->setIconSize(QSize(14, 14));
@@ -609,12 +619,19 @@ PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
 
     header_row->addWidget(type_label_, 0, Qt::AlignVCenter);
     header_row->addWidget(doc_type_combo_, 0, Qt::AlignVCenter);
-    header_row->addWidget(status_badge_label_, 0, Qt::AlignVCenter);
-    header_row->addWidget(mark_resolved_btn_, 0, Qt::AlignVCenter);
     header_row->addStretch(1);
     header_row->addWidget(edit_lock_btn_, 0, Qt::AlignVCenter);
+    header_row->addWidget(family_btn_, 0, Qt::AlignVCenter);
     header_row->addWidget(cite_btn_, 0, Qt::AlignVCenter);
     body->addLayout(header_row);
+
+    // Own row: the header has no room left for these two. Takes no space while they are hidden.
+    auto* status_row = new QHBoxLayout();
+    status_row->setSpacing(6);
+    status_row->addWidget(status_badge_label_, 0, Qt::AlignVCenter);
+    status_row->addWidget(mark_resolved_btn_, 0, Qt::AlignVCenter);
+    status_row->addStretch(1);
+    body->addLayout(status_row);
 
     title_label_ = make_value_label(details_body_);
     title_label_->setObjectName(QStringLiteral("detailsTitleLabel"));

@@ -48,6 +48,40 @@
 
 namespace {
 
+void test_paper_details_family_tree_button(QApplication& app) {
+    mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
+    mouse::PaperDetailsWidget details_widget;
+    details_widget.resize(410, 560);
+    details_widget.show();
+
+    QPushButton* button = nullptr;
+    for (QPushButton* candidate : details_widget.findChildren<QPushButton*>()) {
+        if (candidate->text() == QStringLiteral("Family Tree")) {
+            button = candidate;
+        }
+    }
+    MOUSE_CHECK(button != nullptr);
+    MOUSE_CHECK(!button->isVisible());
+    QString requested;
+    QObject::connect(&details_widget, &mouse::PaperDetailsWidget::family_tree_requested,
+                     [&requested](const QString& id) { requested = id; });
+
+    // A paper that needs review shows the most badges and buttons; nothing may be squeezed.
+    mouse::PaperDetails d;
+    d.id = QStringLiteral("doc1");
+    d.title = QStringLiteral("A paper");
+    d.document_type = QStringLiteral("conference_paper");
+    d.enrichment_status = mouse::EnrichmentStatus::Unresolved;
+    details_widget.set_details(d);
+    for (int i = 0; i < 6; ++i) {
+        QCoreApplication::processEvents();
+    }
+    MOUSE_CHECK(button->isVisible());
+    MOUSE_CHECK(button->width() >= button->sizeHint().width());
+    button->click();
+    MOUSE_CHECK(requested == QStringLiteral("doc1"));
+}
+
 void test_paper_details_no_clipping_at_zoom_3(QApplication& app) {
     mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
 
@@ -1769,6 +1803,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     mouse::init_theme_system(app);
 
+    test_paper_details_family_tree_button(app);
     test_paper_details_no_clipping_at_zoom_3(app);
     test_table_delegate_preserves_zoomed_font(app);
     test_paper_details_live_resize_reflow(app);
