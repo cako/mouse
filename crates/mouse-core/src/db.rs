@@ -3095,6 +3095,9 @@ impl Database {
              WHERE resolved_document_id IS NULL
                AND (doi IS NULL OR TRIM(doi) = '')
                AND title IS NOT NULL AND LENGTH(TRIM(title)) >= 20
+               AND title NOT LIKE '%<%'
+               AND title NOT LIKE '%http://%'
+               AND title NOT LIKE '%https://%'
                AND authors_json IS NOT NULL AND TRIM(authors_json) NOT IN ('', '[]')
                AND (?1 IS NULL OR (year IS NOT NULL AND year >= ?1))
              ORDER BY COALESCE(year, 0) DESC, LOWER(TRIM(title))",

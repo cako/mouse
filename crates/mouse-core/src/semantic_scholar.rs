@@ -85,7 +85,8 @@ fn strip_arxiv_version(id: &str) -> &str {
 
 impl SemanticScholarClient {
     pub fn new() -> Self {
-        let api_key = crate::http_client::find_env_var(&["SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY"]);
+        let api_key = crate::http_client::find_env_var(&["SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY"])
+            .or_else(crate::keyring::read_keyring_s2_key);
         Self::with_api_key(api_key)
     }
 
@@ -207,6 +208,95 @@ impl SemanticScholarClient {
             }
             Ok(None)
         })
+    }
+
+    /// Batch-fetches paper metadata for up to 500 DOIs per POST via `/graph/v1/paper/batch`.
+    /// Returns a map keyed by lowercased normalized DOI.
+    pub fn fetch_works_by_dois(
+        &self,
+        dois: &[String],
+    ) -> std::collections::HashMap<String, SemanticScholarMetadata> {
+        let mut out = std::collections::HashMap::new();
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for d in dois {
+            let norm = normalize_doi(d);
+            if !norm.is_empty() && norm.starts_with("10.") && seen.insert(norm.clone()) {
+                unique.push(norm);
+            }
+        }
+        if unique.is_empty() {
+            return out;
+        }
+
+        const BATCH_SIZE: usize = 500;
+        const BATCH_FIELDS: &str = "paperId,title,abstract,citationCount,externalIds,year";
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+
+        for chunk in unique.chunks(BATCH_SIZE) {
+            let ids: Vec<String> = chunk.iter().map(|d| format!("DOI:{d}")).collect();
+            let payload = serde_json::json!({ "ids": ids });
+            let client_c = client.clone();
+            let api_key_c = api_key.clone();
+
+            let res: Result<Vec<Value>, SemanticScholarError> =
+                crate::run_blocking_safe(move || {
+                    for attempt in 0..2 {
+                        wait_for_s2_rate_limit();
+                        let mut req = client_c
+                            .post("https://api.semanticscholar.org/graph/v1/paper/batch")
+                            .query(&[("fields", BATCH_FIELDS)])
+                            .json(&payload);
+                        if let Some(ref key) = api_key_c {
+                            req = req.header("x-api-key", key.as_str());
+                        }
+                        let resp = req.send()?;
+                        let status = resp.status().as_u16();
+                        if status == 429 && attempt == 0 {
+                            std::thread::sleep(Duration::from_secs(3));
+                            continue;
+                        }
+                        if status == 429 {
+                            return Err(SemanticScholarError::RateLimited);
+                        }
+                        if !(200..300).contains(&status) {
+                            let body = resp.text().unwrap_or_default();
+                            return Err(SemanticScholarError::Status(status, body));
+                        }
+                        return resp
+                            .json::<Vec<Value>>()
+                            .map_err(|e| SemanticScholarError::Json(e.to_string()));
+                    }
+                    Err(SemanticScholarError::RateLimited)
+                });
+
+            match res {
+                Ok(items) => {
+                    for (idx, item) in items.into_iter().enumerate() {
+                        if item.is_null() {
+                            continue;
+                        }
+                        if let Ok(meta) = parse_s2_paper(&item) {
+                            let key = meta
+                                .doi
+                                .as_deref()
+                                .map(normalize_doi)
+                                .filter(|d| !d.is_empty())
+                                .or_else(|| chunk.get(idx).cloned());
+                            if let Some(k) = key {
+                                out.insert(k, meta);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Semantic Scholar batch DOI hydration failed: {e}");
+                }
+            }
+        }
+
+        out
     }
 }
 

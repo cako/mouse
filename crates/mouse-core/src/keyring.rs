@@ -105,6 +105,16 @@ pub fn read_keyring_mathpix_app_key() -> Option<String> {
     read_keyring_key("mathpix_app_key")
 }
 
+/// Reads the active OpenAlex API key from the OS keyring (`username = "openalex_api_key"`).
+pub fn read_keyring_openalex_key() -> Option<String> {
+    read_keyring_key("openalex_api_key")
+}
+
+/// Reads the active Semantic Scholar API key from the OS keyring (`username = "semantic_scholar_api_key"`).
+pub fn read_keyring_s2_key() -> Option<String> {
+    read_keyring_key("semantic_scholar_api_key")
+}
+
 #[cfg(target_os = "linux")]
 fn read_keyring_key_blocking(username: &str) -> Option<String> {
     use std::collections::HashMap;
