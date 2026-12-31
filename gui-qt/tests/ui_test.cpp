@@ -1481,12 +1481,14 @@ void test_api_keys_dialog(QApplication& app) {
     auto* or_list = dlg.findChild<QListWidget*>(QStringLiteral("openrouterKeysList"));
     auto* oa_list = dlg.findChild<QListWidget*>(QStringLiteral("openalexKeysList"));
     auto* s2_list = dlg.findChild<QListWidget*>(QStringLiteral("s2KeysList"));
+    auto* mathpix_id_input = dlg.findChild<QLineEdit*>(QStringLiteral("mathpixAppIdInput"));
+    auto* mathpix_key_input = dlg.findChild<QLineEdit*>(QStringLiteral("mathpixAppKeyInput"));
     auto* add_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiAddKeyBtn"));
     auto* active_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiSetActiveBtn"));
     auto* remove_btn = dlg.findChild<QPushButton*>(QStringLiteral("geminiRemoveKeyBtn"));
-    MOUSE_CHECK(tab_widget != nullptr && tab_widget->count() == 4);
+    MOUSE_CHECK(tab_widget != nullptr && tab_widget->count() == 5);
     MOUSE_CHECK(gemini_list != nullptr && or_list != nullptr && oa_list != nullptr &&
-                s2_list != nullptr);
+                s2_list != nullptr && mathpix_id_input != nullptr && mathpix_key_input != nullptr);
     MOUSE_CHECK(add_btn != nullptr && active_btn != nullptr && remove_btn != nullptr);
     MOUSE_CHECK(test_btn->text() == QStringLiteral("Test Gemini Key"));
     tab_widget->setCurrentIndex(1);
@@ -1499,14 +1501,15 @@ void test_api_keys_dialog(QApplication& app) {
     MOUSE_CHECK(save_btn->isVisible() && save_btn->width() >= save_btn->sizeHint().width());
     MOUSE_CHECK(cancel_btn->isVisible() && cancel_btn->width() >= cancel_btn->sizeHint().width());
 
-    // Verify all four service tabs display their clickable API key URL.
-    const std::array<QString, 4> expected_urls{
+    // Verify all five service tabs display their clickable API key URL.
+    const std::array<QString, 5> expected_urls{
         QStringLiteral("https://aistudio.google.com/api-keys"),
         QStringLiteral("https://openrouter.ai/keys"),
         QStringLiteral("https://openalex.org/settings/api"),
         QStringLiteral("https://www.semanticscholar.org/product/api"),
+        QStringLiteral("https://console.mathpix.com/"),
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         QWidget* page = tab_widget->widget(i);
         MOUSE_CHECK(page != nullptr);
         bool found_url = false;

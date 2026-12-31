@@ -3,8 +3,13 @@
 
 #include "gemini_client.hpp"
 
+#include <QDir>
+#include <QFile>
+#include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -19,6 +24,27 @@
 namespace mouse {
 
 namespace {
+
+[[nodiscard]] QString read_mathpix_quota_summary() {
+    const QString path = QDir::home().filePath(QStringLiteral(".mouse/mathpix_usage.json"));
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return QStringLiteral("Free tier defaults: 200 req/min, 20,000 pages/month.");
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject()) {
+        return QStringLiteral("Free tier defaults: 200 req/min, 20,000 pages/month.");
+    }
+    const QJsonObject obj = doc.object();
+    const QString month = obj.value(QStringLiteral("month")).toString();
+    const qint64 used = obj.value(QStringLiteral("pages_used")).toInteger(0);
+    const qint64 limit = obj.value(QStringLiteral("page_limit")).toInteger(20000);
+    return QStringLiteral("Quota (%1): %2 / %3 pages used (%4 remaining).")
+        .arg(month)
+        .arg(used)
+        .arg(limit)
+        .arg(std::max<qint64>(0, limit - used));
+}
 
 [[nodiscard]] QString source_badge_text(SecretSource src, const QString& detail) {
     switch (src) {
@@ -149,6 +175,96 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("Request a Semantic Scholar API key"),
             QStringLiteral("https://www.semanticscholar.org/product/api")),
         QStringLiteral("Semantic Scholar"));
+
+    const QString mathpix_quota_note = read_mathpix_quota_summary();
+    service_tabs_[4].service = ApiService::MathpixAppId;
+    service_tabs_[4].note_text =
+        QStringLiteral("Used for citation-prioritized PDF OCR backfill. Mathpix requires both App ID and App Key together. %1")
+            .arg(mathpix_quota_note);
+    service_tabs_[4].get_key_label = QStringLiteral("Open Mathpix Console");
+    service_tabs_[4].get_key_url = QStringLiteral("https://console.mathpix.com/");
+    service_tabs_[5].service = ApiService::MathpixAppKey;
+
+    auto* mathpix_page = new QWidget(tabs_);
+    auto* mathpix_lay = new QVBoxLayout(mathpix_page);
+    mathpix_lay->setContentsMargins(10, 10, 10, 10);
+    mathpix_lay->setSpacing(10);
+
+    service_tabs_[4].note_label = new QLabel(mathpix_page);
+    service_tabs_[4].note_label->setWordWrap(true);
+    service_tabs_[4].note_label->setOpenExternalLinks(true);
+    mathpix_lay->addWidget(service_tabs_[4].note_label);
+
+    service_tabs_[4].status_label = new QLabel(mathpix_page);
+    service_tabs_[4].status_label->setObjectName(QStringLiteral("mathpixAppIdStatusLabel"));
+    service_tabs_[4].status_label->setWordWrap(true);
+    mathpix_lay->addWidget(service_tabs_[4].status_label);
+
+    service_tabs_[5].status_label = new QLabel(mathpix_page);
+    service_tabs_[5].status_label->setObjectName(QStringLiteral("mathpixAppKeyStatusLabel"));
+    service_tabs_[5].status_label->setWordWrap(true);
+    mathpix_lay->addWidget(service_tabs_[5].status_label);
+
+    auto* mathpix_form = new QFormLayout();
+    mathpix_form->setSpacing(8);
+    mathpix_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+    auto* id_edit = new QLineEdit(mathpix_page);
+    id_edit->setObjectName(QStringLiteral("mathpixAppIdInput"));
+    id_edit->setPlaceholderText(QStringLiteral("Paste MATHPIX_APP_ID"));
+    service_tabs_[4].key_edit = id_edit;
+    mathpix_form->addRow(QStringLiteral("App ID:"), id_edit);
+
+    auto* key_row = new QHBoxLayout();
+    key_row->setSpacing(6);
+    auto* key_edit = new QLineEdit(mathpix_page);
+    key_edit->setObjectName(QStringLiteral("mathpixAppKeyInput"));
+    key_edit->setEchoMode(QLineEdit::Password);
+    key_edit->setPlaceholderText(QStringLiteral("Paste MATHPIX_APP_KEY"));
+    service_tabs_[5].key_edit = key_edit;
+    key_row->addWidget(key_edit, 1);
+
+    auto* key_vis_btn = new QToolButton(mathpix_page);
+    key_vis_btn->setObjectName(QStringLiteral("mathpixAppKeyVisibilityBtn"));
+    key_vis_btn->setText(QStringLiteral("Show"));
+    key_vis_btn->setCheckable(true);
+    connect(key_vis_btn, &QToolButton::toggled, this, [key_edit, key_vis_btn](bool shown) {
+        key_edit->setEchoMode(shown ? QLineEdit::Normal : QLineEdit::Password);
+        key_vis_btn->setText(shown ? QStringLiteral("Hide") : QStringLiteral("Show"));
+    });
+    service_tabs_[5].visibility_btn = key_vis_btn;
+    key_row->addWidget(key_vis_btn);
+    mathpix_form->addRow(QStringLiteral("App Key:"), key_row);
+
+    mathpix_lay->addLayout(mathpix_form);
+
+    auto* mathpix_actions = new QHBoxLayout();
+    mathpix_actions->setSpacing(8);
+    auto* mathpix_remove_btn = new QPushButton(QStringLiteral("Clear Pair"), mathpix_page);
+    mathpix_remove_btn->setObjectName(QStringLiteral("mathpixRemovePairBtn"));
+    connect(mathpix_remove_btn, &QPushButton::clicked, this, [this]() {
+        const auto id_res = SecretStore::clear_api_keys(ApiService::MathpixAppId, allow_keyring_);
+        const auto key_res = SecretStore::clear_api_keys(ApiService::MathpixAppKey, allow_keyring_);
+        if (!id_res || !key_res) {
+            feedback_label_->setText(
+                QStringLiteral("Failed to clear Mathpix credentials: %1")
+                    .arg(!id_res ? id_res.error() : key_res.error()));
+            feedback_label_->show();
+            return;
+        }
+        service_tabs_[4].key_edit->clear();
+        service_tabs_[5].key_edit->clear();
+        refresh_tab(service_tabs_[4]);
+        refresh_tab(service_tabs_[5]);
+        feedback_label_->setText(QStringLiteral("Cleared Mathpix App ID and App Key."));
+        feedback_label_->show();
+    });
+    mathpix_actions->addWidget(mathpix_remove_btn);
+    mathpix_actions->addStretch(1);
+    mathpix_lay->addLayout(mathpix_actions);
+    mathpix_lay->addStretch(1);
+
+    tabs_->addTab(mathpix_page, QStringLiteral("Mathpix"));
 
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
             &ApiKeysDialog::update_note_links);
@@ -351,6 +467,24 @@ void ApiKeysDialog::refresh_all_tabs() {
 }
 
 void ApiKeysDialog::refresh_tab(ServiceTabUi& tab) {
+    if (tab.list_widget == nullptr) {
+        const ResolvedSecret active_secret =
+            SecretStore::resolve_api_key(tab.service, {}, allow_keyring_);
+        const QString prefix =
+            (tab.service == ApiService::MathpixAppId) ? QStringLiteral("App ID")
+                                                      : QStringLiteral("App Key");
+        if (active_secret.source == SecretSource::None) {
+            tab.status_label->setText(
+                QStringLiteral("%1: Not configured (using free tier)").arg(prefix));
+        } else {
+            tab.status_label->setText(
+                QStringLiteral("%1: Configured — %2 (%3)")
+                    .arg(prefix, active_secret.source_detail,
+                         SecretStore::mask_secret(active_secret.value)));
+        }
+        return;
+    }
+
     tab.list_widget->clear();
     tab.row_values.clear();
     tab.row_stored_indices.clear();
@@ -429,6 +563,9 @@ void ApiKeysDialog::refresh_tab(ServiceTabUi& tab) {
 }
 
 void ApiKeysDialog::update_tab_selection_buttons(ServiceTabUi& tab) {
+    if (tab.list_widget == nullptr || tab.set_active_btn == nullptr || tab.remove_btn == nullptr) {
+        return;
+    }
     const int row = tab.list_widget->currentRow();
     const bool valid_stored =
         (row >= 0 && static_cast<std::size_t>(row) < tab.row_stored_indices.size() &&
@@ -597,7 +734,7 @@ void ApiKeysDialog::on_clear_all_clicked() {
             QStringLiteral("Failed to remove stored keys: %1").arg(errs.join(QStringLiteral("; "))));
     } else {
         feedback_label_->setText(
-            QStringLiteral("Removed stored Gemini, OpenRouter, OpenAlex, and Semantic Scholar API keys."));
+            QStringLiteral("Removed stored Gemini, OpenRouter, OpenAlex, Semantic Scholar, and Mathpix credentials."));
     }
     feedback_label_->show();
     refresh_all_tabs();
