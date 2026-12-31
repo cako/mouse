@@ -111,6 +111,10 @@ enum Commands {
         #[arg(long)]
         arxiv_only: bool,
 
+        /// Backfill missing `abstract_text` (and `global_citations`) on external DOI references via OpenAlex batch lookups
+        #[arg(long)]
+        hydrate_abstracts: bool,
+
         /// Include books and presentations in batch sweeps (skipped by default)
         #[arg(long)]
         include_books: bool,
@@ -808,6 +812,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_refs,
             under_extracted,
             arxiv_only,
+            hydrate_abstracts,
             include_books,
             retry_no_refs,
             dry_run,
@@ -816,23 +821,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            run_references_step(
-                &database,
-                &engine,
-                ReferencesOptions {
-                    force,
-                    reparse,
-                    limit,
-                    id,
-                    max_refs,
-                    under_extracted,
-                    arxiv_only,
-                    include_books,
-                    retry_no_refs,
-                    dry_run,
-                },
-            )
-            .await?;
+            if hydrate_abstracts {
+                run_hydrate_ref_abstracts_step(&database, &engine, limit, dry_run)?;
+            } else {
+                run_references_step(
+                    &database,
+                    &engine,
+                    ReferencesOptions {
+                        force,
+                        reparse,
+                        limit,
+                        id,
+                        max_refs,
+                        under_extracted,
+                        arxiv_only,
+                        include_books,
+                        retry_no_refs,
+                        dry_run,
+                    },
+                )
+                .await?;
+            }
         }
 
         Commands::Gemini {
@@ -2148,6 +2157,80 @@ fn estimate_doc_refs_for_audit(doc: &Document) -> usize {
         .as_deref()
         .map(estimate_reference_count)
         .unwrap_or(0)
+}
+
+fn run_hydrate_ref_abstracts_step(
+    database: &Database,
+    engine: &MetadataEngine,
+    limit: Option<usize>,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dois = database.list_external_reference_dois_missing_abstract(limit)?;
+    if dois.is_empty() {
+        println!(
+            "{} No external DOI references are missing abstracts.",
+            "✓".green().bold()
+        );
+        return Ok(());
+    }
+
+    const BATCH_SIZE: usize = 50;
+    let total_batches = dois.len().div_ceil(BATCH_SIZE);
+    println!(
+        "{} Found {} distinct external DOI(s) missing abstracts ({} OpenAlex batch request(s)).",
+        "→".cyan().bold(),
+        dois.len(),
+        total_batches
+    );
+    if dry_run {
+        println!(
+            "{} Dry run — no API calls or database updates made.",
+            "ℹ".cyan()
+        );
+        return Ok(());
+    }
+
+    let mut total_resolved = 0usize;
+    let mut total_with_abstract = 0usize;
+    let mut total_rows_updated = 0usize;
+
+    for (idx, chunk) in dois.chunks(BATCH_SIZE).enumerate() {
+        let works = engine.fetch_openalex_works_by_dois(chunk);
+        let batch_with_abs = works
+            .values()
+            .filter(|m| {
+                m.abstract_text
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .count();
+        let updated = database.update_external_references_from_openalex(&works)?;
+
+        total_resolved += works.len();
+        total_with_abstract += batch_with_abs;
+        total_rows_updated += updated;
+
+        if (idx + 1) % 10 == 0 || idx + 1 == total_batches {
+            println!(
+                "  [{}/{}] resolved={} with_abstract={} rows_updated={}",
+                idx + 1,
+                total_batches,
+                total_resolved,
+                total_with_abstract,
+                total_rows_updated
+            );
+        }
+    }
+
+    println!(
+        "\n{} Backfill complete: {} OpenAlex works resolved, {} with abstracts, {} references_graph rows updated.",
+        "✓".green().bold(),
+        total_resolved,
+        total_with_abstract,
+        total_rows_updated
+    );
+    Ok(())
 }
 
 async fn run_references_step(

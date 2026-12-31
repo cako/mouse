@@ -2296,6 +2296,14 @@ impl MetadataEngine {
     /// Batch-hydrates bare reference stubs that carry a DOI but lack a title or authors
     /// using OpenAlex (`filter=doi:...|...`, 50 DOIs per request). Returns the number of
     /// reference rows enriched.
+    /// Batch-fetches OpenAlex metadata for a slice of DOIs (50 per request).
+    pub fn fetch_openalex_works_by_dois(
+        &self,
+        dois: &[String],
+    ) -> std::collections::HashMap<String, OpenAlexMetadata> {
+        self.openalex.fetch_works_by_dois(dois)
+    }
+
     pub fn hydrate_sparse_doi_references(&self, refs: &mut [ReferenceNode]) -> usize {
         let missing_dois: Vec<String> = refs
             .iter()

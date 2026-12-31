@@ -2945,6 +2945,79 @@ impl Database {
         Ok(published)
     }
 
+    /// Returns distinct normalized DOIs for external references (`resolved_document_id IS NULL`)
+    /// that have a DOI but are missing `abstract_text`.
+    pub fn list_external_reference_dois_missing_abstract(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT LOWER(TRIM(doi))
+             FROM references_graph
+             WHERE resolved_document_id IS NULL
+               AND doi IS NOT NULL AND TRIM(doi) != ''
+               AND (abstract_text IS NULL OR TRIM(abstract_text) = '')
+             ORDER BY LOWER(TRIM(doi))",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in rows {
+            let norm = crate::model::normalize_doi(&r?);
+            if norm.starts_with("10.") && seen.insert(norm.clone()) {
+                out.push(norm);
+                if let Some(max) = limit {
+                    if out.len() >= max {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Backfills `abstract_text` (and missing `global_citations`) on external `references_graph`
+    /// rows matching the normalized DOIs in `works`. Returns the number of rows updated.
+    pub fn update_external_references_from_openalex(
+        &self,
+        works: &std::collections::HashMap<String, crate::openalex::OpenAlexMetadata>,
+    ) -> Result<usize, DbError> {
+        if works.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE references_graph
+                 SET abstract_text = COALESCE(NULLIF(TRIM(abstract_text), ''), ?2),
+                     global_citations = COALESCE(global_citations, ?3)
+                 WHERE resolved_document_id IS NULL
+                   AND LOWER(TRIM(doi)) = ?1
+                   AND (
+                       (?2 IS NOT NULL AND (abstract_text IS NULL OR TRIM(abstract_text) = ''))
+                       OR (?3 IS NOT NULL AND global_citations IS NULL)
+                   )",
+            )?;
+            for (doi_key, meta) in works {
+                let abs = meta
+                    .abstract_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if abs.is_none() && meta.global_citations.is_none() {
+                    continue;
+                }
+                let changes = stmt.execute(params![doi_key, abs, meta.global_citations])?;
+                updated += changes;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Updates a document's `created_at` timestamp (e.g. to preserve the original "Added" date when merging records).
     pub fn set_created_at(&self, id: &str, created_at: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
