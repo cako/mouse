@@ -2257,6 +2257,7 @@ fn run_hydrate_ref_abstracts_step(
                 })
                 .count();
             let updated = database.update_external_references_from_s2(&works)?;
+            let _ = database.mark_external_reference_dois_abstract_checked(chunk);
             total_resolved += works.len();
             total_with_abstract += batch_with_abs;
             total_rows_updated += updated;
@@ -2311,6 +2312,7 @@ fn run_hydrate_ref_abstracts_step(
             })
             .count();
         let updated = database.update_external_references_from_openalex(&works)?;
+        let _ = database.mark_external_reference_dois_abstract_checked(chunk);
 
         total_resolved += works.len();
         total_with_abstract += batch_with_abs;
@@ -2375,7 +2377,22 @@ fn run_resolve_external_dois_step(
     let mut errors = 0usize;
 
     for (idx, (title, author, _year)) in candidates.iter().enumerate() {
-        match engine.search_openalex_bibliographic(title, author) {
+        let mut final_res = None;
+        for attempt in 0..3 {
+            let res = engine.search_openalex_bibliographic(title, author);
+            match &res {
+                Err(mouse_core::openalex::OpenAlexError::Status(429, _)) if attempt < 2 => {
+                    let backoff_ms = 1200u64 * (1u64 << attempt);
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    continue;
+                }
+                _ => {
+                    final_res = Some(res);
+                    break;
+                }
+            }
+        }
+        match final_res.unwrap_or_else(|| engine.search_openalex_bibliographic(title, author)) {
             Ok(Some(meta)) => {
                 matched += 1;
                 if meta
@@ -2402,6 +2419,7 @@ fn run_resolve_external_dois_step(
                 tracing::warn!("OpenAlex title search failed for \"{title}\": {e}");
             }
         }
+        std::thread::sleep(std::time::Duration::from_millis(250));
         if (idx + 1) % 25 == 0 || idx + 1 == total {
             println!(
                 "  [{}/{}] matched={} with_doi={} with_abstract={} rows_updated={} errors={}",

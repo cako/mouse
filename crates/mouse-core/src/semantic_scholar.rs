@@ -85,8 +85,12 @@ fn strip_arxiv_version(id: &str) -> &str {
 
 impl SemanticScholarClient {
     pub fn new() -> Self {
-        let api_key = crate::http_client::find_env_var(&["SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY"])
-            .or_else(crate::keyring::read_keyring_s2_key);
+        let mut api_key =
+            crate::http_client::find_env_var(&["SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY"]);
+        #[cfg(feature = "keyring")]
+        if api_key.is_none() {
+            api_key = crate::keyring::read_keyring_s2_key();
+        }
         Self::with_api_key(api_key)
     }
 

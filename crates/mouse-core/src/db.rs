@@ -334,6 +334,10 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE references_graph ADD COLUMN abstract_checked_at TEXT",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE documents ADD COLUMN processing_status TEXT",
             [],
         );
@@ -2981,6 +2985,7 @@ impl Database {
              WHERE resolved_document_id IS NULL
                AND doi IS NOT NULL AND TRIM(doi) != ''
                AND (abstract_text IS NULL OR TRIM(abstract_text) = '')
+               AND abstract_checked_at IS NULL
              ORDER BY LOWER(TRIM(doi))",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -3130,6 +3135,37 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// Marks the given normalized DOIs as checked for abstracts (`abstract_checked_at = now`)
+    /// so subsequent `--hydrate-abstracts` runs skip known misses.
+    pub fn mark_external_reference_dois_abstract_checked(
+        &self,
+        dois: &[String],
+    ) -> Result<usize, DbError> {
+        if dois.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE references_graph
+                 SET abstract_checked_at = datetime('now')
+                 WHERE resolved_document_id IS NULL
+                   AND LOWER(TRIM(doi)) = ?1
+                   AND abstract_checked_at IS NULL",
+            )?;
+            for doi in dois {
+                let norm = crate::model::normalize_doi(doi);
+                if !norm.is_empty() {
+                    updated += stmt.execute(params![norm])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Updates `doi`, `abstract_text`, and `global_citations` (only where currently empty/NULL)

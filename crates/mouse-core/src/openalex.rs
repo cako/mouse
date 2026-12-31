@@ -74,8 +74,11 @@ fn wait_for_openalex_rate_limit() {
 
 impl OpenAlexClient {
     pub fn new() -> Self {
-        let api_key = crate::http_client::find_env_var(&["OPENALEX_API_KEY"])
-            .or_else(crate::keyring::read_keyring_openalex_key);
+        let mut api_key = crate::http_client::find_env_var(&["OPENALEX_API_KEY"]);
+        #[cfg(feature = "keyring")]
+        if api_key.is_none() {
+            api_key = crate::keyring::read_keyring_openalex_key();
+        }
         Self::with_api_key(api_key)
     }
 
@@ -85,6 +88,92 @@ impl OpenAlexClient {
             Some("Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
         Self { client, api_key }
+    }
+
+    /// Fetches the list of `referenced_works` OpenAlex IDs (`W...`) for a single DOI.
+    /// Single-record lookups are free on OpenAlex.
+    pub fn fetch_referenced_work_ids(&self, doi: &str) -> Result<Vec<String>, OpenAlexError> {
+        let clean_doi = normalize_doi(doi);
+        if clean_doi.is_empty() {
+            return Err(OpenAlexError::NotFound);
+        }
+        let url = format!("https://api.openalex.org/works/https://doi.org/{clean_doi}");
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+
+        crate::run_blocking_safe(move || {
+            wait_for_openalex_rate_limit();
+            let mut req = client.get(&url).query(&[("select", "referenced_works")]);
+            if let Some(ref key) = api_key {
+                req = req.query(&[("api_key", key.as_str())]);
+            }
+            let resp = req.send()?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Err(OpenAlexError::NotFound);
+            }
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(OpenAlexError::Status(status.as_u16(), body));
+            }
+            let body: Value = resp
+                .json()
+                .map_err(|e| OpenAlexError::Json(e.to_string()))?;
+            let ids = body
+                .get("referenced_works")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .filter_map(|s| s.rsplit('/').next())
+                        .filter(|id| id.starts_with('W'))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(ids)
+        })
+    }
+
+    /// Fetches metadata for a single OpenAlex work ID (`W...` or full URL).
+    /// Single-record lookups are free on OpenAlex.
+    pub fn fetch_work_by_id(&self, openalex_id: &str) -> Result<OpenAlexMetadata, OpenAlexError> {
+        let short_id = openalex_id
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !short_id.starts_with('W') {
+            return Err(OpenAlexError::NotFound);
+        }
+        let url = format!("https://api.openalex.org/works/{short_id}");
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+
+        crate::run_blocking_safe(move || {
+            wait_for_openalex_rate_limit();
+            let mut req = client
+                .get(&url)
+                .query(&[("select", OPENALEX_SELECT_FIELDS)]);
+            if let Some(ref key) = api_key {
+                req = req.query(&[("api_key", key.as_str())]);
+            }
+            let resp = req.send()?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Err(OpenAlexError::NotFound);
+            }
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(OpenAlexError::Status(status.as_u16(), body));
+            }
+            let body: Value = resp
+                .json()
+                .map_err(|e| OpenAlexError::Json(e.to_string()))?;
+            parse_openalex_work(&body)
+        })
     }
 
     /// Fetches work metadata by DOI from the OpenAlex REST API.
