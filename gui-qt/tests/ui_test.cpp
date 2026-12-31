@@ -1315,6 +1315,75 @@ void test_ai_snippets_rendering_and_jump(QApplication& app) {
     MOUSE_CHECK(jumped.context_plain.contains(QStringLiteral("WAZ RTM")));
 }
 
+void test_workspace_tabs_movable_reorder(QApplication& /*app*/) {
+    mouse::WorkspaceTabWidget tabs;
+    tabs.resize(900, 400);
+
+    auto* lib_page = new QWidget(&tabs);
+    auto* map_page = new QWidget(&tabs);
+    tabs.set_library_page(lib_page, QStringLiteral("Library"));
+    tabs.set_map_page(map_page, QStringLiteral("Map"));
+
+    auto* page_a = new QWidget(&tabs);
+    auto* page_b = new QWidget(&tabs);
+    auto* page_c = new QWidget(&tabs);
+    tabs.add_pdf_tab(page_a, QIcon(), QStringLiteral("Paper A"));
+    tabs.add_pdf_tab(page_b, QIcon(), QStringLiteral("Paper B"));
+    tabs.add_pdf_tab(page_c, QIcon(), QStringLiteral("Paper C"));
+
+    QTabBar* pdf_bar = tabs.pdf_tab_bar();
+    MOUSE_CHECK(pdf_bar != nullptr);
+    MOUSE_CHECK(pdf_bar->isMovable());
+
+    int last_from = -1;
+    int last_to = -1;
+    QObject::connect(&tabs, &mouse::WorkspaceTabWidget::tabMoved, &tabs,
+                     [&](int from, int to) {
+                         last_from = from;
+                         last_to = to;
+                     });
+
+    // Move while pinned Map tab is active: pinned tab stays active, pages reorder.
+    tabs.setCurrentIndex(1);
+    pdf_bar->moveTab(0, 2);  // [A, B, C] -> [B, C, A]
+    MOUSE_CHECK(last_from == 2 && last_to == 4);
+    MOUSE_CHECK(tabs.currentIndex() == 1);
+    MOUSE_CHECK(tabs.currentWidget() == map_page);
+    MOUSE_CHECK(tabs.widget(2) == page_b);
+    MOUSE_CHECK(tabs.widget(3) == page_c);
+    MOUSE_CHECK(tabs.widget(4) == page_a);
+    MOUSE_CHECK(tabs.indexOf(page_a) == 4);
+
+    // Move the active tab forward.
+    tabs.setCurrentIndex(2);  // page_b
+    pdf_bar->moveTab(0, 1);   // [B, C, A] -> [C, B, A]
+    MOUSE_CHECK(last_from == 2 && last_to == 3);
+    MOUSE_CHECK(tabs.currentIndex() == 3);
+    MOUSE_CHECK(tabs.currentWidget() == page_b);
+    MOUSE_CHECK(tabs.widget(2) == page_c);
+    MOUSE_CHECK(tabs.widget(3) == page_b);
+    MOUSE_CHECK(tabs.widget(4) == page_a);
+
+    // Move another tab backwards across the active tab.
+    pdf_bar->moveTab(2, 0);  // [C, B, A] -> [A, C, B]
+    MOUSE_CHECK(last_from == 4 && last_to == 2);
+    MOUSE_CHECK(tabs.currentIndex() == 4);
+    MOUSE_CHECK(tabs.currentWidget() == page_b);
+    MOUSE_CHECK(tabs.widget(2) == page_a);
+    MOUSE_CHECK(tabs.widget(3) == page_c);
+    MOUSE_CHECK(tabs.widget(4) == page_b);
+
+    // Move another tab forward across the active tab.
+    tabs.setCurrentIndex(3);  // page_c
+    pdf_bar->moveTab(0, 2);   // [A, C, B] -> [C, B, A]
+    MOUSE_CHECK(last_from == 2 && last_to == 4);
+    MOUSE_CHECK(tabs.currentIndex() == 2);
+    MOUSE_CHECK(tabs.currentWidget() == page_c);
+    MOUSE_CHECK(tabs.widget(2) == page_c);
+    MOUSE_CHECK(tabs.widget(3) == page_b);
+    MOUSE_CHECK(tabs.widget(4) == page_a);
+}
+
 void test_workspace_tabs_with_pinned_map(QApplication& app) {
     mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_dark"), mouse::ThemeMode::Dark);
     mouse::WorkspaceTabWidget tabs;
@@ -1497,6 +1566,20 @@ void test_api_keys_dialog(QApplication& app) {
     tab_widget->setCurrentIndex(0);
     QCoreApplication::processEvents();
     MOUSE_CHECK(test_btn->text() == QStringLiteral("Test Gemini Key"));
+    // Verify Mathpix Test button enables only when both App ID and App Key have text.
+    auto* mathpix_id_edit = dlg.findChild<QLineEdit*>(QStringLiteral("mathpixAppIdInput"));
+    auto* mathpix_key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("mathpixAppKeyInput"));
+    MOUSE_CHECK(mathpix_id_edit != nullptr && mathpix_key_edit != nullptr);
+    tab_widget->setCurrentIndex(4);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(test_btn->text() == QStringLiteral("Test Mathpix Credentials"));
+    mathpix_id_edit->setText(QStringLiteral("test-id"));
+    QCoreApplication::processEvents();
+    mathpix_key_edit->setText(QStringLiteral("test-key"));
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(test_btn->isEnabled());
+    tab_widget->setCurrentIndex(0);
+    QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.width() >= 520);
     MOUSE_CHECK(save_btn->isVisible() && save_btn->width() >= save_btn->sizeHint().width());
     MOUSE_CHECK(cancel_btn->isVisible() && cancel_btn->width() >= cancel_btn->sizeHint().width());
@@ -1667,6 +1750,18 @@ void test_author_edit_roundtrip_multiword_surname(QApplication& /*app*/) {
     MOUSE_CHECK(single_reparsed[0].last_name == QStringLiteral("da Costa Filho"));
 }
 
+void test_extract_year_historical_and_modern() {
+    MOUSE_CHECK(mouse::PaperDetailsWidget::extract_year(QStringLiteral("984")) == 984);
+    MOUSE_CHECK(mouse::PaperDetailsWidget::extract_year(QStringLiteral(" 984 ")) == 984);
+    MOUSE_CHECK(mouse::PaperDetailsWidget::extract_year(QStringLiteral("984-01-01")) == 984);
+    MOUSE_CHECK(mouse::PaperDetailsWidget::extract_year(QStringLiteral("1450")) == 1450);
+    MOUSE_CHECK(mouse::PaperDetailsWidget::extract_year(QStringLiteral("2024-05-15")) == 2024);
+    MOUSE_CHECK(mouse::PaperDetailsWidget::extract_year(QStringLiteral("May 1998")) == 1998);
+    MOUSE_CHECK(!mouse::PaperDetailsWidget::extract_year(QStringLiteral("0")).has_value());
+    MOUSE_CHECK(!mouse::PaperDetailsWidget::extract_year(QStringLiteral("9999")).has_value());
+    MOUSE_CHECK(!mouse::PaperDetailsWidget::extract_year(QStringLiteral("")).has_value());
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1691,6 +1786,8 @@ int main(int argc, char* argv[]) {
     test_search_filter_popover(app);
     test_ai_snippets_rendering_and_jump(app);
     test_workspace_tabs_with_pinned_map(app);
+    test_workspace_tabs_movable_reorder(app);
+    test_extract_year_historical_and_modern();
     test_topic_map_widget_smoke(app);
     test_api_keys_dialog(app);
     test_onboarding_dialog(app);

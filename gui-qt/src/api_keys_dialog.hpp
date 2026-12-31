@@ -10,6 +10,7 @@
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QNetworkAccessManager;
 class QPushButton;
 class QTabWidget;
 class QToolButton;
@@ -19,7 +20,7 @@ namespace mouse {
 class GeminiClient;
 
 /// Modal dialog for configuring, testing, and rotating multiple API keys per service
-/// (Gemini, OpenRouter, OpenAlex, Semantic Scholar) stored in the OS keyring or `~/.mouse/.env`.
+/// (Gemini, OpenRouter, OpenAlex, Semantic Scholar, Mathpix) stored in the OS keyring or `~/.mouse/.env`.
 class ApiKeysDialog final : public QDialog {
     Q_OBJECT
 
@@ -69,6 +70,8 @@ private:
     void refresh_all_tabs();
     void refresh_tab(ServiceTabUi& tab);
     void update_tab_selection_buttons(ServiceTabUi& tab);
+    void update_test_button_state();
+    [[nodiscard]] bool tab_has_candidate(const ServiceTabUi& tab) const;
     void on_add_key_clicked(ServiceTabUi& tab);
     void on_set_active_clicked(ServiceTabUi& tab);
     void on_remove_selected_clicked(ServiceTabUi& tab);
@@ -80,9 +83,10 @@ private:
     bool allow_keyring_ = true;
     bool embedded_ = false;
     GeminiClient* client_ = nullptr;
+    QNetworkAccessManager* test_nam_ = nullptr;
     QLabel* backend_label_ = nullptr;
     QTabWidget* tabs_ = nullptr;
-    std::array<ServiceTabUi, 4> service_tabs_{};
+    std::array<ServiceTabUi, 6> service_tabs_{};
     QLabel* feedback_label_ = nullptr;
     QPushButton* test_btn_ = nullptr;
     QPushButton* clear_btn_ = nullptr;

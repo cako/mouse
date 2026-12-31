@@ -2096,6 +2096,36 @@ impl MetadataEngine {
         }
     }
 
+    /// Decompiles a PDF into Mathpix Markdown (`.mmd`) using the Mathpix OCR API v3,
+    /// storing it in `decompiled_content` (preferred over `pdftotext`, below arXiv `.tex`).
+    ///
+    /// Respects Mouse's cost-minimization guideline: skips documents that already have
+    /// free arXiv LaTeX (`.tex`) source unless `force` is `true`.
+    pub fn mathpix_decompile_pdf(
+        &self,
+        doc: &Document,
+        force: bool,
+    ) -> Result<(Document, crate::mathpix::MathpixPdfResult), crate::mathpix::MathpixError> {
+        let client = crate::mathpix::MathpixClient::from_env()?;
+        let path = doc.file_path.clone();
+        let cache_key = doc.id.clone();
+        let res = crate::http_client::run_blocking_safe(move || {
+            client.convert_pdf(&path, Some(&cache_key), force)
+        })?;
+
+        let mut updated = doc.clone();
+        updated.decompiled_content = Some(res.mmd.clone());
+        if updated.tex_content.is_none() {
+            updated.fulltext_content = Some(res.mmd.clone());
+            updated.fulltext_format = FulltextFormat::Decompiled;
+        }
+        if !updated.tags.iter().any(|t| t == "fulltext:mathpix") {
+            updated.tags.push("fulltext:mathpix".to_string());
+        }
+        let _ = self.db.upsert_document(&updated);
+        Ok((updated, res))
+    }
+
     /// Button 2 Action: Extracts metadata, identifiers (DOI/arXiv), and references from PDF text using Google Gemini LLM.
     /// If Gemini discovers a DOI or arXiv ID, it also queries CrossRef/arXiv to pull verified authoritative records.
     pub fn extract_with_llm(&self, doc: &Document) -> Result<Document, EngineError> {
@@ -2302,6 +2332,23 @@ impl MetadataEngine {
         dois: &[String],
     ) -> std::collections::HashMap<String, OpenAlexMetadata> {
         self.openalex.fetch_works_by_dois(dois)
+    }
+
+    /// Batch-fetches Semantic Scholar metadata for a slice of DOIs (up to 500 per POST).
+    pub fn fetch_s2_works_by_dois(
+        &self,
+        dois: &[String],
+    ) -> std::collections::HashMap<String, SemanticScholarMetadata> {
+        self.semantic_scholar.fetch_works_by_dois(dois)
+    }
+
+    /// Searches OpenAlex by title and first author for bibliographic resolution.
+    pub fn search_openalex_bibliographic(
+        &self,
+        title: &str,
+        author: &str,
+    ) -> Result<Option<OpenAlexMetadata>, crate::openalex::OpenAlexError> {
+        self.openalex.search_bibliographic(title, author)
     }
 
     pub fn hydrate_sparse_doi_references(&self, refs: &mut [ReferenceNode]) -> usize {

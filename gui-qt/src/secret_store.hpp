@@ -21,6 +21,8 @@ enum class ApiService {
     OpenRouter,
     OpenAlex,
     SemanticScholar,
+    MathpixAppId,
+    MathpixAppKey,
 };
 
 struct StoredApiKey {
@@ -59,6 +61,10 @@ public:
     static constexpr const char* kOpenAlexLabel = "Mouse - OpenAlex API Key";
     static constexpr const char* kSemanticScholarAccount = "semantic_scholar_api_key";
     static constexpr const char* kSemanticScholarLabel = "Mouse - Semantic Scholar API Key";
+    static constexpr const char* kMathpixAppIdAccount = "mathpix_app_id";
+    static constexpr const char* kMathpixAppIdLabel = "Mouse - Mathpix App ID";
+    static constexpr const char* kMathpixAppKeyAccount = "mathpix_app_key";
+    static constexpr const char* kMathpixAppKeyLabel = "Mouse - Mathpix App Key";
 
     /// Human-readable backend name for the current OS / session.
     [[nodiscard]] static QString backend_name();
@@ -257,6 +263,34 @@ public:
 
     /// Removes stored Semantic Scholar API key entries from both the OS keyring and `~/.mouse/.env`.
     [[nodiscard]] static std::expected<void, QString> clear_semantic_scholar_api_key(
+        bool allow_keyring = true);
+
+    /// Resolves the Mathpix App ID in order: env (`MATHPIX_APP_ID`) -> OS keyring -> `.env` files.
+    [[nodiscard]] static ResolvedSecret resolve_mathpix_app_id(
+        const std::vector<std::filesystem::path>& extra_env_files = {},
+        bool allow_keyring = true);
+
+    /// Saves the Mathpix App ID to the OS keyring (preferred) or `~/.mouse/.env` fallback.
+    [[nodiscard]] static std::expected<SecretSource, QString> save_mathpix_app_id(
+        const QString& app_id,
+        bool allow_keyring = true);
+
+    /// Removes stored Mathpix App ID entries from both the OS keyring and `~/.mouse/.env`.
+    [[nodiscard]] static std::expected<void, QString> clear_mathpix_app_id(
+        bool allow_keyring = true);
+
+    /// Resolves the Mathpix App Key in order: env (`MATHPIX_APP_KEY`) -> OS keyring -> `.env` files.
+    [[nodiscard]] static ResolvedSecret resolve_mathpix_app_key(
+        const std::vector<std::filesystem::path>& extra_env_files = {},
+        bool allow_keyring = true);
+
+    /// Saves the Mathpix App Key to the OS keyring (preferred) or `~/.mouse/.env` fallback.
+    [[nodiscard]] static std::expected<SecretSource, QString> save_mathpix_app_key(
+        const QString& app_key,
+        bool allow_keyring = true);
+
+    /// Removes stored Mathpix App Key entries from both the OS keyring and `~/.mouse/.env`.
+    [[nodiscard]] static std::expected<void, QString> clear_mathpix_app_key(
         bool allow_keyring = true);
 };
 

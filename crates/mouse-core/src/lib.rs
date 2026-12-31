@@ -13,6 +13,7 @@ pub mod isbn;
 pub mod keyring;
 pub mod llm_extractor;
 pub mod lookup;
+pub mod mathpix;
 pub mod metadata_engine;
 pub mod model;
 pub mod ocr;
@@ -64,6 +65,12 @@ pub use llm_extractor::{
 pub use lookup::{
     build_document_from_arxiv, build_document_from_doi, build_document_from_isbn,
     download_arxiv_pdf_into_library, extract_arxiv_query, find_existing_by_identifiers,
+};
+pub use mathpix::{
+    configured_monthly_page_limit, configured_rate_limit_per_min, current_mathpix_usage,
+    default_mathpix_cache_dir, default_mathpix_usage_path, find_mathpix_credentials, MathpixClient,
+    MathpixCredentials, MathpixError, MathpixPdfResult, MathpixUsage, DEFAULT_MATHPIX_BASE_URL,
+    DEFAULT_MATHPIX_MONTHLY_PAGE_LIMIT, DEFAULT_MATHPIX_RATE_LIMIT_PER_MIN,
 };
 pub use metadata_engine::{
     compute_path_hash, estimate_reference_count, extract_fulltext_detailed,

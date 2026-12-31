@@ -95,6 +95,16 @@ pub fn read_keyring_openrouter_key() -> Option<String> {
     read_keyring_key("openrouter_api_key")
 }
 
+/// Reads the Mathpix App ID from the OS keyring (`username = "mathpix_app_id"`).
+pub fn read_keyring_mathpix_app_id() -> Option<String> {
+    read_keyring_key("mathpix_app_id")
+}
+
+/// Reads the Mathpix App Key from the OS keyring (`username = "mathpix_app_key"`).
+pub fn read_keyring_mathpix_app_key() -> Option<String> {
+    read_keyring_key("mathpix_app_key")
+}
+
 #[cfg(target_os = "linux")]
 fn read_keyring_key_blocking(username: &str) -> Option<String> {
     use std::collections::HashMap;

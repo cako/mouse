@@ -1786,6 +1786,29 @@ impl Database {
         Ok(map)
     }
 
+    /// Returns a map of document_id -> max known global citation count from `references_graph`.
+    pub fn get_global_citation_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT resolved_document_id, MAX(global_citations)
+             FROM references_graph
+             WHERE resolved_document_id IS NOT NULL
+               AND global_citations IS NOT NULL
+             GROUP BY resolved_document_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for r in rows {
+            let (id, count) = r?;
+            map.insert(id, count);
+        }
+        Ok(map)
+    }
+
     /// Returns all papers in the library that cite the given document_id.
     pub fn get_citing_documents_for_doc(&self, doc_id: &str) -> Result<Vec<Document>, DbError> {
         let citing_ids = {
@@ -3016,6 +3039,127 @@ impl Database {
         }
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Backfills `abstract_text` (and missing `global_citations`) on external `references_graph`
+    /// rows from Semantic Scholar batch results. Returns the number of rows updated.
+    pub fn update_external_references_from_s2(
+        &self,
+        works: &std::collections::HashMap<String, crate::semantic_scholar::SemanticScholarMetadata>,
+    ) -> Result<usize, DbError> {
+        if works.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE references_graph
+                 SET abstract_text = COALESCE(NULLIF(TRIM(abstract_text), ''), ?2),
+                     global_citations = COALESCE(global_citations, ?3)
+                 WHERE resolved_document_id IS NULL
+                   AND LOWER(TRIM(doi)) = ?1
+                   AND (
+                       (?2 IS NOT NULL AND (abstract_text IS NULL OR TRIM(abstract_text) = ''))
+                       OR (?3 IS NOT NULL AND global_citations IS NULL)
+                   )",
+            )?;
+            for (doi_key, meta) in works {
+                let abs = meta
+                    .abstract_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if abs.is_none() && meta.global_citations.is_none() {
+                    continue;
+                }
+                updated += stmt.execute(params![doi_key, abs, meta.global_citations])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Returns distinct `(title, first_author_last_name, year)` candidates for external
+    /// references without a DOI that are strong candidates for bibliographic title search.
+    pub fn list_external_refs_missing_doi_for_search(
+        &self,
+        min_year: Option<i32>,
+        limit: Option<usize>,
+    ) -> Result<Vec<(String, String, Option<i32>)>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT title, authors_json, year
+             FROM references_graph
+             WHERE resolved_document_id IS NULL
+               AND (doi IS NULL OR TRIM(doi) = '')
+               AND title IS NOT NULL AND LENGTH(TRIM(title)) >= 20
+               AND authors_json IS NOT NULL AND TRIM(authors_json) NOT IN ('', '[]')
+               AND (?1 IS NULL OR (year IS NOT NULL AND year >= ?1))
+             ORDER BY COALESCE(year, 0) DESC, LOWER(TRIM(title))",
+        )?;
+        let rows = stmt.query_map(params![min_year], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i32>>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in rows {
+            let (title, authors_json, year) = r?;
+            let key = title.trim().to_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let first_author = serde_json::from_str::<Vec<Author>>(&authors_json)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|a| a.last_name)
+                .unwrap_or_default();
+            out.push((title.trim().to_string(), first_author, year));
+            if let Some(max) = limit {
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Updates `doi`, `abstract_text`, and `global_citations` (only where currently empty/NULL)
+    /// for external `references_graph` rows matching `title`.
+    pub fn update_external_reference_by_title(
+        &self,
+        title: &str,
+        meta: &crate::openalex::OpenAlexMetadata,
+    ) -> Result<usize, DbError> {
+        let doi = meta
+            .doi
+            .as_deref()
+            .map(crate::model::normalize_doi)
+            .filter(|d| d.starts_with("10."));
+        let abs = meta
+            .abstract_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if doi.is_none() && abs.is_none() && meta.global_citations.is_none() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let changes = conn.execute(
+            "UPDATE references_graph
+             SET doi = COALESCE(NULLIF(TRIM(doi), ''), ?2),
+                 abstract_text = COALESCE(NULLIF(TRIM(abstract_text), ''), ?3),
+                 global_citations = COALESCE(global_citations, ?4)
+             WHERE resolved_document_id IS NULL
+               AND LOWER(TRIM(title)) = LOWER(TRIM(?1))",
+            params![title, doi, abs, meta.global_citations],
+        )?;
+        Ok(changes)
     }
 
     /// Updates a document's `created_at` timestamp (e.g. to preserve the original "Added" date when merging records).

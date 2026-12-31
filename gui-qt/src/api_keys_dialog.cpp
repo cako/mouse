@@ -13,17 +13,33 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QTabWidget>
 #include <QToolButton>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <filesystem>
+#include <memory>
 
 namespace mouse {
 
 namespace {
+
+struct ReplyDeleter {
+    void operator()(QNetworkReply* reply) const noexcept {
+        if (reply != nullptr) {
+            reply->deleteLater();
+        }
+    }
+};
+using NetworkReplyPtr = std::unique_ptr<QNetworkReply, ReplyDeleter>;
 
 [[nodiscard]] QString read_mathpix_quota_summary() {
     const QString path = QDir::home().filePath(QStringLiteral(".mouse/mathpix_usage.json"));
@@ -103,8 +119,9 @@ void ApiKeysDialog::setup_ui() {
     auto* intro = new QLabel(
         QStringLiteral("Configure one or more API keys per service. If a key hits an HTTP 429 "
                        "rate limit or quota limit, Mouse automatically rotates to the next key. "
-                       "Keys are stored securely in your OS keyring (or a 0600 ~/.mouse/.env "
-                       "fallback) and can never be viewed in full again after saving."),
+                       "Keys saved here are stored securely in your OS keyring and can never be "
+                       "viewed in full again. Environment variables and ~/.mouse/.env are still "
+                       "read as fallback."),
         this);
     intro->setWordWrap(true);
     root->addWidget(intro);
@@ -213,6 +230,8 @@ void ApiKeysDialog::setup_ui() {
     id_edit->setObjectName(QStringLiteral("mathpixAppIdInput"));
     id_edit->setPlaceholderText(QStringLiteral("Paste MATHPIX_APP_ID"));
     service_tabs_[4].key_edit = id_edit;
+    connect(id_edit, &QLineEdit::textChanged, this,
+            [this](const QString&) { update_test_button_state(); });
     mathpix_form->addRow(QStringLiteral("App ID:"), id_edit);
 
     auto* key_row = new QHBoxLayout();
@@ -222,6 +241,8 @@ void ApiKeysDialog::setup_ui() {
     key_edit->setEchoMode(QLineEdit::Password);
     key_edit->setPlaceholderText(QStringLiteral("Paste MATHPIX_APP_KEY"));
     service_tabs_[5].key_edit = key_edit;
+    connect(key_edit, &QLineEdit::textChanged, this,
+            [this](const QString&) { update_test_button_state(); });
     key_row->addWidget(key_edit, 1);
 
     auto* key_vis_btn = new QToolButton(mathpix_page);
@@ -256,6 +277,7 @@ void ApiKeysDialog::setup_ui() {
         service_tabs_[5].key_edit->clear();
         refresh_tab(service_tabs_[4]);
         refresh_tab(service_tabs_[5]);
+        update_test_button_state();
         feedback_label_->setText(QStringLiteral("Cleared Mathpix App ID and App Key."));
         feedback_label_->show();
     });
@@ -283,15 +305,10 @@ void ApiKeysDialog::setup_ui() {
 
     test_btn_ = new QPushButton(QStringLiteral("Test Gemini Key"), this);
     test_btn_->setObjectName(QStringLiteral("testKeyButton"));
+    test_nam_ = new QNetworkAccessManager(this);
     connect(test_btn_, &QPushButton::clicked, this, &ApiKeysDialog::on_test_clicked);
-    connect(tabs_, &QTabWidget::currentChanged, this, [this](int idx) {
-        const bool testable = (idx == 0 || idx == 1);
-        test_btn_->setVisible(testable);
-        if (!testable || !test_btn_->isEnabled()) {
-            return;
-        }
-        test_btn_->setText(idx == 1 ? QStringLiteral("Test OpenRouter Key")
-                                    : QStringLiteral("Test Gemini Key"));
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int) {
+        update_test_button_state();
     });
 
     clear_btn_ = new QPushButton(QStringLiteral("Remove All Stored"), this);
@@ -367,10 +384,14 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     tab.list_widget = new QListWidget(page);
     tab.list_widget->setObjectName(list_obj_name);
     tab.list_widget->setSelectionMode(QAbstractItemView::SingleSelection);
-    tab.list_widget->setMinimumHeight(110);
+    tab.list_widget->setMinimumHeight(56);
+    tab.list_widget->setMaximumHeight(96);
     connect(tab.list_widget, &QListWidget::currentRowChanged, this,
-            [this, &tab](int) { update_tab_selection_buttons(tab); });
-    lay->addWidget(tab.list_widget, 1);
+            [this, &tab](int) {
+                update_tab_selection_buttons(tab);
+                update_test_button_state();
+            });
+    lay->addWidget(tab.list_widget);
 
     auto* list_actions = new QHBoxLayout();
     list_actions->setSpacing(8);
@@ -407,6 +428,8 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     tab.key_edit->setEchoMode(QLineEdit::Password);
     tab.key_edit->setClearButtonEnabled(true);
     tab.key_edit->setPlaceholderText(key_placeholder);
+    connect(tab.key_edit, &QLineEdit::textChanged, this,
+            [this](const QString&) { update_test_button_state(); });
 
     tab.visibility_btn = new QToolButton(add_frame);
     tab.visibility_btn->setObjectName(vis_obj_name);
@@ -431,6 +454,7 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     add_lay->addWidget(tab.visibility_btn);
     add_lay->addWidget(tab.add_btn);
     lay->addWidget(add_frame);
+    lay->addStretch(1);
 
     scroll->setWidget(page);
     return scroll;
@@ -464,6 +488,7 @@ void ApiKeysDialog::refresh_all_tabs() {
         any_stored = true;
     }
     clear_btn_->setEnabled(any_stored);
+    update_test_button_state();
 }
 
 void ApiKeysDialog::refresh_tab(ServiceTabUi& tab) {
@@ -654,70 +679,248 @@ void ApiKeysDialog::on_remove_selected_clicked(ServiceTabUi& tab) {
     refresh_all_tabs();
 }
 
-void ApiKeysDialog::set_testing(bool active) {
-    test_btn_->setEnabled(!active);
-    save_btn_->setEnabled(!active);
-    const int idx = (tabs_ != nullptr) ? tabs_->currentIndex() : 0;
-    const bool testable = (idx == 0 || idx == 1);
-    test_btn_->setVisible(testable);
-    if (!testable) {
+bool ApiKeysDialog::tab_has_candidate(const ServiceTabUi& tab) const {
+    if (tab.key_edit != nullptr && !tab.key_edit->text().trimmed().isEmpty()) {
+        return true;
+    }
+    if (tab.list_widget != nullptr) {
+        const int row = tab.list_widget->currentRow();
+        if (row >= 0 && static_cast<std::size_t>(row) < tab.row_values.size() &&
+            !tab.row_values[static_cast<std::size_t>(row)].isEmpty()) {
+            return true;
+        }
+    }
+    return !SecretStore::resolve_api_key(tab.service, {}, allow_keyring_).value.isEmpty();
+}
+
+void ApiKeysDialog::update_test_button_state() {
+    if (test_btn_ == nullptr || tabs_ == nullptr) {
         return;
     }
-    if (active) {
-        test_btn_->setText(QStringLiteral("Testing..."));
-    } else {
-        test_btn_->setText(idx == 1 ? QStringLiteral("Test OpenRouter Key")
-                                    : QStringLiteral("Test Gemini Key"));
+    const int idx = tabs_->currentIndex();
+    test_btn_->setVisible(true);
+    bool has_key = false;
+    switch (idx) {
+        case 1:
+            test_btn_->setText(QStringLiteral("Test OpenRouter Key"));
+            has_key = tab_has_candidate(service_tabs_[1]);
+            break;
+        case 2:
+            test_btn_->setText(QStringLiteral("Test OpenAlex Key"));
+            has_key = tab_has_candidate(service_tabs_[2]);
+            break;
+        case 3:
+            test_btn_->setText(QStringLiteral("Test Semantic Scholar Key"));
+            has_key = tab_has_candidate(service_tabs_[3]);
+            break;
+        case 4:
+            test_btn_->setText(QStringLiteral("Test Mathpix Credentials"));
+            has_key = tab_has_candidate(service_tabs_[4]) && tab_has_candidate(service_tabs_[5]);
+            break;
+        default:
+            test_btn_->setText(QStringLiteral("Test Gemini Key"));
+            has_key = tab_has_candidate(service_tabs_[0]);
+            break;
     }
+    test_btn_->setEnabled(has_key);
+}
+
+void ApiKeysDialog::set_testing(bool active) {
+    save_btn_->setEnabled(!active);
+    if (active) {
+        test_btn_->setEnabled(false);
+        test_btn_->setText(QStringLiteral("Testing..."));
+        return;
+    }
+    update_test_button_state();
 }
 
 void ApiKeysDialog::on_test_clicked() {
     const int idx = (tabs_ != nullptr) ? tabs_->currentIndex() : 0;
-    if (idx != 0 && idx != 1) {
-        return;
-    }
-    const bool test_openrouter = (idx == 1);
-    const LlmProvider provider =
-        test_openrouter ? LlmProvider::OpenRouter : LlmProvider::Gemini;
-    const ApiService service =
-        test_openrouter ? ApiService::OpenRouter : ApiService::Gemini;
-    ServiceTabUi& target_tab = service_tabs_[test_openrouter ? 1 : 0];
-    const QString provider_name =
-        test_openrouter ? QStringLiteral("OpenRouter") : QStringLiteral("Gemini");
 
-    QString candidate = target_tab.key_edit->text().trimmed();
-    if (candidate.isEmpty()) {
-        const int row = target_tab.list_widget->currentRow();
-        if (row >= 0 && static_cast<std::size_t>(row) < target_tab.row_values.size()) {
-            candidate = target_tab.row_values[static_cast<std::size_t>(row)];
+    auto resolve_tab_candidate = [this](ServiceTabUi& tab) -> QString {
+        QString val = (tab.key_edit != nullptr) ? tab.key_edit->text().trimmed() : QString{};
+        if (val.isEmpty() && tab.list_widget != nullptr) {
+            const int row = tab.list_widget->currentRow();
+            if (row >= 0 && static_cast<std::size_t>(row) < tab.row_values.size()) {
+                val = tab.row_values[static_cast<std::size_t>(row)];
+            }
         }
-    }
-    if (candidate.isEmpty()) {
-        candidate = SecretStore::resolve_api_key(service, {}, allow_keyring_).value;
-    }
-    if (candidate.isEmpty()) {
+        if (val.isEmpty()) {
+            val = SecretStore::resolve_api_key(tab.service, {}, allow_keyring_).value;
+        }
+        return val;
+    };
+
+    if (idx == 0 || idx == 1) {
+        const bool test_openrouter = (idx == 1);
+        const LlmProvider provider =
+            test_openrouter ? LlmProvider::OpenRouter : LlmProvider::Gemini;
+        ServiceTabUi& target_tab = service_tabs_[test_openrouter ? 1 : 0];
+        const QString provider_name =
+            test_openrouter ? QStringLiteral("OpenRouter") : QStringLiteral("Gemini");
+
+        const QString candidate = resolve_tab_candidate(target_tab);
+        if (candidate.isEmpty()) {
+            feedback_label_->setText(
+                QStringLiteral("Enter a %1 API key first or store one before testing.")
+                    .arg(provider_name));
+            feedback_label_->show();
+            return;
+        }
+
+        set_testing(true);
         feedback_label_->setText(
-            QStringLiteral("Enter a %1 API key first or store one before testing.")
-                .arg(provider_name));
+            QStringLiteral("Contacting %1 API with %2...")
+                .arg(provider_name, SecretStore::mask_secret(candidate)));
         feedback_label_->show();
+
+        client_->test_api_key(provider, candidate, [this](std::expected<QString, QString> res) {
+            set_testing(false);
+            feedback_label_->setText(res ? *res : res.error());
+            feedback_label_->show();
+        });
         return;
     }
 
-    set_testing(true);
-    feedback_label_->setText(
-        QStringLiteral("Contacting %1 API with %2...")
-            .arg(provider_name, SecretStore::mask_secret(candidate)));
-    feedback_label_->show();
-
-    client_->test_api_key(provider, candidate, [this](std::expected<QString, QString> res) {
-        set_testing(false);
-        if (res) {
-            feedback_label_->setText(*res);
-        } else {
-            feedback_label_->setText(res.error());
+    if (idx == 2 || idx == 3) {
+        const bool is_s2 = (idx == 3);
+        ServiceTabUi& target_tab = service_tabs_[is_s2 ? 3 : 2];
+        const QString provider_name =
+            is_s2 ? QStringLiteral("Semantic Scholar") : QStringLiteral("OpenAlex");
+        const QString candidate = resolve_tab_candidate(target_tab);
+        if (candidate.isEmpty()) {
+            feedback_label_->setText(
+                QStringLiteral("Enter a %1 API key first or store one before testing.")
+                    .arg(provider_name));
+            feedback_label_->show();
+            return;
         }
+
+        QNetworkRequest req;
+        req.setTransferTimeout(15000);
+        if (is_s2) {
+            req.setUrl(QUrl(QStringLiteral(
+                "https://api.semanticscholar.org/graph/v1/paper/search?query=test&limit=1")));
+            req.setRawHeader("x-api-key", candidate.toUtf8());
+        } else {
+            QUrl url(QStringLiteral("https://api.openalex.org/works"));
+            QUrlQuery q;
+            q.addQueryItem(QStringLiteral("per-page"), QStringLiteral("1"));
+            q.addQueryItem(QStringLiteral("api_key"), candidate);
+            url.setQuery(q);
+            req.setUrl(url);
+        }
+
+        set_testing(true);
+        feedback_label_->setText(
+            QStringLiteral("Contacting %1 API with %2...")
+                .arg(provider_name, SecretStore::mask_secret(candidate)));
         feedback_label_->show();
-    });
+
+        QPointer<ApiKeysDialog> self(this);
+        NetworkReplyPtr reply(test_nam_->get(req));
+        QNetworkReply* raw_reply = reply.get();
+        connect(raw_reply, &QNetworkReply::finished, this,
+                [self, reply = std::move(reply), provider_name]() mutable {
+                    const int status =
+                        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    const QString err_str = reply->errorString();
+                    const bool net_ok = (reply->error() == QNetworkReply::NoError);
+                    reply.reset();
+                    if (!self) {
+                        return;
+                    }
+                    self->set_testing(false);
+                    if (net_ok || status == 200) {
+                        self->feedback_label_->setText(
+                            QStringLiteral("Connected to %1 API successfully.").arg(provider_name));
+                    } else if (status == 401 || status == 403) {
+                        self->feedback_label_->setText(
+                            QStringLiteral("%1 rejected the API key (HTTP %2).")
+                                .arg(provider_name)
+                                .arg(status));
+                    } else if (status == 429) {
+                        self->feedback_label_->setText(
+                            QStringLiteral(
+                                "%1 API key is reachable but currently rate-limited (HTTP 429).")
+                                .arg(provider_name));
+                    } else {
+                        self->feedback_label_->setText(
+                            QStringLiteral("%1 test failed (HTTP %2): %3")
+                                .arg(provider_name)
+                                .arg(status)
+                                .arg(err_str));
+                    }
+                    self->feedback_label_->show();
+                });
+        return;
+    }
+
+    if (idx == 4) {
+        const QString app_id = resolve_tab_candidate(service_tabs_[4]);
+        const QString app_key = resolve_tab_candidate(service_tabs_[5]);
+        if (app_id.isEmpty() || app_key.isEmpty()) {
+            feedback_label_->setText(
+                QStringLiteral("Enter both MATHPIX_APP_ID and MATHPIX_APP_KEY before testing."));
+            feedback_label_->show();
+            return;
+        }
+
+        // Auth check against a non-existent pdf_id: HTTP 401/403 = bad creds, HTTP 404/400/200 = auth ok
+        // without consuming any page quota.
+        QString base_url = SecretStore::resolve_config_var(QStringLiteral("MATHPIX_BASE_URL"))
+                               .value_or(QStringLiteral("https://api.mathpix.com"));
+        while (base_url.endsWith(QLatin1Char('/'))) {
+            base_url.chop(1);
+        }
+        QNetworkRequest req(
+            QUrl(base_url + QStringLiteral("/v3/pdf/00000000-0000-0000-0000-000000000000")));
+        req.setTransferTimeout(15000);
+        req.setRawHeader("app_id", app_id.toUtf8());
+        req.setRawHeader("app_key", app_key.toUtf8());
+
+        set_testing(true);
+        feedback_label_->setText(
+            QStringLiteral("Verifying Mathpix credentials (%1 / %2)...")
+                .arg(SecretStore::mask_secret(app_id), SecretStore::mask_secret(app_key)));
+        feedback_label_->show();
+
+        QPointer<ApiKeysDialog> self(this);
+        NetworkReplyPtr reply(test_nam_->get(req));
+        QNetworkReply* raw_reply = reply.get();
+        connect(raw_reply, &QNetworkReply::finished, this,
+                [self, reply = std::move(reply)]() mutable {
+                    const int status =
+                        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    const QString err_str = reply->errorString();
+                    reply.reset();
+                    if (!self) {
+                        return;
+                    }
+                    self->set_testing(false);
+                    if (status == 401 || status == 403) {
+                        self->feedback_label_->setText(
+                            QStringLiteral("Mathpix rejected the App ID / App Key (HTTP %1).")
+                                .arg(status));
+                    } else if (status == 200 || status == 400 || status == 404) {
+                        self->feedback_label_->setText(
+                            QStringLiteral(
+                                "Mathpix credentials verified (no page quota consumed). %1")
+                                .arg(read_mathpix_quota_summary()));
+                    } else if (status == 429) {
+                        self->feedback_label_->setText(
+                            QStringLiteral(
+                                "Mathpix API is reachable but rate-limited (HTTP 429)."));
+                    } else {
+                        self->feedback_label_->setText(
+                            QStringLiteral("Mathpix test failed (HTTP %1): %2")
+                                .arg(status)
+                                .arg(err_str));
+                    }
+                    self->feedback_label_->show();
+                });
+    }
 }
 
 void ApiKeysDialog::on_clear_all_clicked() {
@@ -726,8 +929,12 @@ void ApiKeysDialog::on_clear_all_clicked() {
         if (auto res = SecretStore::clear_api_keys(tab.service, allow_keyring_); !res) {
             errs.append(res.error());
         }
-        tab.key_edit->clear();
-        tab.label_edit->clear();
+        if (tab.key_edit != nullptr) {
+            tab.key_edit->clear();
+        }
+        if (tab.label_edit != nullptr) {
+            tab.label_edit->clear();
+        }
     }
     if (!errs.isEmpty()) {
         feedback_label_->setText(
@@ -742,11 +949,15 @@ void ApiKeysDialog::on_clear_all_clicked() {
 
 bool ApiKeysDialog::save_pending_keys() {
     for (ServiceTabUi& tab : service_tabs_) {
+        if (tab.key_edit == nullptr) {
+            continue;
+        }
         const QString val = tab.key_edit->text().trimmed();
         if (val.isEmpty()) {
             continue;
         }
-        const QString lbl = tab.label_edit->text().trimmed();
+        const QString lbl =
+            (tab.label_edit != nullptr) ? tab.label_edit->text().trimmed() : QString{};
         const bool make_active =
             SecretStore::list_stored_keys(tab.service, nullptr, allow_keyring_).empty();
         const auto res = SecretStore::add_api_key(
@@ -759,7 +970,9 @@ bool ApiKeysDialog::save_pending_keys() {
             return false;
         }
         tab.key_edit->clear();
-        tab.label_edit->clear();
+        if (tab.label_edit != nullptr) {
+            tab.label_edit->clear();
+        }
     }
     refresh_all_tabs();
     return true;

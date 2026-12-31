@@ -888,6 +888,30 @@ struct ServiceSpec {
                  QStringLiteral("SEMANTIC_SCHOLAR_API_KEYS"), QStringLiteral("S2_API_KEY"),
                  QStringLiteral("S2_API_KEYS")},
             };
+        case ApiService::MathpixAppId:
+            return ServiceSpec{
+                ApiService::MathpixAppId,
+                SecretStore::kMathpixAppIdAccount,
+                SecretStore::kMathpixAppIdLabel,
+                "Mathpix App ID",
+                {QStringLiteral("MATHPIX_APP_ID")},
+                {},
+                QStringLiteral("MATHPIX_APP_ID"),
+                QString(),
+                {QStringLiteral("MATHPIX_APP_ID")},
+            };
+        case ApiService::MathpixAppKey:
+            return ServiceSpec{
+                ApiService::MathpixAppKey,
+                SecretStore::kMathpixAppKeyAccount,
+                SecretStore::kMathpixAppKeyLabel,
+                "Mathpix App Key",
+                {QStringLiteral("MATHPIX_APP_KEY")},
+                {},
+                QStringLiteral("MATHPIX_APP_KEY"),
+                QString(),
+                {QStringLiteral("MATHPIX_APP_KEY")},
+            };
     }
     return service_spec_for(ApiService::Gemini);
 }
@@ -1424,44 +1448,20 @@ std::expected<SecretSource, QString> SecretStore::save_api_key_pool(
     const ServiceSpec spec = service_spec_for(service);
     const int clamped_active = std::clamp(resolved_active, 0, static_cast<int>(clean.size() - 1));
 
-    if (allow_keyring && is_keyring_available()) {
-        const QString payload = serialize_keyring_pool(clean, clamped_active);
-        const auto kr_res = set_keyring_secret(
-            QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account),
-            QString::fromLatin1(spec.keyring_label), payload);
-        if (kr_res) {
-            for (const QString& kname : spec.cleanup_dotenv_keys) {
-                (void)upsert_dotenv_key(default_dotenv_path(), kname, std::nullopt);
-            }
-            return SecretSource::OsKeyring;
-        }
+    if (!allow_keyring || !is_keyring_available()) {
+        return std::unexpected(
+            QStringLiteral("OS keyring is unavailable. Set API keys via environment variables or "
+                           "~/.mouse/.env (read-only fallback)."));
     }
 
-    const std::filesystem::path env_path = default_dotenv_path();
-    const QString active_val = clean[static_cast<std::size_t>(clamped_active)].value;
-    auto primary_res = upsert_dotenv_key(env_path, spec.primary_dotenv_key, active_val);
-    if (!primary_res) {
-        return std::unexpected(primary_res.error());
+    const QString payload = serialize_keyring_pool(clean, clamped_active);
+    const auto kr_res = set_keyring_secret(
+        QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account),
+        QString::fromLatin1(spec.keyring_label), payload);
+    if (!kr_res) {
+        return std::unexpected(kr_res.error());
     }
-
-    if (clean.size() > 1) {
-        QStringList all_vals;
-        all_vals.append(active_val);
-        for (std::size_t i = 0; i < clean.size(); ++i) {
-            if (static_cast<int>(i) != clamped_active) {
-                all_vals.append(clean[i].value);
-            }
-        }
-        auto list_res = upsert_dotenv_key(
-            env_path, spec.list_dotenv_key, all_vals.join(QLatin1Char(',')));
-        if (!list_res) {
-            return std::unexpected(list_res.error());
-        }
-    } else {
-        (void)upsert_dotenv_key(env_path, spec.list_dotenv_key, std::nullopt);
-    }
-
-    return SecretSource::DotEnvFile;
+    return SecretSource::OsKeyring;
 }
 
 std::expected<SecretSource, QString> SecretStore::add_api_key(ApiService service,
@@ -1559,12 +1559,6 @@ std::expected<void, QString> SecretStore::clear_api_keys(ApiService service, boo
                 QString::fromLatin1(kServiceName), QString::fromLatin1(spec.account));
             !kr_res) {
             first_err = kr_res.error();
-        }
-    }
-    for (const QString& kname : spec.cleanup_dotenv_keys) {
-        if (auto env_res = upsert_dotenv_key(default_dotenv_path(), kname, std::nullopt);
-            !env_res && first_err.isEmpty()) {
-            first_err = env_res.error();
         }
     }
     clear_rate_limits(service);
@@ -1719,6 +1713,36 @@ std::expected<SecretSource, QString> SecretStore::save_semantic_scholar_api_key(
 
 std::expected<void, QString> SecretStore::clear_semantic_scholar_api_key(bool allow_keyring) {
     return clear_api_keys(ApiService::SemanticScholar, allow_keyring);
+}
+
+ResolvedSecret SecretStore::resolve_mathpix_app_id(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    return resolve_api_key(ApiService::MathpixAppId, extra_env_files, allow_keyring);
+}
+
+std::expected<SecretSource, QString> SecretStore::save_mathpix_app_id(const QString& app_id,
+                                                                      bool allow_keyring) {
+    return add_api_key(ApiService::MathpixAppId, app_id, {}, true, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::clear_mathpix_app_id(bool allow_keyring) {
+    return clear_api_keys(ApiService::MathpixAppId, allow_keyring);
+}
+
+ResolvedSecret SecretStore::resolve_mathpix_app_key(
+    const std::vector<std::filesystem::path>& extra_env_files,
+    bool allow_keyring) {
+    return resolve_api_key(ApiService::MathpixAppKey, extra_env_files, allow_keyring);
+}
+
+std::expected<SecretSource, QString> SecretStore::save_mathpix_app_key(const QString& app_key,
+                                                                       bool allow_keyring) {
+    return add_api_key(ApiService::MathpixAppKey, app_key, {}, true, allow_keyring);
+}
+
+std::expected<void, QString> SecretStore::clear_mathpix_app_key(bool allow_keyring) {
+    return clear_api_keys(ApiService::MathpixAppKey, allow_keyring);
 }
 
 }  // namespace mouse

@@ -115,6 +115,18 @@ enum Commands {
         #[arg(long)]
         hydrate_abstracts: bool,
 
+        /// With `--hydrate-abstracts`, use Semantic Scholar `/paper/batch` (500 DOIs/POST) instead of OpenAlex
+        #[arg(long)]
+        s2_only: bool,
+
+        /// Resumable OpenAlex `title.search` pass to resolve missing DOIs (and abstracts) on external references
+        #[arg(long)]
+        resolve_dois: bool,
+
+        /// Minimum publication year filter for `--resolve-dois`
+        #[arg(long)]
+        min_year: Option<i32>,
+
         /// Include books and presentations in batch sweeps (skipped by default)
         #[arg(long)]
         include_books: bool,
@@ -155,7 +167,7 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Extract fulltext content (local pdftotext/djvutxt and/or arXiv .tex source)
+    /// Extract fulltext content (local pdftotext/djvutxt, arXiv .tex source, and/or Mathpix OCR)
     Fulltext {
         /// Run only local fulltext extraction (pdftotext / djvutxt)
         #[arg(long)]
@@ -164,6 +176,22 @@ enum Commands {
         /// Run only arXiv LaTeX (.tex) source download & replacement
         #[arg(long)]
         arxiv: bool,
+
+        /// Run Mathpix OCR API v3 (.mmd decompilation) for non-arXiv journal/conference PDFs, prioritized by citations
+        #[arg(long)]
+        mathpix: bool,
+
+        /// Preview Mathpix backfill queue and estimated page counts without uploading
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Maximum Mathpix pages to spend in this run (in addition to monthly quota)
+        #[arg(long)]
+        max_pages: Option<u64>,
+
+        /// Include non-journal/conference PDFs (books, theses, reports) in Mathpix backfill
+        #[arg(long)]
+        include_all: bool,
 
         /// Force re-extraction even if fulltext already exists
         #[arg(short, long)]
@@ -813,6 +841,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             under_extracted,
             arxiv_only,
             hydrate_abstracts,
+            s2_only,
+            resolve_dois,
+            min_year,
             include_books,
             retry_no_refs,
             dry_run,
@@ -822,7 +853,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
             if hydrate_abstracts {
-                run_hydrate_ref_abstracts_step(&database, &engine, limit, dry_run)?;
+                run_hydrate_ref_abstracts_step(&database, &engine, limit, dry_run, s2_only)?;
+            } else if resolve_dois {
+                run_resolve_external_dois_step(&database, &engine, min_year, limit, dry_run)?;
             } else {
                 run_references_step(
                     &database,
@@ -858,19 +891,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Fulltext {
             local,
             arxiv,
+            mathpix,
+            dry_run,
+            max_pages,
+            include_all,
             force,
             limit,
             db,
         } => {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
-            let run_local = local || !arxiv;
-            let run_arxiv = arxiv || !local;
+            let any_selected = local || arxiv || mathpix;
+            let run_local = local || !any_selected;
+            let run_arxiv = arxiv || !any_selected;
             if run_local {
                 run_local_fulltext_step(&database, &engine, force, limit).await?;
             }
             if run_arxiv {
                 run_arxiv_fulltext_step(&database, &engine, force, limit).await?;
+            }
+            if mathpix {
+                run_mathpix_fulltext_step(
+                    &database,
+                    &engine,
+                    force,
+                    limit,
+                    dry_run,
+                    max_pages,
+                    include_all,
+                )
+                .await?;
             }
         }
 
@@ -2164,12 +2214,67 @@ fn run_hydrate_ref_abstracts_step(
     engine: &MetadataEngine,
     limit: Option<usize>,
     dry_run: bool,
+    s2_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dois = database.list_external_reference_dois_missing_abstract(limit)?;
     if dois.is_empty() {
         println!(
             "{} No external DOI references are missing abstracts.",
             "✓".green().bold()
+        );
+        return Ok(());
+    }
+
+    if s2_only {
+        const S2_BATCH_SIZE: usize = 500;
+        let total_batches = dois.len().div_ceil(S2_BATCH_SIZE);
+        println!(
+            "{} Found {} distinct external DOI(s) missing abstracts ({} Semantic Scholar batch POST(s)).",
+            "→".cyan().bold(),
+            dois.len(),
+            total_batches
+        );
+        if dry_run {
+            println!(
+                "{} Dry run — no API calls or database updates made.",
+                "ℹ".cyan()
+            );
+            return Ok(());
+        }
+
+        let mut total_resolved = 0usize;
+        let mut total_with_abstract = 0usize;
+        let mut total_rows_updated = 0usize;
+        for (idx, chunk) in dois.chunks(S2_BATCH_SIZE).enumerate() {
+            let works = engine.fetch_s2_works_by_dois(chunk);
+            let batch_with_abs = works
+                .values()
+                .filter(|m| {
+                    m.abstract_text
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                })
+                .count();
+            let updated = database.update_external_references_from_s2(&works)?;
+            total_resolved += works.len();
+            total_with_abstract += batch_with_abs;
+            total_rows_updated += updated;
+            println!(
+                "  [S2 {}/{}] resolved={} with_abstract={} rows_updated={}",
+                idx + 1,
+                total_batches,
+                total_resolved,
+                total_with_abstract,
+                total_rows_updated
+            );
+        }
+        println!(
+            "\n{} S2 backfill complete: {} works resolved, {} with abstracts, {} references_graph rows updated.",
+            "✓".green().bold(),
+            total_resolved,
+            total_with_abstract,
+            total_rows_updated
         );
         return Ok(());
     }
@@ -2229,6 +2334,97 @@ fn run_hydrate_ref_abstracts_step(
         total_resolved,
         total_with_abstract,
         total_rows_updated
+    );
+    Ok(())
+}
+
+fn run_resolve_external_dois_step(
+    database: &Database,
+    engine: &MetadataEngine,
+    min_year: Option<i32>,
+    limit: Option<usize>,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = database.list_external_refs_missing_doi_for_search(min_year, limit)?;
+    if candidates.is_empty() {
+        println!(
+            "{} No external references without DOIs matched the search criteria.",
+            "✓".green().bold()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "{} Found {} distinct external title(s) missing DOIs for OpenAlex title search.",
+        "→".cyan().bold(),
+        candidates.len()
+    );
+    if dry_run {
+        println!(
+            "{} Dry run — no API calls or database updates made.",
+            "ℹ".cyan()
+        );
+        return Ok(());
+    }
+
+    let total = candidates.len();
+    let mut matched = 0usize;
+    let mut with_doi = 0usize;
+    let mut with_abs = 0usize;
+    let mut rows_updated = 0usize;
+    let mut errors = 0usize;
+
+    for (idx, (title, author, _year)) in candidates.iter().enumerate() {
+        match engine.search_openalex_bibliographic(title, author) {
+            Ok(Some(meta)) => {
+                matched += 1;
+                if meta
+                    .doi
+                    .as_deref()
+                    .map(|d| !d.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    with_doi += 1;
+                }
+                if meta
+                    .abstract_text
+                    .as_deref()
+                    .map(|a| !a.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    with_abs += 1;
+                }
+                rows_updated += database.update_external_reference_by_title(title, &meta)?;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                errors += 1;
+                tracing::warn!("OpenAlex title search failed for \"{title}\": {e}");
+            }
+        }
+        if (idx + 1) % 25 == 0 || idx + 1 == total {
+            println!(
+                "  [{}/{}] matched={} with_doi={} with_abstract={} rows_updated={} errors={}",
+                idx + 1,
+                total,
+                matched,
+                with_doi,
+                with_abs,
+                rows_updated,
+                errors
+            );
+        }
+    }
+
+    println!(
+        "\n{} Title-search DOI resolution complete: {}/{} matched, {} DOIs, {} abstracts, {} rows updated ({} errors).",
+        "✓".green().bold(),
+        matched,
+        total,
+        with_doi,
+        with_abs,
+        rows_updated,
+        errors
     );
     Ok(())
 }
@@ -2747,6 +2943,223 @@ async fn run_arxiv_fulltext_step(
     Ok(())
 }
 
+async fn run_mathpix_fulltext_step(
+    database: &Database,
+    engine: &Arc<MetadataEngine>,
+    force: bool,
+    limit: Option<usize>,
+    dry_run: bool,
+    max_pages: Option<u64>,
+    include_all: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "\n{} Step: Mathpix OCR Fulltext (.mmd decompilation, citation-prioritized)",
+        "∑".cyan()
+    );
+
+    if !dry_run && mouse_core::find_mathpix_credentials().is_none() {
+        return Err(
+            "Missing Mathpix credentials. Set MATHPIX_APP_ID and MATHPIX_APP_KEY in environment, OS keyring, or ~/.mouse/.env."
+                .into(),
+        );
+    }
+
+    let usage = mouse_core::current_mathpix_usage();
+    println!(
+        "  • Monthly quota ({}): {} / {} pages used ({} remaining)",
+        usage.month,
+        usage.pages_used.to_string().cyan(),
+        usage.page_limit,
+        usage.remaining_pages().to_string().green()
+    );
+
+    let in_lib_cites = database.get_citation_in_degrees().unwrap_or_default();
+    let global_cites = database.get_global_citation_counts().unwrap_or_default();
+
+    let all = database.get_all_documents().unwrap_or_default();
+    let mut ranked: Vec<(usize, i64, bool, i32, Document)> = all
+        .into_iter()
+        .filter(|d| {
+            if !mouse_core::is_pdf_path(&d.file_path) {
+                return false;
+            }
+            if !force && (d.tex_content.is_some() || d.decompiled_content.is_some()) {
+                return false;
+            }
+            if !force && d.is_tagged_corrupted() {
+                return false;
+            }
+            if !include_all {
+                if d.arxiv_id.is_some() {
+                    return false;
+                }
+                if !matches!(
+                    d.document_type,
+                    DocumentType::JournalArticle | DocumentType::ConferenceProceedings
+                ) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|d| {
+            let lib_c = *in_lib_cites.get(&d.id).unwrap_or(&0);
+            let glob_c = *global_cites.get(&d.id).unwrap_or(&0);
+            let no_text = !d.has_fulltext();
+            let year = d.year.unwrap_or(0);
+            (lib_c, glob_c, no_text, year, d)
+        })
+        .collect();
+
+    // Sort: most in-library citations -> most global citations -> missing text -> newest year.
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+
+    if let Some(lim) = limit {
+        ranked.truncate(lim);
+    }
+
+    let total = ranked.len();
+    if total == 0 {
+        println!(
+            "{}",
+            "✓ No eligible PDF documents pending Mathpix OCR.".green()
+        );
+        return Ok(());
+    }
+
+    if dry_run {
+        println!(
+            "Dry run: {} eligible {} (ordered by citations):",
+            total.to_string().cyan().bold(),
+            if include_all {
+                "PDFs"
+            } else {
+                "non-arXiv journal/conference PDFs"
+            }
+        );
+        let mut total_pages_est = 0u64;
+        for (idx, (lib_c, glob_c, no_text, _year, doc)) in ranked.iter().enumerate() {
+            let pages = mouse_core::mathpix::estimate_pdf_pages(&doc.file_path);
+            total_pages_est += pages;
+            if idx < 25 {
+                let flag = if *no_text { " [no-text]" } else { "" };
+                println!(
+                    "  {:>3}. [lib:{:>2} glob:{:>5}] {:>4}p  {}{}",
+                    idx + 1,
+                    lib_c,
+                    glob_c,
+                    pages,
+                    doc.title,
+                    flag.yellow()
+                );
+            }
+        }
+        if total > 25 {
+            println!("  ... and {} more", total - 25);
+        }
+        println!(
+            "  • Estimated total pages: {} (remaining this month: {})",
+            total_pages_est.to_string().cyan().bold(),
+            usage.remaining_pages().to_string().green()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "Decompiling {} {} with Mathpix (most-cited first)...",
+        total.to_string().cyan().bold(),
+        if include_all {
+            "PDFs"
+        } else {
+            "non-arXiv journal/conference PDFs"
+        }
+    );
+    let start = Instant::now();
+    let pb = ProgressBar::new(total as u64);
+    pb.set_style(progress_bar_style());
+
+    let mut ok_count = 0usize;
+    let mut cached_count = 0usize;
+    let mut fail_count = 0usize;
+    let mut pages_consumed = 0u64;
+
+    for (_lib_c, _glob_c, _no_text, _year, doc) in ranked {
+        if let Some(cap) = max_pages {
+            let est = mouse_core::mathpix::estimate_pdf_pages(&doc.file_path);
+            if pages_consumed.saturating_add(est) > cap {
+                pb.println(format!(
+                    "  {} Stopped: --max-pages cap ({cap}) reached ({pages_consumed} used, next doc ~{est} pages).",
+                    "⚠".yellow()
+                ));
+                break;
+            }
+        }
+
+        pb.set_message(doc.title.clone());
+        match engine.mathpix_decompile_pdf(&doc, force) {
+            Ok((_, res)) => {
+                ok_count += 1;
+                if res.cached {
+                    cached_count += 1;
+                } else {
+                    pages_consumed += res.num_pages;
+                }
+            }
+            Err(mouse_core::MathpixError::MonthlyQuotaExceeded {
+                month,
+                used,
+                limit,
+                needed,
+            }) => {
+                pb.println(format!(
+                    "  {} Stopped: Mathpix monthly quota exceeded for {month} ({used}/{limit} used, next doc needs {needed} pages).",
+                    "⚠".yellow()
+                ));
+                break;
+            }
+            Err(e) => {
+                fail_count += 1;
+                pb.println(format!("  {} {}: {}", "⚠".yellow(), doc.file_name, e));
+            }
+        }
+        pb.inc(1);
+    }
+
+    pb.finish_with_message("Mathpix OCR completed");
+    let updated_usage = mouse_core::current_mathpix_usage();
+    println!(
+        "{} Mathpix OCR Finished in {:.2}s:",
+        "✓".green().bold(),
+        start.elapsed().as_secs_f64()
+    );
+    println!(
+        "  • Decompiled (.mmd):   {} ({} cached, {} pages billed this run)",
+        ok_count.to_string().green().bold(),
+        cached_count,
+        pages_consumed
+    );
+    println!(
+        "  • Monthly quota ({}): {} / {} pages used ({} remaining)",
+        updated_usage.month,
+        updated_usage.pages_used,
+        updated_usage.page_limit,
+        updated_usage.remaining_pages()
+    );
+    if fail_count > 0 {
+        println!(
+            "  • Failures:            {}",
+            fail_count.to_string().yellow()
+        );
+    }
+
+    Ok(())
+}
+
 async fn run_embed_step(
     database: &Database,
     engine: &Arc<MetadataEngine>,
@@ -3016,6 +3429,17 @@ fn print_status(database: &Database) -> Result<(), Box<dyn std::error::Error>> {
         stats.total_chunks,
         stats.embedding_model
     );
+    if mouse_core::find_mathpix_credentials().is_some() {
+        let usage = mouse_core::current_mathpix_usage();
+        println!(
+            "  • {} {} / {} pages used in {} ({} rpm limit)",
+            "Mathpix OCR Quota:    ".cyan(),
+            usage.pages_used,
+            usage.page_limit,
+            usage.month,
+            mouse_core::configured_rate_limit_per_min()
+        );
+    }
     println!(
         "\n{}",
         "══════════════════════════════════════════════════════════".cyan()
