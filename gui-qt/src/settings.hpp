@@ -64,6 +64,28 @@ struct WindowGeometry {
     QString screen_name;
 };
 
+struct LibraryViewState {
+    QString selected_doc_id;
+    std::optional<int> scroll_y;
+    std::optional<int> scroll_x;
+    std::optional<int> sort_column;
+    bool sort_ascending = false;
+    QString search_query;
+    bool unresolved_filter = false;
+    bool unembedded_filter = false;
+    int inspector_tab_index = 0;
+};
+
+struct TopicMapViewState {
+    std::optional<double> zoom;
+    std::optional<double> pan_x;
+    std::optional<double> pan_y;
+    std::optional<int> active_group_filter;
+    bool multi_group_only = false;
+    bool show_regions = true;
+    QString selected_doc_id;
+};
+
 struct AppSettings {
     static constexpr int kMinZoomLevel = -5;
     static constexpr int kMaxZoomLevel = 16;
@@ -93,6 +115,8 @@ struct AppSettings {
     std::vector<int> right_splitter;
     QByteArray library_dock_state;
     QByteArray topic_map_dock_state;
+    LibraryViewState library_state;
+    TopicMapViewState topic_map_state;
     std::unordered_map<std::string, PdfReadingState> pdf_positions;
     std::vector<SavedPdfTab> open_pdf_tabs;
     int active_tab_index = 0;

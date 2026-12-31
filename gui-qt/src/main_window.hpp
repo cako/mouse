@@ -95,7 +95,6 @@ private slots:
     void add_by_identifier_dialog();
     void sync_inbox();
     void attach_or_relocate_file_for_row(int row, bool relocate_mode);
-    void rename_file_from_metadata_for_row(int row);
     QString rename_document_to_canonical(const QString& doc_id,
                                          bool only_if_managed,
                                          bool show_dialogs);
@@ -188,6 +187,7 @@ private:
                                  const QString& context_hint = {});
     void open_paper_by_id_external(const QString& doc_id);
     void select_paper_by_id(const QString& doc_id);
+    void show_on_topic_map(const QString& doc_id);
     void record_paper_navigation(const QString& doc_id);
     void navigate_paper_history(int delta);
     void navigate_paper_back();
@@ -258,6 +258,8 @@ private:
     QString last_inspected_key_;
     QString preserve_selection_id_;
     int preserve_scroll_value_ = -1;
+    std::optional<int> pending_initial_scroll_y_;
+    bool initial_scroll_restore_scheduled_ = false;
     std::vector<QString> paper_nav_history_;
     int paper_nav_index_ = -1;
     bool suppress_paper_nav_record_ = false;

@@ -261,6 +261,17 @@ void TopicMapCanvas::fit_to_view() {
     update();
 }
 
+void TopicMapCanvas::set_view_state(double zoom, double pan_x, double pan_y) {
+    if (!std::isfinite(zoom) || zoom <= 0.0 || !std::isfinite(pan_x) || !std::isfinite(pan_y)) {
+        return;
+    }
+    zoom_ = std::clamp(zoom, 0.01, 50.0);
+    pan_.setX(pan_x);
+    pan_.setY(pan_y);
+    has_fitted_ = true;
+    update();
+}
+
 void TopicMapCanvas::apply_theme() {
     region_dirty_ = true;
     update();
@@ -2112,8 +2123,18 @@ void TopicMapTab::apply_computed_data(TopicMapData map_data, double elapsed_ms, 
     }
 
     canvas_->set_active_group_filter(active_group_filter_);
+    if (!selected_doc_id_.isEmpty()) {
+        canvas_->set_selected_doc_id(selected_doc_id_);
+    }
     canvas_->set_data(current_data_);
-    if (fit_view) {
+    if (pending_restored_camera_.has_value() && pending_restored_camera_->zoom.has_value() &&
+        pending_restored_camera_->pan_x.has_value() &&
+        pending_restored_camera_->pan_y.has_value()) {
+        canvas_->set_view_state(*pending_restored_camera_->zoom,
+                                *pending_restored_camera_->pan_x,
+                                *pending_restored_camera_->pan_y);
+        pending_restored_camera_.reset();
+    } else if (fit_view) {
         canvas_->fit_to_view();
     }
 
@@ -2275,6 +2296,60 @@ bool TopicMapTab::restore_dock_state(const QByteArray& state) {
         return false;
     }
     return dock_host_->restoreState(state);
+}
+
+TopicMapViewState TopicMapTab::save_view_state() const {
+    TopicMapViewState st;
+    if (canvas_ != nullptr && (canvas_->has_fitted() || pending_restored_camera_.has_value())) {
+        if (pending_restored_camera_.has_value() && pending_restored_camera_->zoom.has_value() &&
+            pending_restored_camera_->pan_x.has_value() &&
+            pending_restored_camera_->pan_y.has_value()) {
+            st.zoom = pending_restored_camera_->zoom;
+            st.pan_x = pending_restored_camera_->pan_x;
+            st.pan_y = pending_restored_camera_->pan_y;
+        } else {
+            st.zoom = canvas_->zoom();
+            st.pan_x = canvas_->pan().x();
+            st.pan_y = canvas_->pan().y();
+        }
+    }
+    if (active_group_filter_ >= 0) {
+        st.active_group_filter = active_group_filter_;
+    }
+    if (multi_group_btn_ != nullptr) {
+        st.multi_group_only = multi_group_btn_->isChecked();
+    }
+    if (regions_btn_ != nullptr) {
+        st.show_regions = regions_btn_->isChecked();
+    }
+    st.selected_doc_id = selected_doc_id_;
+    return st;
+}
+
+void TopicMapTab::restore_view_state(const TopicMapViewState& state) {
+    active_group_filter_ = state.active_group_filter.value_or(-1);
+    selected_doc_id_ = state.selected_doc_id;
+    if (multi_group_btn_ != nullptr) {
+        const QSignalBlocker blocker(multi_group_btn_);
+        multi_group_btn_->setChecked(state.multi_group_only);
+    }
+    if (regions_btn_ != nullptr) {
+        const QSignalBlocker blocker(regions_btn_);
+        regions_btn_->setChecked(state.show_regions);
+    }
+    if (canvas_ != nullptr) {
+        canvas_->set_multi_group_only(state.multi_group_only);
+        canvas_->set_show_regions(state.show_regions);
+        canvas_->set_active_group_filter(active_group_filter_);
+        if (!selected_doc_id_.isEmpty()) {
+            canvas_->set_selected_doc_id(selected_doc_id_);
+        }
+    }
+    if (state.zoom.has_value() && state.pan_x.has_value() && state.pan_y.has_value()) {
+        pending_restored_camera_ = state;
+    } else {
+        pending_restored_camera_.reset();
+    }
 }
 
 }  // namespace mouse

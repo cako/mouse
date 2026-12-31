@@ -468,6 +468,20 @@ struct SynthCandidateRef {
     return title.left(77) + QStringLiteral("...");
 }
 
+[[nodiscard]] QString format_author_year_for_banner(const Paper& paper) {
+    const QString authors = paper.authors.trimmed();
+    const bool has_year = paper.year.has_value() && *paper.year > 0;
+    if (!authors.isEmpty()) {
+        const QString base = truncate_for_banner(authors);
+        return has_year ? QStringLiteral("%1 (%2)").arg(base).arg(*paper.year) : base;
+    }
+    const QString title = truncate_for_banner(paper.title.trimmed());
+    if (!title.isEmpty()) {
+        return has_year ? QStringLiteral("%1 (%2)").arg(title).arg(*paper.year) : title;
+    }
+    return has_year ? QString::number(*paper.year) : paper.id;
+}
+
 [[nodiscard]] QString format_tab_title(const QString& title) {
     const QString clean = title.simplified();
     return clean.isEmpty() ? QStringLiteral("PDF") : clean;
@@ -1079,6 +1093,8 @@ void MainWindow::setup_ui() {
     });
 
     connect(workspace_tabs_, &WorkspaceTabWidget::tabCloseRequested, this, &MainWindow::close_tab);
+    connect(workspace_tabs_, &WorkspaceTabWidget::tabMoved, this,
+            [this](int /*from*/, int /*to*/) { schedule_layout_save(); });
     if (QTabBar* pdf_bar = workspace_tabs_->pdf_tab_bar()) {
         pdf_bar->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(pdf_bar, &QTabBar::customContextMenuRequested, this, [this, pdf_bar](const QPoint& pos) {
@@ -1116,13 +1132,7 @@ void MainWindow::setup_ui() {
                 workspace_tabs_->setCurrentIndex(0);
                 select_paper_by_id(base_id);
             } else if (chosen == show_map_act) {
-                if (map_tab_ != nullptr) {
-                    const int map_idx = workspace_tabs_->indexOf(map_tab_);
-                    if (map_idx >= 0) {
-                        workspace_tabs_->setCurrentIndex(map_idx);
-                    }
-                    map_tab_->select_doc_id(base_id);
-                }
+                show_on_topic_map(base_id);
             } else if (chosen == close_act) {
                 if (!pdf_tab.isNull()) {
                     const int cur_idx = workspace_tabs_->indexOf(pdf_tab.data());
@@ -1144,6 +1154,27 @@ void MainWindow::setup_ui() {
     connect(workspace_tabs_, &WorkspaceTabWidget::currentChanged, this, [this](int idx) {
         if (map_tab_ != nullptr && workspace_tabs_->widget(idx) == map_tab_) {
             map_tab_->ensure_loaded();
+        } else if (library_page_ != nullptr && workspace_tabs_->widget(idx) == library_page_ &&
+                   pending_initial_scroll_y_.has_value() && !initial_scroll_restore_scheduled_) {
+            initial_scroll_restore_scheduled_ = true;
+            QTimer::singleShot(0, this, [this]() {
+                initial_scroll_restore_scheduled_ = false;
+                if (!pending_initial_scroll_y_.has_value() || table_view_ == nullptr ||
+                    !table_view_->isVisible()) {
+                    return;
+                }
+                const int target_y = *pending_initial_scroll_y_;
+                pending_initial_scroll_y_.reset();
+                if (QScrollBar* vbar = table_view_->verticalScrollBar();
+                    vbar != nullptr && model_ != nullptr && model_->rowCount() > 0) {
+                    vbar->setValue(std::clamp(target_y, vbar->minimum(), vbar->maximum()));
+                }
+                if (QScrollBar* hbar = table_view_->horizontalScrollBar();
+                    hbar != nullptr && settings_.library_state.scroll_x.has_value()) {
+                    hbar->setValue(std::clamp(*settings_.library_state.scroll_x,
+                                              hbar->minimum(), hbar->maximum()));
+                }
+            });
         }
         schedule_layout_save();
     });
@@ -1183,6 +1214,34 @@ void MainWindow::setup_ui() {
                     schedule_layout_save();
                 }
             });
+    connect(header, &QHeaderView::sortIndicatorChanged, this,
+            [this](int, Qt::SortOrder) { schedule_layout_save(); });
+    if (QScrollBar* vbar = table_view_->verticalScrollBar()) {
+        connect(vbar, &QScrollBar::valueChanged, this,
+                [this](int) {
+                    if (!restoring_layout_ && !pending_initial_scroll_y_.has_value()) {
+                        schedule_layout_save();
+                    }
+                });
+    }
+    if (QScrollBar* hbar = table_view_->horizontalScrollBar()) {
+        connect(hbar, &QScrollBar::valueChanged, this,
+                [this](int) {
+                    if (!restoring_layout_ && !pending_initial_scroll_y_.has_value()) {
+                        schedule_layout_save();
+                    }
+                });
+    }
+    if (inspector_tabs_ != nullptr) {
+        connect(inspector_tabs_, &QTabWidget::currentChanged, this,
+                [this](int) { schedule_layout_save(); });
+    }
+    if (QItemSelectionModel* sel_model = table_view_->selectionModel()) {
+        connect(sel_model, &QItemSelectionModel::selectionChanged, this,
+                [this](const QItemSelection&, const QItemSelection&) {
+                    schedule_layout_save();
+                });
+    }
     connect(inspector_dock_, &QDockWidget::dockLocationChanged, this,
             [this](Qt::DockWidgetArea) { schedule_layout_save(); });
     connect(inspector_dock_, &QDockWidget::topLevelChanged, this,
@@ -1364,7 +1423,10 @@ void MainWindow::setup_ui() {
     connect(table_view_, &QTableView::customContextMenuRequested, this,
             &MainWindow::show_context_menu);
     connect(header, &QHeaderView::sectionClicked, this,
-            [header](int) { header->setSortIndicatorShown(true); });
+            [this, header](int) {
+                header->setSortIndicatorShown(true);
+                schedule_layout_save();
+            });
 
     search_edit_->setFocus();
 }
@@ -1722,6 +1784,22 @@ void MainWindow::showEvent(QShowEvent* event) {
         apply_windows_frameless_style();
     }
 #endif
+    if (pending_initial_scroll_y_.has_value() && !initial_scroll_restore_scheduled_) {
+        initial_scroll_restore_scheduled_ = true;
+        QTimer::singleShot(0, this, [this]() {
+            initial_scroll_restore_scheduled_ = false;
+            if (!pending_initial_scroll_y_.has_value() || table_view_ == nullptr ||
+                !table_view_->isVisible()) {
+                return;
+            }
+            const int target_y = *pending_initial_scroll_y_;
+            pending_initial_scroll_y_.reset();
+            if (QScrollBar* vbar = table_view_->verticalScrollBar();
+                vbar != nullptr && model_ != nullptr && model_->rowCount() > 0) {
+                vbar->setValue(std::clamp(target_y, vbar->minimum(), vbar->maximum()));
+            }
+        });
+    }
 }
 
 #ifdef Q_OS_WIN
@@ -2387,6 +2465,45 @@ void MainWindow::restore_layout() {
     if (map_tab_ != nullptr && !settings_.topic_map_dock_state.isEmpty()) {
         map_tab_->restore_dock_state(settings_.topic_map_dock_state);
     }
+    if (map_tab_ != nullptr) {
+        map_tab_->restore_view_state(settings_.topic_map_state);
+    }
+
+    const LibraryViewState& ls = settings_.library_state;
+    if (search_edit_ != nullptr && !ls.search_query.isEmpty()) {
+        const QSignalBlocker blocker(search_edit_);
+        search_edit_->setText(ls.search_query);
+        if (chip_bar_ != nullptr) {
+            const ParsedQuery parsed =
+                parse_search_query(ls.search_query.trimmed().toUtf8().toStdString());
+            chip_bar_->set_state(parsed.chips, parsed.warnings);
+        }
+    }
+    if (unresolved_btn_ != nullptr && ls.unresolved_filter) {
+        const QSignalBlocker blocker(unresolved_btn_);
+        unresolved_btn_->setChecked(true);
+    }
+    if (unembedded_btn_ != nullptr && ls.unembedded_filter) {
+        const QSignalBlocker blocker(unembedded_btn_);
+        unembedded_btn_->setChecked(true);
+    }
+    if (inspector_tabs_ != nullptr && ls.inspector_tab_index >= 0 &&
+        ls.inspector_tab_index < inspector_tabs_->count()) {
+        const QSignalBlocker blocker(inspector_tabs_);
+        inspector_tabs_->setCurrentIndex(ls.inspector_tab_index);
+    }
+    if (QHeaderView* header = table_view_->horizontalHeader()) {
+        const QSignalBlocker blocker(header);
+        if (ls.sort_column.has_value() && *ls.sort_column > PaperTableModel::ColSimilarity &&
+            *ls.sort_column < PaperTableModel::ColCount) {
+            header->setSortIndicator(
+                *ls.sort_column, ls.sort_ascending ? Qt::AscendingOrder : Qt::DescendingOrder);
+            header->setSortIndicatorShown(true);
+        } else if (!ls.search_query.trimmed().isEmpty()) {
+            header->setSortIndicatorShown(false);
+        }
+    }
+    pending_initial_scroll_y_ = ls.scroll_y;
 }
 
 void MainWindow::fit_columns_to_width(bool schedule_save) {
@@ -2703,6 +2820,52 @@ void MainWindow::capture_layout_into_settings() {
     }
     if (map_tab_ != nullptr) {
         settings_.topic_map_dock_state = map_tab_->save_dock_state();
+        settings_.topic_map_state = map_tab_->save_view_state();
+    }
+
+    if (db_ && table_view_ != nullptr && model_ != nullptr) {
+        LibraryViewState ls;
+        if (const int cur = selected_row(); cur >= 0) {
+            if (const Paper* p = model_->paper_at(cur); p != nullptr) {
+                ls.selected_doc_id = p->id;
+            }
+        }
+        if (QScrollBar* vbar = table_view_->verticalScrollBar()) {
+            if (pending_initial_scroll_y_.has_value()) {
+                ls.scroll_y = *pending_initial_scroll_y_;
+            } else {
+                ls.scroll_y = std::max(0, vbar->value());
+            }
+        }
+        if (QScrollBar* hbar = table_view_->horizontalScrollBar()) {
+            if (pending_initial_scroll_y_.has_value() &&
+                settings_.library_state.scroll_x.has_value()) {
+                ls.scroll_x = *settings_.library_state.scroll_x;
+            } else {
+                ls.scroll_x = std::max(0, hbar->value());
+            }
+        }
+        if (inspector_tabs_ != nullptr) {
+            ls.inspector_tab_index = std::max(0, inspector_tabs_->currentIndex());
+        }
+        if (QHeaderView* header = table_view_->horizontalHeader();
+            header != nullptr && header->isSortIndicatorShown()) {
+            const int col = header->sortIndicatorSection();
+            if (col > PaperTableModel::ColSimilarity && col < PaperTableModel::ColCount) {
+                ls.sort_column = col;
+                ls.sort_ascending = (header->sortIndicatorOrder() == Qt::AscendingOrder);
+            }
+        }
+        if (search_edit_ != nullptr) {
+            ls.search_query = search_edit_->text();
+        }
+        if (unresolved_btn_ != nullptr) {
+            ls.unresolved_filter = unresolved_btn_->isChecked();
+        }
+        if (unembedded_btn_ != nullptr) {
+            ls.unembedded_filter = unembedded_btn_->isChecked();
+        }
+        settings_.library_state = std::move(ls);
     }
 
     settings_.open_pdf_tabs.clear();
@@ -2947,22 +3110,6 @@ void MainWindow::attach_or_relocate_file_for_row(int row, bool relocate_mode) {
         3500);
 }
 
-void MainWindow::rename_file_from_metadata_for_row(int row) {
-    const Paper* paper = model_->paper_at(row);
-    if (paper == nullptr) {
-        return;
-    }
-    const QString doc_id = paper->id;
-    const QString renamed_to = rename_document_to_canonical(
-        doc_id, /*only_if_managed=*/false, /*show_dialogs=*/true);
-    if (!renamed_to.isEmpty()) {
-        last_inspected_key_.clear();
-        reload_database();
-        select_paper_by_id(doc_id);
-        statusBar()->showMessage(QStringLiteral("Renamed to %1").arg(renamed_to), 3500);
-    }
-}
-
 QString MainWindow::rename_document_to_canonical(const QString& doc_id,
                                                  bool only_if_managed,
                                                  bool show_dialogs) {
@@ -3162,11 +3309,13 @@ void MainWindow::show_similar_for_rows(const std::vector<int>& rows) {
     std::vector<std::string> doc_ids;
     QString first_id;
     QString first_title;
+    QString first_label;
     for (int row : rows) {
         if (const Paper* p = model_->paper_at(row)) {
             if (first_id.isEmpty()) {
                 first_id = p->id;
                 first_title = p->title;
+                first_label = format_author_year_for_banner(*p);
             }
             doc_ids.push_back(p->id.toUtf8().toStdString());
         }
@@ -3190,8 +3339,7 @@ void MainWindow::show_similar_for_rows(const std::vector<int>& rows) {
 
     QString banner;
     if (doc_ids.size() == 1) {
-        banner = QStringLiteral("Similar to: %1 (%2)")
-                     .arg(truncate_for_banner(first_title), mode_tag);
+        banner = QStringLiteral("Similar to: %1 (%2)").arg(first_label, mode_tag);
     } else {
         const QString seed_note = res->used_embeddings
                                       ? QStringLiteral("%1/%2 embedded seeds, %3")
@@ -3305,6 +3453,7 @@ void MainWindow::show_bibliographic_coupling_for_row(int row) {
 
     const QString anchor_id = paper->id;
     const QString anchor_title = paper->title;
+    const QString anchor_label = format_author_year_for_banner(*paper);
 
     const auto t0 = std::chrono::steady_clock::now();
     auto res = db_->find_bibliographic_coupling(anchor_id.toUtf8().toStdString());
@@ -3318,7 +3467,7 @@ void MainWindow::show_bibliographic_coupling_for_row(int row) {
     const QString banner =
         QStringLiteral("Shares references with (%1 documents): %2")
             .arg(res->size())
-            .arg(truncate_for_banner(anchor_title));
+            .arg(anchor_label);
     const QString status = QStringLiteral("%1 documents sharing references  |  %2 ms  |  %3")
                                .arg(res->size())
                                .arg(elapsed_ms, 0, 'f', 1)
@@ -3671,13 +3820,18 @@ void MainWindow::reload_database() {
     focus_table_on_search_done_ = false;
     preserve_selection_id_.clear();
     preserve_scroll_value_ = -1;
-    if (const int cur = selected_row(); cur >= 0) {
-        if (const Paper* p = model_->paper_at(cur); p != nullptr) {
-            preserve_selection_id_ = p->id;
+    if (restoring_layout_) {
+        preserve_selection_id_ = settings_.library_state.selected_doc_id;
+        preserve_scroll_value_ = settings_.library_state.scroll_y.value_or(-1);
+    } else {
+        if (const int cur = selected_row(); cur >= 0) {
+            if (const Paper* p = model_->paper_at(cur); p != nullptr) {
+                preserve_selection_id_ = p->id;
+            }
         }
-    }
-    if (table_view_ != nullptr && table_view_->verticalScrollBar() != nullptr) {
-        preserve_scroll_value_ = table_view_->verticalScrollBar()->value();
+        if (table_view_ != nullptr && table_view_->verticalScrollBar() != nullptr) {
+            preserve_scroll_value_ = table_view_->verticalScrollBar()->value();
+        }
     }
     last_inspected_key_.clear();
     if (references_widget_ != nullptr) {
@@ -3884,8 +4038,9 @@ void MainWindow::on_search_finished(std::uint64_t gen,
             table_view_->selectRow(target_row);
         }
         update_inspector_for_row(target_row);
-        if (restoring && preserve_scroll_value_ >= 0 && table_view_->verticalScrollBar() != nullptr) {
-            table_view_->verticalScrollBar()->setValue(preserve_scroll_value_);
+        if (preserve_scroll_value_ >= 0 && table_view_->verticalScrollBar() != nullptr) {
+            QScrollBar* vbar = table_view_->verticalScrollBar();
+            vbar->setValue(std::clamp(preserve_scroll_value_, vbar->minimum(), vbar->maximum()));
             preserve_scroll_value_ = -1;
         }
         if (should_focus_table && !restoring) {
@@ -4230,8 +4385,8 @@ void MainWindow::delete_selected_papers() {
 }
 
 void MainWindow::open_selected_paper() {
-    const int row = selected_row();
-    if (row >= 0) {
+    const std::vector<int> rows = selected_rows();
+    for (int row : rows) {
         open_paper_row(row);
     }
 }
@@ -5444,6 +5599,54 @@ void MainWindow::open_settings_dialog() {
     connect(&dialog, &SettingsDialog::resolve_non_pdf_on_double_click_changed, this,
             &MainWindow::set_resolve_non_pdf_on_double_click);
     if (dialog.exec() == QDialog::Accepted) {
+        if (dialog.reset_to_factory_requested()) {
+            AppSettings fresh;
+            fresh.onboarding_completed = settings_.onboarding_completed;
+            settings_ = std::move(fresh);
+            pending_initial_scroll_y_.reset();
+            set_theme_id(settings_.theme_id);
+            set_zoom_level(settings_.zoom_level, false);
+            set_pdf_open_mode(settings_.pdf_open_mode);
+            set_pdf_color_mode(settings_.pdf_color_mode, false);
+            set_pdf_auto_detect_columns(settings_.pdf_auto_detect_columns);
+            set_doi_resolver(settings_.doi_resolver);
+            set_isbn_resolver(settings_.isbn_resolver);
+            set_search_resolver(settings_.search_resolver);
+            set_resolve_non_pdf_on_double_click(settings_.resolve_non_pdf_on_double_click);
+            if (search_edit_ != nullptr) {
+                search_edit_->clear();
+            }
+            if (unresolved_btn_ != nullptr) {
+                unresolved_btn_->setChecked(false);
+            }
+            if (unembedded_btn_ != nullptr) {
+                unembedded_btn_->setChecked(false);
+            }
+            if (inspector_tabs_ != nullptr) {
+                inspector_tabs_->setCurrentIndex(0);
+            }
+            if (table_view_ != nullptr) {
+                if (QHeaderView* header = table_view_->horizontalHeader()) {
+                    header->setSortIndicator(PaperTableModel::ColAdded, Qt::DescendingOrder);
+                    header->setSortIndicatorShown(true);
+                }
+                if (QScrollBar* vbar = table_view_->verticalScrollBar()) {
+                    vbar->setValue(0);
+                }
+                if (QScrollBar* hbar = table_view_->horizontalScrollBar()) {
+                    hbar->setValue(0);
+                }
+            }
+            if (map_tab_ != nullptr) {
+                map_tab_->restore_view_state({});
+            }
+            if (layout_save_timer_ != nullptr) {
+                layout_save_timer_->stop();
+            }
+            persist_settings();
+            statusBar()->showMessage(QStringLiteral("Reset settings to factory defaults."), 3000);
+            return;
+        }
         set_doi_resolver(dialog.doi_resolver());
         set_isbn_resolver(dialog.isbn_resolver());
         set_search_resolver(dialog.search_resolver());
@@ -5592,60 +5795,67 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     const bool file_exists = has_path && QFileInfo::exists(resolved_path);
 
     QMenu menu(this);
-    QAction* open_tab_action = menu.addAction(QStringLiteral("Open in New Tab"));
-    open_tab_action->setEnabled(file_exists);
     QAction* open_ext_action = menu.addAction(QStringLiteral("Open in External Viewer"));
     open_ext_action->setEnabled(file_exists);
+    QAction* show_map_action = menu.addAction(QStringLiteral("Show on Topic Map"));
+    show_map_action->setEnabled(map_tab_ != nullptr);
+    menu.addSeparator();
+
+    QMenu* related_menu = menu.addMenu(QStringLiteral("Find Related"));
+    const QString similar_label = has_embedding
+                                      ? QStringLiteral("Similar Documents (AI)")
+                                      : QStringLiteral("Similar Documents (Lexical)");
+    QAction* similar_action = related_menu->addAction(similar_label);
+    QAction* coupling_action = related_menu->addAction(QStringLiteral("Shares References With"));
+    coupling_action->setEnabled(total_refs_count > 0 || refs_count > 0);
+    QAction* cocited_action = related_menu->addAction(QStringLiteral("Co-Cited With"));
+    cocited_action->setEnabled(cited_by_count > 0);
+    related_menu->addSeparator();
+    QAction* refs_action =
+        related_menu->addAction(QStringLiteral("References in Library (%1)").arg(refs_count));
+    refs_action->setEnabled(refs_count > 0);
+    QAction* cited_by_action =
+        related_menu->addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
+    cited_by_action->setEnabled(cited_by_count > 0);
+
+    QMenu* copy_menu = menu.addMenu(QStringLiteral("Copy"));
+    QAction* cite_bib_action = copy_menu->addAction(QStringLiteral("BibTeX (Ctrl+Shift+C)"));
+    QAction* cite_apa_action = copy_menu->addAction(QStringLiteral("APA"));
+    QAction* cite_ieee_action = copy_menu->addAction(QStringLiteral("IEEE"));
+    copy_menu->addSeparator();
+    QAction* copy_title_action = copy_menu->addAction(QStringLiteral("Title"));
+    QAction* copy_path_action = copy_menu->addAction(QStringLiteral("File Path"));
+    copy_path_action->setEnabled(has_path);
+
     QAction* attach_action = nullptr;
     QAction* relocate_action = nullptr;
     QAction* download_arxiv_action = nullptr;
-    QAction* rename_action = nullptr;
+    const bool show_arxiv_dl =
+        !file_exists && !paper_arxiv_id.isEmpty() && import_activity_ != nullptr;
+    if (!has_path || !file_exists || show_arxiv_dl) {
+        menu.addSeparator();
+    }
     if (!has_path) {
         attach_action = menu.addAction(QStringLiteral("Attach PDF..."));
     } else if (!file_exists) {
         relocate_action = menu.addAction(QStringLiteral("Relocate File..."));
-    } else {
-        rename_action = menu.addAction(QStringLiteral("Rename from Metadata"));
     }
-    if (!file_exists && !paper_arxiv_id.isEmpty() && import_activity_ != nullptr) {
+    if (show_arxiv_dl) {
         download_arxiv_action = menu.addAction(QStringLiteral("Download arXiv PDF && .tex"));
     }
 
-    QMenu* cite_menu = menu.addMenu(QStringLiteral("Copy Citation"));
-    QAction* cite_bib_action = cite_menu->addAction(QStringLiteral("BibTeX (Ctrl+Shift+C)"));
-    QAction* cite_apa_action = cite_menu->addAction(QStringLiteral("APA"));
-    QAction* cite_ieee_action = cite_menu->addAction(QStringLiteral("IEEE"));
-
-    QAction* copy_path_action = menu.addAction(QStringLiteral("Copy File Path"));
-    QAction* copy_title_action = menu.addAction(QStringLiteral("Copy Title"));
-    menu.addSeparator();
-    const QString similar_label =
-        has_embedding
-            ? QStringLiteral("Find Similar Documents (AI Embedding)")
-            : QStringLiteral("Find Similar Documents (Lexical Fallback — unembedded)");
-    QAction* similar_action = menu.addAction(similar_label);
-    QAction* coupling_action = menu.addAction(QStringLiteral("Shares References With (Coupling)"));
-    coupling_action->setEnabled(total_refs_count > 0 || refs_count > 0);
-    QAction* cocited_action = menu.addAction(QStringLiteral("Co-Cited With"));
-    cocited_action->setEnabled(cited_by_count > 0);
-    QAction* refs_action =
-        menu.addAction(QStringLiteral("References in Library (%1)").arg(refs_count));
-    refs_action->setEnabled(refs_count > 0);
-    QAction* cited_by_action =
-        menu.addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
-    cited_by_action->setEnabled(cited_by_count > 0);
     QAction* enrich_doc_action = nullptr;
     QAction* embed_doc_action = nullptr;
     QAction* mark_resolved_action = nullptr;
-    menu.addSeparator();
+    if (import_activity_ != nullptr || paper_enrichment != EnrichmentStatus::Enriched) {
+        menu.addSeparator();
+    }
     if (import_activity_ != nullptr) {
-        enrich_doc_action = menu.addAction(
-            paper_enrichment == EnrichmentStatus::Enriched
-                ? QStringLiteral("Re-Enrich Metadata && References")
-                : QStringLiteral("Enrich Metadata && References"));
-        embed_doc_action = menu.addAction(
-            has_embedding ? QStringLiteral("Re-Embed Document")
-                          : QStringLiteral("Embed Document"));
+        enrich_doc_action = menu.addAction(paper_enrichment == EnrichmentStatus::Enriched
+                                               ? QStringLiteral("Re-Enrich Metadata")
+                                               : QStringLiteral("Enrich Metadata"));
+        embed_doc_action = menu.addAction(has_embedding ? QStringLiteral("Re-Embed Document")
+                                                        : QStringLiteral("Embed Document"));
         if (!import_activity_->has_embedding_key()) {
             embed_doc_action->setEnabled(false);
             embed_doc_action->setToolTip(
@@ -5659,10 +5869,10 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     QAction* delete_action = menu.addAction(QStringLiteral("Remove from Database..."));
 
     QAction* chosen = menu.exec(table_view_->viewport()->mapToGlobal(pos));
-    if (chosen == open_tab_action) {
-        open_paper_in_tab(row);
-    } else if (chosen == open_ext_action) {
+    if (chosen == open_ext_action) {
         open_paper_external(row);
+    } else if (chosen == show_map_action) {
+        show_on_topic_map(paper_id);
     } else if (attach_action != nullptr && chosen == attach_action) {
         attach_or_relocate_file_for_row(row, false);
     } else if (relocate_action != nullptr && chosen == relocate_action) {
@@ -5671,8 +5881,6 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         if (import_activity_ != nullptr) {
             import_activity_->fetch_arxiv_document(paper_id, false);
         }
-    } else if (rename_action != nullptr && chosen == rename_action) {
-        rename_file_from_metadata_for_row(row);
     } else if (chosen == cite_bib_action) {
         copy_citation_for_row(row, CitationFormat::BibTeX);
     } else if (chosen == cite_apa_action) {
@@ -5708,6 +5916,17 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     } else if (chosen == delete_action) {
         delete_selected_papers();
     }
+}
+
+void MainWindow::show_on_topic_map(const QString& doc_id) {
+    if (map_tab_ == nullptr || doc_id.isEmpty()) {
+        return;
+    }
+    const int map_idx = workspace_tabs_->indexOf(map_tab_);
+    if (map_idx >= 0) {
+        workspace_tabs_->setCurrentIndex(map_idx);
+    }
+    map_tab_->select_doc_id(doc_id);
 }
 
 void MainWindow::mark_documents_resolved(const std::vector<std::string>& doc_ids,

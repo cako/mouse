@@ -121,6 +121,33 @@ void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     body->addWidget(pages_, 1);
     root->addLayout(body, 1);
 
+    auto* footer = new QHBoxLayout();
+    auto* reset_factory_btn = new QPushButton(QStringLiteral("Reset to Factory Settings"), this);
+    reset_factory_btn->setToolTip(
+        QStringLiteral("Reset all app preferences, reading defaults, resolvers, and saved layout "
+                       "to factory defaults. Your library database, files, and API keys are kept."));
+    QPointer<SettingsDialog> self(this);
+    connect(reset_factory_btn, &QPushButton::clicked, this, [self]() {
+        if (self.isNull()) {
+            return;
+        }
+        const auto reply = QMessageBox::question(
+            self,
+            QStringLiteral("Reset to Factory Settings"),
+            QStringLiteral("Reset all preferences (appearance, zoom, reading defaults, resolvers, "
+                           "and saved layout/view state) to factory defaults?\n\n"
+                           "Your library database, files, and API keys will not be affected."),
+            QMessageBox::Reset | QMessageBox::Cancel,
+            QMessageBox::Cancel);
+        if (self.isNull() || reply != QMessageBox::Reset) {
+            return;
+        }
+        self->reset_to_factory_requested_ = true;
+        self->accept();
+    });
+    footer->addWidget(reset_factory_btn);
+    footer->addStretch(1);
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close, this);
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         if (save_library_config() &&
@@ -129,7 +156,8 @@ void SettingsDialog::setup_ui(const AppSettings& current_settings) {
         }
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    root->addWidget(buttons);
+    footer->addWidget(buttons);
+    root->addLayout(footer);
 }
 
 QWidget* SettingsDialog::build_library_page() {

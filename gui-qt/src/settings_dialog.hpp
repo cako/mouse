@@ -37,6 +37,9 @@ public:
     [[nodiscard]] QString search_resolver() const;
     [[nodiscard]] bool resolve_non_pdf_on_double_click() const;
     [[nodiscard]] bool pdf_auto_detect_columns() const;
+    [[nodiscard]] bool reset_to_factory_requested() const noexcept {
+        return reset_to_factory_requested_;
+    }
     void apply_ui_font(const QFont& base_font);
 
 signals:
@@ -85,6 +88,7 @@ private:
     QLineEdit* search_resolver_edit_ = nullptr;
     QCheckBox* resolve_non_pdf_check_ = nullptr;
     ApiKeysDialog* api_keys_widget_ = nullptr;
+    bool reset_to_factory_requested_ = false;
 };
 
 }  // namespace mouse

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "settings.hpp"
 #include "topic_map.hpp"
 
 #include <QColor>
@@ -57,6 +58,10 @@ public:
     void clear_box_selection();
 
     void fit_to_view();
+    void set_view_state(double zoom, double pan_x, double pan_y);
+    [[nodiscard]] double zoom() const noexcept { return zoom_; }
+    [[nodiscard]] QPointF pan() const noexcept { return pan_; }
+    [[nodiscard]] bool has_fitted() const noexcept { return has_fitted_; }
     void apply_theme();
 
     [[nodiscard]] int hovered_point_index() const noexcept { return hovered_point_idx_; }
@@ -174,6 +179,8 @@ public:
     void apply_ui_font(const QFont& font);
     [[nodiscard]] QByteArray save_dock_state() const;
     bool restore_dock_state(const QByteArray& state);
+    [[nodiscard]] TopicMapViewState save_view_state() const;
+    void restore_view_state(const TopicMapViewState& state);
 
     [[nodiscard]] TopicMapCanvas* canvas() const noexcept { return canvas_; }
     [[nodiscard]] QListWidget* groups_list() const noexcept { return groups_list_; }
@@ -213,6 +220,7 @@ private:
     QSet<QString> library_filter_ids_;
     QString selected_doc_id_;
     QSet<QString> box_selected_ids_;
+    std::optional<TopicMapViewState> pending_restored_camera_;
 
     std::shared_ptr<std::atomic<std::uint64_t>> compute_gen_;
     QThreadPool* worker_pool_ = nullptr;

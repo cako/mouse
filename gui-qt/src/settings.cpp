@@ -406,6 +406,92 @@ AppSettings load_settings(const std::filesystem::path& path) {
             obj.value(QStringLiteral("topic_map_dock_state")).toString().toLatin1());
     }
 
+    if (obj.value(QStringLiteral("library_state")).isObject()) {
+        const QJsonObject lobj = obj.value(QStringLiteral("library_state")).toObject();
+        if (lobj.value(QStringLiteral("selected_doc_id")).isString()) {
+            settings.library_state.selected_doc_id =
+                lobj.value(QStringLiteral("selected_doc_id")).toString();
+        }
+        if (lobj.value(QStringLiteral("scroll_y")).isDouble()) {
+            const int sy = lobj.value(QStringLiteral("scroll_y")).toInt(0);
+            if (sy >= 0) {
+                settings.library_state.scroll_y = sy;
+            }
+        }
+        if (lobj.value(QStringLiteral("scroll_x")).isDouble()) {
+            const int sx = lobj.value(QStringLiteral("scroll_x")).toInt(0);
+            if (sx >= 0) {
+                settings.library_state.scroll_x = sx;
+            }
+        }
+        if (lobj.value(QStringLiteral("sort_column")).isDouble()) {
+            const int col = lobj.value(QStringLiteral("sort_column")).toInt(-1);
+            if (col >= 0) {
+                settings.library_state.sort_column = col;
+            }
+        }
+        if (lobj.value(QStringLiteral("sort_ascending")).isBool()) {
+            settings.library_state.sort_ascending =
+                lobj.value(QStringLiteral("sort_ascending")).toBool();
+        }
+        if (lobj.value(QStringLiteral("search_query")).isString()) {
+            settings.library_state.search_query =
+                lobj.value(QStringLiteral("search_query")).toString();
+        }
+        if (lobj.value(QStringLiteral("unresolved_filter")).isBool()) {
+            settings.library_state.unresolved_filter =
+                lobj.value(QStringLiteral("unresolved_filter")).toBool();
+        }
+        if (lobj.value(QStringLiteral("unembedded_filter")).isBool()) {
+            settings.library_state.unembedded_filter =
+                lobj.value(QStringLiteral("unembedded_filter")).toBool();
+        }
+        if (lobj.value(QStringLiteral("inspector_tab_index")).isDouble()) {
+            settings.library_state.inspector_tab_index =
+                std::max(0, lobj.value(QStringLiteral("inspector_tab_index")).toInt(0));
+        }
+    }
+
+    if (obj.value(QStringLiteral("topic_map_state")).isObject()) {
+        const QJsonObject tobj = obj.value(QStringLiteral("topic_map_state")).toObject();
+        if (tobj.value(QStringLiteral("zoom")).isDouble()) {
+            const double z = tobj.value(QStringLiteral("zoom")).toDouble();
+            if (std::isfinite(z) && z > 0.0) {
+                settings.topic_map_state.zoom = std::clamp(z, 0.01, 50.0);
+            }
+        }
+        if (tobj.value(QStringLiteral("pan_x")).isDouble()) {
+            const double px = tobj.value(QStringLiteral("pan_x")).toDouble();
+            if (std::isfinite(px)) {
+                settings.topic_map_state.pan_x = px;
+            }
+        }
+        if (tobj.value(QStringLiteral("pan_y")).isDouble()) {
+            const double py = tobj.value(QStringLiteral("pan_y")).toDouble();
+            if (std::isfinite(py)) {
+                settings.topic_map_state.pan_y = py;
+            }
+        }
+        if (tobj.value(QStringLiteral("active_group_filter")).isDouble()) {
+            const int g = tobj.value(QStringLiteral("active_group_filter")).toInt(-1);
+            if (g >= 0) {
+                settings.topic_map_state.active_group_filter = g;
+            }
+        }
+        if (tobj.value(QStringLiteral("multi_group_only")).isBool()) {
+            settings.topic_map_state.multi_group_only =
+                tobj.value(QStringLiteral("multi_group_only")).toBool();
+        }
+        if (tobj.value(QStringLiteral("show_regions")).isBool()) {
+            settings.topic_map_state.show_regions =
+                tobj.value(QStringLiteral("show_regions")).toBool();
+        }
+        if (tobj.value(QStringLiteral("selected_doc_id")).isString()) {
+            settings.topic_map_state.selected_doc_id =
+                tobj.value(QStringLiteral("selected_doc_id")).toString();
+        }
+    }
+
     if (obj.value(QStringLiteral("pdf_positions")).isObject()) {
         const QJsonObject pos_obj = obj.value(QStringLiteral("pdf_positions")).toObject();
         for (auto it = pos_obj.begin(); it != pos_obj.end(); ++it) {
@@ -561,6 +647,68 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     if (!settings.topic_map_dock_state.isEmpty()) {
         obj.insert(QStringLiteral("topic_map_dock_state"),
                    QString::fromLatin1(settings.topic_map_dock_state.toBase64()));
+    }
+
+    const LibraryViewState& ls = settings.library_state;
+    if (!ls.selected_doc_id.isEmpty() || ls.scroll_y.has_value() || ls.scroll_x.has_value() ||
+        ls.sort_column.has_value() || !ls.search_query.isEmpty() || ls.unresolved_filter ||
+        ls.unembedded_filter || ls.inspector_tab_index != 0) {
+        QJsonObject lobj;
+        if (!ls.selected_doc_id.isEmpty()) {
+            lobj.insert(QStringLiteral("selected_doc_id"), ls.selected_doc_id);
+        }
+        if (ls.scroll_y) {
+            lobj.insert(QStringLiteral("scroll_y"), std::max(0, *ls.scroll_y));
+        }
+        if (ls.scroll_x) {
+            lobj.insert(QStringLiteral("scroll_x"), std::max(0, *ls.scroll_x));
+        }
+        if (ls.sort_column) {
+            lobj.insert(QStringLiteral("sort_column"), std::max(0, *ls.sort_column));
+            lobj.insert(QStringLiteral("sort_ascending"), ls.sort_ascending);
+        }
+        if (!ls.search_query.isEmpty()) {
+            lobj.insert(QStringLiteral("search_query"), ls.search_query);
+        }
+        if (ls.unresolved_filter) {
+            lobj.insert(QStringLiteral("unresolved_filter"), true);
+        }
+        if (ls.unembedded_filter) {
+            lobj.insert(QStringLiteral("unembedded_filter"), true);
+        }
+        if (ls.inspector_tab_index != 0) {
+            lobj.insert(QStringLiteral("inspector_tab_index"), std::max(0, ls.inspector_tab_index));
+        }
+        obj.insert(QStringLiteral("library_state"), lobj);
+    }
+
+    const TopicMapViewState& ts = settings.topic_map_state;
+    if (ts.zoom.has_value() || ts.pan_x.has_value() || ts.pan_y.has_value() ||
+        ts.active_group_filter.has_value() || ts.multi_group_only || !ts.show_regions ||
+        !ts.selected_doc_id.isEmpty()) {
+        QJsonObject tobj;
+        if (ts.zoom && std::isfinite(*ts.zoom) && *ts.zoom > 0.0) {
+            tobj.insert(QStringLiteral("zoom"), std::clamp(*ts.zoom, 0.01, 50.0));
+        }
+        if (ts.pan_x && std::isfinite(*ts.pan_x)) {
+            tobj.insert(QStringLiteral("pan_x"), *ts.pan_x);
+        }
+        if (ts.pan_y && std::isfinite(*ts.pan_y)) {
+            tobj.insert(QStringLiteral("pan_y"), *ts.pan_y);
+        }
+        if (ts.active_group_filter && *ts.active_group_filter >= 0) {
+            tobj.insert(QStringLiteral("active_group_filter"), *ts.active_group_filter);
+        }
+        if (ts.multi_group_only) {
+            tobj.insert(QStringLiteral("multi_group_only"), true);
+        }
+        if (!ts.show_regions) {
+            tobj.insert(QStringLiteral("show_regions"), false);
+        }
+        if (!ts.selected_doc_id.isEmpty()) {
+            tobj.insert(QStringLiteral("selected_doc_id"), ts.selected_doc_id);
+        }
+        obj.insert(QStringLiteral("topic_map_state"), tobj);
     }
 
     if (!settings.pdf_positions.empty()) {
