@@ -12,11 +12,22 @@ pub struct ParsedCitation {
     pub arxiv_id: Option<String>,
 }
 
-static DOI_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap());
+static DOI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\b|\\doi\s*\{?)(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)").unwrap()
+});
 
 static ARXIV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:arxiv:?\s*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)").unwrap()
+    Regex::new(
+        r"(?i)(?:arxiv\s*:?\s*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[a-z\-]+)?/\d{7}(?:v\d+)?)",
+    )
+    .unwrap()
+});
+
+static PURE_DOI_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^\s*(?:\\doi\s*\{?|doi:\s*|https?://(?:dx\.)?doi\.org/)10\.\d{4,9}/\S+\s*\}?\.?\s*$",
+    )
+    .unwrap()
 });
 
 static YEAR_PAREN_RE: LazyLock<Regex> =
@@ -102,7 +113,12 @@ pub fn extract_doi(text: &str) -> Option<String> {
     DOI_RE.captures(text).map(|caps| {
         let mut d = caps[1].to_string();
         // Strip trailing punctuation often attached to DOIs in citations
-        while d.ends_with('.') || d.ends_with(',') || d.ends_with(';') || d.ends_with(')') {
+        while d.ends_with('.')
+            || d.ends_with(',')
+            || d.ends_with(';')
+            || d.ends_with(')')
+            || d.ends_with('}')
+        {
             d.pop();
         }
         d
@@ -251,9 +267,36 @@ fn parse_newblock_citation(
     doi: Option<String>,
     arxiv_id: Option<String>,
 ) -> ParsedCitation {
-    let blocks: Vec<&str> = raw.split("\\newblock").collect();
+    let blocks: Vec<&str> = raw
+        .split("\\newblock")
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !PURE_DOI_BLOCK_RE.is_match(b))
+        .collect();
 
-    let authors_block = strip_bibitem_prefix(blocks[0].trim());
+    if blocks.is_empty() {
+        return ParsedCitation {
+            doi,
+            arxiv_id,
+            ..Default::default()
+        };
+    }
+
+    if blocks.len() == 1 {
+        let stripped = strip_bibitem_prefix(blocks[0]);
+        let clean = clean_latex_citation_text(stripped);
+        if let Some(parsed) = try_parse_author_year_citation(&clean, doi.clone(), arxiv_id.clone())
+        {
+            return parsed;
+        }
+        if let Some(parsed) = try_parse_colon_citation(&clean, doi.clone(), arxiv_id.clone()) {
+            return parsed;
+        }
+        if let Some(parsed) = try_parse_period_citation(&clean, doi.clone(), arxiv_id.clone()) {
+            return parsed;
+        }
+    }
+
+    let authors_block = strip_bibitem_prefix(blocks[0]);
     let authors_raw = clean_latex_citation_text(authors_block);
     let authors = if !authors_raw.is_empty() {
         parse_citation_authors(&authors_raw)
@@ -262,7 +305,7 @@ fn parse_newblock_citation(
     };
 
     let title_raw = if blocks.len() > 1 {
-        clean_latex_citation_text(blocks[1].trim())
+        clean_latex_citation_text(blocks[1])
             .trim_end_matches(['.', ',', ';', ':'])
             .trim()
             .to_string()
@@ -273,7 +316,7 @@ fn parse_newblock_citation(
     let venue_and_year_raw = if blocks.len() > 2 {
         blocks[2..]
             .iter()
-            .map(|b| clean_latex_citation_text(b.trim()))
+            .map(|b| clean_latex_citation_text(b))
             .collect::<Vec<_>>()
             .join(" ")
     } else {
@@ -441,9 +484,11 @@ fn try_parse_period_citation(
 /// Extracts a 4-digit publication year while ignoring arXiv IDs like `arXiv:1906.00771`.
 fn extract_standalone_year(text: &str) -> Option<i32> {
     let without_arxiv = ARXIV_RE.replace_all(text, " ");
+    let without_dois = DOI_RE.replace_all(&without_arxiv, " ");
     YEAR_STANDALONE_RE
-        .captures(&without_arxiv)
-        .and_then(|c| c[1].parse::<i32>().ok())
+        .captures_iter(&without_dois)
+        .filter_map(|c| c[1].parse::<i32>().ok())
+        .find(|y| (1450..=2027).contains(y))
 }
 
 /// Finds sentence-ending periods that are not initials or abbreviations.
@@ -667,5 +712,30 @@ Yaniv Blumenfeld, Dar Gilboa, and Daniel Soudry.
         let parsed = parse_citation_string(raw);
         assert_eq!(parsed.arxiv_id.as_deref(), Some("1906.00771"));
         assert_eq!(parsed.year, Some(2019));
+    }
+
+    #[test]
+    fn test_extract_doi_handles_latex_doi_macro_and_newblock() {
+        let raw = r"Akcay, S., Atapour-Abarghouei, A., Breckon, T.P.: Ganomaly: Semi-supervised anomaly detection via adversarial training. In: ACCV, 2018. \newblock \doi10.1007/978-3-030-20893-6_39";
+        let parsed = parse_citation_string(raw);
+        assert_eq!(parsed.doi.as_deref(), Some("10.1007/978-3-030-20893-6_39"));
+        assert_eq!(
+            parsed.title.as_deref(),
+            Some("Ganomaly: Semi-supervised anomaly detection via adversarial training")
+        );
+        assert_eq!(parsed.year, Some(2018));
+
+        assert_eq!(
+            extract_doi(r"See \doi{10.1000/abc.123}."),
+            Some("10.1000/abc.123".to_string())
+        );
+        assert_eq!(
+            extract_arxiv_id("See arXiv:hep-th/9901001v2 for proof."),
+            Some("hep-th/9901001v2".to_string())
+        );
+        assert_eq!(
+            extract_standalone_year("Applied Dynamic Programming, volume 2050. Princeton, 1962."),
+            Some(1962)
+        );
     }
 }
