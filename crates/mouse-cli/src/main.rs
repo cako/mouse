@@ -1,3 +1,4 @@
+mod cited_by;
 mod import_pipeline;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -294,6 +295,28 @@ enum Commands {
         /// Custom path to SQLite database (default: ~/.mouse/mouse.db)
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+
+    /// List papers citing one paper, from OpenAlex (does not touch the database)
+    CitedBy {
+        /// DOI, OpenAlex ID (W...) or title of the cited paper
+        query: String,
+
+        /// Title to search for when OpenAlex does not know the DOI
+        #[arg(long, default_value = "")]
+        title: String,
+
+        /// Last name of the first author, to confirm a title match
+        #[arg(long, default_value = "")]
+        author: String,
+
+        /// Maximum number of papers, most cited first (at most 200)
+        #[arg(short, long, default_value_t = 200)]
+        limit: usize,
+
+        /// Output the papers as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Import one or more PDF/DjVu files or folders into the managed library (copies by default)
@@ -973,6 +996,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Commands::CitedBy {
+            query,
+            title,
+            author,
+            limit,
+            json,
+        } => {
+            let args = cited_by::CitedByArgs {
+                query,
+                title,
+                author,
+                limit,
+                json,
+            };
+            if !tokio::task::spawn_blocking(move || cited_by::run(&args)).await? {
+                std::process::exit(1);
+            }
+        }
         Commands::Lookup {
             query,
             isbn,
@@ -2514,10 +2555,12 @@ fn run_expand_graph_step(
             Ok(ids) => ids,
             Err(e) => {
                 tracing::debug!("referenced_works failed for {doc_doi}: {e}");
+                let _ = database.mark_document_graph_expanded(doc_id);
                 continue;
             }
         };
         if ref_ids.is_empty() {
+            let _ = database.mark_document_graph_expanded(doc_id);
             continue;
         }
 
@@ -2550,6 +2593,7 @@ fn run_expand_graph_step(
                 total_updated += database.update_external_reference_by_id(doc_id, ref_id, meta)?;
             }
         }
+        let _ = database.mark_document_graph_expanded(doc_id);
 
         if (idx + 1) % 10 == 0 || idx + 1 == docs.len() {
             println!(

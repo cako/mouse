@@ -338,6 +338,10 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE documents ADD COLUMN graph_expanded_at TEXT",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE documents ADD COLUMN processing_status TEXT",
             [],
         );
@@ -3213,6 +3217,7 @@ impl Database {
              FROM documents d
              JOIN references_graph r ON r.source_document_id = d.id
              WHERE d.doi IS NOT NULL AND TRIM(d.doi) != ''
+               AND d.graph_expanded_at IS NULL
                AND r.resolved_document_id IS NULL
                AND (
                    r.doi IS NULL OR TRIM(r.doi) = ''
@@ -3299,6 +3304,16 @@ impl Database {
             params![source_doc_id, ref_id, doi, abs, meta.global_citations],
         )?;
         Ok(changes)
+    }
+
+    /// Marks a library document as having been expanded via OpenAlex `referenced_works`.
+    pub fn mark_document_graph_expanded(&self, doc_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE documents SET graph_expanded_at = datetime('now') WHERE id = ?1",
+            params![doc_id],
+        )?;
+        Ok(())
     }
 
     /// Updates a document's `created_at` timestamp (e.g. to preserve the original "Added" date when merging records).
