@@ -44,6 +44,7 @@ class QToolButton;
 
 namespace mouse {
 
+class FamilyTreeTab;
 class ImportActivityWidget;
 class PaperDetailsWidget;
 class PaperReferencesWidget;
@@ -186,6 +187,7 @@ private:
                                  int target_occurrence = 0,
                                  const QString& context_hint = {});
     void open_paper_by_id_external(const QString& doc_id);
+    void open_family_tree(const QString& doc_id);
     void select_paper_by_id(const QString& doc_id);
     void show_on_topic_map(const QString& doc_id);
     void record_paper_navigation(const QString& doc_id);

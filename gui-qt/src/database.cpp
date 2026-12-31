@@ -6332,6 +6332,126 @@ std::expected<int, std::string> Database::delete_documents(const std::filesystem
     return deleted_count;
 }
 
+std::expected<FamilyGraph, std::string> Database::load_citation_graph() const {
+    auto papers = list_all();
+    if (!papers) {
+        return std::unexpected(papers.error());
+    }
+
+    std::unordered_map<std::string, QString> dois;
+    if (caps_.has_doi_col) {
+        auto stmt = prepare_stmt(db_.get(), "SELECT id, doi FROM documents WHERE doi != ''");
+        if (!stmt) {
+            return std::unexpected(stmt.error());
+        }
+        while (sqlite3_step(stmt->get()) == SQLITE_ROW) {
+            dois.emplace(column_qstring(stmt->get(), 0).toUtf8().toStdString(),
+                         column_qstring(stmt->get(), 1));
+        }
+    }
+
+    std::vector<std::pair<QString, QString>> citations;
+    std::unordered_map<std::string, int> cited_by_counts;
+    if (caps_.has_references_graph) {
+        auto stmt = prepare_stmt(db_.get(),
+                                 "SELECT DISTINCT resolved_document_id, source_document_id "
+                                 "FROM references_graph WHERE resolved_document_id != ''");
+        if (!stmt) {
+            return std::unexpected(stmt.error());
+        }
+        while (sqlite3_step(stmt->get()) == SQLITE_ROW) {
+            citations.emplace_back(column_qstring(stmt->get(), 0), column_qstring(stmt->get(), 1));
+            ++cited_by_counts[citations.back().first.toUtf8().toStdString()];
+        }
+    }
+
+    FamilyGraph graph;
+    for (Paper& p : *papers) {
+        const std::string key = p.id.toUtf8().toStdString();
+        FamilyPaper paper;
+        paper.id = std::move(p.id);
+        paper.title = std::move(p.title);
+        paper.authors = std::move(p.authors);
+        paper.year = p.year;
+        if (const auto it = dois.find(key); it != dois.end()) {
+            paper.doi = it->second;
+        }
+        if (const auto it = cited_by_counts.find(key); it != cited_by_counts.end()) {
+            paper.cited_by_count = it->second;
+        }
+        graph.add_paper(std::move(paper));
+    }
+    for (auto& [earlier, later] : citations) {
+        FamilyLink link;
+        link.earlier = std::move(earlier);
+        link.later = std::move(later);
+        graph.add_link(std::move(link));
+    }
+    return graph;
+}
+
+std::expected<void, std::string> Database::load_outside_references(FamilyGraph& graph) const {
+    if (!caps_.has_references_graph || !caps_.has_ref_full_cols) {
+        return {};
+    }
+    // `mouse references` fills these in: --hydrate-abstracts by DOI, --resolve-dois by title.
+    std::string looked_up = "0";
+    for (const char* column : {"global_citations", "abstract_text", "abstract_checked_at"}) {
+        if (column_exists(db_.get(), "references_graph", column)) {
+            looked_up += std::string(" OR ") + column + " IS NOT NULL";
+        }
+    }
+    const std::string sql =
+        std::string("SELECT id, source_document_id, "
+                    "COALESCE(NULLIF(TRIM(title), ''), NULLIF(TRIM(raw_citation), ''), doi, ''), "
+                    "year, COALESCE(doi, ''), COALESCE(authors_json, ''), ") +
+        (column_exists(db_.get(), "references_graph", "global_citations")
+             ? "COALESCE(global_citations, 0), "
+             : "0, ") +
+        "(" + looked_up + ") " +
+        // Rows with a DOI first, so rows of the same paper without one can join them by title.
+        "FROM references_graph WHERE COALESCE(resolved_document_id, '') = '' "
+        "ORDER BY COALESCE(TRIM(doi), '') = '', COALESCE(TRIM(title), '') = '', rowid";
+    auto stmt = prepare_stmt(db_.get(), sql);
+    if (!stmt) {
+        return std::unexpected(stmt.error());
+    }
+    sqlite3_stmt* raw = stmt->get();
+    while (sqlite3_step(raw) == SQLITE_ROW) {
+        FamilyPaper paper;
+        paper.reference_row = column_qstring(raw, 0);
+        paper.title = column_qstring(raw, 2);
+        if (paper.title.isEmpty()) {
+            continue;
+        }
+        if (sqlite3_column_type(raw, 3) != SQLITE_NULL) {
+            paper.year = sqlite3_column_int(raw, 3);
+        }
+        paper.doi = normalize_doi(column_qstring(raw, 4));
+        paper.authors = parse_ref_authors_json(column_qstring(raw, 5));
+        paper.cited_by_count = sqlite3_column_int(raw, 6);
+        paper.looked_up = sqlite3_column_int(raw, 7) != 0;
+
+        FamilyLink link;
+        link.later = column_qstring(raw, 1);
+        link.earlier = graph.add_outside_paper(std::move(paper));
+        graph.add_link(std::move(link));
+    }
+    return {};
+}
+
+QString Database::reference_abstract(std::string_view row_id) const {
+    if (!caps_.has_references_graph ||
+        !column_exists(db_.get(), "references_graph", "abstract_text")) {
+        return {};
+    }
+    auto stmt = prepare_stmt(db_.get(), "SELECT abstract_text FROM references_graph WHERE id = ?1");
+    if (!stmt || !bind_utf8(stmt->get(), 1, row_id) || sqlite3_step(stmt->get()) != SQLITE_ROW) {
+        return {};
+    }
+    return column_qstring(stmt->get(), 0).trimmed();
+}
+
 std::expected<std::vector<TopicMapInputDoc>, std::string> Database::load_topic_map_inputs() const {
     auto all_res = list_all();
     if (!all_res) {

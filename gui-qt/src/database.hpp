@@ -1,6 +1,7 @@
 #pragma once
 
 #include "crossref.hpp"
+#include "family_tree.hpp"
 #include "paper.hpp"
 #include "topic_map.hpp"
 
@@ -259,6 +260,17 @@ public:
     /// Loads document metadata, keywords, projections, and embeddings for the 2D Topic Map.
     [[nodiscard]] std::expected<std::vector<TopicMapInputDoc>, std::string>
     load_topic_map_inputs() const;
+
+    /// Loads every paper and every citation between two library papers for the family tree.
+    [[nodiscard]] std::expected<FamilyGraph, std::string> load_citation_graph() const;
+
+    /// Adds the references that are not in the library to `graph`, without their abstracts.
+    /// Together with `reference_abstract` this is all the family tree knows about how Mouse
+    /// stores them.
+    [[nodiscard]] std::expected<void, std::string> load_outside_references(FamilyGraph& graph) const;
+
+    /// The abstract stored on one `references_graph` row; empty if there is none (yet).
+    [[nodiscard]] QString reference_abstract(std::string_view row_id) const;
 
     /// Hybrid semantic chunk MaxSim + FTS5 BM25 + RRF search across `document_chunks` & `documents_fts`.
     [[nodiscard]] std::expected<AiHybridSearchResult, std::string> search_hybrid_ai(

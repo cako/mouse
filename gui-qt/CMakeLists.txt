@@ -72,6 +72,10 @@ add_library(mouse_qt_core STATIC
     src/crossref.cpp
     src/database.hpp
     src/database.cpp
+    src/family_lookup.hpp
+    src/family_lookup.cpp
+    src/family_tree.hpp
+    src/family_tree.cpp
     src/gemini_client.hpp
     src/gemini_client.cpp
     src/search_query.hpp
@@ -119,6 +123,8 @@ add_executable(mouse-qt
     src/onboarding_dialog.cpp
     src/doi_crossref_dialog.hpp
     src/doi_crossref_dialog.cpp
+    src/family_tree_widget.hpp
+    src/family_tree_widget.cpp
     src/import_activity_widget.hpp
     src/import_activity_widget.cpp
     src/main_window.hpp
@@ -226,6 +232,16 @@ add_executable(mouse_qt_topic_map_tests
 target_link_libraries(mouse_qt_topic_map_tests PRIVATE mouse_qt_core)
 mouse_configure_warnings(mouse_qt_topic_map_tests)
 add_test(NAME topic_map_test COMMAND mouse_qt_topic_map_tests)
+
+add_executable(mouse_qt_family_tree_tests
+    tests/family_tree_test.cpp
+    src/family_tree_widget.hpp
+    src/family_tree_widget.cpp
+)
+target_link_libraries(mouse_qt_family_tree_tests PRIVATE mouse_qt_style Qt6::Network)
+mouse_configure_warnings(mouse_qt_family_tree_tests)
+add_test(NAME family_tree_test COMMAND mouse_qt_family_tree_tests)
+set_tests_properties(family_tree_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(mouse_qt_gemini_tests
     tests/gemini_client_test.cpp

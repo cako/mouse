@@ -2,6 +2,7 @@
 
 #include "api_keys_dialog.hpp"
 #include "onboarding_dialog.hpp"
+#include "family_tree_widget.hpp"
 #include "icons.hpp"
 #include "import_activity_widget.hpp"
 #include "merge_papers_dialog.hpp"
@@ -2147,7 +2148,13 @@ void MainWindow::refresh_theme_icons() {
         workspace_tabs_->setTabIcon(1, icon(IconId::Map, t.text_secondary, 14));
         const int offset = workspace_tabs_->pdf_tab_offset();
         for (int i = offset; i < workspace_tabs_->count(); ++i) {
-            workspace_tabs_->setTabIcon(i, icon(IconId::FileText, t.text_secondary, 14));
+            auto* family = qobject_cast<FamilyTreeTab*>(workspace_tabs_->widget(i));
+            workspace_tabs_->setTabIcon(
+                i, icon(family != nullptr ? IconId::References : IconId::FileText, t.text_secondary,
+                        14));
+            if (family != nullptr) {
+                family->apply_theme();
+            }
             if (auto* close_btn = qobject_cast<QToolButton*>(
                     workspace_tabs_->tabButton(i, QTabBar::RightSide))) {
                 close_btn->setIcon(icon(IconId::Close, t.text_muted, 13));
@@ -2241,6 +2248,8 @@ void MainWindow::apply_zoom(bool show_status) {
         for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
             if (auto* pdf_tab = qobject_cast<PdfViewerTab*>(workspace_tabs_->widget(i))) {
                 pdf_tab->apply_ui_font(zoomed);
+            } else if (auto* family = qobject_cast<FamilyTreeTab*>(workspace_tabs_->widget(i))) {
+                family->apply_ui_font(zoomed);
             }
         }
     }
@@ -2881,7 +2890,18 @@ void MainWindow::capture_layout_into_settings() {
                 });
             }
         }
-        settings_.active_tab_index = workspace_tabs_->currentIndex();
+        // Family tree tabs are not restored, so leave them out of the saved position.
+        int active = workspace_tabs_->currentIndex();
+        if (qobject_cast<FamilyTreeTab*>(workspace_tabs_->currentWidget()) != nullptr) {
+            active = 0;
+        } else {
+            for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->currentIndex(); ++i) {
+                if (qobject_cast<FamilyTreeTab*>(workspace_tabs_->widget(i)) != nullptr) {
+                    --active;
+                }
+            }
+        }
+        settings_.active_tab_index = active;
     }
 }
 
@@ -4633,6 +4653,60 @@ void MainWindow::open_paper_by_id_in_tab(const QString& doc_id,
     }
 }
 
+void MainWindow::open_family_tree(const QString& doc_id) {
+    if (doc_id.isEmpty()) {
+        return;
+    }
+    for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
+        auto* existing = qobject_cast<FamilyTreeTab*>(workspace_tabs_->widget(i));
+        if (existing != nullptr && existing->root_id() == doc_id) {
+            existing->reload();
+            workspace_tabs_->setCurrentIndex(i);
+            return;
+        }
+    }
+
+    auto* tab = new FamilyTreeTab(db_path_, doc_id, workspace_tabs_);
+    tab->apply_ui_font(font());
+    connect(tab, &FamilyTreeTab::paper_open_requested, this,
+            [this](const QString& id) { open_paper_by_id_in_tab(id); });
+    connect(tab, &FamilyTreeTab::paper_reveal_in_library_requested, this,
+            &MainWindow::select_paper_by_id);
+    connect(tab, &FamilyTreeTab::web_page_requested, this,
+            [](const QUrl& url) { QDesktopServices::openUrl(url); });
+
+    const ThemeTokens& t = ThemeManager::instance().tokens();
+    const int index = workspace_tabs_->add_pdf_tab(
+        tab, icon(IconId::References, t.text_secondary, 14), QStringLiteral("Family Tree"));
+    connect(tab, &FamilyTreeTab::title_changed, this, [this, tab](const QString& title) {
+        const int i = workspace_tabs_->indexOf(tab);
+        if (i >= 0) {
+            workspace_tabs_->pdf_tab_bar()->setTabText(i - workspace_tabs_->pdf_tab_offset(), title);
+            workspace_tabs_->setTabToolTip(i, title);
+        }
+    });
+
+    auto* close_btn = new QToolButton(workspace_tabs_->pdf_tab_bar());
+    close_btn->setObjectName(QStringLiteral("tabCloseButton"));
+    close_btn->setAutoRaise(true);
+    close_btn->setFocusPolicy(Qt::NoFocus);
+    close_btn->setFixedSize(24, 24);
+    close_btn->setIconSize(QSize(13, 13));
+    close_btn->setIcon(icon(IconId::Close, t.text_muted, 13));
+    close_btn->setToolTip(QStringLiteral("Close tab (Ctrl+W)"));
+    connect(close_btn, &QToolButton::clicked, tab, [this, tab]() {
+        if (const int i = workspace_tabs_->indexOf(tab); i >= 0) {
+            close_tab(i);
+        }
+    });
+    workspace_tabs_->setTabButton(index, QTabBar::RightSide, close_btn);
+
+    if (QWidget* previous = workspace_tabs_->currentWidget()) {
+        pdf_tab_return_target_[tab] = previous;
+    }
+    workspace_tabs_->setCurrentIndex(index);
+}
+
 void MainWindow::open_paper_by_id_external(const QString& doc_id) {
     if (doc_id.isEmpty() || !db_) {
         return;
@@ -5817,6 +5891,7 @@ void MainWindow::show_context_menu(const QPoint& pos) {
     QAction* cited_by_action =
         related_menu->addAction(QStringLiteral("Cited By in Library (%1)").arg(cited_by_count));
     cited_by_action->setEnabled(cited_by_count > 0);
+    QAction* family_action = related_menu->addAction(QStringLiteral("Family Tree"));
 
     QMenu* copy_menu = menu.addMenu(QStringLiteral("Copy"));
     QAction* cite_bib_action = copy_menu->addAction(QStringLiteral("BibTeX (Ctrl+Shift+C)"));
@@ -5903,6 +5978,8 @@ void MainWindow::show_context_menu(const QPoint& pos) {
         show_references_for_row(row);
     } else if (chosen == cited_by_action) {
         show_cited_by_for_row(row);
+    } else if (chosen == family_action) {
+        open_family_tree(paper_id);
     } else if (enrich_doc_action != nullptr && chosen == enrich_doc_action) {
         if (import_activity_ != nullptr) {
             import_activity_->enrich_document(paper_id, true);

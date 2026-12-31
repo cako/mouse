@@ -363,6 +363,7 @@ QFrame#segmentedControl {
     border: 1px solid @border@;
     border-radius: @radius_md@px;
 }
+QToolButton#familyTreeButton,
 QToolButton#scopeButton {
     background-color: transparent;
     color: @text_secondary@;
@@ -370,10 +371,12 @@ QToolButton#scopeButton {
     border-radius: @radius_sm@px;
     padding: 3px 10px;
 }
+QToolButton#familyTreeButton:hover,
 QToolButton#scopeButton:hover {
     background-color: @bg_hover@;
     color: @text_primary@;
 }
+QToolButton#familyTreeButton:checked,
 QToolButton#scopeButton:checked {
     background-color: @accent_subtle@;
     color: @link@;
@@ -867,6 +870,25 @@ QLabel#detailsPendingBadge {
     border-radius: @radius_pill@px;
     padding: 2px 9px;
     font-weight: 500;
+}
+
+QToolButton#familyTreeButton:disabled {
+    color: @text_disabled@;
+}
+QLabel#familyPanelKind,
+QLabel#familyPanelNote,
+QLabel#familyPanelLegend {
+    background-color: transparent;
+    color: @text_muted@;
+}
+QLabel#familyPanelMeta {
+    background-color: transparent;
+    color: @text_secondary@;
+}
+QLabel#familyPanelTitle {
+    background-color: transparent;
+    color: @text_primary@;
+    font-weight: 600;
 }
 
 QLabel#detailsTitleLabel,
