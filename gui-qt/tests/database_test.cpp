@@ -251,6 +251,7 @@ void test_list_and_search_wal_db() {
             doi TEXT,
             arxiv_id TEXT,
             resolved_document_id TEXT,
+            abstract_text TEXT,
             PRIMARY KEY (source_document_id, id)
         );
         CREATE TABLE document_embeddings (
@@ -683,6 +684,7 @@ void test_doi_and_crossref_writes() {
             doi TEXT,
             arxiv_id TEXT,
             resolved_document_id TEXT,
+            abstract_text TEXT,
             PRIMARY KEY (source_document_id, id)
         );
         CREATE TABLE document_embeddings (
@@ -1049,6 +1051,7 @@ void test_reference_coalescing_and_batch_doi_update() {
             doi TEXT,
             arxiv_id TEXT,
             resolved_document_id TEXT,
+            abstract_text TEXT,
             PRIMARY KEY (source_document_id, id)
         );
 
@@ -1120,7 +1123,8 @@ void test_reference_coalescing_and_batch_doi_update() {
                                     QStringLiteral("Resolved From API"),
                                     QStringLiteral("Bob Jones"),
                                     2022,
-                                    QStringLiteral("SIAM J.")}});
+                                    QStringLiteral("SIAM J."),
+                                    QStringLiteral("Resolved abstract text.")}});
     assert(batch_res.has_value() && *batch_res == 1);
 
     auto reopened = mouse::Database::open_readonly_lightweight(db_path, caps);
@@ -1133,6 +1137,21 @@ void test_reference_coalescing_and_batch_doi_update() {
     assert(r_api_after.authors_display == QStringLiteral("Bob Jones"));
     assert(r_api_after.year == 2022);
     assert(r_api_after.venue == QStringLiteral("SIAM J."));
+
+    sqlite3* check_raw = nullptr;
+    assert(sqlite3_open_v2(db_path.string().c_str(), &check_raw, SQLITE_OPEN_READONLY, nullptr) ==
+           SQLITE_OK);
+    mouse::SqlitePtr check_db(check_raw);
+    sqlite3_stmt* check_stmt = nullptr;
+    assert(sqlite3_prepare_v2(
+               check_db.get(),
+               "SELECT abstract_text FROM references_graph WHERE doi = '10.1000/needs-api'", -1,
+               &check_stmt, nullptr) == SQLITE_OK);
+    assert(sqlite3_step(check_stmt) == SQLITE_ROW);
+    const unsigned char* abs_txt = sqlite3_column_text(check_stmt, 0);
+    assert(abs_txt != nullptr &&
+           std::string(reinterpret_cast<const char*>(abs_txt)) == "Resolved abstract text.");
+    sqlite3_finalize(check_stmt);
 }
 
 void test_arxiv_id_update_preserves_doi() {
@@ -1191,6 +1210,7 @@ void test_arxiv_id_update_preserves_doi() {
             doi TEXT,
             arxiv_id TEXT,
             resolved_document_id TEXT,
+            abstract_text TEXT,
             PRIMARY KEY (source_document_id, id)
         );
         CREATE VIRTUAL TABLE documents_fts USING fts5(
@@ -2142,6 +2162,7 @@ void test_complex_sql_search_and_facets() {
             doi TEXT,
             arxiv_id TEXT,
             resolved_document_id TEXT,
+            abstract_text TEXT,
             PRIMARY KEY (source_document_id, id)
         );
         CREATE VIRTUAL TABLE documents_fts USING fts5(

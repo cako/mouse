@@ -424,7 +424,8 @@ void test_parse_openalex_works_batch_json() {
                     {"author": {"display_name": "Carol C"}},
                     {"author": {"display_name": "Dave D"}}
                 ],
-                "primary_location": {"source": {"display_name": "Geophysics"}}
+                "primary_location": {"source": {"display_name": "Geophysics"}},
+                "abstract_inverted_index": {"We": [0], "study": [1], "waves.": [2]}
             },
             {
                 "ids": {"doi": "10.1000/two"},
@@ -445,6 +446,7 @@ void test_parse_openalex_works_batch_json() {
     assert(results[0].authors_display == QStringLiteral("Alice A, Bob B, Carol C et al."));
     assert(results[0].year == 2022);
     assert(results[0].venue == QStringLiteral("Geophysics"));
+    assert(results[0].abstract_text == QStringLiteral("We study waves."));
 
     assert(results[1].doi == QStringLiteral("10.1000/two"));
     assert(results[1].title == QStringLiteral("Second Paper"));

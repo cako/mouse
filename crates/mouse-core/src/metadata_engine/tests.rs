@@ -996,6 +996,31 @@ fn test_apply_openalex_s2_and_grounded_helpers() {
         Some("Abstract from OpenAlex.")
     );
 
+    let mut r = mock_reference("r_ext", "Existing Title");
+    r.abstract_text = None;
+    let changed = apply_openalex_metadata_to_ref(
+        &mut r,
+        &OpenAlexMetadata {
+            title: "Other Title".to_string(),
+            authors: vec![mock_author("Patrick", "Lailly")],
+            publication_date: None,
+            year: Some(1989),
+            venue: Some("Geophysics".to_string()),
+            publisher: None,
+            doi: Some("10.1000/ext".to_string()),
+            arxiv_id: None,
+            author_keywords: vec![],
+            abstract_text: Some("External ref abstract.".to_string()),
+            global_citations: Some(42),
+            openalex_id: None,
+            work_type: None,
+        },
+    );
+    assert!(changed);
+    assert_eq!(r.title.as_deref(), Some("Existing Title"));
+    assert_eq!(r.abstract_text.as_deref(), Some("External ref abstract."));
+    assert_eq!(r.global_citations, Some(42));
+
     let mut doc_s2 = mock_document("doc_s2", "Untitled");
     doc_s2.authors = vec![];
     apply_s2_metadata_to_doc(

@@ -167,6 +167,7 @@ public:
     item.title = work.title.simplified();
     item.year = work.year;
     item.venue = !work.venue.trimmed().isEmpty() ? work.venue.trimmed() : work.venue_short.trimmed();
+    item.abstract_text = work.abstract_text.trimmed();
 
     QStringList author_names;
     bool has_more = false;
@@ -814,7 +815,7 @@ void PaperReferencesWidget::start_doi_resolution(bool manual_trigger) {
 
     const QString url_str =
         QStringLiteral("https://api.openalex.org/works?filter=doi:%1&per-page=50"
-                       "&select=doi,title,publication_year,authorships,primary_location")
+                       "&select=doi,title,publication_year,authorships,primary_location,abstract_inverted_index")
             .arg(oa_filters.join(QLatin1Char('|')));
     QUrl oa_url(url_str);
     const ResolvedSecret oa_secret = SecretStore::resolve_openalex_api_key();

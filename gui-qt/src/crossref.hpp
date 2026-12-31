@@ -38,6 +38,7 @@ struct ResolvedRefMetadata {
     QString authors_display;
     std::optional<int> year;
     QString venue;
+    QString abstract_text;
 };
 
 /// Trims whitespace, strips `doi:` / `doi.org/` prefixes and trailing periods.

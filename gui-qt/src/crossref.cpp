@@ -722,6 +722,36 @@ std::expected<CrossRefWork, QString> parse_google_books_json(const QByteArray& j
     return work;
 }
 
+[[nodiscard]] QString reconstruct_openalex_abstract(const QJsonValue& inv_val) {
+    if (!inv_val.isObject()) {
+        return {};
+    }
+    const QJsonObject inv = inv_val.toObject();
+    std::vector<std::pair<int, QString>> tokens;
+    for (auto it = inv.constBegin(); it != inv.constEnd(); ++it) {
+        if (!it.value().isArray()) {
+            continue;
+        }
+        const QString word = it.key();
+        for (const QJsonValue& pos_val : it.value().toArray()) {
+            if (pos_val.isDouble()) {
+                tokens.emplace_back(pos_val.toInt(), word);
+            }
+        }
+    }
+    if (tokens.empty()) {
+        return {};
+    }
+    std::sort(tokens.begin(), tokens.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    QStringList words;
+    words.reserve(static_cast<qsizetype>(tokens.size()));
+    for (const auto& [_, word] : tokens) {
+        words.append(word);
+    }
+    return strip_html_entities(words.join(QLatin1Char(' ')));
+}
+
 std::expected<CrossRefWork, QString> parse_openalex_work_json(const QByteArray& json_bytes) {
     QJsonParseError err{};
     const QJsonDocument doc = QJsonDocument::fromJson(json_bytes, &err);
@@ -800,32 +830,8 @@ std::expected<CrossRefWork, QString> parse_openalex_work_json(const QByteArray& 
                                    json_scalar_string(biblio.value(QStringLiteral("last_page"))));
     work.document_type = map_document_type(root.value(QStringLiteral("type")).toString());
 
-    const QJsonValue inv_val = root.value(QStringLiteral("abstract_inverted_index"));
-    if (inv_val.isObject()) {
-        const QJsonObject inv = inv_val.toObject();
-        std::vector<std::pair<int, QString>> tokens;
-        for (auto it = inv.constBegin(); it != inv.constEnd(); ++it) {
-            if (!it.value().isArray()) {
-                continue;
-            }
-            const QString word = it.key();
-            for (const QJsonValue& pos_val : it.value().toArray()) {
-                if (pos_val.isDouble()) {
-                    tokens.emplace_back(pos_val.toInt(), word);
-                }
-            }
-        }
-        if (!tokens.empty()) {
-            std::sort(tokens.begin(), tokens.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            QStringList words;
-            words.reserve(static_cast<qsizetype>(tokens.size()));
-            for (const auto& [_, word] : tokens) {
-                words.append(word);
-            }
-            work.abstract_text = strip_html_entities(words.join(QLatin1Char(' ')));
-        }
-    }
+    work.abstract_text =
+        reconstruct_openalex_abstract(root.value(QStringLiteral("abstract_inverted_index")));
 
     if (work.title.isEmpty() && work.authors.empty()) {
         return std::unexpected(
@@ -1342,6 +1348,8 @@ std::vector<ResolvedRefMetadata> parse_openalex_works_batch_json(const QByteArra
                          .value(QStringLiteral("display_name"))
                          .toString()
                          .simplified();
+        item.abstract_text =
+            reconstruct_openalex_abstract(obj.value(QStringLiteral("abstract_inverted_index")));
 
         if (!item.doi.isEmpty() || !item.title.isEmpty()) {
             out.push_back(std::move(item));

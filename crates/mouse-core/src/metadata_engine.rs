@@ -317,6 +317,65 @@ pub(crate) fn apply_openalex_metadata_to_doc(
     }
 }
 
+pub(crate) fn apply_openalex_metadata_to_ref(
+    r: &mut ReferenceNode,
+    meta: &OpenAlexMetadata,
+) -> bool {
+    let mut identity_changed = false;
+    let mut any_changed = false;
+    if r.title
+        .as_deref()
+        .map(|t| t.trim().is_empty())
+        .unwrap_or(true)
+        && !meta.title.trim().is_empty()
+        && meta.title != "Untitled"
+    {
+        r.title = Some(meta.title.clone());
+        identity_changed = true;
+        any_changed = true;
+    }
+    if r.authors.is_empty() && !meta.authors.is_empty() {
+        r.authors = meta.authors.clone();
+        identity_changed = true;
+        any_changed = true;
+    }
+    if r.year.is_none() && meta.year.is_some() {
+        r.year = meta.year;
+        identity_changed = true;
+        any_changed = true;
+    }
+    if r.venue
+        .as_deref()
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+        && meta.venue.is_some()
+    {
+        r.venue = meta.venue.clone();
+        identity_changed = true;
+        any_changed = true;
+    }
+    if r.abstract_text
+        .as_deref()
+        .map(|a| a.trim().is_empty())
+        .unwrap_or(true)
+        && meta
+            .abstract_text
+            .as_deref()
+            .map(|a| !a.trim().is_empty())
+            .unwrap_or(false)
+    {
+        r.abstract_text = meta.abstract_text.clone();
+        any_changed = true;
+    }
+    if r.global_citations.is_none() && meta.global_citations.is_some() {
+        r.global_citations = meta.global_citations;
+    }
+    if identity_changed {
+        r.simhash = Some(r.calculate_simhash());
+    }
+    any_changed
+}
+
 /// Counts references that have a non-empty title or meaningful `raw_citation` text.
 fn count_rich_references(refs: &[ReferenceNode]) -> usize {
     refs.iter()
@@ -1467,24 +1526,27 @@ impl MetadataEngine {
             }
         }
 
-        // 2b. Try ISBN lookup (CrossRef ISBN -> Open Library -> Google Books) when unresolved and ISBN is present
-        if !resolved {
+        // 2b. Try ISBN lookup (CrossRef ISBN -> Open Library -> Google Books) when unresolved
+        // or when earlier sources left the publication year missing.
+        if !resolved || updated.year.is_none() {
             if let Some(ref isbn) = updated.isbn.clone() {
                 tracing::info!("Populating from ISBN: {}", isbn);
                 if let Ok(book_meta) = self.isbn_client.fetch_by_isbn(isbn) {
-                    if !book_meta.title.is_empty() && book_meta.title != "Untitled" {
+                    if !resolved && !book_meta.title.is_empty() && book_meta.title != "Untitled" {
                         updated.title = clean_title(&book_meta.title);
                     }
-                    if !book_meta.authors.is_empty() {
+                    if (!resolved || updated.authors.is_empty()) && !book_meta.authors.is_empty() {
                         updated.authors = book_meta.authors;
                     }
-                    if book_meta.publication_date.is_some() {
+                    if (!resolved || updated.publication_date.is_none())
+                        && book_meta.publication_date.is_some()
+                    {
                         updated.publication_date = book_meta.publication_date;
                     }
-                    if book_meta.year.is_some() {
+                    if (!resolved || updated.year.is_none()) && book_meta.year.is_some() {
                         updated.year = book_meta.year;
                     }
-                    if book_meta.publisher.is_some() {
+                    if (!resolved || updated.publisher.is_none()) && book_meta.publisher.is_some() {
                         updated.publisher = book_meta.publisher;
                     }
                     if updated.doi.is_none() && book_meta.doi.is_some() {
@@ -1497,7 +1559,7 @@ impl MetadataEngine {
                         updated.author_keywords.extend(book_meta.subjects);
                         updated.author_keywords.dedup();
                     }
-                    if updated.document_type != DocumentType::BookChapter {
+                    if !resolved && updated.document_type != DocumentType::BookChapter {
                         updated.document_type = DocumentType::Book;
                     }
                     sources.push(book_meta.source);
@@ -2244,7 +2306,12 @@ impl MetadataEngine {
                     .map(|t| t.trim().is_empty())
                     .unwrap_or(true);
                 let needs_authors = r.authors.is_empty();
-                (needs_title || needs_authors)
+                let needs_abstract = r.resolved_document_id.is_none()
+                    && r.abstract_text
+                        .as_deref()
+                        .map(|a| a.trim().is_empty())
+                        .unwrap_or(true);
+                (needs_title || needs_authors || needs_abstract)
                     && r.doi
                         .as_deref()
                         .map(|d| !d.trim().is_empty())
@@ -2271,39 +2338,7 @@ impl MetadataEngine {
             let Some(meta) = hydrated_map.get(&key) else {
                 continue;
             };
-            let mut changed = false;
-            if r.title
-                .as_deref()
-                .map(|t| t.trim().is_empty())
-                .unwrap_or(true)
-                && !meta.title.trim().is_empty()
-                && meta.title != "Untitled"
-            {
-                r.title = Some(meta.title.clone());
-                changed = true;
-            }
-            if r.authors.is_empty() && !meta.authors.is_empty() {
-                r.authors = meta.authors.clone();
-                changed = true;
-            }
-            if r.year.is_none() && meta.year.is_some() {
-                r.year = meta.year;
-                changed = true;
-            }
-            if r.venue
-                .as_deref()
-                .map(|v| v.trim().is_empty())
-                .unwrap_or(true)
-                && meta.venue.is_some()
-            {
-                r.venue = meta.venue.clone();
-                changed = true;
-            }
-            if r.global_citations.is_none() && meta.global_citations.is_some() {
-                r.global_citations = meta.global_citations;
-            }
-            if changed {
-                r.simhash = Some(r.calculate_simhash());
+            if apply_openalex_metadata_to_ref(r, meta) {
                 updated_count += 1;
             }
         }

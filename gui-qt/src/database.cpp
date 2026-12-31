@@ -4675,16 +4675,29 @@ std::expected<int, std::string> Database::update_references_by_doi(
         return 0;
     }
 
-    auto stmt_res = prepare_stmt(
-        db.get(),
-        "UPDATE references_graph "
-        "SET title = COALESCE(NULLIF(TRIM(title), ''), ?2), "
-        "    authors_json = CASE "
-        "        WHEN ?3 IS NOT NULL AND (authors_json IS NULL OR TRIM(authors_json) IN ('', '[]')) "
-        "        THEN ?3 ELSE authors_json END, "
-        "    year = COALESCE(year, ?4), "
-        "    venue = COALESCE(NULLIF(TRIM(venue), ''), ?5) "
-        "WHERE LOWER(TRIM(doi)) = LOWER(?1)");
+    const bool has_abstract_col =
+        fetch_table_columns(db.get(), "references_graph").contains("abstract_text");
+
+    const char* update_sql =
+        has_abstract_col
+            ? "UPDATE references_graph "
+              "SET title = COALESCE(NULLIF(TRIM(title), ''), ?2), "
+              "    authors_json = CASE "
+              "        WHEN ?3 IS NOT NULL AND (authors_json IS NULL OR TRIM(authors_json) IN ('', '[]')) "
+              "        THEN ?3 ELSE authors_json END, "
+              "    year = COALESCE(year, ?4), "
+              "    venue = COALESCE(NULLIF(TRIM(venue), ''), ?5), "
+              "    abstract_text = COALESCE(NULLIF(TRIM(abstract_text), ''), ?6) "
+              "WHERE LOWER(TRIM(doi)) = LOWER(?1)"
+            : "UPDATE references_graph "
+              "SET title = COALESCE(NULLIF(TRIM(title), ''), ?2), "
+              "    authors_json = CASE "
+              "        WHEN ?3 IS NOT NULL AND (authors_json IS NULL OR TRIM(authors_json) IN ('', '[]')) "
+              "        THEN ?3 ELSE authors_json END, "
+              "    year = COALESCE(year, ?4), "
+              "    venue = COALESCE(NULLIF(TRIM(venue), ''), ?5) "
+              "WHERE LOWER(TRIM(doi)) = LOWER(?1)";
+    auto stmt_res = prepare_stmt(db.get(), update_sql);
     if (!stmt_res) {
         return std::unexpected(stmt_res.error());
     }
@@ -4726,7 +4739,8 @@ std::expected<int, std::string> Database::update_references_by_doi(
             bind_opt_q(3, authors_json) &&
             (item.year.has_value() ? (sqlite3_bind_int(stmt, 4, *item.year) == SQLITE_OK)
                                    : (sqlite3_bind_null(stmt, 4) == SQLITE_OK)) &&
-            bind_opt_q(5, item.venue);
+            bind_opt_q(5, item.venue) &&
+            (!has_abstract_col || bind_opt_q(6, item.abstract_text));
         if (!ok || sqlite3_step(stmt) != SQLITE_DONE) {
             return std::unexpected(std::string("SQLite update error: ") + sqlite3_errmsg(db.get()));
         }
