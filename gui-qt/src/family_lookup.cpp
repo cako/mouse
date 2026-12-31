@@ -105,6 +105,18 @@ std::expected<OpenAlexWorkList, QString> parse_openalex_work_list(const QByteArr
     return list;
 }
 
+QString FamilyLookup::refusal_message(int retry_after_s) {
+    constexpr int kLongWaitS = 15 * 60;
+    if (retry_after_s < kLongWaitS) {
+        return QStringLiteral("OpenAlex is refusing free requests for now. Try again later.");
+    }
+    const QDateTime now = QDateTime::currentDateTime();
+    const QDateTime again = now.addSecs(retry_after_s);
+    const QString day = again.date() == now.date() ? QString() : QStringLiteral(" tomorrow");
+    return QStringLiteral("OpenAlex's free daily limit is used up. Try again%1 after %2.")
+        .arg(day, again.toString(QStringLiteral("HH:mm")));
+}
+
 FamilyLookup::FamilyLookup(QObject* parent) : QObject(parent), network_(this) {
     parse_pool_ = new QThreadPool(this);
     parse_pool_->setMaxThreadCount(1);
@@ -313,7 +325,7 @@ void FamilyLookup::send(const QUrl& url, Handler handler) {
         const int status =
             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status == 429 || status == 401 || status == 403) {
-            fail(QStringLiteral("OpenAlex is refusing free requests for now. Try again later."));
+            fail(refusal_message(reply->rawHeader("Retry-After").toInt()));
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {

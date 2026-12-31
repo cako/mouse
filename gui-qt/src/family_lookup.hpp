@@ -52,6 +52,9 @@ public:
     void cancel();
     [[nodiscard]] bool is_running() const noexcept { return running_; }
 
+    /// What to tell the user when OpenAlex refuses a request and names a waiting time.
+    [[nodiscard]] static QString refusal_message(int retry_after_s);
+
     void set_endpoint_for_test(const QUrl& endpoint, int request_gap_ms);
 
 signals:

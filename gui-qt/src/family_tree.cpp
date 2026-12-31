@@ -317,7 +317,7 @@ QStringList FamilyGraph::step(const QString& id, FamilyDirection direction) cons
 FamilyTree FamilyTree::build(const FamilyGraph& graph,
                              const QString& root,
                              FamilyDirection direction,
-                             bool include_outside) {
+                             const QSet<QString>& leave_out) {
     FamilyTree tree;
     tree.root_ = root;
     tree.direction_ = direction;
@@ -333,7 +333,7 @@ FamilyTree FamilyTree::build(const FamilyGraph& graph,
         const int next = distance.value(current) + 1;
         for (const QString& other : graph.step(current, direction)) {
             const FamilyPaper* p = graph.paper(other);
-            if (p == nullptr || (!include_outside && !p->in_library)) {
+            if (p == nullptr || leave_out.contains(other)) {
                 continue;
             }
             const auto it = distance.constFind(other);
@@ -442,6 +442,14 @@ FamilyTree FamilyTree::build(const FamilyGraph& graph,
 
     for (auto it = tree.branches_.begin(); it != tree.branches_.end(); ++it) {
         const QString& from = it.key();
+        // The library comes first. Then labels from a paper's text, labels from an abstract, the rest.
+        const auto label_group = [&](const QString& id) {
+            const FamilyLink* l = link_between(graph, from, id, direction);
+            if (l == nullptr || l->label.isEmpty()) {
+                return 2;
+            }
+            return family_label_from_abstract(graph, *l) ? 1 : 0;
+        };
         const auto rank = [&](const QString& id) {
             const FamilyPaper* p = graph.paper(id);
             const FamilyLink* l = link_between(graph, from, id, direction);
@@ -449,37 +457,51 @@ FamilyTree FamilyTree::build(const FamilyGraph& graph,
                                      ? graph.main_parent(id) == from
                                      : graph.main_parent(from) == id;
             const bool inferred = l != nullptr && l->kind == FamilyLinkKind::Inferred;
-            return std::make_tuple(!is_main, !is_labelled(from, id), inferred,
+            return std::make_tuple(!p->in_library, label_group(id), !is_main, inferred,
                                    -p->cited_by_count, -p->year.value_or(0), id);
         };
         QStringList& ids = it.value();
         std::sort(ids.begin(), ids.end(),
                   [&](const QString& a, const QString& b) { return rank(a) < rank(b); });
-
-        // Two from the library, two from outside, so a page always shows both.
-        QStringList inside;
-        QStringList outside;
-        for (const QString& id : std::as_const(ids)) {
-            (graph.paper(id)->in_library ? inside : outside).append(id);
-        }
-        if (inside.isEmpty() || outside.isEmpty()) {
-            continue;
-        }
-        ids.clear();
-        while (!inside.isEmpty() || !outside.isEmpty()) {
-            for (QStringList* list : {&inside, &outside}) {
-                for (int n = 0; n < 2 && !list->isEmpty(); ++n) {
-                    ids.append(list->takeFirst());
-                }
-            }
-        }
     }
     return tree;
 }
 
+FamilyPair FamilyPair::build(const FamilyGraph& graph, const QString& root) {
+    const auto side = [&](FamilyDirection direction, const QSet<QString>& leave_out) {
+        return FamilyTree::build(graph, root, direction, leave_out);
+    };
+    FamilyPair pair{side(FamilyDirection::Ancestors, {}), side(FamilyDirection::Descendants, {})};
+
+    const QStringList before = pair.ancestors.papers_beyond_root();
+    const QSet<QString> ancestors(before.cbegin(), before.cend());
+    const FamilyPaper* self = graph.paper(root);
+    QSet<QString> not_ancestors;
+    QSet<QString> not_descendants;
+    for (const QString& id : pair.descendants.papers_beyond_root()) {
+        if (!ancestors.contains(id)) {
+            continue;
+        }
+        const FamilyPaper* p = graph.paper(id);
+        bool later = graph.link(root, id) != nullptr && graph.link(id, root) == nullptr;
+        if (self != nullptr && self->year && p->year && *p->year != *self->year) {
+            later = *p->year > *self->year;
+        }
+        (later ? not_ancestors : not_descendants).insert(id);
+    }
+    if (!not_ancestors.isEmpty()) {
+        pair.ancestors = side(FamilyDirection::Ancestors, not_ancestors);
+    }
+    if (!not_descendants.isEmpty()) {
+        pair.descendants = side(FamilyDirection::Descendants, not_descendants);
+    }
+    return pair;
+}
+
 void FamilyTreeView::reset(const FamilyTree& tree) {
     opened_.clear();
-    if (!tree.branches(tree.root()).isEmpty()) {
+    started_empty_ = tree.branches(tree.root()).isEmpty();
+    if (!started_empty_) {
         opened_.push_back({tree.root(), kPageSize});
     }
 }
@@ -516,6 +538,20 @@ void FamilyTreeView::show_more(const QString& id) {
     }
 }
 
+void FamilyTreeView::prune(const FamilyTree& tree) {
+    if (started_empty_) {
+        reset(tree);
+        return;
+    }
+    QString from;
+    const auto gone = std::find_if(opened_.begin(), opened_.end(), [&](const Opened& o) {
+        const bool in_place = from.isEmpty() ? o.id == tree.root() : tree.attached_to(o.id) == from;
+        from = o.id;
+        return !in_place || tree.branches(o.id).isEmpty();
+    });
+    opened_.erase(gone, opened_.end());
+}
+
 FamilyTreeView::Visible FamilyTreeView::visible(const FamilyGraph& graph,
                                                 const FamilyTree& tree) const {
     Visible out;
@@ -538,7 +574,13 @@ FamilyTreeView::Visible FamilyTreeView::visible(const FamilyGraph& graph,
             out.edges.push_back(forward ? Edge{o.id, id, true} : Edge{id, o.id, true});
         }
         if (ids.size() > o.shown) {
-            out.more.push_back({o.id, generation, static_cast<int>(ids.size()) - o.shown});
+            const auto outside = std::count_if(
+                ids.cbegin() + o.shown, ids.cend(), [&graph](const QString& id) {
+                    const FamilyPaper* p = graph.paper(id);
+                    return p != nullptr && !p->in_library;
+                });
+            out.more.push_back({o.id, generation, static_cast<int>(ids.size()) - o.shown,
+                                static_cast<int>(outside)});
         }
         out.generations.push_back(std::move(column));
     }
@@ -565,6 +607,15 @@ FamilyTreeView::Visible FamilyTreeView::visible(const FamilyGraph& graph,
         }
     }
     return out;
+}
+
+bool family_label_from_abstract(const FamilyGraph& graph, const FamilyLink& link) {
+    const auto outside = [&graph](const QString& id) {
+        const FamilyPaper* p = graph.paper(id);
+        return p != nullptr && !p->in_library;
+    };
+    return !link.label.isEmpty() &&
+           (link.abstract_only || outside(link.earlier) || outside(link.later));
 }
 
 std::expected<void, QString> parse_family_labels(const QByteArray& json, FamilyGraph& graph) {

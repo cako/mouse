@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QPair>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <cstdint>
@@ -114,10 +115,11 @@ private:
 /// A graph seen from one root: every reachable paper exactly once, under its main parent.
 class FamilyTree {
 public:
+    /// Papers in `leave_out` are skipped, and so is everything reached only through them.
     [[nodiscard]] static FamilyTree build(const FamilyGraph& graph,
                                           const QString& root,
                                           FamilyDirection direction,
-                                          bool include_outside);
+                                          const QSet<QString>& leave_out = {});
 
     [[nodiscard]] const QString& root() const noexcept { return root_; }
     [[nodiscard]] FamilyDirection direction() const noexcept { return direction_; }
@@ -125,6 +127,7 @@ public:
     /// The paper `id` hangs from, one step closer to the root (empty for the root).
     [[nodiscard]] QString attached_to(const QString& id) const { return attached_to_.value(id); }
     [[nodiscard]] qsizetype size() const noexcept { return attached_to_.size() + 1; }
+    [[nodiscard]] QStringList papers_beyond_root() const { return attached_to_.keys(); }
 
 private:
     QString root_;
@@ -133,7 +136,16 @@ private:
     QHash<QString, QString> attached_to_;
 };
 
-/// What is currently on screen: one opened paper per generation, a few branches at a time.
+/// The ancestors and the descendants of one paper, with no other paper in both.
+struct FamilyPair {
+    FamilyTree ancestors;
+    FamilyTree descendants;
+
+    /// A paper reachable both ways goes to the side its year supports.
+    [[nodiscard]] static FamilyPair build(const FamilyGraph& graph, const QString& root);
+};
+
+/// What is currently on screen in one direction: one opened paper per generation, a few branches at a time.
 class FamilyTreeView {
 public:
     static constexpr int kPageSize = 4;
@@ -148,6 +160,7 @@ public:
         QString id;  ///< The opened paper whose branches are not all shown.
         int generation = 0;
         int remaining = 0;
+        int outside = 0;  ///< How many of the remaining papers are not in the library.
     };
     struct Edge {
         QString earlier;
@@ -167,6 +180,9 @@ public:
     /// Closes `id` and everything opened beyond it.
     void close(const QString& id);
     void show_more(const QString& id);
+    /// Fits the view to a rebuilt tree: forgets opened papers that are no longer in the same
+    /// place, and opens the root if it only now has branches.
+    void prune(const FamilyTree& tree);
 
     [[nodiscard]] Visible visible(const FamilyGraph& graph, const FamilyTree& tree) const;
 
@@ -176,7 +192,11 @@ private:
         int shown = kPageSize;
     };
     std::vector<Opened> opened_;
+    bool started_empty_ = false;
 };
+
+/// True if the link's label rests on an abstract alone, not on a passage from a paper's text.
+[[nodiscard]] bool family_label_from_abstract(const FamilyGraph& graph, const FamilyLink& link);
 
 /// Title reduced to lowercase letters and digits, for matching records of the same paper.
 [[nodiscard]] QString family_title_key(const QString& title);

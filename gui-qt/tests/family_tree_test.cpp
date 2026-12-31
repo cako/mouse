@@ -8,15 +8,14 @@
 #include "family_tree_widget.hpp"
 #include "theme.hpp"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QMouseEvent>
-#include <QPushButton>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
-#include <QToolButton>
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
@@ -58,12 +57,12 @@ void cite(FamilyGraph& graph, const char* earlier, const char* later, const char
     graph.add_link(l);
 }
 
-FamilyTree descendants(const FamilyGraph& graph, const char* root, bool outside = false) {
-    return FamilyTree::build(graph, QString::fromLatin1(root), FamilyDirection::Descendants, outside);
+FamilyTree descendants(const FamilyGraph& graph, const char* root) {
+    return FamilyTree::build(graph, QString::fromLatin1(root), FamilyDirection::Descendants);
 }
 
 FamilyTree ancestors(const FamilyGraph& graph, const char* root) {
-    return FamilyTree::build(graph, QString::fromLatin1(root), FamilyDirection::Ancestors, false);
+    return FamilyTree::build(graph, QString::fromLatin1(root), FamilyDirection::Ancestors);
 }
 
 /// Every paper of the tree reached by walking its branches, in order.
@@ -185,6 +184,115 @@ void test_opening_one_closes_the_one_beside_it() {
     MOUSE_CHECK(visible.generations.at(2).front().id == QStringLiteral("b1"));
 }
 
+void test_two_sides() {
+    FamilyGraph g;
+    add_paper(g, "root", 2000);
+    for (const char* id : {"a1", "a2", "a3", "a4", "a5", "a6"}) {
+        add_paper(g, id, 1990);
+        cite(g, id, "root");
+    }
+    for (const char* id : {"d1", "d2", "d3", "d4", "d5"}) {
+        add_paper(g, id, 2010);
+        cite(g, "root", id);
+    }
+    add_paper(g, "a0", 1980);
+    cite(g, "a0", "a1");
+    add_paper(g, "d9", 2020);
+    cite(g, "d1", "d9");
+    // Reachable both ways: the year decides, whichever link says otherwise.
+    add_paper(g, "early", 1995);
+    cite(g, "early", "root");
+    cite(g, "root", "early");
+    add_paper(g, "late", 2005);
+    cite(g, "late", "root");
+    cite(g, "root", "late");
+
+    const auto pair = mouse::FamilyPair::build(g, QStringLiteral("root"));
+    check_each_once(pair.ancestors, 9);
+    check_each_once(pair.descendants, 8);
+    QStringList all = pair.ancestors.papers_beyond_root() + pair.descendants.papers_beyond_root();
+    MOUSE_CHECK(all.removeDuplicates() == 0);
+    MOUSE_CHECK(pair.ancestors.papers_beyond_root().contains(QStringLiteral("early")));
+    MOUSE_CHECK(pair.descendants.papers_beyond_root().contains(QStringLiteral("late")));
+
+    FamilyTreeView left;
+    FamilyTreeView right;
+    left.reset(pair.ancestors);
+    right.reset(pair.descendants);
+    const auto before = left.visible(g, pair.ancestors);
+    const auto after = right.visible(g, pair.descendants);
+    MOUSE_CHECK(before.generations.at(1).size() == 4 && before.more.front().remaining == 3);
+    MOUSE_CHECK(after.generations.at(1).size() == 4 && after.more.front().remaining == 2);
+    MOUSE_CHECK(before.more.front().outside == 0);
+
+    // The link that lost is drawn faint.
+    left.show_more(QStringLiteral("root"));
+    const auto edges = left.visible(g, pair.ancestors).edges;
+    MOUSE_CHECK(std::any_of(edges.begin(), edges.end(), [](const auto& e) {
+        return !e.main && e.earlier == QStringLiteral("root") && e.later == QStringLiteral("early");
+    }));
+}
+
+void test_order_of_a_side() {
+    FamilyGraph g;
+    add_paper(g, "root", 1990);
+    for (const char* id : {"plain", "abstract", "text"}) {
+        add_paper(g, id, 2000);
+    }
+    cite(g, "root", "plain");
+    cite(g, "root", "text", "from the text");
+    mouse::FamilyLink l;
+    l.earlier = QStringLiteral("root");
+    l.later = QStringLiteral("abstract");
+    l.label = QStringLiteral("from the abstract");
+    l.abstract_only = true;
+    g.add_link(l);
+    // The main parent and the citation count only matter inside a group.
+    g.set_main_parent(QStringLiteral("plain"), QStringLiteral("root"));
+    for (const char* id : {"out-plain", "out-label"}) {
+        mouse::FamilyPaper p;
+        p.id = QString::fromLatin1(id);
+        p.title = p.id;
+        p.in_library = false;
+        p.cited_by_count = 1000;
+        g.add_paper(p);
+    }
+    cite(g, "root", "out-plain");
+    cite(g, "root", "out-label", "a label");
+
+    const FamilyTree tree = descendants(g, "root");
+    MOUSE_CHECK(tree.branches(tree.root()) ==
+                QStringList({QStringLiteral("text"), QStringLiteral("abstract"),
+                             QStringLiteral("plain"), QStringLiteral("out-label"),
+                             QStringLiteral("out-plain")}));
+    FamilyTreeView view;
+    view.reset(tree);
+    const auto more = view.visible(g, tree).more;
+    MOUSE_CHECK(more.size() == 1 && more.front().remaining == 1 && more.front().outside == 1);
+}
+
+void test_view_follows_a_rebuilt_tree() {
+    FamilyGraph g;
+    for (const char* id : {"r", "a", "b"}) {
+        add_paper(g, id, 2000);
+    }
+    FamilyTreeView view;
+    view.reset(descendants(g, "r"));
+    cite(g, "r", "a");
+    cite(g, "a", "b");
+    const FamilyTree grown = descendants(g, "r");
+    view.prune(grown);
+    MOUSE_CHECK(view.visible(g, grown).generations.size() == 2);
+    view.open(grown, QStringLiteral("a"));
+    view.prune(grown);
+    MOUSE_CHECK(view.visible(g, grown).generations.size() == 3);
+
+    cite(g, "r", "b");
+    const FamilyTree moved = descendants(g, "r");
+    view.prune(moved);
+    MOUSE_CHECK(view.visible(g, moved).generations.size() == 2);
+}
+
 void test_no_children() {
     FamilyGraph g;
     add_paper(g, "alone", 2000);
@@ -282,8 +390,7 @@ void test_outside_papers() {
     const QString stranger = g.find_by_title(record.papers.front().title);
     MOUSE_CHECK(g.paper(stranger)->abstract_text == QStringLiteral("An abstract."));
     MOUSE_CHECK(!g.paper(stranger)->in_library);
-    check_each_once(descendants(g, "root", false), 3);
-    check_each_once(descendants(g, "root", true), 4);
+    check_each_once(descendants(g, "root"), 4);
     // Code never writes a label; the labels file can, naming the paper by title.
     MOUSE_CHECK(g.link(QStringLiteral("root"), stranger)->label.isEmpty());
     MOUSE_CHECK(mouse::parse_family_labels(R"({"links":[{"earlier":"root","source":"abstract",
@@ -343,7 +450,8 @@ public:
                         break;
                     }
                 }
-                const QByteArray status = body.isEmpty() ? "429 Too Many Requests" : "200 OK";
+                const QByteArray status =
+                    body.isEmpty() ? "429 Too Many Requests\r\nRetry-After: 40000" : "200 OK";
                 socket->write("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
                               QByteArray::number(body.size()) + "\r\n\r\n" + body);
                 socket->disconnectFromHost();
@@ -433,7 +541,7 @@ void test_lookup_failure() {
     QObject::connect(&lookup, &mouse::FamilyLookup::failed, [&](const QString& e) { error = e; });
     lookup.start(subject_paper(), FamilyDirection::Descendants);
     wait_until([&]() { return !error.isEmpty(); });
-    MOUSE_CHECK(error.contains(QStringLiteral("refusing")));
+    MOUSE_CHECK(error.contains(QStringLiteral("free daily limit is used up")));
     MOUSE_CHECK(!lookup.is_running());
 }
 
@@ -477,6 +585,9 @@ void click(QWidget* widget, const QPointF& pos) {
 
 void test_tab() {
     using ButtonKind = mouse::FamilyTreeCanvas::ButtonKind;
+    using mouse::FamilyShow;
+    constexpr auto kLeft = FamilyDirection::Ancestors;
+    constexpr auto kRight = FamilyDirection::Descendants;
     const QTemporaryDir dir;
     const std::filesystem::path db_path =
         std::filesystem::path(dir.path().toStdU16String()) / "mouse.db";
@@ -489,6 +600,8 @@ void test_tab() {
 
     const QString root = QStringLiteral("root");
     const QString k1 = QStringLiteral("k1");
+    const QString g1 = QStringLiteral("g1");
+    const QString vidale = QStringLiteral("doi:10.1000/fd");
     mouse::FamilyTreeTab tab(db_path, root);
     tab.resize(1200, 700);
     tab.show();
@@ -497,73 +610,160 @@ void test_tab() {
     const auto panel_text = [&tab](const char* name) {
         return tab.findChild<QLabel*>(QString::fromLatin1(name))->text();
     };
+    const auto press = [&tab](const QString& text) {
+        int found = 0;
+        for (QAbstractButton* button : tab.findChildren<QAbstractButton*>()) {
+            if (button->text() == text) {
+                ++found;
+                button->click();
+            }
+        }
+        MOUSE_CHECK(found == 1);
+    };
 
-    // Time runs left to right, labels come from the file, and nothing invents the others.
+    // Both sides at once: time runs left to right, and papers outside the library need no switch.
+    MOUSE_CHECK(tab.showing() == FamilyShow::Both);
+    MOUSE_CHECK(canvas->card_rect(vidale).right() < canvas->card_rect(root).left());
     MOUSE_CHECK(canvas->card_rect(root).right() < canvas->card_rect(k1).left());
+    MOUSE_CHECK(canvas->arrow_text(vidale, root) == QStringLiteral("not labelled yet"));
     MOUSE_CHECK(canvas->arrow_text(root, k1) == QStringLiteral("spaces the rays evenly"));
     MOUSE_CHECK(canvas->arrow_text(root, QStringLiteral("k5")) == QStringLiteral("not labelled yet"));
-    MOUSE_CHECK(canvas->button_rect(root, ButtonKind::More).isValid());
+    MOUSE_CHECK(canvas->button_rect(root, ButtonKind::More, kRight).isValid());
+    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kLeft).isValid());
 
     click(canvas, canvas->arrow_point(root, k1));
     MOUSE_CHECK(panel_text("familyPanelTitle") == QStringLiteral("spaces the rays evenly"));
     MOUSE_CHECK(panel_text("familyPanelBody").contains(QStringLiteral("A passage.")));
     MOUSE_CHECK(panel_text("familyPanelNote").contains(QStringLiteral("Lambare, 1994")));
 
-    click(canvas, canvas->button_rect(k1, ButtonKind::Open).center());
-    MOUSE_CHECK(canvas->card_rect(QStringLiteral("g1")).isValid());
-    click(canvas, canvas->button_rect(k1, ButtonKind::Close).center());
-    MOUSE_CHECK(canvas->card_rect(QStringLiteral("g1")).isNull());
-    click(canvas, canvas->button_rect(root, ButtonKind::More).center());
-    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More).isValid());
+    // Outside papers show Mouse's own abstract, without any request.
+    click(canvas, canvas->card_rect(vidale).center());
+    MOUSE_CHECK(panel_text("familyPanelKind") == QStringLiteral("Not in your library"));
+    wait_until([&]() {
+        return panel_text("familyPanelBody").contains(QStringLiteral("first arriving waves"));
+    });
 
-    // Ancestors are drawn to the left; Back returns to the view that was left.
+    // Each side opens and closes on its own.
+    click(canvas, canvas->button_rect(k1, ButtonKind::Open, kRight).center());
+    MOUSE_CHECK(canvas->card_rect(g1).isValid());
+    click(canvas, canvas->button_rect(root, ButtonKind::Close, kLeft).center());
+    MOUSE_CHECK(canvas->card_rect(vidale).isNull() && canvas->card_rect(g1).isValid());
+    click(canvas, canvas->button_rect(root, ButtonKind::Open, kLeft).center());
+    MOUSE_CHECK(canvas->card_rect(vidale).isValid() && canvas->card_rect(g1).isValid());
+    click(canvas, canvas->button_rect(root, ButtonKind::More, kRight).center());
+    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kRight).isValid());
+
+    // The panel leads to one side of another paper; Back restores the view that was left.
     click(canvas, canvas->card_rect(k1).center());
-    for (QPushButton* button : tab.findChildren<QPushButton*>()) {
-        if (button->text() == QStringLiteral("See ancestors")) {
-            button->click();
-        }
-    }
-    MOUSE_CHECK(tab.root_id() == k1 && tab.direction() == FamilyDirection::Ancestors);
+    press(QStringLiteral("See ancestors"));
+    MOUSE_CHECK(tab.root_id() == k1 && tab.showing() == FamilyShow::Ancestors);
     MOUSE_CHECK(canvas->card_rect(root).right() < canvas->card_rect(k1).left());
+    MOUSE_CHECK(canvas->card_rect(g1).isNull());
     tab.go_back();
-    MOUSE_CHECK(tab.root_id() == root && tab.direction() == FamilyDirection::Descendants);
-    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More).isValid());
+    MOUSE_CHECK(tab.root_id() == root && tab.showing() == FamilyShow::Both);
+    MOUSE_CHECK(canvas->card_rect(g1).isValid());
+    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kRight).isValid());
 
-    // References Mouse stores show up with its own abstract, without any request.
-    FakeIndex index({
+    press(QStringLiteral("Descendants"));
+    MOUSE_CHECK(canvas->card_rect(vidale).isNull() && canvas->card_rect(k1).isValid());
+    MOUSE_CHECK(canvas->search_text(kLeft).isEmpty());
+    press(QStringLiteral("Both"));
+}
+
+void test_tab_empty_sides() {
+    const QTemporaryDir dir;
+    const std::filesystem::path db_path =
+        std::filesystem::path(dir.path().toStdU16String()) / "mouse.db";
+    create_library(db_path);
+    mouse::FamilyTreeTab tab(db_path, QStringLiteral("g1"));
+    tab.show();
+    wait_until([&]() { return tab.is_loaded(); });
+    mouse::FamilyTreeCanvas* canvas = tab.canvas();
+
+    // One empty side has a short note, with the search under it.
+    MOUSE_CHECK(canvas->card_rect(QStringLiteral("k1")).isValid());
+    MOUSE_CHECK(canvas->note_texts() ==
+                QStringList(QStringLiteral("Mouse knows no descendants of this paper.")));
+    MOUSE_CHECK(canvas->search_text(FamilyDirection::Descendants) ==
+                QStringLiteral("Find more papers citing this (OpenAlex)"));
+
+    // Two empty sides share one note.
+    {
+        sqlite3* raw = nullptr;
+        MOUSE_CHECK(sqlite3_open(db_path.string().c_str(), &raw) == SQLITE_OK);
+        const mouse::SqlitePtr db(raw);
+        MOUSE_CHECK(sqlite3_exec(db.get(), "DELETE FROM references_graph WHERE id = '6';", nullptr,
+                                 nullptr, nullptr) == SQLITE_OK);
+    }
+    tab.reload();
+    wait_until([&]() { return canvas->card_rect(QStringLiteral("k1")).isNull(); });
+    MOUSE_CHECK(canvas->note_texts() ==
+                QStringList(QStringLiteral("Mouse knows no ancestors or descendants of this paper.")));
+    MOUSE_CHECK(canvas->search_text(FamilyDirection::Ancestors) ==
+                QStringLiteral("Find missing references (OpenAlex)"));
+}
+
+void test_tab_search() {
+    using ButtonKind = mouse::FamilyTreeCanvas::ButtonKind;
+    constexpr auto kLeft = FamilyDirection::Ancestors;
+    constexpr auto kRight = FamilyDirection::Descendants;
+    const QTemporaryDir dir;
+    const std::filesystem::path db_path =
+        std::filesystem::path(dir.path().toStdU16String()) / "mouse.db";
+    create_library(db_path);
+    mouse::FamilyTreeTab tab(db_path, QStringLiteral("root"));
+    tab.resize(1200, 700);
+    tab.show();
+    wait_until([&]() { return tab.is_loaded(); });
+    mouse::FamilyTreeCanvas* canvas = tab.canvas();
+    const auto search = [&](FamilyDirection side) {
+        click(canvas, canvas->button_rect(QString(), ButtonKind::Search, side).center());
+    };
+    const auto has_note = [&](const QString& text) {
+        return !canvas->note_texts().filter(text).isEmpty();
+    };
+
+    // The used-up daily limit is explained in place, and nothing was asked before the click.
+    const FakeIndex refusing({{"GET", ""}});
+    tab.lookup()->set_endpoint_for_test(refusing.url(), 0);
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(refusing.requests.isEmpty());
+    search(kRight);
+    MOUSE_CHECK(canvas->search_text(kRight) == QStringLiteral("Stop searching"));
+    MOUSE_CHECK(canvas->search_text(kLeft).isEmpty());
+    wait_until([&]() { return has_note(QStringLiteral("free daily limit is used up")); });
+    MOUSE_CHECK(canvas->search_text(kRight) ==
+                QStringLiteral("Find more papers citing this (OpenAlex)"));
+
+    // What a search finds is drawn and saved, and the search gives way to its result.
+    const FakeIndex index({
         {"title.search%3ATravel", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W9",
             "title":"Traveltime estimation using wavefront construction","publication_year":1993}]})"},
         {"cites%3AW9", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W2",
             "title":"A paper from outside","publication_year":2001}]})"},
     });
     tab.lookup()->set_endpoint_for_test(index.url(), 0);
-    const auto press = [&tab](const QString& text) {
-        for (QToolButton* button : tab.findChildren<QToolButton*>()) {
-            if (button->text() == text) {
-                button->click();
-            }
-        }
-    };
-    press(QStringLiteral("Ancestors"));
-    const QString vidale = QStringLiteral("doi:10.1000/fd");
-    MOUSE_CHECK(canvas->card_rect(vidale).isNull());
-    press(QStringLiteral("Outside papers"));
-    MOUSE_CHECK(canvas->arrow_text(vidale, root) == QStringLiteral("not labelled yet"));
-    click(canvas, canvas->card_rect(vidale).center());
-    MOUSE_CHECK(panel_text("familyPanelKind") == QStringLiteral("Not in your library"));
-    wait_until([&]() {
-        return panel_text("familyPanelBody").contains(QStringLiteral("first arriving waves"));
-    });
-    press(QStringLiteral("Descendants"));
-    QCoreApplication::processEvents();
-    MOUSE_CHECK(index.requests.isEmpty());
-
-    // Citing papers are fetched only when asked for; what comes back is drawn and saved.
-    press(QStringLiteral("Look outside"));
-    const QString outside = QStringLiteral("title:apaperfromoutside:2001");
-    wait_until([&]() { return canvas->card_rect(outside).isValid(); });
-    MOUSE_CHECK(canvas->arrow_text(root, outside) == QStringLiteral("not labelled yet"));
+    search(kRight);
+    wait_until([&]() { return has_note(QStringLiteral("1 found")); });
+    MOUSE_CHECK(!has_note(QStringLiteral("daily limit")));
+    MOUSE_CHECK(canvas->search_text(kRight).isEmpty());
     MOUSE_CHECK(mouse::load_family_outside(db_path).size() == 1);
+    // It comes after the five library papers, behind "+n".
+    const QString outside = QStringLiteral("title:apaperfromoutside:2001");
+    MOUSE_CHECK(canvas->card_rect(outside).isNull());
+    MOUSE_CHECK(has_note(QStringLiteral("2 more, 1 not in your library")));
+    click(canvas, canvas->button_rect(QStringLiteral("root"), ButtonKind::More, kRight).center());
+    MOUSE_CHECK(canvas->card_rect(outside).isValid());
+
+    // On the left, only the reference known by title alone is asked about.
+    const qsizetype asked = index.requests.size();
+    MOUSE_CHECK(canvas->search_text(kLeft) ==
+                QStringLiteral("Find details of 1 reference (OpenAlex)"));
+    search(kLeft);
+    wait_until([&]() { return has_note(QStringLiteral("Nothing new found")); });
+    MOUSE_CHECK(index.requests.size() == asked + 1);
+    MOUSE_CHECK(canvas->search_text(kLeft).isEmpty());
+    MOUSE_CHECK(canvas->card_rect(outside).isValid());
 }
 
 void test_library_without_abstract_column() {
@@ -626,6 +826,9 @@ int main(int argc, char* argv[]) {
     test_main_parent_needs_a_link_inside_the_tree();
     test_more_than_four();
     test_opening_one_closes_the_one_beside_it();
+    test_two_sides();
+    test_order_of_a_side();
+    test_view_follows_a_rebuilt_tree();
     test_no_children();
     test_cycles();
     test_labels_file();
@@ -634,6 +837,8 @@ int main(int argc, char* argv[]) {
     test_lookup_by_title();
     test_lookup_failure();
     test_tab();
+    test_tab_empty_sides();
+    test_tab_search();
     test_library_without_abstract_column();
     test_references_already_looked_up();
     std::cout << "All family tree tests passed\n";

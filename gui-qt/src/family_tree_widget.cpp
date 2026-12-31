@@ -21,7 +21,6 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QSignalBlocker>
 #include <QSplitter>
 #include <QTextLayout>
 #include <QThreadPool>
@@ -44,6 +43,11 @@ constexpr std::size_t kMaxHistory = 50;
 
 [[nodiscard]] QString not_labelled_yet() {
     return QStringLiteral("not labelled yet");
+}
+
+[[nodiscard]] QString direction_name(FamilyDirection direction) {
+    return direction == FamilyDirection::Descendants ? QStringLiteral("descendants")
+                                                     : QStringLiteral("ancestors");
 }
 
 /// Splits `text` into at most `max_lines` lines of `width`, eliding the last one.
@@ -94,6 +98,17 @@ constexpr std::size_t kMaxHistory = 50;
         --first;
     }
     return words.mid(first).join(QLatin1Char(' '));
+}
+
+/// The byline cut to `width`, shortening the names and never the year.
+[[nodiscard]] QString elided_byline(const FamilyPaper& paper,
+                                    const QFontMetricsF& metrics,
+                                    double width) {
+    const QString line = family_byline(paper);
+    const QString year = paper.year ? QStringLiteral(", %1").arg(*paper.year) : QString();
+    return metrics.elidedText(line.chopped(year.size()), Qt::ElideRight,
+                              width - metrics.horizontalAdvance(year)) +
+           year;
 }
 
 }  // namespace
@@ -154,13 +169,11 @@ void FamilyTreeCanvas::rebuild_fonts() {
 }
 
 void FamilyTreeCanvas::set_content(std::shared_ptr<const FamilyGraph> graph,
-                                   FamilyTree tree,
-                                   FamilyTreeView::Visible visible,
-                                   const QString& empty_message) {
+                                   std::vector<Side> sides,
+                                   const QString& root_note) {
     graph_ = std::move(graph);
-    tree_ = std::move(tree);
-    visible_ = std::move(visible);
-    empty_message_ = empty_message;
+    root_note_ = root_note;
+    sides_ = std::move(sides);
     message_.clear();
     rebuild_layout();
     update();
@@ -185,38 +198,88 @@ void FamilyTreeCanvas::set_selected_link(const QString& earlier, const QString& 
     update();
 }
 
+FamilyTreeCanvas::Metrics FamilyTreeCanvas::metrics() const {
+    const double em = QFontMetricsF(title_font_).height();
+    if (sides_.size() > 1) {
+        return {em, em * 11.0, em * 12.0, em * 2.0, 3};
+    }
+    return {em, em * 14.5, em * 14.0, em * 3.0, 2};
+}
+
 void FamilyTreeCanvas::rebuild_layout() {
     cards_.clear();
     buttons_.clear();
     arrows_.clear();
+    notes_.clear();
     hovered_arrow_ = -1;
-    empty_message_rect_ = {};
-    if (!graph_ || visible_.generations.empty()) {
+    if (!graph_ || sides_.empty()) {
         return;
     }
+    for (const Side& side : sides_) {
+        layout_side(side);
+    }
+    if (!root_note_.isEmpty() && !cards_.empty()) {
+        const QRectF root = cards_.front().rect;
+        const double em = metrics().em;
+        notes_.push_back({QRectF(root.left() - em * 2.0, root.bottom() + em, root.width() + em * 4.0,
+                                 em * 3.0),
+                          root_note_, Qt::AlignHCenter | Qt::AlignTop});
+    }
 
-    const bool forward = tree_.direction() == FamilyDirection::Descendants;
+    // Shift everything so the content starts at the margin.
+    QRectF bounds;
+    for (const Card& card : cards_) {
+        bounds = bounds.united(card.rect);
+    }
+    for (const Button& button : buttons_) {
+        bounds = bounds.united(button.rect);
+    }
+    for (const Note& note : notes_) {
+        bounds = bounds.united(note.rect);
+    }
+    const QPointF shift(kMargin - bounds.left(), kMargin - bounds.top());
+    for (Card& card : cards_) {
+        card.rect.translate(shift);
+    }
+    for (Button& button : buttons_) {
+        button.rect.translate(shift);
+    }
+    for (Note& note : notes_) {
+        note.rect.translate(shift);
+    }
+    for (const Side& side : sides_) {
+        add_arrows(side);
+    }
+
+    setMinimumSize(QSizeF(bounds.width() + 2.0 * kMargin, bounds.height() + 2.0 * kMargin)
+                       .toSize());
+    update_offset();
+}
+
+void FamilyTreeCanvas::layout_side(const Side& side) {
+    const bool forward = side.direction == FamilyDirection::Descendants;
+    const Metrics size = metrics();
+    const double em = size.em;
+    const double card_w = size.card_width;
     const QFontMetricsF title_fm(title_font_);
     const QFontMetricsF byline_fm(byline_font_);
     const QFontMetricsF small_fm(small_font_);
-    const double em = title_fm.height();
-    const double card_w = em * 14.5;
     const double base_h = 2.0 * kCardPadding + byline_fm.height() + 2.0 * title_fm.height() + 4.0;
     const double outside_h = base_h + small_fm.height() + 2.0;
     const double row_gap = em * 1.5;
     const double button_d = em * 1.7;
-    const double column_gap = em * 14.0;
 
     // Generation k sits k columns away from the root, to the right or to the left of it.
     const auto column_x = [&](int generation) {
-        return (forward ? 1.0 : -1.0) * generation * (card_w + column_gap);
+        return (forward ? 1.0 : -1.0) * generation * (card_w + size.column_gap);
     };
 
     double anchor_y = 0.0;
-    for (std::size_t g = 0; g < visible_.generations.size(); ++g) {
-        const auto& column = visible_.generations[g];
+    for (std::size_t g = 0; g < side.visible.generations.size(); ++g) {
+        const auto& column = side.visible.generations[g];
         const int generation = static_cast<int>(g);
-        const auto more = std::find_if(visible_.more.begin(), visible_.more.end(),
+        const int signed_generation = forward ? generation : -generation;
+        const auto more = std::find_if(side.visible.more.begin(), side.visible.more.end(),
                                        [&](const auto& m) { return m.generation == generation; });
 
         double total = 0.0;
@@ -236,23 +299,22 @@ void FamilyTreeCanvas::rebuild_layout() {
             }
             Card card;
             card.id = node.id;
-            card.generation = generation;
+            card.generation = signed_generation;
             card.outside = !p->in_library;
             card.is_root = generation == 0;
             card.rect = QRectF(x, y, card_w, card.outside ? outside_h : base_h);
             card.full_title = p->title;
-            card.byline = byline_fm.elidedText(family_byline(*p), Qt::ElideRight,
-                                               card_w - 2.0 * kCardPadding);
+            card.byline = elided_byline(*p, byline_fm, card_w - 2.0 * kCardPadding);
             card.title_lines = wrap_text(p->title, title_font_, card_w - 2.0 * kCardPadding, 2);
 
             if (node.branch_count > 0) {
                 Button button;
                 button.id = node.id;
+                button.direction = side.direction;
                 button.kind = node.is_open ? ButtonKind::Close : ButtonKind::Open;
                 button.text = node.is_open ? QStringLiteral("\u2212")
                                            : QStringLiteral("+%1").arg(node.branch_count);
-                const QString what =
-                    forward ? QStringLiteral("descendants") : QStringLiteral("ancestors");
+                const QString what = direction_name(side.direction);
                 button.tooltip = node.is_open
                                      ? QStringLiteral("Close these %1").arg(what)
                                      : QStringLiteral("Show %1 more %2").arg(node.branch_count).arg(what);
@@ -267,63 +329,95 @@ void FamilyTreeCanvas::rebuild_layout() {
                 next_anchor = card.rect.center().y();
             }
             y = card.rect.bottom() + row_gap;
-            cards_.push_back(std::move(card));
+            // The second side starts from the root card the first one has already placed.
+            if (find_card(card.id) == nullptr) {
+                cards_.push_back(std::move(card));
+            }
         }
-        if (more != visible_.more.end()) {
+        if (more != side.visible.more.end()) {
             Button button;
             button.id = more->id;
+            button.direction = side.direction;
             button.kind = ButtonKind::More;
             button.text = QStringLiteral("+%1").arg(more->remaining);
             button.tooltip = QStringLiteral("Show more of this generation (%1 left)").arg(more->remaining);
             const double bw = std::max(
                 button_d, QFontMetricsF(button_font_).horizontalAdvance(button.text) + em * 0.8);
             button.rect = QRectF(x + 0.5 * (card_w - bw), y - 0.5 * row_gap, bw, button_d);
+            y = button.rect.bottom() + 4.0;
             buttons_.push_back(std::move(button));
+            if (more->outside > 0) {
+                y = add_small_note(
+                    more->outside == more->remaining
+                        ? QStringLiteral("%1 more, not in your library").arg(more->remaining)
+                        : QStringLiteral("%1 more, %2 not in your library")
+                              .arg(more->remaining)
+                              .arg(more->outside),
+                    x, y);
+            }
+            y += 0.5 * row_gap;
+        }
+        if (generation == 1) {
+            layout_search(side, x, y);
         }
         anchor_y = next_anchor;
     }
 
-    if (visible_.generations.size() == 1 && !empty_message_.isEmpty() && !cards_.empty() &&
-        buttons_.empty()) {
-        const QRectF root = cards_.front().rect;
-        const double w = card_w * 1.2;
-        const double left = forward ? root.right() + em * 1.5 : root.left() - em * 1.5 - w;
-        empty_message_rect_ = QRectF(left, root.top() - em, w, root.height() + 2.0 * em);
+    if (side.visible.generations.front().front().branch_count == 0) {
+        // An empty side keeps its column, with a note in place of the cards.
+        const double x = column_x(1);
+        double y = -0.5 * base_h;
+        if (!side.empty_message.isEmpty()) {
+            const double h = title_fm.lineSpacing() * 3.0;
+            y = -0.5 * h;
+            notes_.push_back({QRectF(x, y, card_w, h), side.empty_message,
+                              Qt::AlignHCenter | Qt::AlignVCenter});
+            y += h + 0.5 * row_gap;
+        }
+        layout_search(side, x, y);
     }
-
-    // Shift everything so the content starts at the margin.
-    QRectF bounds = empty_message_rect_;
-    for (const Card& card : cards_) {
-        bounds = bounds.united(card.rect);
-    }
-    for (const Button& button : buttons_) {
-        bounds = bounds.united(button.rect);
-    }
-    const QPointF shift(kMargin - bounds.left(), kMargin - bounds.top());
-    for (Card& card : cards_) {
-        card.rect.translate(shift);
-    }
-    for (Button& button : buttons_) {
-        button.rect.translate(shift);
-    }
-    if (!empty_message_rect_.isNull()) {
-        empty_message_rect_.translate(shift);
-    }
-    rebuild_arrows();
-
-    setMinimumSize(QSizeF(bounds.width() + 2.0 * kMargin, bounds.height() + 2.0 * kMargin)
-                       .toSize());
-    update_offset();
 }
 
-void FamilyTreeCanvas::rebuild_arrows() {
-    const bool forward = tree_.direction() == FamilyDirection::Descendants;
-    const QFontMetricsF small_fm(small_font_);
-    const double em = QFontMetricsF(title_font_).height();
-    const double head = em * 0.55;
-    const double bend = em * 3.0;
+double FamilyTreeCanvas::add_small_note(const QString& text, double x, double y) {
+    const Metrics size = metrics();
+    const QRectF needed = QFontMetricsF(small_font_)
+                              .boundingRect(QRectF(0.0, 0.0, size.card_width, 1000.0),
+                                            Qt::AlignHCenter | Qt::TextWordWrap, text);
+    notes_.push_back({QRectF(x, y, size.card_width, needed.height() + 2.0), text,
+                      Qt::AlignHCenter | Qt::AlignTop, true});
+    return notes_.back().rect.bottom();
+}
 
-    for (const FamilyTreeView::Edge& edge : visible_.edges) {
+void FamilyTreeCanvas::layout_search(const Side& side, double x, double y) {
+    const Metrics size = metrics();
+    if (!side.search.status.isEmpty()) {
+        y = add_small_note(side.search.status, x, y) + 0.4 * size.em;
+    }
+    if (side.search.action.isEmpty()) {
+        return;
+    }
+    const double inner = size.card_width - 1.2 * size.em;
+    const QRectF needed = QFontMetricsF(button_font_)
+                              .boundingRect(QRectF(0.0, 0.0, inner, 1000.0),
+                                            Qt::AlignCenter | Qt::TextWordWrap, side.search.action);
+    Button button;
+    button.kind = ButtonKind::Search;
+    button.direction = side.direction;
+    button.text = side.search.action;
+    button.tooltip = side.search.tooltip;
+    button.rect = QRectF(x, y, size.card_width, needed.height() + 0.9 * size.em);
+    buttons_.push_back(std::move(button));
+}
+
+void FamilyTreeCanvas::add_arrows(const Side& side) {
+    const bool forward = side.direction == FamilyDirection::Descendants;
+    const QFontMetricsF small_fm(small_font_);
+    const Metrics size = metrics();
+    const double em = size.em;
+    const double head = em * 0.55;
+    const double bend = size.bend;
+
+    for (const FamilyTreeView::Edge& edge : side.visible.edges) {
         const Card* earlier = find_card(edge.earlier);
         const Card* later = find_card(edge.later);
         const FamilyLink* link = graph_->link(edge.earlier, edge.later);
@@ -336,13 +430,12 @@ void FamilyTreeCanvas::rebuild_arrows() {
         arrow.main = edge.main;
         arrow.inferred = link->kind == FamilyLinkKind::Inferred;
         arrow.labelled = !link->label.isEmpty();
-        arrow.abstract_only =
-            arrow.labelled && (link->abstract_only || earlier->outside || later->outside);
+        arrow.abstract_only = family_label_from_abstract(*graph_, *link);
 
         if (edge.main) {
             const QString& near_id = forward ? edge.earlier : edge.later;
             const Card& far_card = forward ? *later : *earlier;
-            const QRectF hub = button_rect(near_id, ButtonKind::Close).translated(-offset_);
+            const QRectF hub = button_rect(near_id, ButtonKind::Close, side.direction).translated(-offset_);
             const double y = far_card.rect.center().y();
             double label_left = 0.0;
             double label_right = 0.0;
@@ -374,17 +467,17 @@ void FamilyTreeCanvas::rebuild_arrows() {
             arrow.text = arrow.labelled ? link->label : not_labelled_yet();
             const double w = label_right - label_left - em * 0.6;
             arrow.text_lines = wrap_text(arrow.text, arrow.labelled ? small_font_ : small_italic_font_,
-                                         w, 2);
+                                         w, size.label_lines);
             const double h = small_fm.height() * static_cast<double>(arrow.text_lines.size());
             arrow.text_rect = QRectF(label_left + em * 0.3, y - h - 4.0, w, h);
         } else {
             // Faint links leave from the lower part of the cards, clear of the labels.
             const double drop = em * 1.2;
             if (earlier->generation == later->generation) {
-                const double side = forward ? earlier->rect.right() : earlier->rect.left();
-                const double out = side + (forward ? 1.0 : -1.0) * em * 3.2;
-                const QPointF a(side, earlier->rect.center().y() + drop);
-                const QPointF b(side, later->rect.center().y() + drop);
+                const double edge_x = forward ? earlier->rect.right() : earlier->rect.left();
+                const double out = edge_x + (forward ? 1.0 : -1.0) * em * 3.2;
+                const QPointF a(edge_x, earlier->rect.center().y() + drop);
+                const QPointF b(edge_x, later->rect.center().y() + drop);
                 arrow.path.moveTo(a);
                 arrow.path.cubicTo(QPointF(out, a.y()), QPointF(out, b.y()), b);
             } else {
@@ -421,9 +514,11 @@ QRectF FamilyTreeCanvas::card_rect(const QString& id) const {
     return card == nullptr ? QRectF() : card->rect.translated(offset_);
 }
 
-QRectF FamilyTreeCanvas::button_rect(const QString& id, ButtonKind kind) const {
+QRectF FamilyTreeCanvas::button_rect(const QString& id,
+                                     ButtonKind kind,
+                                     FamilyDirection direction) const {
     for (const Button& button : buttons_) {
-        if (button.id == id && button.kind == kind) {
+        if (button.id == id && button.kind == kind && button.direction == direction) {
             return button.rect.translated(offset_);
         }
     }
@@ -456,6 +551,23 @@ QRectF FamilyTreeCanvas::generation_rect(int generation) const {
         }
     }
     return rect.translated(offset_);
+}
+
+QString FamilyTreeCanvas::search_text(FamilyDirection direction) const {
+    for (const Button& button : buttons_) {
+        if (button.kind == ButtonKind::Search && button.direction == direction) {
+            return button.text;
+        }
+    }
+    return {};
+}
+
+QStringList FamilyTreeCanvas::note_texts() const {
+    QStringList out;
+    for (const Note& note : notes_) {
+        out.append(note.text);
+    }
+    return out;
 }
 
 int FamilyTreeCanvas::card_at(const QPointF& pos) const {
@@ -621,6 +733,16 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
 
     p.setFont(button_font_);
     for (const Button& button : buttons_) {
+        if (button.kind == ButtonKind::Search) {
+            p.setPen(QPen(t.border_strong, 1.0));
+            p.setBrush(t.bg_elevated);
+            p.drawRoundedRect(button.rect, 6.0, 6.0);
+            p.setPen(t.accent);
+            const double inset = 0.6 * QFontMetricsF(title_font_).height();
+            p.drawText(button.rect.adjusted(inset, 0.0, -inset, 0.0),
+                       static_cast<int>(Qt::AlignCenter) | Qt::TextWordWrap, button.text);
+            continue;
+        }
         const bool open = button.kind == ButtonKind::Close;
         p.setPen(QPen(open ? t.border_strong : t.accent_border, 1.0));
         p.setBrush(open ? t.bg_elevated : t.accent_subtle);
@@ -629,11 +751,10 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
         p.drawText(button.rect, Qt::AlignCenter, button.text);
     }
 
-    if (!empty_message_rect_.isNull()) {
-        p.setFont(title_font_);
-        p.setPen(t.text_muted);
-        p.drawText(empty_message_rect_, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap,
-                   empty_message_);
+    p.setPen(t.text_muted);
+    for (const Note& note : notes_) {
+        p.setFont(note.small ? small_font_ : title_font_);
+        p.drawText(note.rect, static_cast<int>(note.alignment) | Qt::TextWordWrap, note.text);
     }
 }
 
@@ -696,9 +817,10 @@ void FamilyTreeCanvas::mouseReleaseEvent(QMouseEvent* event) {
     if (const int b = button_at(pos); b >= 0) {
         const Button hit = buttons_[static_cast<std::size_t>(b)];
         switch (hit.kind) {
-            case ButtonKind::Open: emit open_requested(hit.id); break;
-            case ButtonKind::Close: emit close_requested(hit.id); break;
-            case ButtonKind::More: emit more_requested(hit.id); break;
+            case ButtonKind::Open: emit open_requested(hit.id, hit.direction); break;
+            case ButtonKind::Close: emit close_requested(hit.id, hit.direction); break;
+            case ButtonKind::More: emit more_requested(hit.id, hit.direction); break;
+            case ButtonKind::Search: emit search_requested(hit.direction); break;
         }
     } else if (const int c = card_at(pos); c >= 0) {
         const QString id = cards_[static_cast<std::size_t>(c)].id;
@@ -774,18 +896,17 @@ void FamilyTreeTab::setup_ui() {
     back_btn_ = make_button(QStringLiteral("Back"), QStringLiteral("Return to the previous view"),
                             false);
     back_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    both_btn_ = make_button(QStringLiteral("Both"),
+                            QStringLiteral("Ancestors on the left, descendants on the right"), true);
     ancestors_btn_ = make_button(QStringLiteral("Ancestors"),
                                  QStringLiteral("Earlier papers this one builds on"), true);
     descendants_btn_ = make_button(QStringLiteral("Descendants"),
                                    QStringLiteral("Later papers that build on this one"), true);
     auto* directions = new QButtonGroup(this);
     directions->setExclusive(true);
+    directions->addButton(both_btn_);
     directions->addButton(ancestors_btn_);
     directions->addButton(descendants_btn_);
-    outside_btn_ = make_button(QStringLiteral("Outside papers"),
-                               QStringLiteral("Show papers that are not in your library"), true);
-    look_btn_ = make_button(QStringLiteral("Look outside"), {}, false);
-
     status_label_ = new QLabel(toolbar);
     status_label_->setObjectName(QStringLiteral("topicMapStatus"));
     status_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -793,11 +914,9 @@ void FamilyTreeTab::setup_ui() {
 
     bar->addWidget(back_btn_);
     bar->addSpacing(4);
+    bar->addWidget(both_btn_);
     bar->addWidget(ancestors_btn_);
     bar->addWidget(descendants_btn_);
-    bar->addSpacing(4);
-    bar->addWidget(look_btn_);
-    bar->addWidget(outside_btn_);
     bar->addWidget(status_label_, 1);
 
     splitter_ = new QSplitter(Qt::Horizontal, this);
@@ -851,7 +970,7 @@ void FamilyTreeTab::setup_ui() {
     legend_->setText(QStringLiteral(
         "Solid arrow: the later paper cites the earlier one.\n"
         "Dashed arrow: no citation found, the link is inferred.\n"
-        "Faint line: another link between papers shown here.\n"
+        "Faint line: another link between papers on the same side.\n"
         "Hollow box: not in your library."));
     panel_scroll->setWidget(panel);
 
@@ -865,39 +984,42 @@ void FamilyTreeTab::setup_ui() {
     root_layout->addWidget(splitter_, 1);
 
     connect(back_btn_, &QToolButton::clicked, this, &FamilyTreeTab::go_back);
+    connect(both_btn_, &QToolButton::clicked, this,
+            [this]() { navigate_to(state_.root, FamilyShow::Both); });
     connect(ancestors_btn_, &QToolButton::clicked, this,
-            [this]() { navigate_to(state_.root, FamilyDirection::Ancestors); });
+            [this]() { navigate_to(state_.root, FamilyShow::Ancestors); });
     connect(descendants_btn_, &QToolButton::clicked, this,
-            [this]() { navigate_to(state_.root, FamilyDirection::Descendants); });
-    connect(outside_btn_, &QToolButton::toggled, this, [this](bool on) {
-        show_outside_ = on;
-        rebuild_tree(false);
-    });
-    connect(look_btn_, &QToolButton::clicked, this, [this]() {
-        if (lookup_->is_running()) {
-            lookup_->cancel();
-            refresh_controls();
-        } else {
-            look_outside();
-        }
-    });
-
+            [this]() { navigate_to(state_.root, FamilyShow::Descendants); });
     connect(canvas_, &FamilyTreeCanvas::paper_clicked, this, &FamilyTreeTab::select_paper);
     connect(canvas_, &FamilyTreeCanvas::link_clicked, this, &FamilyTreeTab::select_link);
-    connect(canvas_, &FamilyTreeCanvas::open_requested, this, [this](const QString& id) {
-        state_.view.open(tree_, id);
-        refresh_canvas();
-        scroll_to_generation(
-            static_cast<int>(state_.view.visible(*graph_, tree_).generations.size()) - 1);
-    });
-    connect(canvas_, &FamilyTreeCanvas::close_requested, this, [this](const QString& id) {
-        state_.view.close(id);
-        refresh_canvas();
-    });
-    connect(canvas_, &FamilyTreeCanvas::more_requested, this, [this](const QString& id) {
-        state_.view.show_more(id);
-        refresh_canvas();
-    });
+    connect(canvas_, &FamilyTreeCanvas::open_requested, this,
+            [this](const QString& id, FamilyDirection direction) {
+                FamilyTreeView& view = state_.view(direction);
+                view.open(tree(direction), id);
+                refresh_canvas();
+                const int last = static_cast<int>(
+                                     view.visible(*graph_, tree(direction)).generations.size()) - 1;
+                scroll_to_generation(direction == FamilyDirection::Descendants ? last : -last);
+            });
+    connect(canvas_, &FamilyTreeCanvas::close_requested, this,
+            [this](const QString& id, FamilyDirection direction) {
+                state_.view(direction).close(id);
+                refresh_canvas();
+            });
+    connect(canvas_, &FamilyTreeCanvas::more_requested, this,
+            [this](const QString& id, FamilyDirection direction) {
+                state_.view(direction).show_more(id);
+                refresh_canvas();
+            });
+    connect(canvas_, &FamilyTreeCanvas::search_requested, this,
+            [this](FamilyDirection direction) {
+                if (lookup_->is_running()) {
+                    lookup_->cancel();
+                    refresh_canvas();
+                } else {
+                    search_online(direction);
+                }
+            });
     connect(canvas_, &FamilyTreeCanvas::pan_requested, this, [this](const QPoint& delta) {
         scroll_->horizontalScrollBar()->setValue(scroll_->horizontalScrollBar()->value() -
                                                  delta.x());
@@ -905,9 +1027,9 @@ void FamilyTreeTab::setup_ui() {
     });
 
     connect(see_ancestors_btn_, &QPushButton::clicked, this,
-            [this]() { navigate_to(selected_paper_, FamilyDirection::Ancestors); });
+            [this]() { navigate_to(selected_paper_, FamilyShow::Ancestors); });
     connect(see_descendants_btn_, &QPushButton::clicked, this,
-            [this]() { navigate_to(selected_paper_, FamilyDirection::Descendants); });
+            [this]() { navigate_to(selected_paper_, FamilyShow::Descendants); });
     connect(open_btn_, &QPushButton::clicked, this,
             [this]() { emit paper_open_requested(selected_paper_); });
     connect(reveal_btn_, &QPushButton::clicked, this,
@@ -919,26 +1041,25 @@ void FamilyTreeTab::setup_ui() {
         }
     });
 
-    connect(lookup_, &FamilyLookup::progress, status_label_, &QLabel::setText);
-    connect(lookup_, &FamilyLookup::failed, this, [this](const QString& message) {
-        refresh_controls();
-        status_label_->setText(message);
+    connect(lookup_, &FamilyLookup::progress, this, [this](const QString& message) {
+        search_progress_ = message;
+        refresh_canvas();
     });
+    connect(lookup_, &FamilyLookup::failed, this,
+            [this](const QString& message) { set_search_error(searching_for_, message); });
     connect(lookup_, &FamilyLookup::finished, this, [this](const FamilyOutsideRecord& record) {
         FamilyOutsideRecord merged = record;
-        if (const FamilyOutsideRecord* before = current_lookup();
+        if (const FamilyOutsideRecord* before = saved_lookup(record.direction);
             before != nullptr && before->subject_id == record.subject_id && !record.tried.isEmpty()) {
             // Title lookups come in batches; keep the earlier ones.
             merged.papers.insert(merged.papers.begin(), before->papers.begin(), before->papers.end());
             merged.tried = before->tried + merged.tried;
         }
         if (save_family_outside(db_path_, merged)) {
-            show_outside_ = true;
-            view_is_stale_ = true;
             reload();
         } else {
-            refresh_controls();
-            status_label_->setText(QStringLiteral("Could not save what OpenAlex returned."));
+            set_search_error(record.direction,
+                             QStringLiteral("Could not save what OpenAlex returned."));
         }
     });
 }
@@ -992,7 +1113,7 @@ void FamilyTreeTab::apply_loaded(Loaded loaded) {
     graph_ = std::move(loaded.graph);
     warning_ = loaded.warning;
     lookups_ = std::move(loaded.lookups);
-    rebuild_tree(!first && !std::exchange(view_is_stale_, false));
+    rebuild_tree(!first);
     select_paper(selected_paper_.isEmpty() ? state_.root : selected_paper_);
 }
 
@@ -1005,26 +1126,168 @@ void FamilyTreeTab::rebuild_tree(bool keep_view) {
         refresh_controls();
         return;
     }
-    tree_ = FamilyTree::build(*graph_, state_.root, state_.direction, show_outside_);
-    if (!keep_view) {
-        state_.view.reset(tree_);
+    if (state_.show == FamilyShow::Both) {
+        trees_ = FamilyPair::build(*graph_, state_.root);
+    } else {
+        // Seen from one side only, a paper need not make room for the other side.
+        const auto one_side = [this](FamilyDirection direction) {
+            return shows(direction) ? FamilyTree::build(*graph_, state_.root, direction)
+                                    : FamilyTree();
+        };
+        trees_ = {one_side(FamilyDirection::Ancestors), one_side(FamilyDirection::Descendants)};
+    }
+    for (const FamilyDirection direction :
+         {FamilyDirection::Ancestors, FamilyDirection::Descendants}) {
+        if (keep_view) {
+            state_.view(direction).prune(tree(direction));
+        } else {
+            state_.view(direction).reset(tree(direction));
+        }
     }
     refresh_canvas();
-    scroll_to_generation(0);
+    if (state_.show == FamilyShow::Both) {
+        center_on_root();
+    } else {
+        scroll_to_generation(0);
+    }
     emit title_changed(QStringLiteral("Family: %1").arg(paper_name(state_.root)));
 }
 
-void FamilyTreeTab::refresh_canvas() {
-    const bool forward = state_.direction == FamilyDirection::Descendants;
-    QString empty = forward ? QStringLiteral("Mouse knows no later paper that builds on this one.")
-                            : QStringLiteral("Mouse knows no earlier paper behind this one.");
-    if (!show_outside_ && !graph_->step(state_.root, state_.direction).isEmpty()) {
-        empty = QStringLiteral("Nothing in your library. Press \"Outside papers\" to see the others.");
-    } else if (current_lookup() == nullptr) {
-        empty += QStringLiteral("\n\nPress \"Look outside\" to ask OpenAlex.");
+bool FamilyTreeTab::shows(FamilyDirection direction) const noexcept {
+    return state_.show == FamilyShow::Both ||
+           (state_.show == FamilyShow::Ancestors) == (direction == FamilyDirection::Ancestors);
+}
+
+const FamilyTree& FamilyTreeTab::tree(FamilyDirection direction) const noexcept {
+    return direction == FamilyDirection::Ancestors ? trees_.ancestors : trees_.descendants;
+}
+
+QString FamilyTreeTab::empty_message(const std::vector<FamilyDirection>& sides) const {
+    QStringList names;
+    for (const FamilyDirection direction : sides) {
+        names.append(direction_name(direction));
     }
-    canvas_->set_content(graph_, tree_, state_.view.visible(*graph_, tree_), empty);
+    return QStringLiteral("Mouse knows no %1 of this paper.").arg(names.join(QStringLiteral(" or ")));
+}
+
+std::vector<FamilyPaper> FamilyTreeTab::unknown_references() const {
+    // Mouse fills in abstracts for references with a DOI by itself. That leaves the others.
+    const FamilyOutsideRecord* before = saved_lookup(FamilyDirection::Ancestors);
+    std::vector<FamilyPaper> unknown;
+    for (const QString& id : graph_->step(state_.root, FamilyDirection::Ancestors)) {
+        const FamilyPaper* reference = graph_->paper(id);
+        if (!reference->in_library && reference->doi.isEmpty() && !reference->looked_up &&
+            reference->abstract_text.isEmpty() &&
+            (before == nullptr || !before->tried.contains(id))) {
+            unknown.push_back(*reference);
+        }
+    }
+    return unknown;
+}
+
+FamilyTreeCanvas::Search FamilyTreeTab::search_state(FamilyDirection direction) const {
+    const bool forward = direction == FamilyDirection::Descendants;
+    if (lookup_->is_running()) {
+        // One search at a time, so the other side offers none meanwhile.
+        return direction == searching_for_
+                   ? FamilyTreeCanvas::Search{search_progress_, QStringLiteral("Stop searching"), {}}
+                   : FamilyTreeCanvas::Search{};
+    }
+
+    FamilyTreeCanvas::Search search;
+    if (const FamilyOutsideRecord* saved = saved_lookup(direction); saved != nullptr) {
+        // A search for known references adds details to them; any other search adds papers.
+        qsizetype found = static_cast<qsizetype>(saved->papers.size());
+        if (saved->tried.isEmpty()) {
+            const QStringList step = graph_->step(state_.root, direction);
+            found = std::count_if(step.cbegin(), step.cend(), [&](const QString& id) {
+                const FamilyLink* l =
+                    forward ? graph_->link(state_.root, id) : graph_->link(id, state_.root);
+                return l != nullptr && l->from_index;
+            });
+        }
+        search.status = found == 0 ? QStringLiteral("Nothing new found")
+                                   : QStringLiteral("%1 found").arg(found);
+        if (forward && saved->total > static_cast<int>(saved->papers.size())) {
+            search.status += QStringLiteral(" among the %1 most cited of %2")
+                                 .arg(saved->papers.size())
+                                 .arg(saved->total);
+        }
+    }
+
+    const bool by_title =
+        !forward && graph_->has_stored_references(state_.root);
+    if (by_title) {
+        if (const std::size_t count = unknown_references().size(); count > 0) {
+            search.action = count == 1
+                                ? QStringLiteral("Find details of 1 reference (OpenAlex)")
+                                : QStringLiteral("Find details of %1 references (OpenAlex)").arg(count);
+            search.tooltip = QStringLiteral(
+                "Some references are known by title only. This sends their titles to OpenAlex "
+                "to find their abstracts and DOIs.");
+        }
+    } else if (saved_lookup(direction) == nullptr) {
+        search.action = forward ? QStringLiteral("Find more papers citing this (OpenAlex)")
+                                : QStringLiteral("Find missing references (OpenAlex)");
+        search.tooltip = QStringLiteral("Sends this paper's title or DOI to OpenAlex.");
+    }
+    if (search_error_root_ == state_.root && search_error_side_ == direction) {
+        search.status = search_error_;
+    }
+    return search;
+}
+
+void FamilyTreeTab::set_search_error(FamilyDirection direction, const QString& message) {
+    search_error_ = message;
+    search_error_root_ = state_.root;
+    search_error_side_ = direction;
+    refresh_canvas();
+}
+
+void FamilyTreeTab::refresh_canvas() {
+    if (!graph_ || graph_->paper(state_.root) == nullptr) {
+        return;
+    }
+    std::vector<FamilyTreeCanvas::Side> sides;
+    std::vector<FamilyDirection> empty;
+    for (const FamilyDirection direction :
+         {FamilyDirection::Ancestors, FamilyDirection::Descendants}) {
+        if (!shows(direction)) {
+            continue;
+        }
+        const FamilyTree& side = tree(direction);
+        QString message;
+        if (side.branches(side.root()).isEmpty()) {
+            empty.push_back(direction);
+            message = empty_message({direction});
+        }
+        sides.push_back({direction, state_.view(direction).visible(*graph_, side), message,
+                         search_state(direction)});
+    }
+    QString root_note;
+    if (empty.size() == 2) {
+        root_note = empty_message(empty);
+        for (FamilyTreeCanvas::Side& side : sides) {
+            side.empty_message.clear();
+        }
+    }
+    canvas_->set_content(graph_, std::move(sides), root_note);
     refresh_controls();
+}
+
+void FamilyTreeTab::center_on_root() {
+    // The scroll area learns the canvas's new size on the next event-loop pass.
+    QTimer::singleShot(0, this, [this]() {
+        const QRectF root = canvas_->generation_rect(0);
+        if (root.isNull()) {
+            return;
+        }
+        const QSize view = scroll_->viewport()->size();
+        scroll_->horizontalScrollBar()->setValue(
+            static_cast<int>(root.center().x() - 0.5 * view.width()));
+        scroll_->verticalScrollBar()->setValue(
+            static_cast<int>(root.center().y() - 0.5 * view.height()));
+    });
 }
 
 void FamilyTreeTab::scroll_to_generation(int generation) {
@@ -1041,55 +1304,36 @@ void FamilyTreeTab::scroll_to_generation(int generation) {
 }
 
 void FamilyTreeTab::refresh_controls() {
-    const bool forward = state_.direction == FamilyDirection::Descendants;
-    ancestors_btn_->setChecked(!forward);
-    descendants_btn_->setChecked(forward);
+    both_btn_->setChecked(state_.show == FamilyShow::Both);
+    ancestors_btn_->setChecked(state_.show == FamilyShow::Ancestors);
+    descendants_btn_->setChecked(state_.show == FamilyShow::Descendants);
     back_btn_->setEnabled(!history_.empty());
 
-    const FamilyOutsideRecord* looked = current_lookup();
-    const bool running = lookup_->is_running();
-    look_btn_->setEnabled(graph_ != nullptr);
-    look_btn_->setText(running ? QStringLiteral("Stop looking")
-                               : (looked != nullptr ? QStringLiteral("Look again")
-                                         : QStringLiteral("Look outside")));
-    look_btn_->setToolTip(
-        (forward ? QStringLiteral("Ask OpenAlex which papers cite this one.")
-                 : QStringLiteral("Ask OpenAlex about references Mouse knows too little about.")) +
-        QStringLiteral("\nSends only titles, DOIs and OpenAlex IDs.") +
-        (looked != nullptr ? QStringLiteral("\nLast asked: %1").arg(looked->fetched_at.left(10))
-                           : QString()));
-    {
-        const QSignalBlocker blocker(outside_btn_);
-        outside_btn_->setChecked(show_outside_);
-    }
-    if (!running) {
-        status_label_->setText(graph_ ? summary_text() : QString());
-    }
+    status_label_->setText(graph_ ? summary_text() : QString());
 }
 
 QString FamilyTreeTab::summary_text() const {
     if (!warning_.isEmpty()) {
         return warning_;
     }
-    const bool forward = state_.direction == FamilyDirection::Descendants;
-    QString text = QStringLiteral("%1 %2").arg(tree_.size() - 1).arg(
-        forward ? QStringLiteral("descendants") : QStringLiteral("ancestors"));
-    if (const FamilyOutsideRecord* looked = current_lookup();
-        show_outside_ && looked != nullptr && forward &&
-        looked->total > static_cast<int>(looked->papers.size())) {
-        text += QStringLiteral(". OpenAlex counts %1 citing papers; the %2 most cited are here")
-                    .arg(looked->total)
-                    .arg(looked->papers.size());
+    QStringList counts;
+    for (const FamilyDirection direction :
+         {FamilyDirection::Ancestors, FamilyDirection::Descendants}) {
+        if (shows(direction)) {
+            counts << QStringLiteral("%1 %2")
+                          .arg(tree(direction).papers_beyond_root().size())
+                          .arg(direction_name(direction));
+        }
     }
-    return text;
+    return counts.join(QStringLiteral(", "));
 }
 
-void FamilyTreeTab::show_paper(const QString& doc_id, FamilyDirection direction) {
-    navigate_to(doc_id, direction);
+void FamilyTreeTab::show_paper(const QString& doc_id, FamilyShow show) {
+    navigate_to(doc_id, show);
 }
 
-void FamilyTreeTab::navigate_to(const QString& id, FamilyDirection direction) {
-    if (id.isEmpty() || (id == state_.root && direction == state_.direction)) {
+void FamilyTreeTab::navigate_to(const QString& id, FamilyShow show) {
+    if (id.isEmpty() || (id == state_.root && show == state_.show)) {
         refresh_controls();
         return;
     }
@@ -1102,7 +1346,7 @@ void FamilyTreeTab::navigate_to(const QString& id, FamilyDirection direction) {
     }
     const QString target = id;
     state_.root = target;
-    state_.direction = direction;
+    state_.show = show;
     rebuild_tree(false);
     select_paper(target);
 }
@@ -1172,11 +1416,6 @@ void FamilyTreeTab::show_link_panel() {
     if (link == nullptr) {
         return;
     }
-    const FamilyPaper* earlier = graph_->paper(link->earlier);
-    const FamilyPaper* later = graph_->paper(link->later);
-    const bool outside = (earlier != nullptr && !earlier->in_library) ||
-                         (later != nullptr && !later->in_library);
-
     panel_kind_->setText(QStringLiteral("%1 \u2192 %2")
                              .arg(paper_name(link->earlier), paper_name(link->later)));
     panel_title_->setText(link->label.isEmpty() ? QStringLiteral("Not labelled yet") : link->label);
@@ -1189,7 +1428,7 @@ void FamilyTreeTab::show_link_panel() {
     } else {
         meta << QStringLiteral("The later paper cites the earlier one.");
     }
-    if (!link->label.isEmpty() && (outside || link->abstract_only)) {
+    if (family_label_from_abstract(*graph_, *link)) {
         meta << QStringLiteral("This label comes from the abstract only.");
     }
     panel_meta_->setText(meta.join(QLatin1Char('\n')));
@@ -1213,39 +1452,23 @@ void FamilyTreeTab::show_link_panel() {
     }
 }
 
-void FamilyTreeTab::look_outside() {
+void FamilyTreeTab::search_online(FamilyDirection direction) {
     const FamilyPaper* p = graph_ ? graph_->paper(state_.root) : nullptr;
     if (p == nullptr) {
         return;
     }
-    if (state_.direction == FamilyDirection::Descendants || !graph_->has_stored_references(p->id)) {
-        lookup_->start(*p, state_.direction);
-        refresh_controls();
-        return;
+    searching_for_ = direction;
+    search_error_root_.clear();
+    if (direction == FamilyDirection::Descendants || !graph_->has_stored_references(p->id)) {
+        lookup_->start(*p, direction);
+    } else {
+        lookup_->start_titles(p->id, unknown_references());
     }
-
-    // Mouse fills in abstracts for references with a DOI by itself. That leaves the others.
-    const FamilyOutsideRecord* before = current_lookup();
-    std::vector<FamilyPaper> unknown;
-    for (const QString& id : graph_->step(p->id, FamilyDirection::Ancestors)) {
-        const FamilyPaper* reference = graph_->paper(id);
-        if (!reference->in_library && reference->doi.isEmpty() &&
-            !reference->looked_up && reference->abstract_text.isEmpty() &&
-            (before == nullptr || !before->tried.contains(id))) {
-            unknown.push_back(*reference);
-        }
-    }
-    if (unknown.empty()) {
-        status_label_->setText(QStringLiteral("Nothing left to ask OpenAlex about these references."));
-        return;
-    }
-    lookup_->start_titles(p->id, std::move(unknown));
-    refresh_controls();
 }
 
-const FamilyOutsideRecord* FamilyTreeTab::current_lookup() const {
-    const auto it = std::find_if(lookups_.begin(), lookups_.end(), [this](const auto& record) {
-        return record.subject_id == state_.root && record.direction == state_.direction;
+const FamilyOutsideRecord* FamilyTreeTab::saved_lookup(FamilyDirection direction) const {
+    const auto it = std::find_if(lookups_.begin(), lookups_.end(), [&](const auto& record) {
+        return record.subject_id == state_.root && record.direction == direction;
     });
     return it == lookups_.end() ? nullptr : &*it;
 }
