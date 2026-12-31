@@ -3,6 +3,7 @@
 #include "theme.hpp"
 
 #include <QColor>
+#include <QRegularExpression>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -19,6 +20,16 @@
 namespace mouse {
 
 namespace {
+
+[[nodiscard]] QString strip_inline_html_tags(const QString& input) {
+    if (!input.contains(QLatin1Char('<'))) {
+        return input;
+    }
+    static const QRegularExpression tag_re(QStringLiteral("<[^>]*>"));
+    QString out = input;
+    out.remove(tag_re);
+    return out.simplified();
+}
 
 [[nodiscard]] QDateTime parse_created_at_utc(const QString& raw) {
     const QString trimmed = raw.trimmed();
@@ -182,7 +193,7 @@ QVariant PaperTableModel::data(const QModelIndex& index, int role) const {
             case ColYear:
                 return paper->year ? QString::number(*paper->year) : QStringLiteral("-");
             case ColTitle:
-                return paper->title;
+                return strip_inline_html_tags(paper->title);
             case ColAuthors:
                 return paper->authors;
             case ColVenue:
@@ -570,7 +581,7 @@ void PaperItemDelegate::paint(QPainter* painter,
             text = paper->authors;
             break;
         case PaperTableModel::ColTitle:
-            text = paper->title;
+            text = strip_inline_html_tags(paper->title);
             break;
         case PaperTableModel::ColVenue:
             text = paper->venue;

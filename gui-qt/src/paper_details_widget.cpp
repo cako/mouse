@@ -466,14 +466,35 @@ std::vector<AuthorName> PaperDetailsWidget::parse_authors_text(const QString& ra
 }
 
 std::optional<int> PaperDetailsWidget::extract_year(const QString& raw_date) {
-    static const QRegularExpression year_re(QStringLiteral("\\b(1[5-9]\\d{2}|20\\d{2}|21\\d{2})\\b"));
-    const auto match = year_re.match(raw_date);
+    const QString trimmed = raw_date.trimmed();
+    if (trimmed.isEmpty()) {
+        return std::nullopt;
+    }
+    // Direct numeric year (supports historical 1–4 digit CE years like 984).
+    static const QRegularExpression bare_year_re(QStringLiteral("^(\\d{1,4})$"));
+    if (const auto m = bare_year_re.match(trimmed); m.hasMatch()) {
+        bool ok = false;
+        const int yr = m.captured(1).toInt(&ok);
+        return (ok && yr >= 1 && yr <= 2199) ? std::optional<int>(yr) : std::nullopt;
+    }
+    // ISO-like date prefix (e.g. "0984-01-01", "984-01-01", "2024-05-15").
+    static const QRegularExpression iso_year_re(QStringLiteral("^(\\d{1,4})-\\d{1,2}"));
+    if (const auto m = iso_year_re.match(trimmed); m.hasMatch()) {
+        bool ok = false;
+        const int yr = m.captured(1).toInt(&ok);
+        if (ok && yr >= 1 && yr <= 2199) {
+            return yr;
+        }
+    }
+    // Fallback: 4-digit year anywhere in the string (e.g. "May 2024", "1450").
+    static const QRegularExpression year_re(QStringLiteral("\\b(\\d{4})\\b"));
+    const auto match = year_re.match(trimmed);
     if (!match.hasMatch()) {
         return std::nullopt;
     }
     bool ok = false;
     const int yr = match.captured(1).toInt(&ok);
-    return ok ? std::optional<int>(yr) : std::nullopt;
+    return (ok && yr >= 1 && yr <= 2199) ? std::optional<int>(yr) : std::nullopt;
 }
 
 PaperDetailsWidget::PaperDetailsWidget(QWidget* parent) : QScrollArea(parent) {
