@@ -21,7 +21,7 @@ reqwest.workspace = true
 flate2.workspace = true
 tar.workspace = true
 pdf_oxide = "0.3.78"
-lopdf = "0.34"
+lopdf = "0.42"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 thiserror = "1.0"
 url = "2"
