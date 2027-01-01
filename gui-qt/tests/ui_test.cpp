@@ -1557,11 +1557,14 @@ void test_link_label_settings() {
     settings.refresh_keys();
     MOUSE_CHECK(items->item(gemini_row)->isEnabled() && note->isHidden());
 
-    // A model belongs to its provider, and none is filled in for another one.
+    // Switching providers inherits the new provider's default model from API Keys,
+    // while remembering the override for the previous provider.
+    const auto cfg = mouse::load_library_config();
     provider->setCurrentIndex(gemini_row);
-    MOUSE_CHECK(settings.choice() == (mouse::LinkLabelChoice{gemini, QString()}));
+    MOUSE_CHECK(settings.choice() == (mouse::LinkLabelChoice{gemini, cfg.llm_model_gemini}));
     MOUSE_CHECK(model->count() > 0);
     provider->setCurrentIndex(provider->findData(openrouter));
+    MOUSE_CHECK(settings.choice() == saved);
     provider->setCurrentIndex(0);
     MOUSE_CHECK(settings.choice() == mouse::LinkLabelChoice{});
 }

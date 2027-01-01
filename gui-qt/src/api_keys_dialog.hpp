@@ -20,6 +20,7 @@ class QToolButton;
 namespace mouse {
 
 class GeminiClient;
+class ModelPicker;
 struct LibraryConfig;
 
 /// Modal dialog for configuring, testing, and rotating multiple API keys per service
@@ -59,7 +60,7 @@ private:
         QLineEdit* key_edit = nullptr;
         QToolButton* visibility_btn = nullptr;
         QPushButton* add_btn = nullptr;
-        QComboBox* model_combo = nullptr;
+        ModelPicker* model_picker = nullptr;
         QComboBox* embedding_combo = nullptr;
         QPushButton* embedding_unlock_btn = nullptr;
         std::vector<QString> row_values;

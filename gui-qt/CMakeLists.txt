@@ -131,6 +131,8 @@ add_executable(mouse-qt
     src/doi_crossref_dialog.cpp
     src/family_tree_widget.hpp
     src/family_tree_widget.cpp
+    src/model_picker.hpp
+    src/model_picker.cpp
     src/link_label_settings.hpp
     src/link_label_settings.cpp
     src/import_activity_widget.hpp
@@ -277,6 +279,8 @@ add_executable(mouse_qt_ui_tests
     tests/ui_test.cpp
     src/api_keys_dialog.hpp
     src/api_keys_dialog.cpp
+    src/model_picker.hpp
+    src/model_picker.cpp
     src/link_label_settings.hpp
     src/link_label_settings.cpp
     src/onboarding_dialog.hpp

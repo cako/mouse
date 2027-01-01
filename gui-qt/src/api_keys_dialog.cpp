@@ -2,6 +2,7 @@
 #include "theme.hpp"
 
 #include "gemini_client.hpp"
+#include "model_picker.hpp"
 #include "settings.hpp"
 #include "shared_rate_limit.hpp"
 
@@ -468,29 +469,16 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
         models_lay->setHorizontalSpacing(10);
         models_lay->setVerticalSpacing(6);
 
-        tab.model_combo = new QComboBox(models_frame);
-        tab.model_combo->setObjectName(is_gemini ? QStringLiteral("geminiModelCombo")
-                                                 : QStringLiteral("openrouterModelCombo"));
-        if (is_gemini) {
-            tab.model_combo->addItems({
-                QStringLiteral("gemini-3.8-flash"),
-                QStringLiteral("gemini-flash-latest"),
-                QStringLiteral("gemini-flash-lite-latest"),
-                QStringLiteral("gemini-2.5-flash"),
-                QStringLiteral("gemini-2.5-flash-lite"),
-            });
-        } else {
-            tab.model_combo->addItems({
-                QStringLiteral("google/gemini-3.8-flash"),
-                QStringLiteral("google/gemini-flash-latest"),
-                QStringLiteral("google/gemini-2.5-flash"),
-                QStringLiteral("google/gemini-2.5-flash-lite"),
-            });
-        }
-        tab.model_combo->setToolTip(
-            QStringLiteral("Model used for all text, vision, search, and link-label tasks on %1.")
+        tab.model_picker = new ModelPicker(models_frame);
+        tab.model_picker->set_combo_object_name(is_gemini ? QStringLiteral("geminiModelCombo")
+                                                          : QStringLiteral("openrouterModelCombo"));
+        tab.model_picker->set_provider(is_gemini ? QStringLiteral("gemini")
+                                                 : QStringLiteral("openrouter"));
+        tab.model_picker->set_combo_tooltip(
+            QStringLiteral("Default model for text, vision, and search tasks on %1 "
+                           "(also used for Family Tree link labels unless overridden).")
                 .arg(is_gemini ? QStringLiteral("Google Gemini") : QStringLiteral("OpenRouter")));
-        models_lay->addRow(QStringLiteral("Model:"), tab.model_combo);
+        models_lay->addRow(QStringLiteral("Model:"), tab.model_picker);
 
         auto* emb_row = new QHBoxLayout();
         emb_row->setSpacing(6);
@@ -575,22 +563,34 @@ void ApiKeysDialog::load_model_settings(const LibraryConfig& cfg) {
         combo->setCurrentIndex(idx);
     };
 
-    select_or_insert(service_tabs_[0].model_combo, cfg.llm_model_gemini);
+    if (service_tabs_[0].model_picker != nullptr) {
+        service_tabs_[0].model_picker->set_model(cfg.llm_model_gemini);
+    }
     select_or_insert(service_tabs_[0].embedding_combo, cfg.embedding_model_gemini);
-    select_or_insert(service_tabs_[1].model_combo, cfg.llm_model_openrouter);
+    if (service_tabs_[1].model_picker != nullptr) {
+        service_tabs_[1].model_picker->set_model(cfg.llm_model_openrouter);
+    }
     select_or_insert(service_tabs_[1].embedding_combo, cfg.embedding_model_openrouter);
 }
 
 QString ApiKeysDialog::llm_model_gemini() const {
-    return service_tabs_[0].model_combo != nullptr
-               ? service_tabs_[0].model_combo->currentText().trimmed()
-               : QString::fromLatin1(LibraryConfig::kDefaultLlmModelGemini);
+    if (service_tabs_[0].model_picker != nullptr) {
+        const QString m = service_tabs_[0].model_picker->model();
+        if (!m.isEmpty()) {
+            return m;
+        }
+    }
+    return QString::fromLatin1(LibraryConfig::kDefaultLlmModelGemini);
 }
 
 QString ApiKeysDialog::llm_model_openrouter() const {
-    return service_tabs_[1].model_combo != nullptr
-               ? service_tabs_[1].model_combo->currentText().trimmed()
-               : QString::fromLatin1(LibraryConfig::kDefaultLlmModelOpenRouter);
+    if (service_tabs_[1].model_picker != nullptr) {
+        const QString m = service_tabs_[1].model_picker->model();
+        if (!m.isEmpty()) {
+            return m;
+        }
+    }
+    return QString::fromLatin1(LibraryConfig::kDefaultLlmModelOpenRouter);
 }
 
 QString ApiKeysDialog::embedding_model_gemini() const {
