@@ -7,7 +7,6 @@
 #include <filesystem>
 
 class QCheckBox;
-class QComboBox;
 class QGraphicsOpacityEffect;
 class QLabel;
 class QLineEdit;
@@ -80,11 +79,12 @@ private:
     QLineEdit* inbox_dir_edit_ = nullptr;
     QCheckBox* watch_inbox_check_ = nullptr;
 
-    // Step 6: Optional AI key
+    // Step 6: Optional API keys
     QLabel* keys_banner_ = nullptr;
-    QComboBox* provider_combo_ = nullptr;
-    QLineEdit* api_key_edit_ = nullptr;
-    QToolButton* visibility_btn_ = nullptr;
+    QLineEdit* gemini_key_edit_ = nullptr;
+    QToolButton* gemini_vis_btn_ = nullptr;
+    QLineEdit* openrouter_key_edit_ = nullptr;
+    QToolButton* openrouter_vis_btn_ = nullptr;
     QLabel* provider_link_label_ = nullptr;
     QLabel* optional_keys_label_ = nullptr;
 

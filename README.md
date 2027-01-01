@@ -34,13 +34,9 @@
 
 ## Gallery
 
-| Library | Topic Map |
-| :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/library-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/library-light.png" /><img src="./docs/screenshots/library-dark.png" alt="Mouse Library View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/map-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/map-light.png" /><img src="./docs/screenshots/map-dark.png" alt="Mouse Topic Map View" width="100%" /></picture> |
-
-| PDF Reader | Citation Family Tree |
-| :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/reader-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/reader-light.png" /><img src="./docs/screenshots/reader-dark.png" alt="Mouse PDF Reader View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/family-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/family-light.png" /><img src="./docs/screenshots/family-dark.png" alt="Mouse Citation Family Tree View" width="100%" /></picture> |
+| Library | Topic Map | PDF Reader | Citation Family Tree |
+| :---: | :---: | :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/library-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/library-light.png" /><img src="./docs/screenshots/library-dark.png" alt="Mouse Library View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/map-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/map-light.png" /><img src="./docs/screenshots/map-dark.png" alt="Mouse Topic Map View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/reader-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/reader-light.png" /><img src="./docs/screenshots/reader-dark.png" alt="Mouse PDF Reader View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/family-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/family-light.png" /><img src="./docs/screenshots/family-dark.png" alt="Mouse Citation Family Tree View" width="100%" /></picture> |
 
 ---
 

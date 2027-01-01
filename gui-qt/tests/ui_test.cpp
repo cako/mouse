@@ -1737,11 +1737,14 @@ void test_onboarding_dialog(QApplication& app) {
 
     auto* lib_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingLibraryDirInput"));
     auto* inbox_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingInboxDirInput"));
-    auto* provider_combo = dlg.findChild<QComboBox*>(QStringLiteral("onboardingProviderCombo"));
     auto* link_label = dlg.findChild<QLabel*>(QStringLiteral("onboardingProviderLinkLabel"));
     auto* opt_label = dlg.findChild<QLabel*>(QStringLiteral("onboardingOptionalKeysLabel"));
-    auto* key_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingApiKeyInput"));
-    auto* vis_btn = dlg.findChild<QToolButton*>(QStringLiteral("onboardingKeyVisibilityBtn"));
+    auto* gemini_edit = dlg.findChild<QLineEdit*>(QStringLiteral("onboardingGeminiKeyInput"));
+    auto* gemini_vis = dlg.findChild<QToolButton*>(QStringLiteral("onboardingGeminiKeyVisibilityBtn"));
+    auto* openrouter_edit =
+        dlg.findChild<QLineEdit*>(QStringLiteral("onboardingOpenRouterKeyInput"));
+    auto* openrouter_vis =
+        dlg.findChild<QToolButton*>(QStringLiteral("onboardingOpenRouterKeyVisibilityBtn"));
     auto* skip_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingSkipBtn"));
     auto* back_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingBackBtn"));
     auto* next_btn = dlg.findChild<QPushButton*>(QStringLiteral("onboardingNextBtn"));
@@ -1754,8 +1757,9 @@ void test_onboarding_dialog(QApplication& app) {
 
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::LibraryTourStep);
     MOUSE_CHECK(lib_edit != nullptr && inbox_edit != nullptr);
-    MOUSE_CHECK(provider_combo != nullptr && link_label != nullptr && opt_label != nullptr);
-    MOUSE_CHECK(key_edit != nullptr && vis_btn != nullptr);
+    MOUSE_CHECK(link_label != nullptr && opt_label != nullptr);
+    MOUSE_CHECK(gemini_edit != nullptr && gemini_vis != nullptr);
+    MOUSE_CHECK(openrouter_edit != nullptr && openrouter_vis != nullptr);
     MOUSE_CHECK(skip_btn != nullptr && back_btn != nullptr && next_btn != nullptr &&
                 start_btn != nullptr);
     MOUSE_CHECK(cap0 != nullptr && cap1 != nullptr && cap2 != nullptr && cap3 != nullptr &&
@@ -1807,13 +1811,12 @@ void test_onboarding_dialog(QApplication& app) {
     auto* keys_pill = dlg.findChild<QPushButton*>(QStringLiteral("onboardingStepPill5"));
     MOUSE_CHECK(keys_pill != nullptr && keys_pill->text() == QStringLiteral("API Keys"));
 
-    provider_combo->setCurrentIndex(1);
-    QCoreApplication::processEvents();
-    MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://openrouter.ai/keys")));
-
-    MOUSE_CHECK(key_edit->echoMode() == QLineEdit::Password);
-    vis_btn->setChecked(true);
-    MOUSE_CHECK(key_edit->echoMode() == QLineEdit::Normal);
+    MOUSE_CHECK(gemini_edit->echoMode() == QLineEdit::Password);
+    gemini_vis->setChecked(true);
+    MOUSE_CHECK(gemini_edit->echoMode() == QLineEdit::Normal);
+    MOUSE_CHECK(openrouter_edit->echoMode() == QLineEdit::Password);
+    openrouter_vis->setChecked(true);
+    MOUSE_CHECK(openrouter_edit->echoMode() == QLineEdit::Normal);
 
     // Step 7: Ready & Finish
     next_btn->click();

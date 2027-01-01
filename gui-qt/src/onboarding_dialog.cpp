@@ -3,7 +3,6 @@
 #include "theme.hpp"
 
 #include <QCheckBox>
-#include <QComboBox>
 #include <QDir>
 #include <QEasingCurve>
 #include <QFile>
@@ -794,43 +793,49 @@ QWidget* OnboardingDialog::build_keys_page() {
     ai_lay->setContentsMargins(18, 16, 18, 16);
     ai_lay->setSpacing(12);
 
-    auto* key_row = new QHBoxLayout();
-    key_row->setSpacing(6);
+    auto* keys_form = new QFormLayout();
+    keys_form->setSpacing(10);
+    keys_form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
-    provider_combo_ = new QComboBox(ai_card);
-    provider_combo_->setObjectName(QStringLiteral("onboardingProviderCombo"));
-    provider_combo_->addItem(QStringLiteral("Gemini"), static_cast<int>(ApiService::Gemini));
-    provider_combo_->addItem(QStringLiteral("OpenRouter"), static_cast<int>(ApiService::OpenRouter));
-    connect(provider_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this](int) {
-                update_provider_link();
-                api_key_edit_->setPlaceholderText(
-                    provider_combo_->currentData().toInt() == static_cast<int>(ApiService::OpenRouter)
-                        ? QStringLiteral("Paste OPENROUTER_API_KEY (sk-or-...)")
-                        : QStringLiteral("Paste GEMINI_API_KEY (AIza...)"));
-            });
+    auto make_key_row = [ai_card](QLineEdit*& edit, QToolButton*& vis_btn,
+                                  const QString& edit_name, const QString& vis_name,
+                                  const QString& placeholder) {
+        auto* row = new QHBoxLayout();
+        row->setSpacing(6);
+        edit = new QLineEdit(ai_card);
+        edit->setObjectName(edit_name);
+        edit->setEchoMode(QLineEdit::Password);
+        edit->setClearButtonEnabled(true);
+        edit->setMinimumHeight(32);
+        edit->setPlaceholderText(placeholder);
 
-    api_key_edit_ = new QLineEdit(ai_card);
-    api_key_edit_->setObjectName(QStringLiteral("onboardingApiKeyInput"));
-    api_key_edit_->setEchoMode(QLineEdit::Password);
-    api_key_edit_->setClearButtonEnabled(true);
-    api_key_edit_->setMinimumHeight(32);
-    api_key_edit_->setPlaceholderText(QStringLiteral("Paste GEMINI_API_KEY (AIza...)"));
+        vis_btn = new QToolButton(ai_card);
+        vis_btn->setObjectName(vis_name);
+        vis_btn->setCheckable(true);
+        vis_btn->setText(QStringLiteral("Show"));
+        vis_btn->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(vis_btn, &QToolButton::toggled, edit, [edit, vis_btn](bool visible) {
+            edit->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
+            vis_btn->setText(visible ? QStringLiteral("Hide") : QStringLiteral("Show"));
+        });
 
-    visibility_btn_ = new QToolButton(ai_card);
-    visibility_btn_->setObjectName(QStringLiteral("onboardingKeyVisibilityBtn"));
-    visibility_btn_->setCheckable(true);
-    visibility_btn_->setText(QStringLiteral("Show"));
-    visibility_btn_->setFocusPolicy(Qt::NoFocus);
-    connect(visibility_btn_, &QToolButton::toggled, this, [this](bool visible) {
-        api_key_edit_->setEchoMode(visible ? QLineEdit::Normal : QLineEdit::Password);
-        visibility_btn_->setText(visible ? QStringLiteral("Hide") : QStringLiteral("Show"));
-    });
+        row->addWidget(edit, 1);
+        row->addWidget(vis_btn);
+        return row;
+    };
 
-    key_row->addWidget(provider_combo_);
-    key_row->addWidget(api_key_edit_, 1);
-    key_row->addWidget(visibility_btn_);
-    ai_lay->addLayout(key_row);
+    keys_form->addRow(
+        QStringLiteral("Gemini:"),
+        make_key_row(gemini_key_edit_, gemini_vis_btn_, QStringLiteral("onboardingGeminiKeyInput"),
+                     QStringLiteral("onboardingGeminiKeyVisibilityBtn"),
+                     QStringLiteral("Paste GEMINI_API_KEY (AIza...)")));
+    keys_form->addRow(
+        QStringLiteral("OpenRouter:"),
+        make_key_row(openrouter_key_edit_, openrouter_vis_btn_,
+                     QStringLiteral("onboardingOpenRouterKeyInput"),
+                     QStringLiteral("onboardingOpenRouterKeyVisibilityBtn"),
+                     QStringLiteral("Paste OPENROUTER_API_KEY (sk-or-...)")));
+    ai_lay->addLayout(keys_form);
 
     provider_link_label_ = new QLabel(ai_card);
     provider_link_label_->setObjectName(QStringLiteral("onboardingProviderLinkLabel"));
@@ -998,13 +1003,22 @@ void OnboardingDialog::update_ready_summary() {
     }
     const QString lib_dir = library_dir_edit_->text().trimmed();
     const QString inbox_dir = inbox_dir_edit_->text().trimmed();
-    const bool has_key = !api_key_edit_->text().trimmed().isEmpty();
-    const QString provider = provider_combo_->currentText();
+    const bool has_gemini = !gemini_key_edit_->text().trimmed().isEmpty();
+    const bool has_openrouter = !openrouter_key_edit_->text().trimmed().isEmpty();
+    QStringList saved_providers;
+    if (has_gemini) {
+        saved_providers << QStringLiteral("Gemini");
+    }
+    if (has_openrouter) {
+        saved_providers << QStringLiteral("OpenRouter");
+    }
     const QString key_note =
-        has_key ? QStringLiteral("%1 API key will be saved securely for embeddings &amp; AI search.")
-                      .arg(provider.toHtmlEscaped())
-                : QStringLiteral("No API key entered yet. Add a Gemini or OpenRouter key in "
-                                 "Settings anytime to enable embeddings (Topic Map &amp; AI search).");
+        saved_providers.isEmpty()
+            ? QStringLiteral("No API key entered yet. Add a Gemini or OpenRouter key in "
+                             "Settings anytime to enable embeddings (Topic Map &amp; AI search).")
+            : QStringLiteral("%1 API %2 will be saved securely for embeddings &amp; AI search.")
+                  .arg(saved_providers.join(QStringLiteral(" &amp; ")),
+                       saved_providers.size() == 1 ? QStringLiteral("key") : QStringLiteral("keys"));
 
     ready_summary_label_->setText(
         QStringLiteral("<div style='line-height:160%;'>"
@@ -1042,29 +1056,18 @@ void OnboardingDialog::load_existing_config() {
 }
 
 void OnboardingDialog::update_provider_link() {
-    if (provider_link_label_ == nullptr || provider_combo_ == nullptr) {
+    if (provider_link_label_ == nullptr) {
         return;
     }
     const QString link_color = ThemeManager::instance().tokens().link.name();
-    const bool is_openrouter =
-        provider_combo_->currentData().toInt() == static_cast<int>(ApiService::OpenRouter);
-    if (is_openrouter) {
-        provider_link_label_->setText(
-            QStringLiteral("Single key for LLM &amp; <b>embeddings</b>. "
-                           "<a href=\"https://openrouter.ai/keys\" style=\"color:%1; "
-                           "text-decoration:underline;\">Get an OpenRouter API key ↗</a> · "
-                           "<a href=\"https://aistudio.google.com/api-keys\" style=\"color:%1; "
-                           "text-decoration:underline;\">Get a Gemini API key ↗</a>")
-                .arg(link_color));
-    } else {
-        provider_link_label_->setText(
-            QStringLiteral("Powers <b>embeddings</b>, AI Search &amp; DOI lookup fallback. "
-                           "<a href=\"https://aistudio.google.com/api-keys\" style=\"color:%1; "
-                           "text-decoration:underline;\">Get a Gemini API key ↗</a> · "
-                           "<a href=\"https://openrouter.ai/keys\" style=\"color:%1; "
-                           "text-decoration:underline;\">Get an OpenRouter API key ↗</a>")
-                .arg(link_color));
-    }
+    provider_link_label_->setText(
+        QStringLiteral("Powers <b>embeddings</b>, AI Search, family tree link labelling &amp; "
+                       "DOI lookup fallback. "
+                       "<a href=\"https://aistudio.google.com/api-keys\" style=\"color:%1; "
+                       "text-decoration:underline;\">Get a Gemini API key ↗</a> · "
+                       "<a href=\"https://openrouter.ai/keys\" style=\"color:%1; "
+                       "text-decoration:underline;\">Get an OpenRouter API key ↗</a>")
+            .arg(link_color));
 }
 
 void OnboardingDialog::update_optional_keys_note() {
@@ -1163,14 +1166,19 @@ bool OnboardingDialog::save_configuration() {
     QDir().mkpath(expand_tilde_qstring(lib_dir));
     QDir().mkpath(expand_tilde_qstring(inbox_dir));
 
-    const QString key_val = api_key_edit_->text().trimmed();
-    if (!key_val.isEmpty()) {
-        const auto service = static_cast<ApiService>(provider_combo_->currentData().toInt());
+    const std::array<std::pair<ApiService, QLineEdit*>, 2> key_inputs = {{
+        {ApiService::Gemini, gemini_key_edit_},
+        {ApiService::OpenRouter, openrouter_key_edit_},
+    }};
+    for (const auto& [service, edit] : key_inputs) {
+        const QString key_val = edit->text().trimmed();
+        if (key_val.isEmpty()) {
+            continue;
+        }
         const bool make_active =
             SecretStore::list_stored_keys(service, nullptr, allow_keyring_).empty();
-        const auto res =
-            SecretStore::add_api_key(service, key_val, QStringLiteral("Default"), make_active,
-                                     allow_keyring_);
+        const auto res = SecretStore::add_api_key(service, key_val, QStringLiteral("Default"),
+                                                  make_active, allow_keyring_);
         if (!res) {
             error_label_->setText(QStringLiteral("Saved folders, but failed to store API key: %1")
                                       .arg(res.error()));
