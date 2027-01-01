@@ -2,8 +2,10 @@
 #include "theme.hpp"
 
 #include "gemini_client.hpp"
+#include "settings.hpp"
 #include "shared_rate_limit.hpp"
 
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
@@ -14,6 +16,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -162,7 +165,7 @@ void ApiKeysDialog::setup_ui() {
             QStringLiteral("openrouterAddKeyBtn"), QStringLiteral("openrouterSetActiveBtn"),
             QStringLiteral("openrouterRemoveKeyBtn"),
             QStringLiteral("Paste OPENROUTER_API_KEY (sk-or-...)"),
-            QStringLiteral("Unified LLM, embeddings & web search fallback (preferred when configured)."),
+            QStringLiteral("Unified LLM, embeddings & web search fallback."),
             QStringLiteral("Get an OpenRouter API key"),
             QStringLiteral("https://openrouter.ai/keys")),
         QStringLiteral("OpenRouter"));
@@ -455,10 +458,151 @@ QWidget* ApiKeysDialog::create_service_tab(ServiceTabUi& tab,
     add_lay->addWidget(tab.visibility_btn);
     add_lay->addWidget(tab.add_btn);
     lay->addWidget(add_frame);
+
+    if (tab.service == ApiService::Gemini || tab.service == ApiService::OpenRouter) {
+        const bool is_gemini = (tab.service == ApiService::Gemini);
+        auto* models_frame = new QFrame(page);
+        models_frame->setObjectName(QStringLiteral("inspectorCard"));
+        auto* models_lay = new QFormLayout(models_frame);
+        models_lay->setContentsMargins(8, 8, 8, 8);
+        models_lay->setHorizontalSpacing(10);
+        models_lay->setVerticalSpacing(6);
+
+        tab.model_combo = new QComboBox(models_frame);
+        tab.model_combo->setObjectName(is_gemini ? QStringLiteral("geminiModelCombo")
+                                                 : QStringLiteral("openrouterModelCombo"));
+        if (is_gemini) {
+            tab.model_combo->addItems({
+                QStringLiteral("gemini-3.8-flash"),
+                QStringLiteral("gemini-flash-latest"),
+                QStringLiteral("gemini-flash-lite-latest"),
+                QStringLiteral("gemini-2.5-flash"),
+                QStringLiteral("gemini-2.5-flash-lite"),
+            });
+        } else {
+            tab.model_combo->addItems({
+                QStringLiteral("google/gemini-3.8-flash"),
+                QStringLiteral("google/gemini-flash-latest"),
+                QStringLiteral("google/gemini-2.5-flash"),
+                QStringLiteral("google/gemini-2.5-flash-lite"),
+            });
+        }
+        tab.model_combo->setToolTip(
+            QStringLiteral("Model used for all text, vision, search, and link-label tasks on %1.")
+                .arg(is_gemini ? QStringLiteral("Google Gemini") : QStringLiteral("OpenRouter")));
+        models_lay->addRow(QStringLiteral("Model:"), tab.model_combo);
+
+        auto* emb_row = new QHBoxLayout();
+        emb_row->setSpacing(6);
+        tab.embedding_combo = new QComboBox(models_frame);
+        tab.embedding_combo->setObjectName(is_gemini ? QStringLiteral("geminiEmbeddingCombo")
+                                                     : QStringLiteral("openrouterEmbeddingCombo"));
+        if (is_gemini) {
+            tab.embedding_combo->addItems({QStringLiteral("gemini-embedding-2")});
+        } else {
+            tab.embedding_combo->addItems({
+                QStringLiteral("google/gemini-embedding-2"),
+                QStringLiteral("google/gemini-embedding-2-preview"),
+            });
+        }
+        tab.embedding_combo->setEnabled(false);
+
+        tab.embedding_unlock_btn = new QPushButton(QStringLiteral("Unlock…"), models_frame);
+        tab.embedding_unlock_btn->setObjectName(
+            is_gemini ? QStringLiteral("geminiEmbeddingUnlockBtn")
+                      : QStringLiteral("openrouterEmbeddingUnlockBtn"));
+        tab.embedding_unlock_btn->setFocusPolicy(Qt::NoFocus);
+        QPointer<QComboBox> emb_ptr = tab.embedding_combo;
+        QPointer<QPushButton> unlock_ptr = tab.embedding_unlock_btn;
+        connect(tab.embedding_unlock_btn, &QPushButton::clicked, this,
+                [this, emb_ptr, unlock_ptr]() {
+                    if (emb_ptr.isNull() || unlock_ptr.isNull()) {
+                        return;
+                    }
+                    const auto reply = QMessageBox::warning(
+                        this,
+                        QStringLiteral("Change Embedding Model?"),
+                        QStringLiteral(
+                            "Changing the embedding model will mismatch all existing vector "
+                            "embeddings in your library database and break similarity search "
+                            "and the Topic Map until every paper is re-embedded.\n\n"
+                            "Re-embedding a large library is slow and may incur API charges. "
+                            "Only unlock this if you intend to re-embed your entire library."),
+                        QMessageBox::Cancel | QMessageBox::Yes,
+                        QMessageBox::Cancel);
+                    if (reply == QMessageBox::Yes) {
+                        emb_ptr->setEnabled(true);
+                        unlock_ptr->setEnabled(false);
+                        unlock_ptr->setText(QStringLiteral("Unlocked"));
+                    }
+                });
+
+        emb_row->addWidget(tab.embedding_combo, 1);
+        emb_row->addWidget(tab.embedding_unlock_btn);
+        models_lay->addRow(QStringLiteral("Embedding Model:"), emb_row);
+
+        auto* emb_warn = new QLabel(
+            QStringLiteral("Warning: Changing the embedding model breaks similarity search and "
+                           "the Topic Map until the entire library is re-embedded."),
+            models_frame);
+        emb_warn->setWordWrap(true);
+        emb_warn->setStyleSheet(QStringLiteral("color: #d97706; font-size: 0.9em;"));
+        models_lay->addRow(QString(), emb_warn);
+
+        lay->addWidget(models_frame);
+    }
+
     lay->addStretch(1);
 
     scroll->setWidget(page);
     return scroll;
+}
+
+void ApiKeysDialog::load_model_settings(const LibraryConfig& cfg) {
+    auto select_or_insert = [](QComboBox* combo, const QString& value) {
+        if (combo == nullptr) {
+            return;
+        }
+        const QString trimmed = value.trimmed();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+        int idx = combo->findText(trimmed);
+        if (idx < 0) {
+            combo->addItem(trimmed);
+            idx = combo->count() - 1;
+        }
+        combo->setCurrentIndex(idx);
+    };
+
+    select_or_insert(service_tabs_[0].model_combo, cfg.llm_model_gemini);
+    select_or_insert(service_tabs_[0].embedding_combo, cfg.embedding_model_gemini);
+    select_or_insert(service_tabs_[1].model_combo, cfg.llm_model_openrouter);
+    select_or_insert(service_tabs_[1].embedding_combo, cfg.embedding_model_openrouter);
+}
+
+QString ApiKeysDialog::llm_model_gemini() const {
+    return service_tabs_[0].model_combo != nullptr
+               ? service_tabs_[0].model_combo->currentText().trimmed()
+               : QString::fromLatin1(LibraryConfig::kDefaultLlmModelGemini);
+}
+
+QString ApiKeysDialog::llm_model_openrouter() const {
+    return service_tabs_[1].model_combo != nullptr
+               ? service_tabs_[1].model_combo->currentText().trimmed()
+               : QString::fromLatin1(LibraryConfig::kDefaultLlmModelOpenRouter);
+}
+
+QString ApiKeysDialog::embedding_model_gemini() const {
+    return service_tabs_[0].embedding_combo != nullptr
+               ? service_tabs_[0].embedding_combo->currentText().trimmed()
+               : QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelGemini);
+}
+
+QString ApiKeysDialog::embedding_model_openrouter() const {
+    return service_tabs_[1].embedding_combo != nullptr
+               ? service_tabs_[1].embedding_combo->currentText().trimmed()
+               : QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelOpenRouter);
 }
 
 void ApiKeysDialog::update_note_links() {

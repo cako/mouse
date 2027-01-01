@@ -101,11 +101,7 @@ private:
     QLineEdit* search_resolver_edit_ = nullptr;
     QCheckBox* resolve_non_pdf_check_ = nullptr;
     LinkLabelSettings* link_label_settings_ = nullptr;
-    QComboBox* llm_priority_combo_ = nullptr;
-    QLineEdit* llm_model_gemini_edit_ = nullptr;
-    QLineEdit* llm_model_openrouter_edit_ = nullptr;
-    QLineEdit* embedding_model_gemini_edit_ = nullptr;
-    QLineEdit* embedding_model_openrouter_edit_ = nullptr;
+    QListWidget* llm_priority_list_ = nullptr;
     ApiKeysDialog* api_keys_widget_ = nullptr;
     bool reset_to_factory_requested_ = false;
 };

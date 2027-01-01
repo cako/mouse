@@ -7,6 +7,7 @@
 #include <array>
 #include <vector>
 
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -19,6 +20,7 @@ class QToolButton;
 namespace mouse {
 
 class GeminiClient;
+struct LibraryConfig;
 
 /// Modal dialog for configuring, testing, and rotating multiple API keys per service
 /// (Gemini, OpenRouter, OpenAlex, Semantic Scholar, Mathpix) stored in the OS keyring or `~/.mouse/.env`.
@@ -33,6 +35,14 @@ public:
 
     /// Persists any non-empty key typed into the input fields. Returns false on error.
     bool save_pending_keys();
+
+    /// Populates the per-provider model & embedding dropdowns from `cfg`.
+    void load_model_settings(const LibraryConfig& cfg);
+    /// Returns the selected model / embedding values for Gemini and OpenRouter.
+    [[nodiscard]] QString llm_model_gemini() const;
+    [[nodiscard]] QString llm_model_openrouter() const;
+    [[nodiscard]] QString embedding_model_gemini() const;
+    [[nodiscard]] QString embedding_model_openrouter() const;
 
 private:
     struct ServiceTabUi {
@@ -49,6 +59,9 @@ private:
         QLineEdit* key_edit = nullptr;
         QToolButton* visibility_btn = nullptr;
         QPushButton* add_btn = nullptr;
+        QComboBox* model_combo = nullptr;
+        QComboBox* embedding_combo = nullptr;
+        QPushButton* embedding_unlock_btn = nullptr;
         std::vector<QString> row_values;
         std::vector<int> row_stored_indices;
     };
