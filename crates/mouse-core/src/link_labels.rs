@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 const MIN_LABEL_WORDS: usize = 2;
 const MAX_LABEL_WORDS: usize = 10;
 const MIN_EVIDENCE_CHARS: usize = 20;
-const MAX_PASSAGES: usize = 10;
+const MAX_PASSAGES: usize = 20;
 const MAX_PASSAGE_CHARS: usize = 900;
 const MAX_ABSTRACT_CHARS: usize = 2500;
 /// How far after the author's name the year may stand, as in "Vinje, Iversen and Gjøystdal (1993)".
