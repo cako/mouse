@@ -90,6 +90,7 @@ public:
     void set_message(const QString& message);
     void set_selected_paper(const QString& id);
     void set_selected_link(const QString& earlier, const QString& later);
+    void set_selected_links(const std::vector<QPair<QString, QString>>& links);
     /// Marks the arrow whose label a model is writing now. Empty IDs mark none.
     void set_writing(const QString& earlier, const QString& later);
     void apply_ui_font(const QFont& font);
@@ -111,7 +112,8 @@ public:
 signals:
     void paper_clicked(const QString& id);
     void paper_double_clicked(const QString& id);
-    void link_clicked(const QString& earlier, const QString& later);
+    void link_clicked(const QString& earlier, const QString& later, bool toggle);
+    void background_clicked();
     void card_context_menu_requested(const QString& id, const QPoint& global_pos);
     void link_context_menu_requested(const QString& earlier, const QString& later,
                                      const QPoint& global_pos);
@@ -222,8 +224,7 @@ private:
     QSize last_size_;
 
     QString selected_paper_;
-    QString selected_earlier_;
-    QString selected_later_;
+    std::vector<QPair<QString, QString>> selected_links_;
     QString writing_earlier_;
     QString writing_later_;
     int hovered_arrow_ = -1;
@@ -308,7 +309,8 @@ private:
     [[nodiscard]] const FamilyTree& tree(FamilyDirection direction) const noexcept;
     [[nodiscard]] QString empty_message(const std::vector<FamilyDirection>& sides) const;
     void select_paper(const QString& id);
-    void select_link(const QString& earlier, const QString& later);
+    void select_link(const QString& earlier, const QString& later, bool toggle = false);
+    void clear_selection();
     void show_card_menu(const QString& id, const QPoint& global_pos);
     void show_link_menu(const QString& earlier, const QString& later, const QPoint& global_pos);
     void show_paper_panel();
@@ -333,6 +335,7 @@ private:
     [[nodiscard]] bool has_hand_label(const LinkId& id) const;
     [[nodiscard]] std::vector<LinkId> links_to_label() const;
     [[nodiscard]] std::vector<LinkId> links_to_relabel() const;
+    [[nodiscard]] std::vector<LinkId> selected_links_to_label() const;
     [[nodiscard]] QString label_result_text(const LabelJob& job) const;
     void search_online();
     [[nodiscard]] FamilyTreeCanvas::Search search_state() const;
@@ -356,6 +359,7 @@ private:
     QString selected_paper_;
     QString selected_earlier_;
     QString selected_later_;
+    std::vector<LinkId> selected_links_;
 
     std::shared_ptr<std::atomic<std::uint64_t>> load_generation_;
     QThreadPool* worker_pool_ = nullptr;

@@ -652,11 +652,11 @@ INSERT INTO references_graph (id, source_document_id, title, year, doi, authors_
     MOUSE_CHECK(sqlite3_exec(db.get(), sql, nullptr, nullptr, nullptr) == SQLITE_OK);
 }
 
-void click(QWidget* widget, const QPointF& pos) {
+void click(QWidget* widget, const QPointF& pos, Qt::KeyboardModifiers mods = Qt::NoModifier) {
     QMouseEvent press(QEvent::MouseButtonPress, pos, widget->mapToGlobal(pos), Qt::LeftButton,
-                      Qt::LeftButton, Qt::NoModifier);
+                      Qt::LeftButton, mods);
     QMouseEvent release(QEvent::MouseButtonRelease, pos, widget->mapToGlobal(pos), Qt::LeftButton,
-                        Qt::NoButton, Qt::NoModifier);
+                        Qt::NoButton, mods);
     QApplication::sendEvent(widget, &press);
     QApplication::sendEvent(widget, &release);
 }
@@ -1098,6 +1098,27 @@ wait)");
     remove->click();
     MOUSE_CHECK(panel("familyPanelTitle") == QStringLiteral("No label yet"));
     MOUSE_CHECK(shows("Label 1 connection"));
+
+    // Ctrl-clicking multiple arrows lets the user label/relabel only the selected connections.
+    QPointF second_arrow;
+    for (const char* child : {"k2", "k3", "k4", "k5"}) {
+        const QPointF pt = tab.canvas()->arrow_point(root, QString::fromLatin1(child));
+        if (!pt.isNull()) {
+            second_arrow = pt;
+            break;
+        }
+    }
+    MOUSE_CHECK(!second_arrow.isNull());
+    click(tab.canvas(), tab.canvas()->arrow_point(vidale, root));
+    click(tab.canvas(), second_arrow, Qt::ControlModifier);
+    MOUSE_CHECK(panel("familyPanelTitle") == QStringLiteral("2 connections selected"));
+    MOUSE_CHECK(!link_button->isHidden() && link_button->text() == QStringLiteral("Label 1 selected"));
+    // Clicking one again with Ctrl toggles it off; clicking empty canvas clears selection.
+    click(tab.canvas(), second_arrow, Qt::ControlModifier);
+    MOUSE_CHECK(link_button->text() == QStringLiteral("Label this connection"));
+    click(tab.canvas(), QPointF(5.0, 5.0));
+    MOUSE_CHECK(link_button->isHidden());
+    click(tab.canvas(), tab.canvas()->arrow_point(vidale, root));
 
     command.answer_with(R"({"error":{"kind":"no_key","status":null}})");
     link_button->click();

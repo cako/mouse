@@ -54,6 +54,9 @@ constexpr std::size_t kMaxHistory = 50;
                                     const QFont& font,
                                     double width,
                                     int max_lines) {
+    if (text.isEmpty()) {
+        return {};
+    }
     QTextLayout layout(text, font);
     QStringList lines;
     layout.beginLayout();
@@ -201,15 +204,19 @@ void FamilyTreeCanvas::set_message(const QString& message) {
 
 void FamilyTreeCanvas::set_selected_paper(const QString& id) {
     selected_paper_ = id;
-    selected_earlier_.clear();
-    selected_later_.clear();
+    selected_links_.clear();
     update();
 }
 
 void FamilyTreeCanvas::set_selected_link(const QString& earlier, const QString& later) {
     selected_paper_.clear();
-    selected_earlier_ = earlier;
-    selected_later_ = later;
+    selected_links_ = {{earlier, later}};
+    update();
+}
+
+void FamilyTreeCanvas::set_selected_links(const std::vector<QPair<QString, QString>>& links) {
+    selected_paper_.clear();
+    selected_links_ = links;
     update();
 }
 
@@ -945,7 +952,10 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
     p.scale(zoom_, zoom_);
 
     const auto is_selected = [this](const Arrow& a) {
-        return a.earlier == selected_earlier_ && a.later == selected_later_;
+        return std::any_of(selected_links_.begin(), selected_links_.end(),
+                           [&](const auto& id) {
+                               return id.first == a.earlier && id.second == a.later;
+                           });
     };
     for (const bool main : {false, true}) {
         for (std::size_t i = 0; i < arrows_.size(); ++i) {
@@ -1160,7 +1170,10 @@ void FamilyTreeCanvas::mouseReleaseEvent(QMouseEvent* event) {
     } else if (const int a = arrow_at(pos); a >= 0) {
         const QString earlier = arrows_[static_cast<std::size_t>(a)].earlier;
         const QString later = arrows_[static_cast<std::size_t>(a)].later;
-        emit link_clicked(earlier, later);
+        const bool toggle = event->modifiers().testFlag(Qt::ControlModifier);
+        emit link_clicked(earlier, later, toggle);
+    } else if (!event->modifiers().testFlag(Qt::ControlModifier)) {
+        emit background_clicked();
     }
 }
 
@@ -1427,6 +1440,7 @@ void FamilyTreeTab::setup_ui() {
         }
     });
     connect(canvas_, &FamilyTreeCanvas::link_clicked, this, &FamilyTreeTab::select_link);
+    connect(canvas_, &FamilyTreeCanvas::background_clicked, this, &FamilyTreeTab::clear_selection);
     connect(canvas_, &FamilyTreeCanvas::card_context_menu_requested, this,
             &FamilyTreeTab::show_card_menu);
     connect(canvas_, &FamilyTreeCanvas::link_context_menu_requested, this,
@@ -1460,8 +1474,13 @@ void FamilyTreeTab::setup_ui() {
                 }
             });
 
-    connect(label_link_btn_, &QToolButton::clicked, this,
-            [this]() { start_labelling({{selected_earlier_, selected_later_}}); });
+    connect(label_link_btn_, &QToolButton::clicked, this, [this]() {
+        if (selected_links_.size() > 1) {
+            start_labelling(selected_links_to_label());
+        } else {
+            start_labelling({{selected_earlier_, selected_later_}});
+        }
+    });
     connect(delete_label_btn_, &QToolButton::clicked, this,
             [this]() { delete_label({selected_earlier_, selected_later_}); });
 
@@ -1776,16 +1795,46 @@ void FamilyTreeTab::select_paper(const QString& id) {
     selected_paper_ = id;
     selected_earlier_.clear();
     selected_later_.clear();
+    selected_links_.clear();
     canvas_->set_selected_paper(id);
     show_paper_panel();
 }
 
-void FamilyTreeTab::select_link(const QString& earlier, const QString& later) {
+void FamilyTreeTab::select_link(const QString& earlier, const QString& later, bool toggle) {
     selected_paper_.clear();
-    selected_earlier_ = earlier;
-    selected_later_ = later;
-    canvas_->set_selected_link(earlier, later);
+    const LinkId id(earlier, later);
+    if (!toggle) {
+        selected_links_ = {id};
+    } else {
+        const auto it = std::find(selected_links_.begin(), selected_links_.end(), id);
+        if (it != selected_links_.end()) {
+            selected_links_.erase(it);
+        } else {
+            selected_links_.push_back(id);
+        }
+    }
+    if (selected_links_.empty()) {
+        selected_earlier_.clear();
+        selected_later_.clear();
+        canvas_->set_selected_links({});
+        details_bar_->hide();
+        refresh_link_actions();
+        return;
+    }
+    selected_earlier_ = selected_links_.back().first;
+    selected_later_ = selected_links_.back().second;
+    canvas_->set_selected_links(selected_links_);
     show_link_panel();
+}
+
+void FamilyTreeTab::clear_selection() {
+    selected_paper_.clear();
+    selected_earlier_.clear();
+    selected_later_.clear();
+    selected_links_.clear();
+    canvas_->set_selected_links({});
+    details_bar_->hide();
+    refresh_link_actions();
 }
 
 void FamilyTreeTab::show_card_menu(const QString& id, const QPoint& global_pos) {
@@ -1829,12 +1878,38 @@ void FamilyTreeTab::show_card_menu(const QString& id, const QPoint& global_pos) 
 void FamilyTreeTab::show_link_menu(const QString& earlier,
                                    const QString& later,
                                    const QPoint& global_pos) {
-    select_link(earlier, later);
+    const LinkId id(earlier, later);
+    if (std::find(selected_links_.begin(), selected_links_.end(), id) == selected_links_.end()) {
+        select_link(earlier, later, false);
+    }
+    const QPointer<FamilyTreeTab> self(this);
+    if (selected_links_.size() > 1) {
+        const std::vector<LinkId> targets = selected_links_to_label();
+        if (targets.empty()) {
+            return;
+        }
+        const bool any_unlabelled = std::any_of(targets.begin(), targets.end(), [this](const LinkId& l) {
+            const FamilyLink* link = graph_ ? graph_->link(l.first, l.second) : nullptr;
+            return link != nullptr && link->label.isEmpty() && !link->no_clear_connection;
+        });
+        QMenu menu(this);
+        QAction* label_action = menu.addAction(
+            (any_unlabelled ? QStringLiteral("Label %1 selected")
+                            : QStringLiteral("Relabel %1 selected"))
+                .arg(targets.size()));
+        label_action->setEnabled(!job_);
+        connect(label_action, &QAction::triggered, this, [self, targets]() {
+            if (!self.isNull()) {
+                self->start_labelling(targets);
+            }
+        });
+        menu.exec(global_pos);
+        return;
+    }
     const FamilyLink* link = graph_ ? graph_->link(earlier, later) : nullptr;
     if (link == nullptr) {
         return;
     }
-    const LinkId id(earlier, later);
     const bool by_model = !link->model.isEmpty();
     const bool can_label = !has_hand_label(id) && has_text_.value(id, true);
     const bool can_delete = by_model && !link->label.isEmpty();
@@ -1843,7 +1918,6 @@ void FamilyTreeTab::show_link_menu(const QString& earlier,
     }
 
     QMenu menu(this);
-    const QPointer<FamilyTreeTab> self(this);
     if (can_label) {
         QAction* label_action = menu.addAction(
             !by_model                ? QStringLiteral("Label this connection")
@@ -1872,7 +1946,43 @@ void FamilyTreeTab::hide_details_bar() {
     details_bar_->hide();
 }
 
+std::vector<FamilyTreeTab::LinkId> FamilyTreeTab::selected_links_to_label() const {
+    std::vector<LinkId> unlabelled;
+    std::vector<LinkId> relabellable;
+    for (const LinkId& id : selected_links_) {
+        const FamilyLink* link = graph_ ? graph_->link(id.first, id.second) : nullptr;
+        if (link == nullptr || has_hand_label(id) || !has_text_.value(id, false)) {
+            continue;
+        }
+        if (link->label.isEmpty() && !link->no_clear_connection) {
+            unlabelled.push_back(id);
+        } else {
+            relabellable.push_back(id);
+        }
+    }
+    return !unlabelled.empty() ? unlabelled : relabellable;
+}
+
 void FamilyTreeTab::refresh_link_actions() {
+    if (selected_links_.size() > 1) {
+        const std::vector<LinkId> targets = selected_links_to_label();
+        const bool any_unlabelled =
+            std::any_of(targets.begin(), targets.end(), [this](const LinkId& id) {
+                const FamilyLink* link = graph_ ? graph_->link(id.first, id.second) : nullptr;
+                return link != nullptr && link->label.isEmpty() && !link->no_clear_connection;
+            });
+        label_link_btn_->setVisible(!targets.empty());
+        label_link_btn_->setEnabled(!job_ && !targets.empty());
+        if (!targets.empty()) {
+            label_link_btn_->setText(
+                (any_unlabelled ? QStringLiteral("Label %1 selected")
+                                : QStringLiteral("Relabel %1 selected"))
+                    .arg(targets.size()));
+            label_link_btn_->setToolTip(label_btn_->toolTip());
+        }
+        delete_label_btn_->hide();
+        return;
+    }
     const FamilyLink* link =
         (graph_ && !selected_earlier_.isEmpty() && !selected_later_.isEmpty())
             ? graph_->link(selected_earlier_, selected_later_)
@@ -1921,6 +2031,18 @@ void FamilyTreeTab::show_paper_panel() {
 }
 
 void FamilyTreeTab::show_link_panel() {
+    if (selected_links_.size() > 1) {
+        const std::size_t eligible = selected_links_to_label().size();
+        panel_kind_->setText(QStringLiteral("Selection"));
+        panel_title_->setText(QStringLiteral("%1 connections selected").arg(selected_links_.size()));
+        panel_meta_->setText(eligible > 0 ? QStringLiteral("%1 ready to label").arg(eligible)
+                                          : QStringLiteral("None ready to label"));
+        panel_body_->hide();
+        panel_note_->hide();
+        details_bar_->show();
+        refresh_link_actions();
+        return;
+    }
     const FamilyLink* link = graph_ ? graph_->link(selected_earlier_, selected_later_) : nullptr;
     if (link == nullptr) {
         refresh_link_actions();

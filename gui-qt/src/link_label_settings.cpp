@@ -5,11 +5,20 @@
 #include "settings.hpp"
 
 #include <QComboBox>
+#include <QCompleter>
 #include <QFormLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QStandardItemModel>
+#include <QStringListModel>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -59,6 +68,36 @@ namespace {
     return notes.join(QLatin1Char('\n'));
 }
 
+[[nodiscard]] QString format_per_million(double price_per_token) {
+    const double per_m = price_per_token * 1'000'000.0;
+    if (per_m == 0.0) {
+        return QStringLiteral("$0");
+    }
+    if (per_m < 0.01) {
+        return QStringLiteral("$%1").arg(per_m, 0, 'f', 4);
+    }
+    if (per_m < 1.0) {
+        return QStringLiteral("$%1").arg(per_m, 0, 'f', 3);
+    }
+    return QStringLiteral("$%1").arg(per_m, 0, 'f', 2);
+}
+
+[[nodiscard]] QString format_openrouter_price(const QJsonObject& pricing) {
+    bool ok_p = false;
+    bool ok_c = false;
+    const double prompt = pricing.value(QStringLiteral("prompt")).toString().toDouble(&ok_p);
+    const double completion =
+        pricing.value(QStringLiteral("completion")).toString().toDouble(&ok_c);
+    if (!ok_p || !ok_c || prompt < 0.0 || completion < 0.0) {
+        return {};
+    }
+    if (prompt == 0.0 && completion == 0.0) {
+        return QStringLiteral("free");
+    }
+    return QStringLiteral("%1 / %2 per 1M tokens (in / out)")
+        .arg(format_per_million(prompt), format_per_million(completion));
+}
+
 [[nodiscard]] QLabel* make_note(const QString& text, QWidget* parent) {
     auto* label = new QLabel(text, parent);
     label->setWordWrap(true);
@@ -96,10 +135,23 @@ LinkLabelSettings::LinkLabelSettings(const LinkLabelChoice& choice, HasKey has_k
     model_combo_->setObjectName(QStringLiteral("linkLabelModel"));
     model_combo_->setEditable(true);
     model_combo_->setInsertPolicy(QComboBox::NoInsert);
+    model_combo_->setMaxVisibleItems(16);
     model_combo_->lineEdit()->setPlaceholderText(
-        QStringLiteral("Pick a model or type the provider's name for it"));
+        QStringLiteral("Type to filter models or enter a model ID"));
+    model_list_ = new QStringListModel(this);
+    model_combo_->setModel(model_list_);
+    model_completer_ = new QCompleter(model_list_, model_combo_);
+    model_completer_->setFilterMode(Qt::MatchContains);
+    model_completer_->setCaseSensitivity(Qt::CaseInsensitive);
+    model_completer_->setCompletionMode(QCompleter::PopupCompletion);
+    model_combo_->setCompleter(model_completer_);
     form->addRow(QStringLiteral("Model:"), model_combo_);
+    model_status_ = make_note(QString(), this);
+    model_status_->setObjectName(QStringLiteral("linkLabelModelStatus"));
+    model_status_->hide();
+    form->addRow(QString(), model_status_);
     vbox->addLayout(form);
+    nam_ = new QNetworkAccessManager(this);
 
     key_note_ = make_note(QString(), this);
     key_note_->setObjectName(QStringLiteral("linkLabelKeyNote"));
@@ -119,8 +171,20 @@ LinkLabelSettings::LinkLabelSettings(const LinkLabelChoice& choice, HasKey has_k
 
     connect(provider_combo_, &QComboBox::currentIndexChanged, this,
             &LinkLabelSettings::provider_changed);
+    connect(model_combo_, &QComboBox::currentTextChanged, this,
+            &LinkLabelSettings::update_model_status);
     provider_changed();
     refresh_keys();
+}
+
+LinkLabelSettings::~LinkLabelSettings() {
+    for (QPointer<QNetworkReply> reply : {openrouter_reply_, gemini_reply_}) {
+        if (!reply.isNull()) {
+            reply->disconnect(this);
+            reply->abort();
+            reply->deleteLater();
+        }
+    }
 }
 
 LinkLabelChoice LinkLabelSettings::choice() const {
@@ -132,17 +196,256 @@ LinkLabelChoice LinkLabelSettings::choice() const {
     return choice;
 }
 
+void LinkLabelSettings::set_model_items(const QStringList& models, const QString& keep_text) {
+    const QSignalBlocker blocker(model_combo_);
+    model_list_->setStringList(models);
+    model_combo_->setCurrentIndex(-1);
+    model_combo_->setEditText(keep_text);
+}
+
+void LinkLabelSettings::fetch_openrouter_models() {
+    if (openrouter_loaded_ || fetching_openrouter_) {
+        return;
+    }
+    fetching_openrouter_ = true;
+    model_status_->setText(QStringLiteral("Loading models from OpenRouter..."));
+    model_status_->show();
+
+    QString base = SecretStore::resolve_config_var(QStringLiteral("OPENROUTER_BASE_URL"))
+                       .value_or(QStringLiteral("https://openrouter.ai/api/v1"));
+    while (base.endsWith(QLatin1Char('/'))) {
+        base.chop(1);
+    }
+    QNetworkRequest req(QUrl(base + QStringLiteral("/models")));
+    req.setRawHeader("Accept", "application/json");
+    req.setTransferTimeout(10000);
+    QNetworkReply* reply = nam_->get(req);
+    openrouter_reply_ = reply;
+    const QPointer<LinkLabelSettings> self(this);
+    connect(reply, &QNetworkReply::finished, this, [self, reply]() {
+        if (self.isNull()) {
+            reply->deleteLater();
+            return;
+        }
+        self->fetching_openrouter_ = false;
+        self->openrouter_reply_ = nullptr;
+        const auto err = reply->error();
+        const QString err_str = reply->errorString();
+        const QByteArray payload = (err == QNetworkReply::NoError) ? reply->readAll() : QByteArray();
+        reply->deleteLater();
+
+        if (err != QNetworkReply::NoError) {
+            if (self->shown_provider_ == QLatin1String(LinkLabelChoice::kOpenRouter)) {
+                self->model_status_->setText(
+                    QStringLiteral("Could not load OpenRouter models: %1").arg(err_str));
+                self->model_status_->show();
+            }
+            return;
+        }
+
+        const QJsonDocument doc = QJsonDocument::fromJson(payload);
+        const QJsonArray entries = doc.object().value(QStringLiteral("data")).toArray();
+        QStringList ids;
+        QHash<QString, QString> prices;
+        ids.reserve(entries.size());
+        for (const QJsonValue& item : entries) {
+            const QJsonObject obj = item.toObject();
+            const QString id = obj.value(QStringLiteral("id")).toString().trimmed();
+            if (!id.isEmpty()) {
+                ids.append(id);
+                const QString price =
+                    format_openrouter_price(obj.value(QStringLiteral("pricing")).toObject());
+                if (!price.isEmpty()) {
+                    prices.insert(id, price);
+                }
+            }
+        }
+        ids.sort(Qt::CaseInsensitive);
+        ids.removeDuplicates();
+        if (ids.isEmpty()) {
+            return;
+        }
+        self->openrouter_models_ = ids;
+        self->openrouter_prices_ = std::move(prices);
+        self->openrouter_loaded_ = true;
+        if (self->shown_provider_ == QLatin1String(LinkLabelChoice::kOpenRouter)) {
+            QStringList combined = known_models(self->shown_provider_);
+            for (const QString& id : self->openrouter_models_) {
+                if (!combined.contains(id)) {
+                    combined.append(id);
+                }
+            }
+            const QString keep = self->model_combo_->currentText();
+            self->set_model_items(combined, keep);
+            self->update_model_status();
+        }
+    });
+}
+
+void LinkLabelSettings::fetch_gemini_models() {
+    if (gemini_loaded_ || fetching_gemini_) {
+        return;
+    }
+    const auto keys = SecretStore::resolve_api_keys(ApiService::Gemini);
+    if (keys.empty()) {
+        model_status_->hide();
+        return;
+    }
+    fetching_gemini_ = true;
+    model_status_->setText(QStringLiteral("Loading models from Gemini..."));
+    model_status_->show();
+
+    const QUrl url(QString::fromLatin1(GeminiClient::kApiBaseUrl) +
+                   QStringLiteral("/models?pageSize=1000"));
+    QNetworkRequest req(url);
+    req.setRawHeader("Accept", "application/json");
+    req.setRawHeader("x-goog-api-key", keys.front().value.toUtf8());
+    req.setTransferTimeout(10000);
+    QNetworkReply* reply = nam_->get(req);
+    gemini_reply_ = reply;
+    const QPointer<LinkLabelSettings> self(this);
+    connect(reply, &QNetworkReply::finished, this, [self, reply]() {
+        if (self.isNull()) {
+            reply->deleteLater();
+            return;
+        }
+        self->fetching_gemini_ = false;
+        self->gemini_reply_ = nullptr;
+        const auto err = reply->error();
+        const QString err_str = reply->errorString();
+        const QByteArray payload = (err == QNetworkReply::NoError) ? reply->readAll() : QByteArray();
+        reply->deleteLater();
+
+        if (err != QNetworkReply::NoError) {
+            if (self->shown_provider_ == QLatin1String(LinkLabelChoice::kGemini)) {
+                self->model_status_->setText(
+                    QStringLiteral("Could not load Gemini models: %1").arg(err_str));
+                self->model_status_->show();
+            }
+            return;
+        }
+
+        const QJsonDocument doc = QJsonDocument::fromJson(payload);
+        const QJsonArray entries = doc.object().value(QStringLiteral("models")).toArray();
+        QStringList ids;
+        ids.reserve(entries.size());
+        for (const QJsonValue& item : entries) {
+            const QJsonObject obj = item.toObject();
+            const QJsonArray methods =
+                obj.value(QStringLiteral("supportedGenerationMethods")).toArray();
+            const bool can_generate =
+                std::any_of(methods.begin(), methods.end(), [](const QJsonValue& m) {
+                    return m.toString() == QLatin1String("generateContent");
+                });
+            if (!can_generate) {
+                continue;
+            }
+            QString name = obj.value(QStringLiteral("name")).toString().trimmed();
+            if (name.startsWith(QLatin1String("models/"))) {
+                name = name.mid(7);
+            }
+            if (!name.isEmpty()) {
+                ids.append(name);
+            }
+        }
+        ids.sort(Qt::CaseInsensitive);
+        ids.removeDuplicates();
+        if (ids.isEmpty()) {
+            return;
+        }
+        self->gemini_models_ = ids;
+        self->gemini_loaded_ = true;
+        if (self->shown_provider_ == QLatin1String(LinkLabelChoice::kGemini)) {
+            QStringList combined = known_models(self->shown_provider_);
+            for (const QString& id : self->gemini_models_) {
+                if (!combined.contains(id)) {
+                    combined.append(id);
+                }
+            }
+            const QString keep = self->model_combo_->currentText();
+            self->set_model_items(combined, keep);
+            self->update_model_status();
+        }
+    });
+}
+
+void LinkLabelSettings::update_model_status() {
+    if (shown_provider_ == QLatin1String(LinkLabelChoice::kOpenRouter)) {
+        if (!openrouter_loaded_) {
+            if (fetching_openrouter_) {
+                model_status_->setText(QStringLiteral("Loading models from OpenRouter..."));
+                model_status_->show();
+            }
+            return;
+        }
+        const QString current = model_combo_->currentText().trimmed();
+        const QString price = openrouter_prices_.value(current);
+        if (!price.isEmpty()) {
+            model_status_->setText(
+                QStringLiteral("%1 models loaded \u00b7 %2")
+                    .arg(openrouter_models_.size())
+                    .arg(price));
+        } else {
+            model_status_->setText(
+                QStringLiteral("%1 models loaded. Type to filter.").arg(openrouter_models_.size()));
+        }
+        model_status_->show();
+        return;
+    }
+    if (shown_provider_ == QLatin1String(LinkLabelChoice::kGemini)) {
+        if (!gemini_loaded_) {
+            if (fetching_gemini_) {
+                model_status_->setText(QStringLiteral("Loading models from Gemini..."));
+                model_status_->show();
+            }
+            return;
+        }
+        model_status_->setText(
+            QStringLiteral("%1 models loaded. Type to filter.").arg(gemini_models_.size()));
+        model_status_->show();
+        return;
+    }
+    model_status_->hide();
+}
+
 void LinkLabelSettings::provider_changed() {
     const QString provider = provider_combo_->currentData().toString();
     if (!shown_provider_.isEmpty()) {
         saved_ = {shown_provider_, model_combo_->currentText().trimmed()};
     }
     shown_provider_ = provider;
-    model_combo_->clear();
-    model_combo_->addItems(known_models(provider));
-    model_combo_->setCurrentIndex(-1);
-    model_combo_->setEditText(provider == saved_.provider ? saved_.model : QString());
+    const QString keep = provider == saved_.provider ? saved_.model : QString();
+    QStringList models = known_models(provider);
+    if (provider == QLatin1String(LinkLabelChoice::kOpenRouter)) {
+        for (const QString& id : openrouter_models_) {
+            if (!models.contains(id)) {
+                models.append(id);
+            }
+        }
+    } else if (provider == QLatin1String(LinkLabelChoice::kGemini)) {
+        for (const QString& id : gemini_models_) {
+            if (!models.contains(id)) {
+                models.append(id);
+            }
+        }
+    }
+    set_model_items(models, keep);
     model_combo_->setEnabled(!provider.isEmpty());
+    if (provider == QLatin1String(LinkLabelChoice::kOpenRouter)) {
+        if (openrouter_loaded_) {
+            update_model_status();
+        } else {
+            fetch_openrouter_models();
+        }
+    } else if (provider == QLatin1String(LinkLabelChoice::kGemini)) {
+        if (gemini_loaded_) {
+            update_model_status();
+        } else {
+            fetch_gemini_models();
+        }
+    } else {
+        model_status_->hide();
+    }
 }
 
 void LinkLabelSettings::refresh_keys() {
