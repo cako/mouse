@@ -14,6 +14,7 @@
 
 class QJsonObject;
 class QProcess;
+class QTimer;
 
 namespace mouse {
 
@@ -79,6 +80,8 @@ private:
     void command_finished(bool exited_normally, int exit_code);
 
     QPointer<QProcess> process_;
+    QTimer* timeout_timer_ = nullptr;
+    int timeout_ms_ = 0;
     QString provider_name_;
     QString error_;
     bool needs_key_ = false;

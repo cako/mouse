@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QTimer>
 #include <utility>
 
 namespace mouse {
@@ -14,6 +15,8 @@ namespace {
 
 /// Exit code of the command line parser: this `mouse` does not know the subcommand.
 constexpr int kUsageError = 2;
+/// Maximum time to wait for one link answer before cancelling the stalled request.
+constexpr int kPerLinkTimeoutMs = 30'000;
 
 [[nodiscard]] QString error_message(const QJsonObject& error, const QString& provider) {
     const QString kind = error.value(QStringLiteral("kind")).toString();
@@ -102,7 +105,24 @@ std::optional<FamilyLabelAnswer> parse_label_answer(const QJsonObject& line) {
     return answer.index < 0 ? std::nullopt : std::optional(std::move(answer));
 }
 
-FamilyLabeller::FamilyLabeller(QObject* parent) : QObject(parent) {}
+FamilyLabeller::FamilyLabeller(QObject* parent) : QObject(parent) {
+    timeout_timer_ = new QTimer(this);
+    timeout_timer_->setSingleShot(true);
+    connect(timeout_timer_, &QTimer::timeout, this, [this]() {
+        if (process_.isNull()) {
+            return;
+        }
+        const QString provider = provider_name_.isEmpty() ? QStringLiteral("The model")
+                                                          : provider_name_;
+        const int secs = std::max(1, timeout_ms_ / 1000);
+        cancel();
+        emit failed(QStringLiteral("%1 took too long to answer (over %2s). Try again or pick a "
+                                   "faster model.")
+                        .arg(provider)
+                        .arg(secs),
+                    false);
+    });
+}
 
 FamilyLabeller::~FamilyLabeller() {
     cancel();
@@ -115,6 +135,7 @@ void FamilyLabeller::set_command_for_test(const QString& program, const QStringL
 
 void FamilyLabeller::check(const std::filesystem::path& db_path,
                            const std::vector<FamilyLinkEnds>& links) {
+    timeout_ms_ = 0;
     start(db_path, links, {QStringLiteral("label-links"), QStringLiteral("--check")});
 }
 
@@ -122,12 +143,14 @@ void FamilyLabeller::label(const std::filesystem::path& db_path,
                            const std::vector<FamilyLinkEnds>& links,
                            const LinkLabelChoice& choice) {
     provider_name_ = link_label_provider_name(choice.provider);
+    timeout_ms_ = kPerLinkTimeoutMs;
     start(db_path, links,
           {QStringLiteral("--provider=") + choice.provider, QStringLiteral("label-links"),
            QStringLiteral("--model=") + choice.model});
 }
 
 void FamilyLabeller::cancel() {
+    timeout_timer_->stop();
     if (process_.isNull()) {
         return;
     }
@@ -175,6 +198,9 @@ void FamilyLabeller::start(const std::filesystem::path& db_path,
     process->write(QJsonDocument(QJsonObject{{QStringLiteral("links"), list}})
                        .toJson(QJsonDocument::Compact));
     process->closeWriteChannel();
+    if (timeout_ms_ > 0) {
+        timeout_timer_->start(timeout_ms_);
+    }
 }
 
 void FamilyLabeller::read_lines() {
@@ -187,12 +213,16 @@ void FamilyLabeller::read_lines() {
             needs_key_ = error.toObject().value(QStringLiteral("kind")).toString() ==
                          QLatin1String("no_key");
         } else if (const auto answer = parse_label_answer(line)) {
+            if (timeout_ms_ > 0) {
+                timeout_timer_->start(timeout_ms_);
+            }
             emit answered(*answer);
         }
     }
 }
 
 void FamilyLabeller::command_finished(bool exited_normally, int exit_code) {
+    timeout_timer_->stop();
     const QPointer<QProcess> process = process_;
     read_lines();
     if (process.isNull() || process != process_) {
