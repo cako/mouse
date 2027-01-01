@@ -123,6 +123,8 @@ Most everyday workflows are also available directly in `mouse-qt`:
 | Import BibTeX | `mouse import-bibtex <file.bib>` | CLI only |
 | Watch / sync Inbox | `mouse watch` | Automatic while open, or **File → Sync Inbox Now** |
 | Add DOI / arXiv / ISBN | `mouse lookup <id> --add` | **File → Add by DOI / arXiv / ISBN…** |
+| Find citing papers | `mouse cited-by <query>` | **Family Tree → Find more papers citing this** |
+| Label citation links | `mouse label-links [--model <name>]` | **Family Tree → Label connections** |
 | Enrich pending | `mouse enrich --references` | **Import Activity → Enrich Pending** |
 | Embed pending | `mouse embed` | **Import Activity → Embed Pending** |
 | Recompute 2D map | `mouse project` | CLI only *(Map tab auto-groups on load)* |
