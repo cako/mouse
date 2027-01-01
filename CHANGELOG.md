@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.17] - 2027-01-01
+
+### Fixed
+- **Windows maximize behavior (`gui-qt`)**: Cleared `WS_POPUP` when applying frameless window styles, initialized the native frame style before maximizing, checked `SW_SHOWMAXIMIZED` placement during `WM_NCCALCSIZE`, and left a 1 px margin when taskbar auto-hide is enabled so maximizing keeps the taskbar visible instead of becoming fullscreen.
+- **Windows auto-updater relaunch (`gui-qt`)**: Automatically relaunch Mouse after a silent update on Windows.
+
+### Changed
+- **Dependencies & CI**: Bumped `lopdf` and upgraded GitHub Actions to Node.js 24 versions.
+
 ## [0.1.16] - 2027-01-01
 
 ### Added
