@@ -23,6 +23,11 @@ enum class PdfOpenMode {
     External,
 };
 
+enum class FamilyTreeOrientation {
+    Horizontal,
+    Vertical,
+};
+
 enum class PdfColorMode {
     Auto,
     Normal,
@@ -117,6 +122,7 @@ struct AppSettings {
     QString search_resolver = QString::fromLatin1(kDefaultSearchResolver);
     bool resolve_non_pdf_on_double_click = true;
     LinkLabelChoice link_labels;
+    FamilyTreeOrientation family_tree_orientation = FamilyTreeOrientation::Horizontal;
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Auto;
     bool pdf_outline_visible = false;
@@ -144,6 +150,8 @@ struct AppSettings {
 [[nodiscard]] ThemeMode theme_mode_from_string(const QString& str) noexcept;
 [[nodiscard]] QString pdf_open_mode_to_string(PdfOpenMode mode);
 [[nodiscard]] PdfOpenMode pdf_open_mode_from_string(const QString& str) noexcept;
+[[nodiscard]] QString family_tree_orientation_to_string(FamilyTreeOrientation orientation);
+[[nodiscard]] FamilyTreeOrientation family_tree_orientation_from_string(const QString& str) noexcept;
 [[nodiscard]] QString pdf_color_mode_to_string(PdfColorMode mode);
 [[nodiscard]] PdfColorMode pdf_color_mode_from_string(const QString& str) noexcept;
 [[nodiscard]] QString pdf_zoom_mode_to_string(PdfZoomMode mode);

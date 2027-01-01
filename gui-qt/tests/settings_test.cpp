@@ -279,6 +279,18 @@ void test_window_geometry_and_layout() {
     assert(min_loaded.zoom_level == 3);
     assert(min_loaded.column_widths.empty());
     assert(!min_loaded.window.width.has_value());
+    assert(min_loaded.family_tree_orientation == mouse::FamilyTreeOrientation::Horizontal);
+
+    // Family tree default orientation round-trips and falls back cleanly on unknown values.
+    mouse::AppSettings ft_settings;
+    assert(ft_settings.family_tree_orientation == mouse::FamilyTreeOrientation::Horizontal);
+    ft_settings.family_tree_orientation = mouse::FamilyTreeOrientation::Vertical;
+    const auto ft_path = dir.path / "family_orientation.json";
+    assert(mouse::save_settings(ft_settings, ft_path));
+    assert(mouse::load_settings(ft_path).family_tree_orientation ==
+           mouse::FamilyTreeOrientation::Vertical);
+    assert(mouse::family_tree_orientation_from_string(QStringLiteral("unknown")) ==
+           mouse::FamilyTreeOrientation::Horizontal);
 }
 
 void test_update_checker_helpers() {

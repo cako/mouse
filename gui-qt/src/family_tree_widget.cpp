@@ -8,6 +8,7 @@
 
 #include <QAction>
 #include <QButtonGroup>
+#include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QFontMetricsF>
@@ -20,11 +21,7 @@
 #include <QPainter>
 #include <QPainterPathStroker>
 #include <QPointer>
-#include <QPushButton>
 #include <QRegularExpression>
-#include <QScrollArea>
-#include <QScrollBar>
-#include <QSplitter>
 #include <QTextLayout>
 #include <QThreadPool>
 #include <QTimer>
@@ -32,6 +29,7 @@
 #include <QToolTip>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -42,6 +40,8 @@ namespace {
 
 constexpr double kMargin = 28.0;
 constexpr double kCardPadding = 10.0;
+constexpr double kMinZoom = 0.2;
+constexpr double kMaxZoom = 3.0;
 constexpr std::size_t kMaxHistory = 50;
 
 [[nodiscard]] QString direction_name(FamilyDirection direction) {
@@ -74,11 +74,16 @@ constexpr std::size_t kMaxHistory = 50;
     return lines;
 }
 
-[[nodiscard]] QPainterPath arrow_head(const QPointF& tip, double size) {
+[[nodiscard]] QPainterPath arrow_head(const QPointF& tip, double size, bool vertical) {
     QPainterPath head;
     head.moveTo(tip);
-    head.lineTo(tip.x() - size, tip.y() - size * 0.55);
-    head.lineTo(tip.x() - size, tip.y() + size * 0.55);
+    if (vertical) {
+        head.lineTo(tip.x() - size * 0.55, tip.y() - size);
+        head.lineTo(tip.x() + size * 0.55, tip.y() - size);
+    } else {
+        head.lineTo(tip.x() - size, tip.y() - size * 0.55);
+        head.lineTo(tip.x() - size, tip.y() + size * 0.55);
+    }
     head.closeSubpath();
     return head;
 }
@@ -178,6 +183,17 @@ void FamilyTreeCanvas::set_content(std::shared_ptr<const FamilyGraph> graph,
     update();
 }
 
+void FamilyTreeCanvas::set_orientation(FamilyOrientation orientation) {
+    if (orientation_ == orientation) {
+        return;
+    }
+    orientation_ = orientation;
+    if (graph_) {
+        rebuild_layout();
+        update();
+    }
+}
+
 void FamilyTreeCanvas::set_message(const QString& message) {
     message_ = message;
     update();
@@ -211,6 +227,12 @@ void FamilyTreeCanvas::set_writing(const QString& earlier, const QString& later)
 
 FamilyTreeCanvas::Metrics FamilyTreeCanvas::metrics() const {
     const double em = QFontMetricsF(title_font_).height();
+    if (orientation_ == FamilyOrientation::Vertical) {
+        if (sides_.size() > 1) {
+            return {em, em * 12.5, em * 6.0, em * 1.8, 2};
+        }
+        return {em, em * 14.5, em * 6.5, em * 2.2, 2};
+    }
     if (sides_.size() > 1) {
         return {em, em * 11.0, em * 12.0, em * 2.0, 3};
     }
@@ -237,7 +259,7 @@ void FamilyTreeCanvas::rebuild_layout() {
                           root_note_, Qt::AlignHCenter | Qt::AlignTop});
     }
 
-    // Shift everything so the content starts at the margin.
+    // Keep the root anchored around world (0, 0) so expanding branches never jumps the camera.
     QRectF bounds;
     for (const Card& card : cards_) {
         bounds = bounds.united(card.rect);
@@ -248,27 +270,23 @@ void FamilyTreeCanvas::rebuild_layout() {
     for (const Note& note : notes_) {
         bounds = bounds.united(note.rect);
     }
-    const QPointF shift(kMargin - bounds.left(), kMargin - bounds.top());
-    for (Card& card : cards_) {
-        card.rect.translate(shift);
-    }
-    for (Button& button : buttons_) {
-        button.rect.translate(shift);
-    }
-    for (Note& note : notes_) {
-        note.rect.translate(shift);
-    }
     for (const Side& side : sides_) {
         add_arrows(side);
     }
-
-    setMinimumSize(QSizeF(bounds.width() + 2.0 * kMargin, bounds.height() + 2.0 * kMargin)
-                       .toSize());
-    update_offset();
+    for (const Arrow& arrow : arrows_) {
+        if (arrow.main && !arrow.text_rect.isEmpty()) {
+            bounds = bounds.united(arrow.text_rect);
+        }
+    }
+    bounds_ = bounds;
+    if (!has_camera_ && !cards_.empty()) {
+        center_on_root();
+    }
 }
 
 void FamilyTreeCanvas::layout_side(const Side& side) {
     const bool forward = side.direction == FamilyDirection::Descendants;
+    const bool vertical = orientation_ == FamilyOrientation::Vertical;
     const Metrics size = metrics();
     const double em = size.em;
     const double card_w = size.card_width;
@@ -278,7 +296,131 @@ void FamilyTreeCanvas::layout_side(const Side& side) {
     const double base_h = 2.0 * kCardPadding + byline_fm.height() + 2.0 * title_fm.height() + 4.0;
     const double outside_h = base_h + small_fm.height() + 2.0;
     const double row_gap = em * 1.5;
+    const double card_gap = em * 1.8;
     const double button_d = em * 1.7;
+
+    if (vertical) {
+        // Generation k sits k rows away from the root, below or above it.
+        const double row_step = outside_h + size.column_gap;
+        const auto row_center_y = [&](int generation) {
+            return (forward ? 1.0 : -1.0) * generation * row_step;
+        };
+
+        double anchor_x = 0.0;
+        for (std::size_t g = 0; g < side.visible.generations.size(); ++g) {
+            const auto& row = side.visible.generations[g];
+            const int generation = static_cast<int>(g);
+            const int signed_generation = forward ? generation : -generation;
+            const auto more = std::find_if(side.visible.more.begin(), side.visible.more.end(),
+                                           [&](const auto& m) { return m.generation == generation; });
+
+            const double total_w =
+                static_cast<double>(row.size()) * card_w +
+                static_cast<double>(row.size() > 0 ? row.size() - 1 : 0) * card_gap;
+            double x = anchor_x - 0.5 * total_w;
+            double next_anchor = anchor_x;
+            const double cy = row_center_y(generation);
+            double max_h = base_h;
+            for (const auto& node : row) {
+                const FamilyPaper* p = graph_->paper(node.id);
+                if (p != nullptr && !p->in_library) {
+                    max_h = outside_h;
+                    break;
+                }
+            }
+            const double y = cy - 0.5 * max_h;
+
+            for (const auto& node : row) {
+                const FamilyPaper* p = graph_->paper(node.id);
+                if (p == nullptr) {
+                    continue;
+                }
+                Card card;
+                card.id = node.id;
+                card.generation = signed_generation;
+                card.outside = !p->in_library;
+                card.is_root = generation == 0;
+                const double ch = card.outside ? outside_h : base_h;
+                card.rect = QRectF(x, cy - 0.5 * ch, card_w, ch);
+                card.full_title = p->title;
+                card.byline = elided_byline(*p, byline_fm, card_w - 2.0 * kCardPadding);
+                card.title_lines = wrap_text(p->title, title_font_, card_w - 2.0 * kCardPadding, 2);
+
+                if (node.branch_count > 0) {
+                    Button button;
+                    button.id = node.id;
+                    button.direction = side.direction;
+                    button.kind = node.is_open ? ButtonKind::Close : ButtonKind::Open;
+                    button.text = node.is_open ? QStringLiteral("\u2212")
+                                               : QStringLiteral("+%1").arg(node.branch_count);
+                    const QString what = direction_name(side.direction);
+                    button.tooltip =
+                        node.is_open
+                            ? QStringLiteral("Close these %1").arg(what)
+                            : QStringLiteral("Show %1 more %2").arg(node.branch_count).arg(what);
+                    const double bw = std::max(
+                        button_d,
+                        QFontMetricsF(button_font_).horizontalAdvance(button.text) + em * 0.8);
+                    const double by =
+                        forward ? card.rect.bottom() + 4.0 : card.rect.top() - 4.0 - button_d;
+                    button.rect = QRectF(card.rect.center().x() - 0.5 * bw, by, bw, button_d);
+                    buttons_.push_back(std::move(button));
+                }
+                if (node.is_open) {
+                    next_anchor = card.rect.center().x();
+                }
+                x = card.rect.right() + card_gap;
+                if (find_card(card.id) == nullptr) {
+                    cards_.push_back(std::move(card));
+                }
+            }
+
+            if (more != side.visible.more.end()) {
+                Button button;
+                button.id = more->id;
+                button.direction = side.direction;
+                button.kind = ButtonKind::More;
+                button.text = QStringLiteral("+%1").arg(more->remaining);
+                button.tooltip =
+                    QStringLiteral("Show more of this generation (%1 left)").arg(more->remaining);
+                const double bw = std::max(
+                    button_d, QFontMetricsF(button_font_).horizontalAdvance(button.text) + em * 0.8);
+                const double bx = x - 0.5 * card_gap;
+                const double by = y + 0.5 * (max_h - button_d);
+                button.rect = QRectF(bx, by, bw, button_d);
+                buttons_.push_back(std::move(button));
+                if (more->outside > 0) {
+                    add_small_note(
+                        more->outside == more->remaining
+                            ? QStringLiteral("%1 more, not in your library").arg(more->remaining)
+                            : QStringLiteral("%1 more, %2 not in your library")
+                                  .arg(more->remaining)
+                                  .arg(more->outside),
+                        bx, by + button_d + 4.0);
+                }
+                x = bx + std::max(bw, card_w) + 0.5 * card_gap;
+            }
+            if (generation == 1) {
+                layout_search(side, x, y);
+            }
+            anchor_x = next_anchor;
+        }
+
+        if (side.visible.generations.front().front().branch_count == 0) {
+            const double cy = row_center_y(1);
+            const double x = -0.5 * card_w;
+            double y = cy - 0.5 * base_h;
+            if (!side.empty_message.isEmpty()) {
+                const double h = title_fm.lineSpacing() * 3.0;
+                y = cy - 0.5 * h;
+                notes_.push_back({QRectF(x, y, card_w, h), side.empty_message,
+                                  Qt::AlignHCenter | Qt::AlignVCenter});
+                y += h + 0.5 * row_gap;
+            }
+            layout_search(side, x, y);
+        }
+        return;
+    }
 
     // Generation k sits k columns away from the root, to the right or to the left of it.
     const auto column_x = [&](int generation) {
@@ -422,6 +564,7 @@ void FamilyTreeCanvas::layout_search(const Side& side, double x, double y) {
 
 void FamilyTreeCanvas::add_arrows(const Side& side) {
     const bool forward = side.direction == FamilyDirection::Descendants;
+    const bool vertical = orientation_ == FamilyOrientation::Vertical;
     const QFontMetricsF small_fm(small_font_);
     const Metrics size = metrics();
     const double em = size.em;
@@ -452,39 +595,94 @@ void FamilyTreeCanvas::add_arrows(const Side& side) {
         if (edge.main) {
             const QString& near_id = forward ? edge.earlier : edge.later;
             const Card& far_card = forward ? *later : *earlier;
-            const QRectF hub = button_rect(near_id, ButtonKind::Close, side.direction).translated(-offset_);
-            const double y = far_card.rect.center().y();
-            double label_left = 0.0;
-            double label_right = 0.0;
-            if (forward) {
-                const QPointF start(hub.right(), hub.center().y());
-                const QPointF tip(far_card.rect.left() - 2.0, y);
-                const QPointF knee(start.x() + bend, y);
-                arrow.path.moveTo(start);
-                arrow.path.cubicTo(QPointF(start.x() + 0.6 * bend, start.y()),
-                                   QPointF(start.x() + 0.4 * bend, y), knee);
-                arrow.path.lineTo(tip.x() - head * 0.8, y);
-                arrow.head = arrow_head(tip, head);
-                label_left = knee.x();
-                label_right = tip.x() - head;
+            const QRectF hub = world_button_rect(near_id, ButtonKind::Close, side.direction);
+            if (vertical) {
+                const double x = far_card.rect.center().x();
+                double label_top = 0.0;
+                double label_bottom = 0.0;
+                if (forward) {
+                    const QPointF start(hub.center().x(), hub.bottom());
+                    const QPointF tip(x, far_card.rect.top() - 2.0);
+                    const QPointF knee(x, start.y() + bend);
+                    arrow.path.moveTo(start);
+                    arrow.path.cubicTo(QPointF(start.x(), start.y() + 0.6 * bend),
+                                       QPointF(x, start.y() + 0.4 * bend), knee);
+                    arrow.path.lineTo(x, tip.y() - head * 0.8);
+                    arrow.head = arrow_head(tip, head, true);
+                    label_top = knee.y();
+                    label_bottom = tip.y() - head;
+                } else {
+                    const QPointF start(x, far_card.rect.bottom());
+                    const QPointF tip(hub.center().x(), hub.top() - 2.0);
+                    const QPointF knee(x, tip.y() - bend);
+                    arrow.path.moveTo(start);
+                    arrow.path.lineTo(knee);
+                    arrow.path.cubicTo(QPointF(x, tip.y() - 0.4 * bend),
+                                       QPointF(tip.x(), tip.y() - 0.6 * bend),
+                                       QPointF(tip.x(), tip.y() - head * 0.8));
+                    arrow.head = arrow_head(tip, head, true);
+                    label_top = start.y();
+                    label_bottom = knee.y();
+                }
+                const double w = size.card_width - em * 0.6;
+                arrow.text_lines = wrap_text(arrow.text, small_font_, w, size.label_lines);
+                const double h = small_fm.height() * static_cast<double>(arrow.text_lines.size());
+                arrow.text_rect =
+                    QRectF(x - 0.5 * w, 0.5 * (label_top + label_bottom - h), w, h);
             } else {
-                // The far card's own +n button is on its other side, so this edge is free.
-                const QPointF start(far_card.rect.right(), y);
-                const QPointF tip(hub.left() - 2.0, hub.center().y());
-                const QPointF knee(tip.x() - bend, y);
-                arrow.path.moveTo(start);
-                arrow.path.lineTo(knee);
-                arrow.path.cubicTo(QPointF(tip.x() - 0.4 * bend, y),
-                                   QPointF(tip.x() - 0.6 * bend, tip.y()),
-                                   QPointF(tip.x() - head * 0.8, tip.y()));
-                arrow.head = arrow_head(tip, head);
-                label_left = start.x();
-                label_right = knee.x();
+                const double y = far_card.rect.center().y();
+                double label_left = 0.0;
+                double label_right = 0.0;
+                if (forward) {
+                    const QPointF start(hub.right(), hub.center().y());
+                    const QPointF tip(far_card.rect.left() - 2.0, y);
+                    const QPointF knee(start.x() + bend, y);
+                    arrow.path.moveTo(start);
+                    arrow.path.cubicTo(QPointF(start.x() + 0.6 * bend, start.y()),
+                                       QPointF(start.x() + 0.4 * bend, y), knee);
+                    arrow.path.lineTo(tip.x() - head * 0.8, y);
+                    arrow.head = arrow_head(tip, head, false);
+                    label_left = knee.x();
+                    label_right = tip.x() - head;
+                } else {
+                    // The far card's own +n button is on its other side, so this edge is free.
+                    const QPointF start(far_card.rect.right(), y);
+                    const QPointF tip(hub.left() - 2.0, hub.center().y());
+                    const QPointF knee(tip.x() - bend, y);
+                    arrow.path.moveTo(start);
+                    arrow.path.lineTo(knee);
+                    arrow.path.cubicTo(QPointF(tip.x() - 0.4 * bend, y),
+                                       QPointF(tip.x() - 0.6 * bend, tip.y()),
+                                       QPointF(tip.x() - head * 0.8, tip.y()));
+                    arrow.head = arrow_head(tip, head, false);
+                    label_left = start.x();
+                    label_right = knee.x();
+                }
+                const double w = label_right - label_left - em * 0.6;
+                arrow.text_lines = wrap_text(arrow.text, small_font_, w, size.label_lines);
+                const double h = small_fm.height() * static_cast<double>(arrow.text_lines.size());
+                arrow.text_rect = QRectF(label_left + em * 0.3, y - h - 4.0, w, h);
             }
-            const double w = label_right - label_left - em * 0.6;
-            arrow.text_lines = wrap_text(arrow.text, small_font_, w, size.label_lines);
-            const double h = small_fm.height() * static_cast<double>(arrow.text_lines.size());
-            arrow.text_rect = QRectF(label_left + em * 0.3, y - h - 4.0, w, h);
+        } else if (vertical) {
+            // Faint links leave from slightly off-center, clear of the main shaft labels.
+            const double shift = em * 1.4;
+            if (earlier->generation == later->generation) {
+                const double edge_y = forward ? earlier->rect.bottom() : earlier->rect.top();
+                const double out = edge_y + (forward ? 1.0 : -1.0) * em * 2.6;
+                const QPointF a(earlier->rect.center().x() + shift, edge_y);
+                const QPointF b(later->rect.center().x() + shift, edge_y);
+                arrow.path.moveTo(a);
+                arrow.path.cubicTo(QPointF(a.x(), out), QPointF(b.x(), out), b);
+            } else {
+                const bool top_to_bottom = earlier->rect.top() < later->rect.top();
+                const QPointF a(earlier->rect.center().x() + shift,
+                                top_to_bottom ? earlier->rect.bottom() : earlier->rect.top());
+                const QPointF b(later->rect.center().x() + shift,
+                                top_to_bottom ? later->rect.top() : later->rect.bottom());
+                const double mid = 0.5 * (a.y() + b.y());
+                arrow.path.moveTo(a);
+                arrow.path.cubicTo(QPointF(a.x(), mid), QPointF(b.x(), mid), b);
+            }
         } else {
             // Faint links leave from the lower part of the cards, clear of the labels.
             const double drop = em * 1.2;
@@ -513,9 +711,92 @@ void FamilyTreeCanvas::add_arrows(const Side& side) {
     }
 }
 
-void FamilyTreeCanvas::update_offset() {
-    offset_ = QPointF(std::max(0.0, std::floor(0.5 * (width() - minimumWidth()))),
-                      std::max(0.0, std::floor(0.5 * (height() - minimumHeight()))));
+QPointF FamilyTreeCanvas::world_to_screen(const QPointF& p) const noexcept {
+    return QPointF(p.x() * zoom_ + pan_.x(), p.y() * zoom_ + pan_.y());
+}
+
+QPointF FamilyTreeCanvas::screen_to_world(const QPointF& p) const noexcept {
+    const double inv_z = (zoom_ > 1e-9) ? (1.0 / zoom_) : 1.0;
+    return QPointF((p.x() - pan_.x()) * inv_z, (p.y() - pan_.y()) * inv_z);
+}
+
+QRectF FamilyTreeCanvas::world_to_screen(const QRectF& r) const noexcept {
+    if (r.isNull()) {
+        return {};
+    }
+    return QRectF(world_to_screen(r.topLeft()), world_to_screen(r.bottomRight()));
+}
+
+QRectF FamilyTreeCanvas::world_button_rect(const QString& id,
+                                           ButtonKind kind,
+                                           FamilyDirection direction) const {
+    for (const Button& button : buttons_) {
+        if (button.id == id && button.kind == kind && button.direction == direction) {
+            return button.rect;
+        }
+    }
+    return {};
+}
+
+void FamilyTreeCanvas::center_on_root() {
+    if (cards_.empty()) {
+        return;
+    }
+    zoom_ = 1.0;
+    const QPointF center = cards_.front().rect.center();
+    pan_ = QPointF(0.5 * static_cast<double>(width()) - center.x() * zoom_,
+                   0.5 * static_cast<double>(height()) - center.y() * zoom_);
+    has_camera_ = true;
+    last_size_ = size();
+    update();
+}
+
+void FamilyTreeCanvas::fit_to_view() {
+    if (bounds_.isNull() || width() <= 0 || height() <= 0) {
+        return;
+    }
+    const double avail_w = std::max(1.0, static_cast<double>(width()) - 2.0 * kMargin);
+    const double avail_h = std::max(1.0, static_cast<double>(height()) - 2.0 * kMargin);
+    const double zx = avail_w / std::max(1.0, bounds_.width());
+    const double zy = avail_h / std::max(1.0, bounds_.height());
+    zoom_ = std::clamp(std::min(zx, zy), kMinZoom, 1.0);
+    const QPointF center = bounds_.center();
+    pan_ = QPointF(0.5 * static_cast<double>(width()) - center.x() * zoom_,
+                   0.5 * static_cast<double>(height()) - center.y() * zoom_);
+    has_camera_ = true;
+    last_size_ = size();
+    update();
+}
+
+void FamilyTreeCanvas::ensure_generation_visible(int generation) {
+    QRectF world_rect;
+    for (const Card& card : cards_) {
+        if (card.generation == generation) {
+            world_rect = world_rect.united(card.rect);
+        }
+    }
+    if (world_rect.isNull()) {
+        return;
+    }
+    const QRectF screen = world_to_screen(world_rect);
+    const QRectF view(kMargin, kMargin, std::max(1.0, static_cast<double>(width()) - 2.0 * kMargin),
+                      std::max(1.0, static_cast<double>(height()) - 2.0 * kMargin));
+    double dx = 0.0;
+    double dy = 0.0;
+    if (screen.left() < view.left()) {
+        dx = view.left() - screen.left();
+    } else if (screen.right() > view.right()) {
+        dx = view.right() - screen.right();
+    }
+    if (screen.top() < view.top()) {
+        dy = view.top() - screen.top();
+    } else if (screen.bottom() > view.bottom()) {
+        dy = view.bottom() - screen.bottom();
+    }
+    if (std::abs(dx) > 0.5 || std::abs(dy) > 0.5) {
+        pan_ += QPointF(dx, dy);
+        update();
+    }
 }
 
 const FamilyTreeCanvas::Card* FamilyTreeCanvas::find_card(const QString& id) const {
@@ -526,18 +807,13 @@ const FamilyTreeCanvas::Card* FamilyTreeCanvas::find_card(const QString& id) con
 
 QRectF FamilyTreeCanvas::card_rect(const QString& id) const {
     const Card* card = find_card(id);
-    return card == nullptr ? QRectF() : card->rect.translated(offset_);
+    return card == nullptr ? QRectF() : world_to_screen(card->rect);
 }
 
 QRectF FamilyTreeCanvas::button_rect(const QString& id,
                                      ButtonKind kind,
                                      FamilyDirection direction) const {
-    for (const Button& button : buttons_) {
-        if (button.id == id && button.kind == kind && button.direction == direction) {
-            return button.rect.translated(offset_);
-        }
-    }
-    return {};
+    return world_to_screen(world_button_rect(id, kind, direction));
 }
 
 QString FamilyTreeCanvas::arrow_text(const QString& earlier, const QString& later) const {
@@ -552,7 +828,7 @@ QString FamilyTreeCanvas::arrow_text(const QString& earlier, const QString& late
 QPointF FamilyTreeCanvas::arrow_point(const QString& earlier, const QString& later) const {
     for (const Arrow& arrow : arrows_) {
         if (arrow.earlier == earlier && arrow.later == later) {
-            return arrow.path.pointAtPercent(0.5) + offset_;
+            return world_to_screen(arrow.path.pointAtPercent(0.5));
         }
     }
     return {};
@@ -565,7 +841,7 @@ QRectF FamilyTreeCanvas::generation_rect(int generation) const {
             rect = rect.united(card.rect);
         }
     }
-    return rect.translated(offset_);
+    return world_to_screen(rect);
 }
 
 QString FamilyTreeCanvas::search_text() const {
@@ -619,7 +895,7 @@ int FamilyTreeCanvas::arrow_at(const QPointF& pos) const {
 bool FamilyTreeCanvas::event(QEvent* event) {
     if (event->type() == QEvent::ToolTip) {
         const auto* help = static_cast<QHelpEvent*>(event);
-        const QPointF pos = QPointF(help->pos()) - offset_;
+        const QPointF pos = screen_to_world(QPointF(help->pos()));
         QString text;
         if (const int b = button_at(pos); b >= 0) {
             text = buttons_[static_cast<std::size_t>(b)].tooltip;
@@ -638,7 +914,18 @@ bool FamilyTreeCanvas::event(QEvent* event) {
 
 void FamilyTreeCanvas::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    update_offset();
+    if (!has_camera_) {
+        if (!cards_.empty()) {
+            center_on_root();
+        }
+        last_size_ = size();
+        return;
+    }
+    if (!last_size_.isEmpty()) {
+        pan_ += QPointF(0.5 * static_cast<double>(width() - last_size_.width()),
+                        0.5 * static_cast<double>(height() - last_size_.height()));
+    }
+    last_size_ = size();
 }
 
 void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
@@ -654,7 +941,8 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
         p.drawText(rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap, message_);
         return;
     }
-    p.translate(offset_);
+    p.translate(pan_);
+    p.scale(zoom_, zoom_);
 
     const auto is_selected = [this](const Arrow& a) {
         return a.earlier == selected_earlier_ && a.later == selected_later_;
@@ -688,10 +976,24 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
     }
 
     const double small_h = QFontMetricsF(small_font_).height();
+    const bool vertical = orientation_ == FamilyOrientation::Vertical;
     for (std::size_t i = 0; i < arrows_.size(); ++i) {
         const Arrow& arrow = arrows_[i];
         if (!arrow.main) {
             continue;
+        }
+        if (vertical && !arrow.text_lines.isEmpty()) {
+            double max_w = 0.0;
+            const QFontMetricsF fm(arrow.labelled ? small_font_ : small_italic_font_);
+            for (const QString& text : arrow.text_lines) {
+                max_w = std::max(max_w, fm.horizontalAdvance(text));
+            }
+            const QRectF backdrop(arrow.text_rect.center().x() - 0.5 * max_w - 4.0,
+                                  arrow.text_rect.top() - 1.0, max_w + 8.0,
+                                  arrow.text_rect.height() + 2.0);
+            p.setPen(Qt::NoPen);
+            p.setBrush(t.bg_canvas);
+            p.drawRoundedRect(backdrop, 3.0, 3.0);
         }
         const bool strong = is_selected(arrow) || static_cast<int>(i) == hovered_arrow_;
         p.setFont(arrow.labelled ? small_font_ : small_italic_font_);
@@ -705,7 +1007,18 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
         if (arrow.abstract_only) {
             p.setFont(small_italic_font_);
             p.setPen(t.text_muted);
-            line.moveTop(arrow.text_rect.bottom() + 8.0);
+            line.moveTop(arrow.text_rect.bottom() + (vertical ? 2.0 : 8.0));
+            if (vertical) {
+                const double abs_w =
+                    QFontMetricsF(small_italic_font_)
+                        .horizontalAdvance(QStringLiteral("from abstract only"));
+                const QRectF backdrop(line.center().x() - 0.5 * abs_w - 4.0, line.top() - 1.0,
+                                      abs_w + 8.0, small_h + 2.0);
+                p.setPen(Qt::NoPen);
+                p.setBrush(t.bg_canvas);
+                p.drawRoundedRect(backdrop, 3.0, 3.0);
+                p.setPen(t.text_muted);
+            }
             p.drawText(line, Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextSingleLine,
                        QStringLiteral("from abstract only"));
         }
@@ -774,33 +1087,37 @@ void FamilyTreeCanvas::paintEvent(QPaintEvent* event) {
 }
 
 void FamilyTreeCanvas::mousePressEvent(QMouseEvent* event) {
-    if (event->button() != Qt::LeftButton) {
+    if (event->button() != Qt::LeftButton && event->button() != Qt::MiddleButton) {
         QWidget::mousePressEvent(event);
         return;
     }
     pressed_ = true;
-    panning_ = false;
+    panning_ = event->button() == Qt::MiddleButton;
+    if (panning_) {
+        setCursor(Qt::ClosedHandCursor);
+    }
     press_pos_ = event->position();
-    last_global_pos_ = event->globalPosition().toPoint();
+    last_mouse_pos_ = event->position();
     event->accept();
 }
 
 void FamilyTreeCanvas::mouseMoveEvent(QMouseEvent* event) {
     if (pressed_) {
-        const QPoint global = event->globalPosition().toPoint();
-        if (!panning_ && (event->position() - press_pos_).manhattanLength() > 6.0) {
+        const QPointF pos = event->position();
+        if (!panning_ && (pos - press_pos_).manhattanLength() > 6.0) {
             panning_ = true;
             setCursor(Qt::ClosedHandCursor);
         }
         if (panning_) {
-            const QPoint delta = global - last_global_pos_;
-            last_global_pos_ = global;
-            emit pan_requested(delta);
+            const QPointF delta = pos - last_mouse_pos_;
+            last_mouse_pos_ = pos;
+            pan_ += delta;
+            update();
         }
         event->accept();
         return;
     }
-    const QPointF pos = event->position() - offset_;
+    const QPointF pos = screen_to_world(event->position());
     const bool on_button = button_at(pos) >= 0;
     const bool on_card = !on_button && card_at(pos) >= 0;
     const int arrow = on_button || on_card ? -1 : arrow_at(pos);
@@ -817,18 +1134,18 @@ void FamilyTreeCanvas::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void FamilyTreeCanvas::mouseReleaseEvent(QMouseEvent* event) {
-    if (event->button() != Qt::LeftButton || !pressed_) {
+    if ((event->button() != Qt::LeftButton && event->button() != Qt::MiddleButton) || !pressed_) {
         QWidget::mouseReleaseEvent(event);
         return;
     }
     pressed_ = false;
     unsetCursor();
     event->accept();
-    if (std::exchange(panning_, false)) {
+    if (std::exchange(panning_, false) || event->button() == Qt::MiddleButton) {
         return;
     }
     // Copy what was hit before emitting: the receiver may replace the whole layout.
-    const QPointF pos = event->position() - offset_;
+    const QPointF pos = screen_to_world(event->position());
     if (const int b = button_at(pos); b >= 0) {
         const Button hit = buttons_[static_cast<std::size_t>(b)];
         switch (hit.kind) {
@@ -845,6 +1162,70 @@ void FamilyTreeCanvas::mouseReleaseEvent(QMouseEvent* event) {
         const QString later = arrows_[static_cast<std::size_t>(a)].later;
         emit link_clicked(earlier, later);
     }
+}
+
+void FamilyTreeCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() != Qt::LeftButton) {
+        QWidget::mouseDoubleClickEvent(event);
+        return;
+    }
+    const QPointF pos = screen_to_world(event->position());
+    if (button_at(pos) < 0) {
+        if (const int c = card_at(pos); c >= 0) {
+            const QString id = cards_[static_cast<std::size_t>(c)].id;
+            emit paper_double_clicked(id);
+            event->accept();
+            return;
+        }
+    }
+    QWidget::mouseDoubleClickEvent(event);
+}
+
+void FamilyTreeCanvas::wheelEvent(QWheelEvent* event) {
+    if (event == nullptr) {
+        return;
+    }
+    const double delta = static_cast<double>(event->angleDelta().y());
+    if (std::abs(delta) < 1e-6) {
+        QWidget::wheelEvent(event);
+        return;
+    }
+    const double factor = std::pow(1.15, delta / 120.0);
+    const double next_zoom = std::clamp(zoom_ * factor, kMinZoom, kMaxZoom);
+    if (std::abs(next_zoom - zoom_) < 1e-9) {
+        event->accept();
+        return;
+    }
+    const QPointF cursor = event->position();
+    const QPointF world_before = screen_to_world(cursor);
+    zoom_ = next_zoom;
+    pan_.setX(cursor.x() - world_before.x() * zoom_);
+    pan_.setY(cursor.y() - world_before.y() * zoom_);
+    has_camera_ = true;
+    update();
+    event->accept();
+}
+
+void FamilyTreeCanvas::contextMenuEvent(QContextMenuEvent* event) {
+    const QPointF pos = screen_to_world(QPointF(event->pos()));
+    if (button_at(pos) >= 0) {
+        event->ignore();
+        return;
+    }
+    if (const int c = card_at(pos); c >= 0) {
+        const QString id = cards_[static_cast<std::size_t>(c)].id;
+        emit card_context_menu_requested(id, event->globalPos());
+        event->accept();
+        return;
+    }
+    if (const int a = arrow_at(pos); a >= 0) {
+        const QString earlier = arrows_[static_cast<std::size_t>(a)].earlier;
+        const QString later = arrows_[static_cast<std::size_t>(a)].later;
+        emit link_context_menu_requested(earlier, later, event->globalPos());
+        event->accept();
+        return;
+    }
+    event->ignore();
 }
 
 void FamilyTreeCanvas::leaveEvent(QEvent* event) {
@@ -917,7 +1298,7 @@ void FamilyTreeTab::setup_ui() {
                             false);
     back_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     both_btn_ = make_button(QStringLiteral("Both"),
-                            QStringLiteral("Ancestors on the left, descendants on the right"), true);
+                            QStringLiteral("Ancestors on one side, descendants on the other"), true);
     ancestors_btn_ = make_button(QStringLiteral("Ancestors"),
                                  QStringLiteral("Earlier papers this one builds on"), true);
     descendants_btn_ = make_button(QStringLiteral("Descendants"),
@@ -927,11 +1308,44 @@ void FamilyTreeTab::setup_ui() {
     directions->addButton(both_btn_);
     directions->addButton(ancestors_btn_);
     directions->addButton(descendants_btn_);
+
+    horizontal_btn_ =
+        make_button(QStringLiteral("Horizontal"),
+                    QStringLiteral("Ancestors on the left, descendants on the right"), true);
+    vertical_btn_ = make_button(QStringLiteral("Vertical"),
+                                QStringLiteral("Ancestors above, descendants below"), true);
+    auto* orientations = new QButtonGroup(this);
+    orientations->setExclusive(true);
+    orientations->addButton(horizontal_btn_);
+    orientations->addButton(vertical_btn_);
+    fit_btn_ = make_button(QStringLiteral("Fit"),
+                           QStringLiteral("Fit the whole tree into view"), false);
+
     setup_labelling(toolbar);
+    label_link_btn_ = make_button(QString(), QString(), false);
+    label_link_btn_->setObjectName(QStringLiteral("familyLabelLink"));
+    label_link_btn_->hide();
+    delete_label_btn_ = make_button(QStringLiteral("Delete label"),
+                                    QStringLiteral("Remove the model-written label for this link"),
+                                    false);
+    delete_label_btn_->setObjectName(QStringLiteral("familyDeleteLabel"));
+    delete_label_btn_->hide();
+
     status_label_ = new QLabel(toolbar);
     status_label_->setObjectName(QStringLiteral("topicMapStatus"));
     status_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+    legend_btn_ = make_button(
+        QStringLiteral("?"),
+        QStringLiteral("Solid arrow: the later paper cites the earlier one.\n"
+                       "Dashed arrow: no citation found, the link is inferred.\n"
+                       "Faint line: another link between papers on the same side.\n"
+                       "Hollow box: not in your library.\n"
+                       "Scroll to zoom, drag to pan.\n"
+                       "Double-click a library paper to open it; right-click for more options."),
+        false);
+    legend_btn_->setObjectName(QStringLiteral("familyLegendButton"));
 
     bar->addWidget(back_btn_);
     bar->addSpacing(4);
@@ -939,76 +1353,58 @@ void FamilyTreeTab::setup_ui() {
     bar->addWidget(ancestors_btn_);
     bar->addWidget(descendants_btn_);
     bar->addSpacing(12);
+    bar->addWidget(horizontal_btn_);
+    bar->addWidget(vertical_btn_);
+    bar->addWidget(fit_btn_);
+    bar->addSpacing(12);
     bar->addWidget(label_btn_);
     bar->addWidget(label_menu_btn_);
+    bar->addWidget(label_link_btn_);
+    bar->addWidget(delete_label_btn_);
     bar->addWidget(status_label_, 1);
+    bar->addWidget(legend_btn_);
 
-    splitter_ = new QSplitter(Qt::Horizontal, this);
-    splitter_->setChildrenCollapsible(false);
-    scroll_ = new QScrollArea(splitter_);
-    scroll_->setObjectName(QStringLiteral("familyTreeScroll"));
-    scroll_->setFrameShape(QFrame::NoFrame);
-    scroll_->setWidgetResizable(true);
-    canvas_ = new FamilyTreeCanvas(scroll_);
-    scroll_->setWidget(canvas_);
+    canvas_ = new FamilyTreeCanvas(this);
 
-    auto* panel_scroll = new QScrollArea(splitter_);
-    panel_scroll->setObjectName(QStringLiteral("familyTreePanel"));
-    panel_scroll->setFrameShape(QFrame::NoFrame);
-    panel_scroll->setWidgetResizable(true);
-    panel_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    panel_scroll->setMinimumWidth(240);
-    auto* panel = new QWidget(panel_scroll);
-    auto* side = new QVBoxLayout(panel);
-    side->setContentsMargins(16, 16, 16, 16);
-    side->setSpacing(10);
-    const auto make_label = [panel, side](const char* name, bool selectable) {
-        auto* label = new QLabel(panel);
+    details_bar_ = new QFrame(this);
+    details_bar_->setObjectName(QStringLiteral("familyDetailsBar"));
+    auto* details_layout = new QVBoxLayout(details_bar_);
+    details_layout->setContentsMargins(16, 10, 12, 10);
+    details_layout->setSpacing(4);
+    auto* header_row = new QHBoxLayout();
+    header_row->setSpacing(10);
+    const auto make_label = [this](const char* name, bool selectable) {
+        auto* label = new QLabel(details_bar_);
         label->setObjectName(QString::fromLatin1(name));
         label->setTextFormat(Qt::PlainText);
         label->setWordWrap(true);
         if (selectable) {
             label->setTextInteractionFlags(Qt::TextSelectableByMouse);
         }
-        side->addWidget(label);
         return label;
     };
-    panel_kind_ = make_label("familyPanelKind", false);
     panel_title_ = make_label("familyPanelTitle", true);
+    panel_kind_ = make_label("familyPanelKind", false);
     panel_meta_ = make_label("familyPanelMeta", true);
     panel_body_ = make_label("familyPanelBody", true);
     panel_note_ = make_label("familyPanelNote", true);
-    const auto make_action = [panel, side](const QString& text) {
-        auto* button = new QPushButton(text, panel);
-        button->setObjectName(QStringLiteral("secondaryButton"));
-        side->addWidget(button);
-        return button;
-    };
-    see_ancestors_btn_ = make_action(QStringLiteral("See ancestors"));
-    see_descendants_btn_ = make_action(QStringLiteral("See descendants"));
-    open_btn_ = make_action(QStringLiteral("Open paper"));
-    reveal_btn_ = make_action(QStringLiteral("Show in Library"));
-    web_btn_ = make_action(QStringLiteral("Open web page"));
-    label_link_btn_ = make_action(QString());
-    label_link_btn_->setObjectName(QStringLiteral("familyLabelLink"));
-    delete_label_btn_ = make_action(QStringLiteral("Delete label"));
-    side->addStretch(1);
-    legend_ = make_label("familyPanelLegend", false);
-    legend_->setText(QStringLiteral(
-        "Solid arrow: the later paper cites the earlier one.\n"
-        "Dashed arrow: no citation found, the link is inferred.\n"
-        "Faint line: another link between papers on the same side.\n"
-        "Hollow box: not in your library."));
-    panel_scroll->setWidget(panel);
-
-    splitter_->addWidget(scroll_);
-    splitter_->addWidget(panel_scroll);
-    splitter_->setStretchFactor(0, 1);
-    splitter_->setStretchFactor(1, 0);
-    splitter_->setSizes({900, 310});
+    details_close_btn_ = new QToolButton(details_bar_);
+    details_close_btn_->setObjectName(QStringLiteral("familyDetailsClose"));
+    details_close_btn_->setText(QStringLiteral("\u00d7"));
+    details_close_btn_->setToolTip(QStringLiteral("Close details"));
+    details_close_btn_->setAutoRaise(true);
+    header_row->addWidget(panel_kind_);
+    header_row->addWidget(panel_title_, 1);
+    header_row->addWidget(panel_meta_);
+    header_row->addWidget(details_close_btn_);
+    details_layout->addLayout(header_row);
+    details_layout->addWidget(panel_body_);
+    details_layout->addWidget(panel_note_);
+    details_bar_->hide();
 
     root_layout->addWidget(toolbar);
-    root_layout->addWidget(splitter_, 1);
+    root_layout->addWidget(canvas_, 1);
+    root_layout->addWidget(details_bar_);
 
     connect(back_btn_, &QToolButton::clicked, this, &FamilyTreeTab::go_back);
     connect(both_btn_, &QToolButton::clicked, this,
@@ -1017,8 +1413,24 @@ void FamilyTreeTab::setup_ui() {
             [this]() { navigate_to(state_.root, FamilyShow::Ancestors); });
     connect(descendants_btn_, &QToolButton::clicked, this,
             [this]() { navigate_to(state_.root, FamilyShow::Descendants); });
+    connect(horizontal_btn_, &QToolButton::clicked, this,
+            [this]() { set_orientation(FamilyOrientation::Horizontal); });
+    connect(vertical_btn_, &QToolButton::clicked, this,
+            [this]() { set_orientation(FamilyOrientation::Vertical); });
+    connect(fit_btn_, &QToolButton::clicked, canvas_, &FamilyTreeCanvas::fit_to_view);
+    connect(details_close_btn_, &QToolButton::clicked, this, &FamilyTreeTab::hide_details_bar);
     connect(canvas_, &FamilyTreeCanvas::paper_clicked, this, &FamilyTreeTab::select_paper);
+    connect(canvas_, &FamilyTreeCanvas::paper_double_clicked, this, [this](const QString& id) {
+        const FamilyPaper* p = graph_ ? graph_->paper(id) : nullptr;
+        if (p != nullptr && p->in_library) {
+            emit paper_open_requested(id);
+        }
+    });
     connect(canvas_, &FamilyTreeCanvas::link_clicked, this, &FamilyTreeTab::select_link);
+    connect(canvas_, &FamilyTreeCanvas::card_context_menu_requested, this,
+            &FamilyTreeTab::show_card_menu);
+    connect(canvas_, &FamilyTreeCanvas::link_context_menu_requested, this,
+            &FamilyTreeTab::show_link_menu);
     connect(canvas_, &FamilyTreeCanvas::open_requested, this,
             [this](const QString& id, FamilyDirection direction) {
                 FamilyTreeView& view = state_.view(direction);
@@ -1047,30 +1459,10 @@ void FamilyTreeTab::setup_ui() {
                     search_online();
                 }
             });
-    connect(canvas_, &FamilyTreeCanvas::pan_requested, this, [this](const QPoint& delta) {
-        scroll_->horizontalScrollBar()->setValue(scroll_->horizontalScrollBar()->value() -
-                                                 delta.x());
-        scroll_->verticalScrollBar()->setValue(scroll_->verticalScrollBar()->value() - delta.y());
-    });
 
-    connect(see_ancestors_btn_, &QPushButton::clicked, this,
-            [this]() { navigate_to(selected_paper_, FamilyShow::Ancestors); });
-    connect(see_descendants_btn_, &QPushButton::clicked, this,
-            [this]() { navigate_to(selected_paper_, FamilyShow::Descendants); });
-    connect(open_btn_, &QPushButton::clicked, this,
-            [this]() { emit paper_open_requested(selected_paper_); });
-    connect(reveal_btn_, &QPushButton::clicked, this,
-            [this]() { emit paper_reveal_in_library_requested(selected_paper_); });
-    connect(web_btn_, &QPushButton::clicked, this, [this]() {
-        const FamilyPaper* p = graph_ ? graph_->paper(selected_paper_) : nullptr;
-        if (p != nullptr && !p->doi.isEmpty()) {
-            emit web_page_requested(QUrl(QStringLiteral("https://doi.org/") + p->doi));
-        }
-    });
-
-    connect(label_link_btn_, &QPushButton::clicked, this,
+    connect(label_link_btn_, &QToolButton::clicked, this,
             [this]() { start_labelling({{selected_earlier_, selected_later_}}); });
-    connect(delete_label_btn_, &QPushButton::clicked, this,
+    connect(delete_label_btn_, &QToolButton::clicked, this,
             [this]() { delete_label({selected_earlier_, selected_later_}); });
 
     connect(lookup_, &FamilyLookup::failed, this, &FamilyTreeTab::set_search_error);
@@ -1285,41 +1677,37 @@ void FamilyTreeTab::refresh_canvas() {
 }
 
 void FamilyTreeTab::center_on_root() {
-    // The scroll area learns the canvas's new size on the next event-loop pass.
-    QTimer::singleShot(0, this, [this]() {
-        const QRectF root = canvas_->generation_rect(0);
-        if (root.isNull()) {
-            return;
-        }
-        const QSize view = scroll_->viewport()->size();
-        scroll_->horizontalScrollBar()->setValue(
-            static_cast<int>(root.center().x() - 0.5 * view.width()));
-        scroll_->verticalScrollBar()->setValue(
-            static_cast<int>(root.center().y() - 0.5 * view.height()));
-    });
+    canvas_->center_on_root();
 }
 
 void FamilyTreeTab::scroll_to_generation(int generation) {
-    // The scroll area learns the canvas's new size on the next event-loop pass.
-    QTimer::singleShot(0, this, [this, generation]() {
-        const QRectF rect = canvas_->generation_rect(generation);
-        if (!rect.isNull()) {
-            scroll_->ensureVisible(static_cast<int>(rect.center().x()),
-                                   static_cast<int>(rect.center().y()),
-                                   static_cast<int>(0.5 * rect.width()) + 40,
-                                   static_cast<int>(0.5 * rect.height()) + 40);
-        }
-    });
+    canvas_->ensure_generation_visible(generation);
 }
 
 void FamilyTreeTab::refresh_controls() {
     both_btn_->setChecked(state_.show == FamilyShow::Both);
     ancestors_btn_->setChecked(state_.show == FamilyShow::Ancestors);
     descendants_btn_->setChecked(state_.show == FamilyShow::Descendants);
+    horizontal_btn_->setChecked(orientation_ == FamilyOrientation::Horizontal);
+    vertical_btn_->setChecked(orientation_ == FamilyOrientation::Vertical);
     back_btn_->setEnabled(!history_.empty());
 
     status_label_->setText(graph_ ? summary_text() : QString());
     refresh_label_button();
+}
+
+void FamilyTreeTab::set_orientation(FamilyOrientation orientation) {
+    if (orientation_ == orientation) {
+        return;
+    }
+    orientation_ = orientation;
+    canvas_->set_orientation(orientation_);
+    refresh_controls();
+    if (state_.show == FamilyShow::Both) {
+        center_on_root();
+    } else {
+        scroll_to_generation(0);
+    }
 }
 
 QString FamilyTreeTab::summary_text() const {
@@ -1400,6 +1788,112 @@ void FamilyTreeTab::select_link(const QString& earlier, const QString& later) {
     show_link_panel();
 }
 
+void FamilyTreeTab::show_card_menu(const QString& id, const QPoint& global_pos) {
+    const FamilyPaper* p = graph_ ? graph_->paper(id) : nullptr;
+    if (p == nullptr) {
+        return;
+    }
+    const bool in_library = p->in_library;
+    const QString doi = p->doi;
+    select_paper(id);
+
+    QMenu menu(this);
+    const QPointer<FamilyTreeTab> self(this);
+    if (in_library) {
+        connect(menu.addAction(QStringLiteral("Open paper")), &QAction::triggered, this,
+                [self, id]() {
+                    if (!self.isNull()) {
+                        emit self->paper_open_requested(id);
+                    }
+                });
+        connect(menu.addAction(QStringLiteral("Show in Library")), &QAction::triggered, this,
+                [self, id]() {
+                    if (!self.isNull()) {
+                        emit self->paper_reveal_in_library_requested(id);
+                    }
+                });
+    } else if (!doi.isEmpty()) {
+        connect(menu.addAction(QStringLiteral("Open web page")), &QAction::triggered, this,
+                [self, doi]() {
+                    if (!self.isNull()) {
+                        emit self->web_page_requested(QUrl(QStringLiteral("https://doi.org/") + doi));
+                    }
+                });
+    }
+    if (menu.isEmpty()) {
+        return;
+    }
+    menu.exec(global_pos);
+}
+
+void FamilyTreeTab::show_link_menu(const QString& earlier,
+                                   const QString& later,
+                                   const QPoint& global_pos) {
+    select_link(earlier, later);
+    const FamilyLink* link = graph_ ? graph_->link(earlier, later) : nullptr;
+    if (link == nullptr) {
+        return;
+    }
+    const LinkId id(earlier, later);
+    const bool by_model = !link->model.isEmpty();
+    const bool can_label = !has_hand_label(id) && has_text_.value(id, true);
+    const bool can_delete = by_model && !link->label.isEmpty();
+    if (!can_label && !can_delete) {
+        return;
+    }
+
+    QMenu menu(this);
+    const QPointer<FamilyTreeTab> self(this);
+    if (can_label) {
+        QAction* label_action = menu.addAction(
+            !by_model                ? QStringLiteral("Label this connection")
+            : link->label.isEmpty() ? QStringLiteral("Try again")
+                                    : QStringLiteral("Relabel"));
+        label_action->setEnabled(!job_);
+        connect(label_action, &QAction::triggered, this, [self, id]() {
+            if (!self.isNull()) {
+                self->start_labelling({id});
+            }
+        });
+    }
+    if (can_delete) {
+        QAction* delete_action = menu.addAction(QStringLiteral("Delete label"));
+        delete_action->setEnabled(!job_);
+        connect(delete_action, &QAction::triggered, this, [self, id]() {
+            if (!self.isNull()) {
+                self->delete_label(id);
+            }
+        });
+    }
+    menu.exec(global_pos);
+}
+
+void FamilyTreeTab::hide_details_bar() {
+    details_bar_->hide();
+}
+
+void FamilyTreeTab::refresh_link_actions() {
+    const FamilyLink* link =
+        (graph_ && !selected_earlier_.isEmpty() && !selected_later_.isEmpty())
+            ? graph_->link(selected_earlier_, selected_later_)
+            : nullptr;
+    if (link == nullptr) {
+        label_link_btn_->hide();
+        delete_label_btn_->hide();
+        return;
+    }
+    const LinkId id(link->earlier, link->later);
+    const bool by_model = !link->model.isEmpty();
+    label_link_btn_->setVisible(!has_hand_label(id) && has_text_.value(id, true));
+    label_link_btn_->setEnabled(!job_);
+    label_link_btn_->setText(!by_model                ? QStringLiteral("Label this connection")
+                             : link->label.isEmpty() ? QStringLiteral("Try again")
+                                                     : QStringLiteral("Relabel"));
+    label_link_btn_->setToolTip(label_btn_->toolTip());
+    delete_label_btn_->setVisible(by_model && !link->label.isEmpty());
+    delete_label_btn_->setEnabled(!job_);
+}
+
 void FamilyTreeTab::show_paper_panel() {
     const FamilyPaper* p = graph_ ? graph_->paper(selected_paper_) : nullptr;
     const bool known = p != nullptr;
@@ -1411,26 +1905,25 @@ void FamilyTreeTab::show_paper_panel() {
     panel_meta_->setText(known ? family_byline(*p) : QString());
 
     panel_body_->hide();
+    panel_note_->hide();
+    label_link_btn_->hide();
+    delete_label_btn_->hide();
     if (known && !in_library) {
+        details_bar_->show();
         if (p->reference_row.isEmpty()) {
             show_abstract(p->abstract_text);
         } else {
             read_stored_abstract(*p);
         }
+    } else {
+        details_bar_->hide();
     }
-    panel_note_->hide();
-    label_link_btn_->hide();
-    delete_label_btn_->hide();
-    see_ancestors_btn_->setVisible(known);
-    see_descendants_btn_->setVisible(known);
-    open_btn_->setVisible(in_library);
-    reveal_btn_->setVisible(in_library);
-    web_btn_->setVisible(known && !in_library && !p->doi.isEmpty());
 }
 
 void FamilyTreeTab::show_link_panel() {
     const FamilyLink* link = graph_ ? graph_->link(selected_earlier_, selected_later_) : nullptr;
     if (link == nullptr) {
+        refresh_link_actions();
         return;
     }
     panel_kind_->setText(QStringLiteral("%1 \u2192 %2")
@@ -1479,20 +1972,9 @@ void FamilyTreeTab::show_link_panel() {
     }
     panel_note_->setText(note.join(QLatin1Char('\n')));
     panel_note_->setVisible(!note.isEmpty());
-    for (QPushButton* button :
-         {see_ancestors_btn_, see_descendants_btn_, open_btn_, reveal_btn_, web_btn_}) {
-        button->hide();
-    }
+    details_bar_->show();
 
-    const LinkId id(link->earlier, link->later);
-    label_link_btn_->setVisible(!has_hand_label(id) && has_text_.value(id, true));
-    label_link_btn_->setEnabled(!job_);
-    label_link_btn_->setText(!by_model                ? QStringLiteral("Label this connection")
-                             : link->label.isEmpty() ? QStringLiteral("Try again")
-                                                     : QStringLiteral("Relabel"));
-    label_link_btn_->setToolTip(label_btn_->toolTip());
-    delete_label_btn_->setVisible(by_model && !link->label.isEmpty());
-    delete_label_btn_->setEnabled(!job_);
+    refresh_link_actions();
 }
 
 void FamilyTreeTab::setup_labelling(QFrame* toolbar) {
@@ -1891,14 +2373,13 @@ void FamilyTreeTab::apply_theme() {
 void FamilyTreeTab::apply_ui_font(const QFont& font) {
     setFont(font);
     QFont title = font;
-    title.setPointSizeF(font.pointSizeF() + 2.0);
+    title.setPointSizeF(font.pointSizeF() + 1.0);
     title.setWeight(QFont::DemiBold);
     QFont small = font;
     small.setPointSizeF(std::max(6.0, font.pointSizeF() - 1.0));
     panel_title_->setFont(title);
     panel_kind_->setFont(small);
     panel_note_->setFont(small);
-    legend_->setFont(small);
     canvas_->apply_ui_font(font);
 }
 

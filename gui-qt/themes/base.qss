@@ -365,6 +365,10 @@ QFrame#segmentedControl {
 }
 QToolButton#familyLabelButton,
 QToolButton#familyLabelMenu,
+QToolButton#familyLabelLink,
+QToolButton#familyDeleteLabel,
+QToolButton#familyLegendButton,
+QToolButton#familyDetailsClose,
 QToolButton#familyTreeButton,
 QToolButton#scopeButton {
     background-color: transparent;
@@ -375,6 +379,10 @@ QToolButton#scopeButton {
 }
 QToolButton#familyLabelButton:hover,
 QToolButton#familyLabelMenu:hover,
+QToolButton#familyLabelLink:hover,
+QToolButton#familyDeleteLabel:hover,
+QToolButton#familyLegendButton:hover,
+QToolButton#familyDetailsClose:hover,
 QToolButton#familyTreeButton:hover,
 QToolButton#scopeButton:hover {
     background-color: @bg_hover@;
@@ -878,11 +886,17 @@ QLabel#detailsPendingBadge {
 
 QToolButton#familyLabelButton:disabled,
 QToolButton#familyLabelMenu:disabled,
+QToolButton#familyLabelLink:disabled,
+QToolButton#familyDeleteLabel:disabled,
 QToolButton#familyTreeButton:disabled {
     color: @text_disabled@;
 }
 QToolButton#familyLabelMenu::menu-indicator {
     image: none;
+}
+QFrame#familyDetailsBar {
+    background-color: @bg_elevated@;
+    border-top: 1px solid @border@;
 }
 QLabel#familyPanelKind,
 QLabel#familyPanelNote,

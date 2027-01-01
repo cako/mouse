@@ -10,6 +10,7 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QDate>
 #include <QDir>
 #include <QElapsedTimer>
@@ -21,8 +22,11 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QSplitter>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolButton>
+#include <QWheelEvent>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -696,8 +700,18 @@ void test_tab() {
         MOUSE_CHECK(found == 1);
     };
 
+    // No right panel or duplicate See ancestors/descendants buttons.
+    MOUSE_CHECK(tab.findChild<QSplitter*>() == nullptr);
+    auto* details_bar = tab.findChild<QFrame*>(QStringLiteral("familyDetailsBar"));
+    MOUSE_CHECK(details_bar != nullptr && details_bar->isHidden());
+    for (QAbstractButton* button : tab.findChildren<QAbstractButton*>()) {
+        MOUSE_CHECK(button->text() != QStringLiteral("See ancestors"));
+        MOUSE_CHECK(button->text() != QStringLiteral("See descendants"));
+    }
+
     // Both sides at once: time runs left to right, and papers outside the library need no switch.
     MOUSE_CHECK(tab.showing() == FamilyShow::Both);
+    MOUSE_CHECK(tab.orientation() == mouse::FamilyOrientation::Horizontal);
     MOUSE_CHECK(canvas->card_rect(vidale).right() < canvas->card_rect(root).left());
     MOUSE_CHECK(canvas->card_rect(root).right() < canvas->card_rect(k1).left());
     MOUSE_CHECK(canvas->arrow_text(vidale, root).isEmpty());
@@ -707,7 +721,57 @@ void test_tab() {
     MOUSE_CHECK(canvas->button_rect(root, ButtonKind::More, kRight).isValid());
     MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kLeft).isValid());
 
+    // Orientation switches cleanly between horizontal and vertical.
+    press(QStringLiteral("Vertical"));
+    MOUSE_CHECK(tab.orientation() == mouse::FamilyOrientation::Vertical);
+    MOUSE_CHECK(canvas->card_rect(vidale).bottom() < canvas->card_rect(root).top());
+    MOUSE_CHECK(canvas->card_rect(root).bottom() < canvas->card_rect(k1).top());
+    press(QStringLiteral("Horizontal"));
+    MOUSE_CHECK(tab.orientation() == mouse::FamilyOrientation::Horizontal);
+    MOUSE_CHECK(canvas->card_rect(vidale).right() < canvas->card_rect(root).left());
+    MOUSE_CHECK(canvas->card_rect(root).right() < canvas->card_rect(k1).left());
+
+    // Double-clicking a library paper opens it.
+    QString opened_id;
+    QObject::connect(&tab, &mouse::FamilyTreeTab::paper_open_requested,
+                     [&](const QString& id) { opened_id = id; });
+    const QPointF k1_pos = canvas->card_rect(k1).center();
+    QMouseEvent dbl(QEvent::MouseButtonDblClick, k1_pos, canvas->mapToGlobal(k1_pos),
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(canvas, &dbl);
+    MOUSE_CHECK(opened_id == k1);
+
+    // Right-clicking a library paper offers Show in Library.
+    QString revealed_id;
+    QObject::connect(&tab, &mouse::FamilyTreeTab::paper_reveal_in_library_requested,
+                     [&](const QString& id) { revealed_id = id; });
+    QTimer::singleShot(50, [&]() {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (menu == nullptr) {
+            for (QMenu* m : tab.findChildren<QMenu*>()) {
+                if (m->isVisible()) {
+                    menu = m;
+                    break;
+                }
+            }
+        }
+        MOUSE_CHECK(menu != nullptr);
+        for (QAction* act : menu->actions()) {
+            if (act->text() == QStringLiteral("Show in Library")) {
+                act->trigger();
+                menu->close();
+                return;
+            }
+        }
+        menu->close();
+    });
+    QContextMenuEvent ctx(QContextMenuEvent::Mouse, k1_pos.toPoint(),
+                          canvas->mapToGlobal(k1_pos.toPoint()));
+    QApplication::sendEvent(canvas, &ctx);
+    MOUSE_CHECK(revealed_id == k1);
+
     click(canvas, canvas->arrow_point(root, k1));
+    MOUSE_CHECK(!details_bar->isHidden());
     MOUSE_CHECK(panel_text("familyPanelTitle") == QStringLiteral("spaces the rays evenly"));
     MOUSE_CHECK(panel_text("familyPanelBody").contains(QStringLiteral("A passage.")));
     MOUSE_CHECK(panel_text("familyPanelNote").contains(QStringLiteral("Lambare, 1994")));
@@ -717,10 +781,48 @@ void test_tab() {
 
     // Outside papers show Mouse's own abstract, without any request.
     click(canvas, canvas->card_rect(vidale).center());
+    MOUSE_CHECK(!details_bar->isHidden());
     MOUSE_CHECK(panel_text("familyPanelKind") == QStringLiteral("Not in your library"));
     wait_until([&]() {
         return panel_text("familyPanelBody").contains(QStringLiteral("first arriving waves"));
     });
+
+    // Clicking a library paper hides the details bar again.
+    click(canvas, canvas->card_rect(k1).center());
+    MOUSE_CHECK(details_bar->isHidden());
+
+    // Scroll-wheel zoom anchors at the cursor and drag panning moves freely like a 2D map.
+    const double initial_zoom = canvas->zoom();
+    const QPointF anchor = canvas->card_rect(k1).center();
+    QWheelEvent zoom_in(anchor, canvas->mapToGlobal(anchor), QPoint(), QPoint(0, 120),
+                        Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(canvas, &zoom_in);
+    MOUSE_CHECK(canvas->zoom() > initial_zoom);
+    MOUSE_CHECK((canvas->card_rect(k1).center() - anchor).manhattanLength() < 1.5);
+
+    QWheelEvent zoom_out(anchor, canvas->mapToGlobal(anchor), QPoint(), QPoint(0, -120),
+                         Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QApplication::sendEvent(canvas, &zoom_out);
+    MOUSE_CHECK(std::abs(canvas->zoom() - initial_zoom) < 0.01);
+
+    // Drag panning translates the canvas smoothly.
+    const QPointF before_pan = canvas->card_rect(root).topLeft();
+    const QPointF drag_start(10.0, 10.0);
+    const QPointF drag_end(90.0, 60.0);
+    QMouseEvent press_ev(QEvent::MouseButtonPress, drag_start, canvas->mapToGlobal(drag_start),
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent move_ev(QEvent::MouseMove, drag_end, canvas->mapToGlobal(drag_end),
+                        Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent rel_ev(QEvent::MouseButtonRelease, drag_end, canvas->mapToGlobal(drag_end),
+                       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(canvas, &press_ev);
+    QApplication::sendEvent(canvas, &move_ev);
+    QApplication::sendEvent(canvas, &rel_ev);
+    MOUSE_CHECK((canvas->card_rect(root).topLeft() - before_pan - QPointF(80.0, 50.0)).manhattanLength() < 1.0);
+
+    // Fit restores the tree into view.
+    press(QStringLiteral("Fit"));
+    MOUSE_CHECK(canvas->zoom() <= 1.0);
 
     // Each side opens and closes on its own.
     click(canvas, canvas->button_rect(k1, ButtonKind::Open, kRight).center());
@@ -732,22 +834,17 @@ void test_tab() {
     click(canvas, canvas->button_rect(root, ButtonKind::More, kRight).center());
     MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kRight).isValid());
 
-    // The panel leads to one side of another paper; Back restores the view that was left.
-    click(canvas, canvas->card_rect(k1).center());
-    press(QStringLiteral("See ancestors"));
-    MOUSE_CHECK(tab.root_id() == k1 && tab.showing() == FamilyShow::Ancestors);
-    MOUSE_CHECK(canvas->card_rect(root).right() < canvas->card_rect(k1).left());
-    MOUSE_CHECK(canvas->card_rect(g1).isNull());
-    tab.go_back();
-    MOUSE_CHECK(tab.root_id() == root && tab.showing() == FamilyShow::Both);
-    MOUSE_CHECK(canvas->card_rect(g1).isValid());
-    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kRight).isValid());
-
+    // Switching sides works from the top bar, and Back restores the view that was left.
     press(QStringLiteral("Ancestors"));
     MOUSE_CHECK(canvas->card_rect(k1).isNull() && canvas->search_text().isEmpty());
     press(QStringLiteral("Descendants"));
     MOUSE_CHECK(canvas->card_rect(vidale).isNull() && canvas->card_rect(k1).isValid());
-    press(QStringLiteral("Both"));
+    tab.go_back();
+    MOUSE_CHECK(tab.showing() == FamilyShow::Ancestors);
+    tab.go_back();
+    MOUSE_CHECK(tab.root_id() == root && tab.showing() == FamilyShow::Both);
+    MOUSE_CHECK(canvas->card_rect(g1).isValid());
+    MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kRight).isValid());
 }
 
 void test_tab_empty_sides() {

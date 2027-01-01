@@ -21,18 +21,17 @@
 #include <optional>
 #include <vector>
 
+class QAction;
+class QContextMenuEvent;
 class QEvent;
 class QFrame;
 class QLabel;
-class QAction;
 class QMouseEvent;
 class QPaintEvent;
-class QPushButton;
 class QResizeEvent;
-class QScrollArea;
-class QSplitter;
 class QThreadPool;
 class QToolButton;
+class QWheelEvent;
 
 namespace mouse {
 
@@ -43,6 +42,12 @@ enum class FamilyShow : std::uint8_t {
     Both,
     Ancestors,
     Descendants,
+};
+
+/// Axis along which generations flow from earlier to later papers.
+enum class FamilyOrientation : std::uint8_t {
+    Horizontal,  ///< Ancestors on the left, descendants on the right.
+    Vertical,    ///< Ancestors above, descendants below.
 };
 
 /// Paints the visible part of a family tree: paper cards, labelled arrows and round buttons.
@@ -75,6 +80,13 @@ public:
 
     void set_content(std::shared_ptr<const FamilyGraph> graph, std::vector<Side> sides,
                      const QString& root_note = {});
+    void set_orientation(FamilyOrientation orientation);
+    [[nodiscard]] FamilyOrientation orientation() const noexcept { return orientation_; }
+    [[nodiscard]] double zoom() const noexcept { return zoom_; }
+    [[nodiscard]] QPointF pan() const noexcept { return pan_; }
+    void center_on_root();
+    void fit_to_view();
+    void ensure_generation_visible(int generation);
     void set_message(const QString& message);
     void set_selected_paper(const QString& id);
     void set_selected_link(const QString& earlier, const QString& later);
@@ -98,12 +110,15 @@ public:
 
 signals:
     void paper_clicked(const QString& id);
+    void paper_double_clicked(const QString& id);
     void link_clicked(const QString& earlier, const QString& later);
+    void card_context_menu_requested(const QString& id, const QPoint& global_pos);
+    void link_context_menu_requested(const QString& earlier, const QString& later,
+                                     const QPoint& global_pos);
     void open_requested(const QString& id, mouse::FamilyDirection direction);
     void close_requested(const QString& id, mouse::FamilyDirection direction);
     void more_requested(const QString& id, mouse::FamilyDirection direction);
     void search_requested();
-    void pan_requested(const QPoint& delta);
 
 protected:
     bool event(QEvent* event) override;
@@ -112,6 +127,9 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void leaveEvent(QEvent* event) override;
 
 private:
@@ -170,7 +188,12 @@ private:
     /// Adds a small centred note as wide as a card and returns the y below it.
     double add_small_note(const QString& text, double x, double y);
     void add_arrows(const Side& side);
-    void update_offset();
+    [[nodiscard]] QPointF world_to_screen(const QPointF& p) const noexcept;
+    [[nodiscard]] QPointF screen_to_world(const QPointF& p) const noexcept;
+    [[nodiscard]] QRectF world_to_screen(const QRectF& r) const noexcept;
+    [[nodiscard]] QRectF world_button_rect(const QString& id,
+                                           ButtonKind kind,
+                                           FamilyDirection direction) const;
     [[nodiscard]] const Card* find_card(const QString& id) const;
     [[nodiscard]] int card_at(const QPointF& pos) const;
     [[nodiscard]] int button_at(const QPointF& pos) const;
@@ -178,6 +201,7 @@ private:
 
     std::shared_ptr<const FamilyGraph> graph_;
     std::vector<Side> sides_;
+    FamilyOrientation orientation_ = FamilyOrientation::Horizontal;
     QString message_;
     QString root_note_;
 
@@ -191,7 +215,11 @@ private:
     std::vector<Button> buttons_;
     std::vector<Arrow> arrows_;
     std::vector<Note> notes_;
-    QPointF offset_;
+    QRectF bounds_;
+    double zoom_ = 1.0;
+    QPointF pan_;
+    bool has_camera_ = false;
+    QSize last_size_;
 
     QString selected_paper_;
     QString selected_earlier_;
@@ -202,7 +230,7 @@ private:
     bool pressed_ = false;
     bool panning_ = false;
     QPointF press_pos_;
-    QPoint last_global_pos_;
+    QPointF last_mouse_pos_;
 };
 
 /// Closable workspace tab showing the ancestors and descendants of one paper.
@@ -215,8 +243,10 @@ public:
 
     [[nodiscard]] const QString& root_id() const noexcept { return state_.root; }
     [[nodiscard]] FamilyShow showing() const noexcept { return state_.show; }
+    [[nodiscard]] FamilyOrientation orientation() const noexcept { return orientation_; }
 
     void show_paper(const QString& doc_id, FamilyShow show);
+    void set_orientation(FamilyOrientation orientation);
     void go_back();
     /// Reads the library, the labels and the saved lookups again, keeping the current paper.
     void reload();
@@ -279,10 +309,14 @@ private:
     [[nodiscard]] QString empty_message(const std::vector<FamilyDirection>& sides) const;
     void select_paper(const QString& id);
     void select_link(const QString& earlier, const QString& later);
+    void show_card_menu(const QString& id, const QPoint& global_pos);
+    void show_link_menu(const QString& earlier, const QString& later, const QPoint& global_pos);
     void show_paper_panel();
     void show_abstract(const QString& text);
     void read_stored_abstract(const FamilyPaper& paper);
     void show_link_panel();
+    void refresh_link_actions();
+    void hide_details_bar();
     void setup_labelling(QFrame* toolbar);
     /// Reads the abstracts the papers still need and then calls `then` with the links.
     void prepare_links(const std::vector<LinkId>& links,
@@ -313,6 +347,7 @@ private:
     std::vector<FamilyOutsideRecord> lookups_;
     FamilyPair trees_;
     State state_;
+    FamilyOrientation orientation_ = FamilyOrientation::Horizontal;
     std::vector<State> history_;
     QString search_error_;
     QString search_error_root_;
@@ -342,27 +377,25 @@ private:
     QToolButton* both_btn_ = nullptr;
     QToolButton* ancestors_btn_ = nullptr;
     QToolButton* descendants_btn_ = nullptr;
+    QToolButton* horizontal_btn_ = nullptr;
+    QToolButton* vertical_btn_ = nullptr;
+    QToolButton* fit_btn_ = nullptr;
     QToolButton* label_btn_ = nullptr;
     QToolButton* label_menu_btn_ = nullptr;
+    QToolButton* label_link_btn_ = nullptr;
+    QToolButton* delete_label_btn_ = nullptr;
+    QToolButton* legend_btn_ = nullptr;
     QAction* relabel_action_ = nullptr;
     QLabel* status_label_ = nullptr;
-    QSplitter* splitter_ = nullptr;
-    QScrollArea* scroll_ = nullptr;
     FamilyTreeCanvas* canvas_ = nullptr;
 
+    QFrame* details_bar_ = nullptr;
     QLabel* panel_kind_ = nullptr;
     QLabel* panel_title_ = nullptr;
     QLabel* panel_meta_ = nullptr;
     QLabel* panel_body_ = nullptr;
     QLabel* panel_note_ = nullptr;
-    QPushButton* see_ancestors_btn_ = nullptr;
-    QPushButton* see_descendants_btn_ = nullptr;
-    QPushButton* open_btn_ = nullptr;
-    QPushButton* reveal_btn_ = nullptr;
-    QPushButton* web_btn_ = nullptr;
-    QPushButton* label_link_btn_ = nullptr;
-    QPushButton* delete_label_btn_ = nullptr;
-    QLabel* legend_ = nullptr;
+    QToolButton* details_close_btn_ = nullptr;
 };
 
 /// "Operto 2000", or the start of the title when Mouse knows no author.

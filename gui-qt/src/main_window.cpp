@@ -4673,6 +4673,9 @@ void MainWindow::open_family_tree(const QString& doc_id) {
 
     auto* tab = new FamilyTreeTab(db_path_, doc_id, workspace_tabs_);
     tab->apply_ui_font(font());
+    tab->set_orientation(settings_.family_tree_orientation == FamilyTreeOrientation::Vertical
+                             ? FamilyOrientation::Vertical
+                             : FamilyOrientation::Horizontal);
     tab->set_label_choice(settings_.link_labels);
     // Queued, because Settings is a modal dialog and the tab is still handling an event.
     connect(tab, &FamilyTreeTab::label_settings_requested, this,
@@ -5752,6 +5755,7 @@ void MainWindow::open_settings_page(SettingsPage page) {
         set_doi_resolver(dialog.doi_resolver());
         set_isbn_resolver(dialog.isbn_resolver());
         set_search_resolver(dialog.search_resolver());
+        settings_.family_tree_orientation = dialog.family_tree_orientation();
         set_link_labels(dialog.link_labels());
         set_resolve_non_pdf_on_double_click(dialog.resolve_non_pdf_on_double_click());
         set_pdf_auto_detect_columns(dialog.pdf_auto_detect_columns());

@@ -466,6 +466,29 @@ QWidget* SettingsDialog::build_family_tree_page(const AppSettings& current_setti
     vbox->setContentsMargins(0, 0, 0, 0);
     vbox->setSpacing(12);
 
+    auto* layout_title = new QLabel(QStringLiteral("Layout"), page);
+    page_titles_.push_back(layout_title);
+    QFont ltf = layout_title->font();
+    ltf.setPointSizeF(ltf.pointSizeF() + 2.0);
+    ltf.setBold(true);
+    layout_title->setFont(ltf);
+    vbox->addWidget(layout_title);
+
+    auto* form = new QFormLayout();
+    form->setContentsMargins(0, 0, 0, 0);
+    form->setSpacing(8);
+    family_orientation_combo_ = new QComboBox(page);
+    family_orientation_combo_->addItem(QStringLiteral("Horizontal (ancestors left, descendants right)"),
+                                       family_tree_orientation_to_string(FamilyTreeOrientation::Horizontal));
+    family_orientation_combo_->addItem(QStringLiteral("Vertical (ancestors above, descendants below)"),
+                                       family_tree_orientation_to_string(FamilyTreeOrientation::Vertical));
+    const int orient_idx = family_orientation_combo_->findData(
+        family_tree_orientation_to_string(current_settings.family_tree_orientation));
+    family_orientation_combo_->setCurrentIndex(orient_idx >= 0 ? orient_idx : 0);
+    form->addRow(QStringLiteral("Default orientation:"), family_orientation_combo_);
+    vbox->addLayout(form);
+    vbox->addSpacing(8);
+
     auto* title = new QLabel(QStringLiteral("Label Connections"), page);
     page_titles_.push_back(title);
     QFont tf = title->font();
@@ -489,6 +512,11 @@ QWidget* SettingsDialog::build_family_tree_page(const AppSettings& current_setti
 
 LinkLabelChoice SettingsDialog::link_labels() const {
     return link_label_settings_->choice();
+}
+
+FamilyTreeOrientation SettingsDialog::family_tree_orientation() const {
+    return family_tree_orientation_from_string(
+        family_orientation_combo_->currentData().toString());
 }
 
 void SettingsDialog::show_page(SettingsPage page) {

@@ -51,6 +51,7 @@ public:
         return reset_to_factory_requested_;
     }
     [[nodiscard]] LinkLabelChoice link_labels() const;
+    [[nodiscard]] FamilyTreeOrientation family_tree_orientation() const;
     void show_page(SettingsPage page);
     void apply_ui_font(const QFont& base_font);
 
@@ -101,6 +102,7 @@ private:
     QLineEdit* search_resolver_edit_ = nullptr;
     QCheckBox* resolve_non_pdf_check_ = nullptr;
     LinkLabelSettings* link_label_settings_ = nullptr;
+    QComboBox* family_orientation_combo_ = nullptr;
     QListWidget* llm_priority_list_ = nullptr;
     ApiKeysDialog* api_keys_widget_ = nullptr;
     bool reset_to_factory_requested_ = false;

@@ -115,6 +115,24 @@ PdfOpenMode pdf_open_mode_from_string(const QString& str) noexcept {
     return PdfOpenMode::InApp;
 }
 
+QString family_tree_orientation_to_string(FamilyTreeOrientation orientation) {
+    switch (orientation) {
+        case FamilyTreeOrientation::Horizontal:
+            return QStringLiteral("horizontal");
+        case FamilyTreeOrientation::Vertical:
+            return QStringLiteral("vertical");
+    }
+    return QStringLiteral("horizontal");
+}
+
+FamilyTreeOrientation family_tree_orientation_from_string(const QString& str) noexcept {
+    const QString lower = str.trimmed().toLower();
+    if (lower == QStringLiteral("vertical")) {
+        return FamilyTreeOrientation::Vertical;
+    }
+    return FamilyTreeOrientation::Horizontal;
+}
+
 QString pdf_color_mode_to_string(PdfColorMode mode) {
     switch (mode) {
         case PdfColorMode::Auto:
@@ -332,6 +350,10 @@ AppSettings load_settings(const std::filesystem::path& path) {
         settings.link_labels.provider = label_provider;
         settings.link_labels.model =
             obj.value(QStringLiteral("link_label_model")).toString().trimmed();
+    }
+    if (obj.value(QStringLiteral("family_tree_orientation")).isString()) {
+        settings.family_tree_orientation = family_tree_orientation_from_string(
+            obj.value(QStringLiteral("family_tree_orientation")).toString());
     }
     if (obj.value(QStringLiteral("resolve_non_pdf_on_double_click")).isBool()) {
         settings.resolve_non_pdf_on_double_click =
@@ -612,6 +634,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
                normalize_search_resolver(settings.search_resolver));
     obj.insert(QStringLiteral("link_label_provider"), settings.link_labels.provider);
     obj.insert(QStringLiteral("link_label_model"), settings.link_labels.model);
+    obj.insert(QStringLiteral("family_tree_orientation"),
+               family_tree_orientation_to_string(settings.family_tree_orientation));
     obj.insert(QStringLiteral("resolve_non_pdf_on_double_click"),
                settings.resolve_non_pdf_on_double_click);
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));
