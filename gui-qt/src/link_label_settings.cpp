@@ -68,6 +68,14 @@ namespace {
     return notes.join(QLatin1Char('\n'));
 }
 
+constexpr const char* kPriceSeparator = "  \u00b7  ";
+
+[[nodiscard]] QString clean_model_id(const QString& text) {
+    const QString sep = QString::fromUtf8(kPriceSeparator);
+    const qsizetype idx = text.indexOf(sep);
+    return (idx >= 0 ? text.left(idx) : text).trimmed();
+}
+
 [[nodiscard]] QString format_per_million(double price_per_token) {
     const double per_m = price_per_token * 1'000'000.0;
     if (per_m == 0.0) {
@@ -96,6 +104,16 @@ namespace {
     }
     return QStringLiteral("%1 / %2 per 1M tokens (in / out)")
         .arg(format_per_million(prompt), format_per_million(completion));
+}
+
+[[nodiscard]] QString format_openrouter_short_price(double prompt, double completion) {
+    if (prompt < 0.0 || completion < 0.0) {
+        return {};
+    }
+    if (prompt == 0.0 && completion == 0.0) {
+        return QStringLiteral("free");
+    }
+    return format_per_million(0.5 * (prompt + completion)) + QStringLiteral("/1M");
 }
 
 [[nodiscard]] QLabel* make_note(const QString& text, QWidget* parent) {
@@ -191,7 +209,7 @@ LinkLabelChoice LinkLabelSettings::choice() const {
     LinkLabelChoice choice;
     choice.provider = provider_combo_->currentData().toString();
     if (!choice.provider.isEmpty()) {
-        choice.model = model_combo_->currentText().trimmed();
+        choice.model = clean_model_id(model_combo_->currentText());
     }
     return choice;
 }
@@ -245,23 +263,66 @@ void LinkLabelSettings::fetch_openrouter_models() {
 
         const QJsonDocument doc = QJsonDocument::fromJson(payload);
         const QJsonArray entries = doc.object().value(QStringLiteral("data")).toArray();
-        QStringList ids;
-        QHash<QString, QString> prices;
-        ids.reserve(entries.size());
+        struct ModelEntry {
+            QString id;
+            double prompt = -1.0;
+            double completion = -1.0;
+            QString price_text;
+            QString short_price;
+        };
+        std::vector<ModelEntry> parsed;
+        parsed.reserve(static_cast<std::size_t>(entries.size()));
         for (const QJsonValue& item : entries) {
             const QJsonObject obj = item.toObject();
             const QString id = obj.value(QStringLiteral("id")).toString().trimmed();
-            if (!id.isEmpty()) {
-                ids.append(id);
-                const QString price =
-                    format_openrouter_price(obj.value(QStringLiteral("pricing")).toObject());
-                if (!price.isEmpty()) {
-                    prices.insert(id, price);
-                }
+            if (id.isEmpty()) {
+                continue;
             }
+            const QJsonObject pricing = obj.value(QStringLiteral("pricing")).toObject();
+            bool ok_p = false;
+            bool ok_c = false;
+            const double prompt =
+                pricing.value(QStringLiteral("prompt")).toString().toDouble(&ok_p);
+            const double completion =
+                pricing.value(QStringLiteral("completion")).toString().toDouble(&ok_c);
+            ModelEntry entry;
+            entry.id = id;
+            if (ok_p && ok_c && prompt >= 0.0 && completion >= 0.0) {
+                entry.prompt = prompt;
+                entry.completion = completion;
+                entry.price_text = format_openrouter_price(pricing);
+                entry.short_price = format_openrouter_short_price(prompt, completion);
+            }
+            parsed.push_back(std::move(entry));
         }
-        ids.sort(Qt::CaseInsensitive);
-        ids.removeDuplicates();
+        std::sort(parsed.begin(), parsed.end(), [](const ModelEntry& a, const ModelEntry& b) {
+            const bool a_has = a.prompt >= 0.0;
+            const bool b_has = b.prompt >= 0.0;
+            if (a_has != b_has) {
+                return a_has;
+            }
+            if (a_has && a.prompt != b.prompt) {
+                return a.prompt < b.prompt;
+            }
+            if (a_has && a.completion != b.completion) {
+                return a.completion < b.completion;
+            }
+            return a.id.compare(b.id, Qt::CaseInsensitive) < 0;
+        });
+        QStringList ids;
+        QHash<QString, QString> prices;
+        ids.reserve(static_cast<qsizetype>(parsed.size()));
+        for (const ModelEntry& entry : parsed) {
+            if (prices.contains(entry.id)) {
+                continue;
+            }
+            const QString display =
+                entry.short_price.isEmpty()
+                    ? entry.id
+                    : entry.id + QString::fromUtf8(kPriceSeparator) + entry.short_price;
+            ids.append(display);
+            prices.insert(entry.id, entry.price_text);
+        }
         if (ids.isEmpty()) {
             return;
         }
@@ -269,13 +330,13 @@ void LinkLabelSettings::fetch_openrouter_models() {
         self->openrouter_prices_ = std::move(prices);
         self->openrouter_loaded_ = true;
         if (self->shown_provider_ == QLatin1String(LinkLabelChoice::kOpenRouter)) {
-            QStringList combined = known_models(self->shown_provider_);
-            for (const QString& id : self->openrouter_models_) {
-                if (!combined.contains(id)) {
+            QStringList combined = self->openrouter_models_;
+            for (const QString& id : known_models(self->shown_provider_)) {
+                if (!self->openrouter_prices_.contains(id)) {
                     combined.append(id);
                 }
             }
-            const QString keep = self->model_combo_->currentText();
+            const QString keep = clean_model_id(self->model_combo_->currentText());
             self->set_model_items(combined, keep);
             self->update_model_status();
         }
@@ -378,16 +439,17 @@ void LinkLabelSettings::update_model_status() {
             }
             return;
         }
-        const QString current = model_combo_->currentText().trimmed();
+        const QString current = clean_model_id(model_combo_->currentText());
         const QString price = openrouter_prices_.value(current);
         if (!price.isEmpty()) {
             model_status_->setText(
-                QStringLiteral("%1 models loaded \u00b7 %2")
+                QStringLiteral("%1 models loaded (cheapest first) \u00b7 %2")
                     .arg(openrouter_models_.size())
                     .arg(price));
         } else {
             model_status_->setText(
-                QStringLiteral("%1 models loaded. Type to filter.").arg(openrouter_models_.size()));
+                QStringLiteral("%1 models loaded (cheapest first). Type to filter.")
+                    .arg(openrouter_models_.size()));
         }
         model_status_->show();
         return;
@@ -411,21 +473,25 @@ void LinkLabelSettings::update_model_status() {
 void LinkLabelSettings::provider_changed() {
     const QString provider = provider_combo_->currentData().toString();
     if (!shown_provider_.isEmpty()) {
-        saved_ = {shown_provider_, model_combo_->currentText().trimmed()};
+        saved_ = {shown_provider_, clean_model_id(model_combo_->currentText())};
     }
     shown_provider_ = provider;
     const QString keep = provider == saved_.provider ? saved_.model : QString();
-    QStringList models = known_models(provider);
-    if (provider == QLatin1String(LinkLabelChoice::kOpenRouter)) {
-        for (const QString& id : openrouter_models_) {
-            if (!models.contains(id)) {
+    QStringList models;
+    if (provider == QLatin1String(LinkLabelChoice::kOpenRouter) && openrouter_loaded_) {
+        models = openrouter_models_;
+        for (const QString& id : known_models(provider)) {
+            if (!openrouter_prices_.contains(id)) {
                 models.append(id);
             }
         }
-    } else if (provider == QLatin1String(LinkLabelChoice::kGemini)) {
-        for (const QString& id : gemini_models_) {
-            if (!models.contains(id)) {
-                models.append(id);
+    } else {
+        models = known_models(provider);
+        if (provider == QLatin1String(LinkLabelChoice::kGemini)) {
+            for (const QString& id : gemini_models_) {
+                if (!models.contains(id)) {
+                    models.append(id);
+                }
             }
         }
     }
