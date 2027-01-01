@@ -469,6 +469,73 @@ void ImportActivityWidget::show_drawer() {
     set_drawer_visible(true);
 }
 
+bool ImportActivityWidget::maybe_start_mathpix_catchup() {
+    if (mathpix_catchup_attempted_ || running_ || bg_running_) {
+        return false;
+    }
+    mathpix_catchup_attempted_ = true;
+
+    if (SecretStore::resolve_mathpix_app_id().value.isEmpty() ||
+        SecretStore::resolve_mathpix_app_key().value.isEmpty()) {
+        return false;
+    }
+
+    // Check remaining monthly quota (mirrors Rust MathpixUsage::load_from UTC YYYY-MM rollover).
+    const QString current_month = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyy-MM"));
+    qint64 remaining_pages = 20000;
+    QFile usage_file(QDir::home().filePath(QStringLiteral(".mouse/mathpix_usage.json")));
+    if (usage_file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QJsonDocument doc = QJsonDocument::fromJson(usage_file.readAll());
+        if (doc.isObject()) {
+            const QJsonObject obj = doc.object();
+            const qint64 limit = obj.value(QStringLiteral("page_limit")).toInteger(20000);
+            const QString month = obj.value(QStringLiteral("month")).toString();
+            const qint64 used = (month == current_month)
+                                    ? obj.value(QStringLiteral("pages_used")).toInteger(0)
+                                    : 0;
+            remaining_pages = std::max<qint64>(0, limit - used);
+        }
+    }
+    if (remaining_pages <= 0) {
+        return false;
+    }
+
+    int pending_mathpix = 0;
+    {
+        sqlite3* db_raw = nullptr;
+        const int open_rc =
+            sqlite3_open_v2(db_path_.string().c_str(), &db_raw, SQLITE_OPEN_READONLY, nullptr);
+        SqlitePtr raw_db(db_raw);
+        if (open_rc == SQLITE_OK && raw_db) {
+            sqlite3_stmt* raw_stmt = nullptr;
+            const char* sql =
+                "SELECT COUNT(*) FROM documents "
+                "WHERE COALESCE(tags, '') LIKE '%\"fulltext:mathpix_pending\"%'";
+            if (sqlite3_prepare_v2(raw_db.get(), sql, -1, &raw_stmt, nullptr) == SQLITE_OK) {
+                StmtPtr stmt(raw_stmt);
+                if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+                    pending_mathpix = sqlite3_column_int(stmt.get(), 0);
+                }
+            }
+        }
+    }
+    if (pending_mathpix <= 0) {
+        return false;
+    }
+
+    const QStringList args{
+        QStringLiteral("fulltext"),
+        QStringLiteral("--mathpix"),
+        QStringLiteral("--db"),
+        QString::fromStdString(db_path_.string()),
+    };
+    start_bg_cli(
+        args, QStringLiteral("Mathpix OCR"),
+        QStringLiteral("Resuming %1 pending Mathpix OCR document(s)...")
+            .arg(pending_mathpix));
+    return true;
+}
+
 void ImportActivityWidget::resume_pending_if_enabled() {
     refresh_action_states();
     if (running_ || bg_running_) {
@@ -479,6 +546,8 @@ void ImportActivityWidget::resume_pending_if_enabled() {
         enrich_pending(false);
     } else if (auto_embed_ && has_embedding_key_ && pending_embed_count_ > 0) {
         embed_pending(false);
+    } else {
+        (void)maybe_start_mathpix_catchup();
     }
 }
 

@@ -2114,9 +2114,20 @@ impl MetadataEngine {
         let client = crate::mathpix::MathpixClient::from_env()?;
         let path = doc.file_path.clone();
         let cache_key = doc.id.clone();
-        let res = crate::http_client::run_blocking_safe(move || {
+        let res = match crate::http_client::run_blocking_safe(move || {
             client.convert_pdf(&path, Some(&cache_key), force)
-        })?;
+        }) {
+            Ok(r) => r,
+            Err(err @ crate::mathpix::MathpixError::MonthlyQuotaExceeded { .. }) => {
+                let mut pending = doc.clone();
+                if !pending.tags.iter().any(|t| t == "fulltext:mathpix_pending") {
+                    pending.tags.push("fulltext:mathpix_pending".to_string());
+                    let _ = self.db.upsert_document(&pending);
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut updated = doc.clone();
         updated.decompiled_content = Some(res.mmd.clone());
@@ -2124,6 +2135,7 @@ impl MetadataEngine {
             updated.fulltext_content = Some(res.mmd.clone());
             updated.fulltext_format = FulltextFormat::Decompiled;
         }
+        updated.tags.retain(|t| t != "fulltext:mathpix_pending");
         if !updated.tags.iter().any(|t| t == "fulltext:mathpix") {
             updated.tags.push("fulltext:mathpix".to_string());
         }

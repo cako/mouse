@@ -129,6 +129,7 @@ private:
     void update_action_buttons();
     void sync_row_stages_from_db(sqlite3* raw_db);
     void seed_pending_rows_from_db(sqlite3* raw_db, bool has_key);
+    bool maybe_start_mathpix_catchup();
     void clean_inbox_duplicates();
     void set_drawer_visible(bool visible);
     void toggle_drawer();
@@ -174,6 +175,7 @@ private:
     int pending_enrich_count_ = 0;
     int pending_embed_count_ = 0;
     bool has_embedding_key_ = false;
+    bool mathpix_catchup_attempted_ = false;
 };
 
 }  // namespace mouse

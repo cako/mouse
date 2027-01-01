@@ -199,6 +199,10 @@ enum Commands {
         #[arg(long)]
         include_all: bool,
 
+        /// Target a specific document ID or title substring (Mathpix)
+        #[arg(short, long)]
+        id: Option<String>,
+
         /// Force re-extraction even if fulltext already exists
         #[arg(short, long)]
         force: bool,
@@ -942,6 +946,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dry_run,
             max_pages,
             include_all,
+            id,
             force,
             limit,
             db,
@@ -949,15 +954,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let database = open_db(db.as_deref())?;
             let engine = Arc::new(MetadataEngine::new(database.clone()));
             let any_selected = local || arxiv || mathpix;
-            let run_local = local || !any_selected;
-            let run_arxiv = arxiv || !any_selected;
+            let run_local = local || (!any_selected && id.is_none());
+            let run_arxiv = arxiv || (!any_selected && id.is_none());
+            let has_mathpix_quota = mouse_core::find_mathpix_credentials().is_some()
+                && mouse_core::current_mathpix_usage().remaining_pages() > 0;
+            let run_mathpix = mathpix || (!any_selected && (id.is_some() || has_mathpix_quota));
             if run_local {
                 run_local_fulltext_step(&database, &engine, force, limit).await?;
             }
             if run_arxiv {
                 run_arxiv_fulltext_step(&database, &engine, force, limit).await?;
             }
-            if mathpix {
+            if run_mathpix {
                 run_mathpix_fulltext_step(
                     &database,
                     &engine,
@@ -966,6 +974,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     dry_run,
                     max_pages,
                     include_all,
+                    id.as_deref(),
                 )
                 .await?;
             }
@@ -1671,6 +1680,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cfg.resolved_inbox_dir().display(),
                     cfg.resolved_library_dir().display()
                 );
+            }
+            if mouse_core::find_mathpix_credentials().is_some()
+                && mouse_core::current_mathpix_usage().remaining_pages() > 0
+            {
+                let has_pending_mathpix = database
+                    .get_all_documents()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|d| d.tags.iter().any(|t| t == "fulltext:mathpix_pending"));
+                if has_pending_mathpix && !progress_json {
+                    let _ = run_mathpix_fulltext_step(
+                        &database, &engine, false, None, false, None, false, None,
+                    )
+                    .await;
+                }
             }
             import_pipeline::watch_inbox(
                 &cfg,
@@ -3162,6 +3186,7 @@ async fn run_mathpix_fulltext_step(
     dry_run: bool,
     max_pages: Option<u64>,
     include_all: bool,
+    target_id: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "\n{} Step: Mathpix OCR Fulltext (.mmd decompilation, citation-prioritized)",
@@ -3186,6 +3211,7 @@ async fn run_mathpix_fulltext_step(
 
     let in_lib_cites = database.get_citation_in_degrees().unwrap_or_default();
     let global_cites = database.get_global_citation_counts().unwrap_or_default();
+    let target_needle = target_id.map(|s| s.to_lowercase());
 
     let all = database.get_all_documents().unwrap_or_default();
     let mut ranked: Vec<(usize, i64, bool, i32, Document)> = all
@@ -3194,13 +3220,21 @@ async fn run_mathpix_fulltext_step(
             if !mouse_core::is_pdf_path(&d.file_path) {
                 return false;
             }
+            if let Some(ref needle) = target_needle {
+                let matches = d.id.to_lowercase() == *needle
+                    || d.id.to_lowercase().starts_with(needle)
+                    || d.title.to_lowercase().contains(needle);
+                if !matches {
+                    return false;
+                }
+            }
             if !force && (d.tex_content.is_some() || d.decompiled_content.is_some()) {
                 return false;
             }
             if !force && d.is_tagged_corrupted() {
                 return false;
             }
-            if !include_all {
+            if !include_all && target_needle.is_none() {
                 if d.arxiv_id.is_some() {
                     return false;
                 }
