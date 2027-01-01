@@ -770,6 +770,34 @@ void test_tab() {
     QApplication::sendEvent(canvas, &ctx);
     MOUSE_CHECK(revealed_id == k1);
 
+    // Right-clicking another paper offers "Focus tree here", keeping view mode & Back history.
+    QTimer::singleShot(50, [&]() {
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        if (menu == nullptr) {
+            for (QMenu* m : tab.findChildren<QMenu*>()) {
+                if (m->isVisible()) {
+                    menu = m;
+                    break;
+                }
+            }
+        }
+        MOUSE_CHECK(menu != nullptr);
+        for (QAction* act : menu->actions()) {
+            if (act->text() == QStringLiteral("Focus tree here")) {
+                act->trigger();
+                menu->close();
+                return;
+            }
+        }
+        menu->close();
+    });
+    QContextMenuEvent focus_ctx(QContextMenuEvent::Mouse, k1_pos.toPoint(),
+                                canvas->mapToGlobal(k1_pos.toPoint()));
+    QApplication::sendEvent(canvas, &focus_ctx);
+    MOUSE_CHECK(tab.root_id() == k1 && tab.showing() == FamilyShow::Both);
+    tab.go_back();
+    MOUSE_CHECK(tab.root_id() == root && tab.showing() == FamilyShow::Both);
+
     click(canvas, canvas->arrow_point(root, k1));
     MOUSE_CHECK(!details_bar->isHidden());
     MOUSE_CHECK(panel_text("familyPanelTitle") == QStringLiteral("spaces the rays evenly"));

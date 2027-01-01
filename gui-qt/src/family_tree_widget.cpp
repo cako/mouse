@@ -1848,7 +1848,18 @@ void FamilyTreeTab::show_card_menu(const QString& id, const QPoint& global_pos) 
 
     QMenu menu(this);
     const QPointer<FamilyTreeTab> self(this);
+    if (id != state_.root) {
+        connect(menu.addAction(QStringLiteral("Focus tree here")), &QAction::triggered, this,
+                [self, id]() {
+                    if (!self.isNull()) {
+                        self->navigate_to(id, self->state_.show);
+                    }
+                });
+    }
     if (in_library) {
+        if (!menu.isEmpty()) {
+            menu.addSeparator();
+        }
         connect(menu.addAction(QStringLiteral("Open paper")), &QAction::triggered, this,
                 [self, id]() {
                     if (!self.isNull()) {
