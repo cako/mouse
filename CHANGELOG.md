@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-31
+
+Happy New Years!
+
+### Added
+- **Family tree & link labelling (`gui-qt`, `mouse-cli`, `mouse-core`)**: Added an interactive family tree view showing ancestors and descendants together, plus on-demand citation link labelling via `mouse label-links` with plain-language status errors (`UnknownModel`, `CutOff`).
+- **Unified LLM configuration & provider priority (`mouse-core`, `gui-qt`)**: Added shared `~/.mouse/config.json` fields for `llm_provider_priority` (default: Google Gemini first), unified per-provider text/vision/search models (`gemini-3.8-flash` / `google/gemini-3.8-flash`), and separate embedding models (`gemini-embedding-2` / `google/gemini-embedding-2`). Added a drag-reorderable provider priority list in Settings, per-provider model dropdowns inside each API Keys tab, and a locked embedding model dropdown with an unlock warning dialog.
+- **Keyring pool rotation in Rust (`mouse-core`)**: Read the full ordered API key pool from the OS keyring and rotate across keys on HTTP 429 in both `GeminiExtractor` and `GeminiEmbeddingClient`.
+- **OpenAlex graph expansion & abstract hydration (`mouse-core`, `mouse-cli`)**: Added resumable `--expand-graph`, `--hydrate-abstracts`, free single-record `referenced_works` helpers, and cross-process OpenAlex turn-taking between `mouse-qt` and `mouse-cli`.
+- **Mathpix OCR v3 & API keys UI (`mouse-core`, `gui-qt`)**: Added Mathpix OCR v3 support with citation-prioritized backfill and a compact App ID / App Key credentials tab; read OpenAlex and Semantic Scholar keys from the OS keyring.
+- **UI persistence & ergonomics (`gui-qt`)**: Added draggable paper tab reordering, persisted library/topic map view state, and a Reset to Factory Settings action.
+
+### Changed
+- **Keyring-only API keys in Qt (`gui-qt`)**: Dropped environment variable API key loading in `SecretStore` so Settings/OS keyring is the source of truth for the desktop app.
+- **OpenRouter token limits (`mouse-core`)**: Limit answer lengths (`max_tokens`) and request minimal reasoning effort on OpenRouter calls.
+
+### Fixed
+- **Metadata & citation parsing (`mouse-core`, `gui-qt`)**: Extract authors before inline affiliations, reject section headers, support historical years in `extract_year`, strip HTML tags from library titles, skip XML/URL titles, and fix LaTeX `\doi`/arXiv/year parsing in `citation_parser`.
+- **Build & test isolation (`mouse-core`, `gui-qt`)**: Gate the `keyring` feature cleanly and isolate credential tests from real user keys.
+
 ## [0.1.14] - 2026-12-29
 
 ### Added
