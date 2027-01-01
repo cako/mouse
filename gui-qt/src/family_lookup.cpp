@@ -137,6 +137,7 @@ void FamilyLookup::start(const FamilyPaper& subject) {
               << QStringLiteral("--") << query;
 
     auto* process = new QProcess(this);
+    configure_hidden_console(process);
     process_ = process;
     connect(process, &QProcess::finished, this,
             [this, id = subject.id](int exit_code, QProcess::ExitStatus status) {

@@ -179,6 +179,7 @@ void FamilyLabeller::start(const std::filesystem::path& db_path,
     }
 
     auto* process = new QProcess(this);
+    configure_hidden_console(process);
     process_ = process;
     connect(process, &QProcess::readyReadStandardOutput, this, &FamilyLabeller::read_lines);
     connect(process, &QProcess::finished, this,

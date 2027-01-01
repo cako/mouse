@@ -860,7 +860,9 @@ void MainWindow::setup_ui() {
             });
     statusBar()->addPermanentWidget(import_activity_->status_pill());
     connect(import_activity_, &ImportActivityWidget::library_changed, this, [this]() {
-        if (import_reload_timer_ != nullptr) {
+        // Throttle rather than debounce so continuous imports/enrichments keep
+        // reloading the DB periodically instead of starving the timer.
+        if (import_reload_timer_ != nullptr && !import_reload_timer_->isActive()) {
             import_reload_timer_->start();
         }
     });

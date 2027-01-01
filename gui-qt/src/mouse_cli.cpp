@@ -2,8 +2,16 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QProcess>
 #include <QStandardPaths>
 #include <QStringList>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace mouse {
 
@@ -33,6 +41,19 @@ QString resolve_mouse_cli() {
         }
     }
     return QStringLiteral("mouse");
+}
+
+void configure_hidden_console(QProcess* process) {
+#ifdef Q_OS_WIN
+    if (process == nullptr) {
+        return;
+    }
+    process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
+        args->flags |= CREATE_NO_WINDOW;
+    });
+#else
+    (void)process;
+#endif
 }
 
 }  // namespace mouse
