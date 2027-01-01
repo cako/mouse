@@ -11,6 +11,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -65,7 +66,7 @@ constexpr std::array<const char*, 4> kSlideDescriptions = {
     "<div style='line-height:150%;'>"
     "• <b>Visual clustering:</b> see your entire library grouped into overlapping research neighborhoods.<br/>"
     "• <b>Explore related papers:</b> filter by topic group, zoom into clusters, and open papers directly.<br/>"
-    "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in <b>AI Keys</b> to generate your map."
+    "• <b>Semantic embeddings:</b> add a Gemini or OpenRouter key in <b>API Keys</b> to generate your map."
     "</div>",
     "<div style='line-height:150%;'>"
     "• <b>Trace research lineage:</b> see ancestors and descendants around any paper, vertical or horizontal.<br/>"
@@ -493,7 +494,7 @@ void OnboardingDialog::setup_ui() {
         "Map",
         "Family",
         "Folders",
-        "AI Keys",
+        "API Keys",
         "Ready",
     };
     for (int i = 0; i < StepCount; ++i) {
@@ -774,7 +775,7 @@ QWidget* OnboardingDialog::build_keys_page() {
                        "<b>Map empty? You need embeddings.</b> Embeddings capture the semantic "
                        "meaning of your documents, grouping related papers on the Topic Map and "
                        "powering natural-language AI search.<br/><br/>"
-                       "Mouse uses <b>Gemini Embedding 2</b>, available via a <b>Gemini</b> key "
+                       "Embeddings are available via a <b>Gemini</b> key "
                        "(Google AI Studio) or an <b>OpenRouter</b> key. This is optional. You "
                        "can skip and add a key anytime in Settings."
                        "</div>"),
@@ -848,8 +849,7 @@ QWidget* OnboardingDialog::build_keys_page() {
     ai_lay->addWidget(optional_keys_label_);
 
     auto* security_note = new QLabel(
-        QStringLiteral("Stored securely in your OS keyring. Write-only after saving "
-                       "(falls back to 0600 ~/.mouse/.env)."),
+        QStringLiteral("Stored securely in your OS keyring. Write-only after saving."),
         ai_card);
     security_note->setObjectName(QStringLiteral("onboardingKeySecurityNote"));
     security_note->setWordWrap(true);
@@ -894,17 +894,18 @@ QWidget* OnboardingDialog::build_ready_page() {
     ready_summary_label_->setWordWrap(true);
     lay->addWidget(ready_summary_label_);
 
-    auto* thumbs_row = new QHBoxLayout();
-    thumbs_row->setSpacing(10);
+    auto* thumbs_grid = new QGridLayout();
+    thumbs_grid->setHorizontalSpacing(12);
+    thumbs_grid->setVerticalSpacing(12);
     for (int i = 0; i < static_cast<int>(ready_thumbs_.size()); ++i) {
         auto* thumb = new QLabel(page);
-        thumb->setFixedHeight(100);
-        thumb->setMinimumWidth(140);
+        thumb->setFixedHeight(132);
+        thumb->setMinimumWidth(260);
         thumb->setAlignment(Qt::AlignCenter);
         ready_thumbs_[static_cast<std::size_t>(i)] = thumb;
-        thumbs_row->addWidget(thumb, 1);
+        thumbs_grid->addWidget(thumb, i / 2, i % 2);
     }
-    lay->addLayout(thumbs_row);
+    lay->addLayout(thumbs_grid);
     lay->addStretch(1);
 
     return page;
@@ -982,7 +983,7 @@ void OnboardingDialog::update_preview_banners() {
     const bool is_dark = ThemeManager::instance().tokens().is_dark;
     const int content_w = std::max(width() - 40, 740);
     const int thumb_count = static_cast<int>(ready_thumbs_.size());
-    const int thumb_w = std::max((content_w - 10 * (thumb_count - 1)) / thumb_count, 160);
+    const int thumb_w = std::max((content_w - 12) / 2, 260);
     apply_cropped_banner(folders_banner_, 4, is_dark, QRectF(0.0, 0.0, 1.0, 0.56), content_w);
     apply_cropped_banner(keys_banner_, 2, is_dark, QRectF(0.0, 0.10, 1.0, 0.62), content_w);
     for (int i = 0; i < thumb_count; ++i) {
@@ -1000,10 +1001,10 @@ void OnboardingDialog::update_ready_summary() {
     const bool has_key = !api_key_edit_->text().trimmed().isEmpty();
     const QString provider = provider_combo_->currentText();
     const QString key_note =
-        has_key ? QStringLiteral("%1 API key will be saved securely for Gemini Embedding 2 &amp; AI search.")
+        has_key ? QStringLiteral("%1 API key will be saved securely for embeddings &amp; AI search.")
                       .arg(provider.toHtmlEscaped())
                 : QStringLiteral("No API key entered yet. Add a Gemini or OpenRouter key in "
-                                 "Settings anytime to enable Gemini Embedding 2 (Topic Map &amp; AI search).");
+                                 "Settings anytime to enable embeddings (Topic Map &amp; AI search).");
 
     ready_summary_label_->setText(
         QStringLiteral("<div style='line-height:160%;'>"
@@ -1049,15 +1050,19 @@ void OnboardingDialog::update_provider_link() {
         provider_combo_->currentData().toInt() == static_cast<int>(ApiService::OpenRouter);
     if (is_openrouter) {
         provider_link_label_->setText(
-            QStringLiteral("Single key for LLM &amp; <b>Gemini Embedding 2</b>. "
+            QStringLiteral("Single key for LLM &amp; <b>embeddings</b>. "
                            "<a href=\"https://openrouter.ai/keys\" style=\"color:%1; "
-                           "text-decoration:underline;\">Get an OpenRouter API key ↗</a>")
+                           "text-decoration:underline;\">Get an OpenRouter API key ↗</a> · "
+                           "<a href=\"https://aistudio.google.com/api-keys\" style=\"color:%1; "
+                           "text-decoration:underline;\">Get a Gemini API key ↗</a>")
                 .arg(link_color));
     } else {
         provider_link_label_->setText(
-            QStringLiteral("Powers <b>Gemini Embedding 2</b>, AI Search &amp; DOI lookup fallback. "
+            QStringLiteral("Powers <b>embeddings</b>, AI Search &amp; DOI lookup fallback. "
                            "<a href=\"https://aistudio.google.com/api-keys\" style=\"color:%1; "
-                           "text-decoration:underline;\">Get a Gemini API key ↗</a>")
+                           "text-decoration:underline;\">Get a Gemini API key ↗</a> · "
+                           "<a href=\"https://openrouter.ai/keys\" style=\"color:%1; "
+                           "text-decoration:underline;\">Get an OpenRouter API key ↗</a>")
                 .arg(link_color));
     }
 }
@@ -1068,11 +1073,13 @@ void OnboardingDialog::update_optional_keys_note() {
     }
     const QString link_color = ThemeManager::instance().tokens().link.name();
     optional_keys_label_->setText(
-        QStringLiteral("Optional higher-quota keys in Settings: "
+        QStringLiteral("Optional keys in Settings: "
                        "<a href=\"https://openalex.org/settings/api\" style=\"color:%1; "
                        "text-decoration:underline;\">OpenAlex ↗</a> · "
                        "<a href=\"https://www.semanticscholar.org/product/api\" style=\"color:%1; "
-                       "text-decoration:underline;\">Semantic Scholar ↗</a>")
+                       "text-decoration:underline;\">Semantic Scholar ↗</a> · "
+                       "<a href=\"https://console.mathpix.com/\" style=\"color:%1; "
+                       "text-decoration:underline;\">Mathpix ↗</a>")
             .arg(link_color));
 }
 

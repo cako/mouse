@@ -34,9 +34,13 @@
 
 ## Gallery
 
-| Library | Topic Map | PDF Reader |
-| :---: | :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/library-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/library-light.png" /><img src="./docs/screenshots/library-dark.png" alt="Mouse Library View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/map-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/map-light.png" /><img src="./docs/screenshots/map-dark.png" alt="Mouse Topic Map View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/reader-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/reader-light.png" /><img src="./docs/screenshots/reader-dark.png" alt="Mouse PDF Reader View" width="100%" /></picture> |
+| Library | Topic Map |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/library-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/library-light.png" /><img src="./docs/screenshots/library-dark.png" alt="Mouse Library View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/map-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/map-light.png" /><img src="./docs/screenshots/map-dark.png" alt="Mouse Topic Map View" width="100%" /></picture> |
+
+| PDF Reader | Citation Family Tree |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/reader-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/reader-light.png" /><img src="./docs/screenshots/reader-dark.png" alt="Mouse PDF Reader View" width="100%" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/family-dark.png" /><source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/family-light.png" /><img src="./docs/screenshots/family-dark.png" alt="Mouse Citation Family Tree View" width="100%" /></picture> |
 
 ---
 
@@ -47,6 +51,7 @@
 - **Fast Import & Inbox**: Drag-and-drop files or folders into your library, or drop into `~/Mouseion/Inbox` to auto-move and rename as `{author} - {year} - {title}.pdf`. Editing metadata or applying lookups in `mouse-qt` automatically keeps managed filenames in sync.
 - **Built-in Reader**: Fast in-app PDF reader on Linux and Windows (Auto, Normal, Sepia, Dark; DjVu on Linux) with double-column reading mode (including scanned-PDF detection), interactive citation hover previews, triple-click sentence selection, `Alt+Left`/`Alt+Right` navigation history, and live auto-reload for standalone PDFs.
 - **Add by Identifier**: Add DOIs/ISBNs as metadata-only entries (attach PDFs later), or pull PDFs + `.tex` sources directly from arXiv.
+- **Citation Family Tree**: Trace ancestors and descendants around any paper in vertical or horizontal layout, spot cited works missing from your library, pull additional citing papers from OpenAlex, and optionally label connections with an AI model.
 - **One-Click Citations & Safe Cleanup**: Copy BibTeX, APA, or IEEE citations from any paper, and move flagged Inbox duplicates to OS Trash with **Clean Duplicates**.
 - **Opt-in AI & Embeddings**: Metadata enrichment (`auto_enrich`) is on by default; paid embeddings (`auto_embed`) stay off unless you enable them.
 
@@ -75,9 +80,9 @@ Download and run `mouse-<version>-windows-x86_64-setup.exe` from the [Releases](
 
 ### First-Time Setup
 
-Open `mouse-qt` and configure folders and optional API keys in **Settings → Preferences…** (`Ctrl+,`):
+Open `mouse-qt` to walk through the 7-step setup wizard (Library, Reader, Map, Family Tree, Folders, API Keys, Ready), or configure anytime in **Settings → Preferences…** (`Ctrl+,`):
 - **Library & Inbox**: Defaults to `~/Mouseion` and `~/Mouseion/Inbox`.
-- **API Keys (Optional)**: Stored in your OS keyring — add `OPENROUTER_API_KEY` or `GEMINI_API_KEY` for LLM fallback, AI search, and embeddings, and `OPENALEX_API_KEY` / `SEMANTIC_SCHOLAR_API_KEY` for higher metadata rate limits.
+- **API Keys (Optional)**: Stored in your OS keyring — add `OPENROUTER_API_KEY` or `GEMINI_API_KEY` for LLM fallback, AI search, and embeddings, plus optional `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, or Mathpix credentials for higher metadata rate limits and math OCR.
 
 ---
 
@@ -87,7 +92,7 @@ Open `mouse-qt` and configure folders and optional API keys in **Settings → Pr
 
 | Component | Description |
 | --- | --- |
-| **`mouse-qt`** | Desktop GUI built with Qt6: searchable library, built-in PDF/DjVu reader, interactive topic map, citation/reference explorer, unified Preferences dialog, and live Import Activity drawer. |
+| **`mouse-qt`** | Desktop GUI built with Qt6: searchable library, built-in PDF/DjVu reader, interactive topic map, citation family tree, reference explorer, unified Preferences dialog, and live Import Activity drawer. |
 | **`mouse`** | Command-line engine for importing files/folders, watching your Inbox, batch arXiv/CrossRef/OpenAlex/Semantic Scholar enrichment, reference extraction, LaTeX `.tex` fulltext retrieval, embeddings, and 2D projections. |
 | **`mouse-mcp`** | Stdio [Model Context Protocol](https://modelcontextprotocol.io) server so AI agents can search your library, read paper text, traverse citations, and add/update papers (`--read-only` disables write tools). |
 | **`mouse-core`** | Shared Rust library containing data models, SQLite + FTS5 storage, duplicate detection, cross-process rate-limited resolvers, embeddings, and projection logic. |

@@ -1773,7 +1773,7 @@ void test_onboarding_dialog(QApplication& app) {
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::MapTourStep);
-    MOUSE_CHECK(cap2->text().contains(QStringLiteral("Gemini Embedding 2")));
+    MOUSE_CHECK(cap2->text().contains(QStringLiteral("Semantic embeddings")));
 
     next_btn->click();
     QCoreApplication::processEvents();
@@ -1787,19 +1787,25 @@ void test_onboarding_dialog(QApplication& app) {
     lib_edit->setText(lib_path);
     inbox_edit->setText(inbox_path);
 
-    // Step 6: Optional AI Keys
+    // Step 6: Optional API Keys
     next_btn->click();
     QCoreApplication::processEvents();
     MOUSE_CHECK(dlg.current_step() == mouse::OnboardingDialog::KeysStep);
     auto* emb_note = dlg.findChild<QLabel*>(QStringLiteral("onboardingEmbeddingsNote"));
+    auto* sec_note = dlg.findChild<QLabel*>(QStringLiteral("onboardingKeySecurityNote"));
     MOUSE_CHECK(emb_note != nullptr);
     MOUSE_CHECK(emb_note->text().contains(QStringLiteral("Map empty?")));
-    MOUSE_CHECK(emb_note->text().contains(QStringLiteral("Gemini Embedding 2")));
+    MOUSE_CHECK(emb_note->text().contains(QStringLiteral("Gemini")));
+    MOUSE_CHECK(sec_note != nullptr && !sec_note->text().contains(QStringLiteral(".env")));
     MOUSE_CHECK(link_label->openExternalLinks());
     MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://aistudio.google.com/api-keys")));
+    MOUSE_CHECK(link_label->text().contains(QStringLiteral("https://openrouter.ai/keys")));
     MOUSE_CHECK(opt_label->text().contains(QStringLiteral("https://openalex.org/settings/api")));
     MOUSE_CHECK(
         opt_label->text().contains(QStringLiteral("https://www.semanticscholar.org/product/api")));
+    MOUSE_CHECK(opt_label->text().contains(QStringLiteral("https://console.mathpix.com/")));
+    auto* keys_pill = dlg.findChild<QPushButton*>(QStringLiteral("onboardingStepPill5"));
+    MOUSE_CHECK(keys_pill != nullptr && keys_pill->text() == QStringLiteral("API Keys"));
 
     provider_combo->setCurrentIndex(1);
     QCoreApplication::processEvents();
