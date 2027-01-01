@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.18] - 2027-01-01
+
+### Added
+- **Pure-Rust PDF metadata & Windows fallback (`mouse-core`)**: Switched `extract_pdf_embedded_info` to native `lopdf` first (reading `/Info` and XMP `/Metadata`) and `get_pdf_page_count` to `pdf_oxide`/`lopdf` first with `pdfinfo` fallback, added raw PDF `D:YYYY...` `CreationDate` parsing, and added a `pdf_oxide` fallback to `extract_pages_text` so DOI/metadata/header extraction works on Windows without Poppler.
+- **Selective page-level Mathpix OCR (`mouse-core`)**: Added `detect_math_pages`, `format_page_ranges`, `page_has_math_signals`, `splice_mathpix_pages`, and `MathpixClient::convert_pdf_pages` so Mathpix only processes pages containing equations (and skips prose-only papers).
+- **Family tree resolver lookup (`gui-qt`)**: Resolved outside papers via online resolvers on double-click in the family tree and kept the active column strictly centered across zoom levels.
+
+### Fixed
+- **Import activity & Windows console (`gui-qt`)**: Hid the Windows console window for background CLI calls, throttled import DB reloads, tracked enrich/embed/mathpix tasks independently, and prevented the import activity stats bar from stretching vertically.
+- **PDF layout fidelity (`mouse-core`)**: Restored `pdftotext` ahead of `pdf_oxide` in `extract_pages_text` when Poppler is available so multi-column title/year heuristics remain accurate.
+
 ## [0.1.17] - 2027-01-01
 
 ### Fixed
