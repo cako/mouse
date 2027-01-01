@@ -1,5 +1,6 @@
 #include "api_keys_dialog.hpp"
 #include "icons.hpp"
+#include "link_label_settings.hpp"
 #include "onboarding_dialog.hpp"
 #include "paper_details_widget.hpp"
 #include "paper_references_widget.hpp"
@@ -27,6 +28,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QStandardItemModel>
 #include <QStyleOptionViewItem>
 #include <QTableView>
 #include <QTabBar>
@@ -1527,6 +1529,43 @@ void test_topic_map_widget_smoke(QApplication& app) {
     MOUSE_CHECK(!activated_id.isEmpty());
 }
 
+void test_link_label_settings() {
+    const QString openrouter = QStringLiteral("openrouter");
+    const QString gemini = QStringLiteral("gemini");
+    QStringList keys{openrouter};
+    const auto has_key = [&keys](const QString& provider) { return keys.contains(provider); };
+
+    mouse::LinkLabelSettings none({}, has_key);
+    MOUSE_CHECK(!none.choice().complete());
+
+    const mouse::LinkLabelChoice saved{openrouter, QStringLiteral("maker/some-model")};
+    mouse::LinkLabelSettings settings(saved, has_key);
+    MOUSE_CHECK(settings.choice() == saved);
+    auto* provider = settings.findChild<QComboBox*>(QStringLiteral("linkLabelProvider"));
+    auto* model = settings.findChild<QComboBox*>(QStringLiteral("linkLabelModel"));
+    auto* note = settings.findChild<QLabel*>(QStringLiteral("linkLabelKeyNote"));
+    MOUSE_CHECK(provider != nullptr && model != nullptr && note != nullptr);
+
+    // Only a provider with a key can be chosen.
+    const auto* items = qobject_cast<QStandardItemModel*>(provider->model());
+    const int gemini_row = provider->findData(gemini);
+    MOUSE_CHECK(items->item(provider->findData(openrouter))->isEnabled());
+    MOUSE_CHECK(!items->item(gemini_row)->isEnabled());
+    MOUSE_CHECK(provider->itemText(gemini_row) == QStringLiteral("Gemini (needs an API key)"));
+    MOUSE_CHECK(note->text().contains(QStringLiteral("Gemini")) && !note->isHidden());
+    keys << gemini;
+    settings.refresh_keys();
+    MOUSE_CHECK(items->item(gemini_row)->isEnabled() && note->isHidden());
+
+    // A model belongs to its provider, and none is filled in for another one.
+    provider->setCurrentIndex(gemini_row);
+    MOUSE_CHECK(settings.choice() == (mouse::LinkLabelChoice{gemini, QString()}));
+    MOUSE_CHECK(model->count() > 0);
+    provider->setCurrentIndex(provider->findData(openrouter));
+    provider->setCurrentIndex(0);
+    MOUSE_CHECK(settings.choice() == mouse::LinkLabelChoice{});
+}
+
 /// The turns are shared with the mouse command, which keeps the last request's time in a file.
 void test_shared_rate_limit(QApplication& app) {
     using std::chrono::milliseconds;
@@ -1863,6 +1902,7 @@ int main(int argc, char* argv[]) {
     test_extract_year_historical_and_modern();
     test_topic_map_widget_smoke(app);
     test_shared_rate_limit(app);
+    test_link_label_settings();
     test_api_keys_dialog(app);
     test_onboarding_dialog(app);
 

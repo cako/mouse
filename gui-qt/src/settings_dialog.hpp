@@ -19,11 +19,21 @@ class QStackedWidget;
 namespace mouse {
 
 class ApiKeysDialog;
+class LinkLabelSettings;
+
+enum class SettingsPage {
+    Library,
+    Appearance,
+    Reading,
+    FamilyTree,
+    ApiKeys,
+};
 
 /// Unified Preferences dialog with a left sidebar (`QListWidget` + `QStackedWidget`):
 /// - Library & Inbox (`~/.mouse/config.json`)
 /// - Appearance (theme + UI zoom + reload theme files)
 /// - Reading (PDF open default + reading tone)
+/// - Family Tree (text model that labels connections)
 /// - API Keys (embedded directly)
 class SettingsDialog final : public QDialog {
     Q_OBJECT
@@ -40,6 +50,8 @@ public:
     [[nodiscard]] bool reset_to_factory_requested() const noexcept {
         return reset_to_factory_requested_;
     }
+    [[nodiscard]] LinkLabelChoice link_labels() const;
+    void show_page(SettingsPage page);
     void apply_ui_font(const QFont& base_font);
 
 signals:
@@ -59,6 +71,7 @@ private:
     QWidget* build_library_page();
     QWidget* build_appearance_page(const AppSettings& current_settings);
     QWidget* build_reading_page(const AppSettings& current_settings);
+    QWidget* build_family_tree_page(const AppSettings& current_settings);
     QWidget* build_api_keys_page();
     void load_library_config();
     bool save_library_config();
@@ -87,6 +100,7 @@ private:
     QLineEdit* isbn_resolver_edit_ = nullptr;
     QLineEdit* search_resolver_edit_ = nullptr;
     QCheckBox* resolve_non_pdf_check_ = nullptr;
+    LinkLabelSettings* link_label_settings_ = nullptr;
     ApiKeysDialog* api_keys_widget_ = nullptr;
     bool reset_to_factory_requested_ = false;
 };

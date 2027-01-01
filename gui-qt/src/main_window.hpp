@@ -7,6 +7,7 @@
 #include "search_completer_popup.hpp"
 #include "search_query.hpp"
 #include "settings.hpp"
+#include "settings_dialog.hpp"
 #include "update_checker.hpp"
 
 #include <QHash>
@@ -207,6 +208,8 @@ private:
     void filter_by_title(const QString& title);
     void open_api_keys_dialog();
     void open_settings_dialog();
+    void open_settings_page(SettingsPage page);
+    void set_link_labels(const LinkLabelChoice& choice);
     void update_chip_bar();
     void trigger_autocomplete(bool manual_trigger);
     void toggle_filter_popover();

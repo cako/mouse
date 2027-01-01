@@ -72,6 +72,8 @@ add_library(mouse_qt_core STATIC
     src/crossref.cpp
     src/database.hpp
     src/database.cpp
+    src/family_labeller.hpp
+    src/family_labeller.cpp
     src/family_lookup.hpp
     src/family_lookup.cpp
     src/family_tree.hpp
@@ -129,6 +131,8 @@ add_executable(mouse-qt
     src/doi_crossref_dialog.cpp
     src/family_tree_widget.hpp
     src/family_tree_widget.cpp
+    src/link_label_settings.hpp
+    src/link_label_settings.cpp
     src/import_activity_widget.hpp
     src/import_activity_widget.cpp
     src/main_window.hpp
@@ -273,6 +277,8 @@ add_executable(mouse_qt_ui_tests
     tests/ui_test.cpp
     src/api_keys_dialog.hpp
     src/api_keys_dialog.cpp
+    src/link_label_settings.hpp
+    src/link_label_settings.cpp
     src/onboarding_dialog.hpp
     src/onboarding_dialog.cpp
     src/paper_details_widget.hpp

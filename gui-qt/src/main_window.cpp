@@ -4673,6 +4673,13 @@ void MainWindow::open_family_tree(const QString& doc_id) {
 
     auto* tab = new FamilyTreeTab(db_path_, doc_id, workspace_tabs_);
     tab->apply_ui_font(font());
+    tab->set_label_choice(settings_.link_labels);
+    // Queued, because Settings is a modal dialog and the tab is still handling an event.
+    connect(tab, &FamilyTreeTab::label_settings_requested, this,
+            [this](bool needs_key) {
+                open_settings_page(needs_key ? SettingsPage::ApiKeys : SettingsPage::FamilyTree);
+            },
+            Qt::QueuedConnection);
     connect(tab, &FamilyTreeTab::paper_open_requested, this,
             [this](const QString& id) { open_paper_by_id_in_tab(id); });
     connect(tab, &FamilyTreeTab::paper_reveal_in_library_requested, this,
@@ -5641,6 +5648,20 @@ void MainWindow::set_pdf_auto_detect_columns(bool enabled) {
 }
 
 void MainWindow::open_settings_dialog() {
+    open_settings_page(SettingsPage::Library);
+}
+
+void MainWindow::set_link_labels(const LinkLabelChoice& choice) {
+    settings_.link_labels = choice;
+    for (int i = workspace_tabs_->pdf_tab_offset(); i < workspace_tabs_->count(); ++i) {
+        if (auto* tab = qobject_cast<FamilyTreeTab*>(workspace_tabs_->widget(i))) {
+            tab->set_label_choice(choice);
+        }
+    }
+    persist_settings();
+}
+
+void MainWindow::open_settings_page(SettingsPage page) {
     const QString prev_theme_id = settings_.theme_id;
     const int prev_zoom_level = settings_.zoom_level;
     const PdfOpenMode prev_pdf_open_mode = settings_.pdf_open_mode;
@@ -5652,6 +5673,7 @@ void MainWindow::open_settings_dialog() {
     const bool prev_resolve_non_pdf_on_double_click = settings_.resolve_non_pdf_on_double_click;
 
     SettingsDialog dialog(settings_, this);
+    dialog.show_page(page);
     dialog.apply_ui_font(font());
     connect(&dialog, &SettingsDialog::theme_id_selected, this, &MainWindow::set_theme_id);
     connect(&dialog, &SettingsDialog::reload_themes_requested, this, [this]() {
@@ -5691,6 +5713,7 @@ void MainWindow::open_settings_dialog() {
             set_doi_resolver(settings_.doi_resolver);
             set_isbn_resolver(settings_.isbn_resolver);
             set_search_resolver(settings_.search_resolver);
+            set_link_labels(settings_.link_labels);
             set_resolve_non_pdf_on_double_click(settings_.resolve_non_pdf_on_double_click);
             if (search_edit_ != nullptr) {
                 search_edit_->clear();
@@ -5729,6 +5752,7 @@ void MainWindow::open_settings_dialog() {
         set_doi_resolver(dialog.doi_resolver());
         set_isbn_resolver(dialog.isbn_resolver());
         set_search_resolver(dialog.search_resolver());
+        set_link_labels(dialog.link_labels());
         set_resolve_non_pdf_on_double_click(dialog.resolve_non_pdf_on_double_click());
         set_pdf_auto_detect_columns(dialog.pdf_auto_detect_columns());
         if (import_activity_ != nullptr) {

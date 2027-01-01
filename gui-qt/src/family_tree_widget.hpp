@@ -1,8 +1,12 @@
 #pragma once
 
+#include "family_labeller.hpp"
 #include "family_tree.hpp"
+#include "settings.hpp"
 
 #include <QFont>
+#include <QHash>
+#include <QPair>
 #include <QPainterPath>
 #include <QPointF>
 #include <QRectF>
@@ -12,12 +16,15 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 class QEvent;
 class QFrame;
 class QLabel;
+class QAction;
 class QMouseEvent;
 class QPaintEvent;
 class QPushButton;
@@ -71,6 +78,8 @@ public:
     void set_message(const QString& message);
     void set_selected_paper(const QString& id);
     void set_selected_link(const QString& earlier, const QString& later);
+    /// Marks the arrow whose label a model is writing now. Empty IDs mark none.
+    void set_writing(const QString& earlier, const QString& later);
     void apply_ui_font(const QFont& font);
 
     /// Card rectangle of a visible paper in widget coordinates (null if it is not on screen).
@@ -187,6 +196,8 @@ private:
     QString selected_paper_;
     QString selected_earlier_;
     QString selected_later_;
+    QString writing_earlier_;
+    QString writing_later_;
     int hovered_arrow_ = -1;
     bool pressed_ = false;
     bool panning_ = false;
@@ -215,6 +226,10 @@ public:
 
     [[nodiscard]] FamilyTreeCanvas* canvas() const noexcept { return canvas_; }
     [[nodiscard]] FamilyLookup* lookup() const noexcept { return lookup_; }
+    /// The model to ask when the user wants connections labelled.
+    void set_label_choice(const LinkLabelChoice& choice);
+    /// Replaces the mouse command, both for finding text to label from and for labelling.
+    void set_label_command_for_test(const QString& program, const QStringList& arguments);
     [[nodiscard]] bool is_loaded() const noexcept { return graph_ != nullptr; }
 
 signals:
@@ -222,8 +237,22 @@ signals:
     void paper_reveal_in_library_requested(const QString& doc_id);
     void web_page_requested(const QUrl& url);
     void title_changed(const QString& title);
+    /// Labelling needs a model to be chosen first, or an API key for the chosen one.
+    void label_settings_requested(bool needs_key);
 
 private:
+    using LinkId = QPair<QString, QString>;  ///< The earlier and the later paper.
+
+    /// Labelling in progress. Answers come in the order of `links`.
+    struct LabelJob {
+        std::vector<LinkId> links;
+        LinkLabelChoice choice;
+        std::size_t done = 0;
+        int labelled = 0;
+        int unclear = 0;
+        int unusable = 0;
+        int without_text = 0;
+    };
     struct State {
         QString root;
         FamilyShow show = FamilyShow::Both;
@@ -253,6 +282,23 @@ private:
     void show_abstract(const QString& text);
     void read_stored_abstract(const FamilyPaper& paper);
     void show_link_panel();
+    void setup_labelling(QFrame* toolbar);
+    /// Reads the abstracts the papers still need and then calls `then` with the links.
+    void prepare_links(const std::vector<LinkId>& links,
+                       std::function<void(const std::vector<FamilyLinkEnds>&)> then);
+    void find_links_with_text();
+    void start_labelling(std::vector<LinkId> links);
+    void stop_labelling(const QString& message);
+    void take_answer(const FamilyLabelAnswer& answer);
+    void mark_writing();
+    void delete_label(const LinkId& id);
+    /// Swaps in a copy of the graph changed by `change`; the canvas shares the old one.
+    void change_graph(const std::function<void(FamilyGraph&)>& change);
+    void refresh_label_button();
+    [[nodiscard]] bool has_hand_label(const LinkId& id) const;
+    [[nodiscard]] std::vector<LinkId> links_to_label() const;
+    [[nodiscard]] std::vector<LinkId> links_to_relabel() const;
+    [[nodiscard]] QString label_result_text(const LabelJob& job) const;
     void search_online();
     [[nodiscard]] FamilyTreeCanvas::Search search_state() const;
     void set_search_error(const QString& message);
@@ -279,10 +325,25 @@ private:
     QThreadPool* worker_pool_ = nullptr;
     FamilyLookup* lookup_ = nullptr;
 
+    FamilyLabeller* text_finder_ = nullptr;
+    FamilyLabeller* labeller_ = nullptr;
+    LinkLabelChoice label_choice_;
+    std::vector<LinkId> shown_links_;  ///< The arrows on screen that carry labels.
+    QHash<LinkId, bool> has_text_;     ///< Whether there is text to label a link from.
+    std::vector<LinkId> finding_;      ///< Links `text_finder_` is looking at.
+    QString find_error_;
+    std::optional<LabelJob> job_;
+    std::uint64_t job_id_ = 0;
+    std::uint64_t labels_version_ = 0;  ///< Counts saved changes, to notice an outdated reload.
+    QString label_note_;
+
     QToolButton* back_btn_ = nullptr;
     QToolButton* both_btn_ = nullptr;
     QToolButton* ancestors_btn_ = nullptr;
     QToolButton* descendants_btn_ = nullptr;
+    QToolButton* label_btn_ = nullptr;
+    QToolButton* label_menu_btn_ = nullptr;
+    QAction* relabel_action_ = nullptr;
     QLabel* status_label_ = nullptr;
     QSplitter* splitter_ = nullptr;
     QScrollArea* scroll_ = nullptr;
@@ -298,6 +359,8 @@ private:
     QPushButton* open_btn_ = nullptr;
     QPushButton* reveal_btn_ = nullptr;
     QPushButton* web_btn_ = nullptr;
+    QPushButton* label_link_btn_ = nullptr;
+    QPushButton* delete_label_btn_ = nullptr;
     QLabel* legend_ = nullptr;
 };
 

@@ -41,7 +41,7 @@ struct FamilyPaper {
 };
 
 /// Link from an earlier paper to a later one. An empty `label` means "not labelled yet":
-/// labels only ever come from the labels file, never from code.
+/// labels come from the labels file or from a text model the user asked, never from code.
 struct FamilyLink {
     QString earlier;
     QString later;
@@ -53,6 +53,25 @@ struct FamilyLink {
     bool passing_mention = false;
     bool abstract_only = false;
     bool from_index = false;
+
+    /// The text model asked about this link. Empty if the label was written by hand.
+    QString model;
+    QString provider;
+    QString answered_at;
+    bool no_clear_connection = false;  ///< The model found nothing worth a label.
+};
+
+/// A text model's answer about one link. Empty `words` mean it found no clear connection.
+struct FamilyModelLabel {
+    QString earlier;
+    QString later;
+    QString words;
+    QString sentence;
+    bool from_text = false;      ///< The sentence is from the later paper's text, not an abstract.
+    bool abstract_only = false;  ///< The model saw nothing but abstracts.
+    QString provider;
+    QString model;
+    QString answered_at;
 };
 
 /// Saved result of asking OpenAlex which papers cite one paper. mouse.db only knows the references
@@ -82,6 +101,13 @@ public:
     /// Merges a saved lookup.
     void add_outside(const FamilyOutsideRecord& record);
 
+    /// Writes a model's answer on its link. Hand-written labels always win, and finding no clear
+    /// connection does not remove an earlier label.
+    void set_model_label(const FamilyModelLabel& label);
+    void clear_model_label(const QString& earlier, const QString& later);
+
+    /// The present ID of a paper saved as `id`, which changes when a paper enters the library.
+    [[nodiscard]] QString find_saved(const QString& id) const;
     /// The paper with this title, or an empty string.
     [[nodiscard]] QString find_by_title(const QString& title) const;
 
@@ -202,11 +228,23 @@ private:
 [[nodiscard]] std::expected<void, QString> parse_family_labels(const QByteArray& json,
                                                                FamilyGraph& graph);
 
+/// Answers of text models, kept apart from the hand-written labels. A missing file is no error.
+[[nodiscard]] std::expected<void, QString> load_family_model_labels(
+    const std::filesystem::path& db_path, FamilyGraph& graph);
+/// Replaces the saved answer for the same link. Never overwrites a file it cannot read.
+[[nodiscard]] std::expected<void, QString> save_family_model_label(
+    const std::filesystem::path& db_path, const FamilyGraph& graph, const FamilyModelLabel& label);
+[[nodiscard]] std::expected<void, QString> remove_family_model_label(
+    const std::filesystem::path& db_path, const FamilyGraph& graph, const QString& earlier,
+    const QString& later);
+
 [[nodiscard]] QByteArray family_outside_to_json(const FamilyOutsideRecord& record);
 [[nodiscard]] std::optional<FamilyOutsideRecord> family_outside_from_json(const QByteArray& json);
 
 /// `family_tree_labels.json` beside the database.
 [[nodiscard]] std::filesystem::path family_labels_path(const std::filesystem::path& db_path);
+/// `family_tree_model_labels.json` beside the database.
+[[nodiscard]] std::filesystem::path family_model_labels_path(const std::filesystem::path& db_path);
 /// `cache/family_tree/` beside the database.
 [[nodiscard]] std::filesystem::path family_outside_dir(const std::filesystem::path& db_path);
 [[nodiscard]] bool save_family_outside(const std::filesystem::path& db_path,

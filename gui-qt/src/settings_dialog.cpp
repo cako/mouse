@@ -1,6 +1,8 @@
 #include "settings_dialog.hpp"
 
 #include "api_keys_dialog.hpp"
+#include "link_label_settings.hpp"
+#include "secret_store.hpp"
 #include "theme.hpp"
 
 #include <QCheckBox>
@@ -106,6 +108,7 @@ void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     sidebar_->addItem(QStringLiteral("Library & Inbox"));
     sidebar_->addItem(QStringLiteral("Appearance"));
     sidebar_->addItem(QStringLiteral("Reading"));
+    sidebar_->addItem(QStringLiteral("Family Tree"));
     sidebar_->addItem(QStringLiteral("API Keys"));
     sidebar_->setCurrentRow(0);
 
@@ -113,9 +116,15 @@ void SettingsDialog::setup_ui(const AppSettings& current_settings) {
     pages_->addWidget(build_library_page());
     pages_->addWidget(build_appearance_page(current_settings));
     pages_->addWidget(build_reading_page(current_settings));
+    pages_->addWidget(build_family_tree_page(current_settings));
     pages_->addWidget(build_api_keys_page());
 
-    connect(sidebar_, &QListWidget::currentRowChanged, pages_, &QStackedWidget::setCurrentIndex);
+    connect(sidebar_, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (row == static_cast<int>(SettingsPage::FamilyTree)) {
+            link_label_settings_->refresh_keys();  // A key may have just been added.
+        }
+        pages_->setCurrentIndex(row);
+    });
 
     body->addWidget(sidebar_);
     body->addWidget(pages_, 1);
@@ -449,6 +458,41 @@ QWidget* SettingsDialog::build_reading_page(const AppSettings& current_settings)
     vbox->addLayout(form);
     vbox->addStretch(1);
     return page;
+}
+
+QWidget* SettingsDialog::build_family_tree_page(const AppSettings& current_settings) {
+    auto* page = new QWidget(this);
+    auto* vbox = new QVBoxLayout(page);
+    vbox->setContentsMargins(0, 0, 0, 0);
+    vbox->setSpacing(12);
+
+    auto* title = new QLabel(QStringLiteral("Label Connections"), page);
+    page_titles_.push_back(title);
+    QFont tf = title->font();
+    tf.setPointSizeF(tf.pointSizeF() + 2.0);
+    tf.setBold(true);
+    title->setFont(tf);
+    vbox->addWidget(title);
+
+    const auto has_key = [](const QString& provider) {
+        const ApiService service = provider == QLatin1String(LinkLabelChoice::kGemini)
+                                       ? ApiService::Gemini
+                                       : ApiService::OpenRouter;
+        return !SecretStore::resolve_api_keys(service).empty();
+    };
+    link_label_settings_ = new LinkLabelSettings(current_settings.link_labels, has_key, page);
+    connect(link_label_settings_, &LinkLabelSettings::api_keys_requested, this,
+            [this]() { show_page(SettingsPage::ApiKeys); });
+    vbox->addWidget(link_label_settings_, 1);
+    return page;
+}
+
+LinkLabelChoice SettingsDialog::link_labels() const {
+    return link_label_settings_->choice();
+}
+
+void SettingsDialog::show_page(SettingsPage page) {
+    sidebar_->setCurrentRow(static_cast<int>(page));
 }
 
 QWidget* SettingsDialog::build_api_keys_page() {

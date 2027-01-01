@@ -9,6 +9,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -268,6 +269,53 @@ void FamilyGraph::add_outside(const FamilyOutsideRecord& record) {
         link.from_index = true;
         add_link(std::move(link));
     }
+}
+
+void FamilyGraph::set_model_label(const FamilyModelLabel& label) {
+    const auto it = links_.find(qMakePair(label.earlier, label.later));
+    if (it == links_.end()) {
+        return;
+    }
+    FamilyLink& link = it.value();
+    const bool written_by_hand = !link.label.isEmpty() && link.model.isEmpty();
+    if (written_by_hand || (label.words.isEmpty() && !link.label.isEmpty())) {
+        return;
+    }
+    link.label = label.words;
+    link.passage = label.sentence;
+    link.passage_from = label.from_text ? label.later : QString();
+    link.abstract_only = label.abstract_only;
+    link.provider = label.provider;
+    link.model = label.model;
+    link.answered_at = label.answered_at;
+    link.no_clear_connection = label.words.isEmpty();
+}
+
+void FamilyGraph::clear_model_label(const QString& earlier, const QString& later) {
+    const auto it = links_.find(qMakePair(earlier, later));
+    if (it == links_.end() || it->model.isEmpty()) {
+        return;
+    }
+    FamilyLink& link = it.value();
+    for (QString* field : {&link.label, &link.passage, &link.passage_from, &link.provider,
+                           &link.model, &link.answered_at}) {
+        field->clear();
+    }
+    link.abstract_only = false;
+    link.no_clear_connection = false;
+}
+
+QString FamilyGraph::find_saved(const QString& id) const {
+    if (papers_.contains(id)) {
+        return id;
+    }
+    if (id.startsWith(QStringLiteral("doi:"))) {
+        return by_doi_.value(id.mid(4));
+    }
+    if (id.startsWith(QStringLiteral("title:"))) {
+        return by_title_.value(id.section(QLatin1Char(':'), 1, 1)).value(0);
+    }
+    return {};
 }
 
 QString FamilyGraph::find_by_title(const QString& title) const {
@@ -602,6 +650,9 @@ bool family_label_from_abstract(const FamilyGraph& graph, const FamilyLink& link
         const FamilyPaper* p = graph.paper(id);
         return p != nullptr && !p->in_library;
     };
+    if (!link.model.isEmpty()) {
+        return !link.label.isEmpty() && link.abstract_only;
+    }
     return !link.label.isEmpty() &&
            (link.abstract_only || outside(link.earlier) || outside(link.later));
 }
@@ -657,6 +708,128 @@ std::expected<void, QString> load_family_labels(const std::filesystem::path& pat
     return parse_family_labels(file.readAll(), graph);
 }
 
+namespace {
+
+[[nodiscard]] std::expected<QJsonArray, QString> read_model_labels(const QString& path) {
+    QFile file(path);
+    if (!file.exists()) {
+        return QJsonArray();
+    }
+    const QString trouble = QStringLiteral("Could not read the labels written by a model: %1");
+    if (!file.open(QIODevice::ReadOnly)) {
+        return std::unexpected(trouble.arg(file.errorString()));
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &err);
+    const QJsonValue links = doc.object().value(QStringLiteral("links"));
+    if (!links.isArray()) {
+        return std::unexpected(trouble.arg(err.error != QJsonParseError::NoError
+                                               ? err.errorString()
+                                               : QStringLiteral("it has no list of links")));
+    }
+    return links.toArray();
+}
+
+/// Rewrites the file without the answer for one link, adding `replacement` if it is not empty.
+[[nodiscard]] std::expected<void, QString> replace_model_label(const std::filesystem::path& db_path,
+                                                               const FamilyGraph& graph,
+                                                               const QString& earlier,
+                                                               const QString& later,
+                                                               const QJsonObject& replacement) {
+    constexpr int kLockWaitMs = 1000;
+    const QString path = qpath(family_model_labels_path(db_path));
+    // A second Mouse window may be writing labels too.
+    QLockFile lock(path + QStringLiteral(".lock"));
+    if (!lock.tryLock(kLockWaitMs)) {
+        return std::unexpected(QStringLiteral("Could not save the label: the file is in use."));
+    }
+    auto links = read_model_labels(path);
+    if (!links) {
+        return std::unexpected(links.error());
+    }
+    QJsonArray kept;
+    for (const QJsonValue& value : std::as_const(*links)) {
+        const QJsonObject o = value.toObject();
+        if (graph.find_saved(o.value(QStringLiteral("earlier")).toString()) != earlier ||
+            graph.find_saved(o.value(QStringLiteral("later")).toString()) != later) {
+            kept.append(value);
+        }
+    }
+    if (!replacement.isEmpty()) {
+        kept.append(replacement);
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return std::unexpected(QStringLiteral("Could not save the label: %1").arg(file.errorString()));
+    }
+    file.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), 1},
+                                         {QStringLiteral("links"), kept}})
+                   .toJson());
+    if (!file.commit()) {
+        return std::unexpected(QStringLiteral("Could not save the label: %1").arg(file.errorString()));
+    }
+    return {};
+}
+
+}  // namespace
+
+std::expected<void, QString> load_family_model_labels(const std::filesystem::path& db_path,
+                                                      FamilyGraph& graph) {
+    const auto links = read_model_labels(qpath(family_model_labels_path(db_path)));
+    if (!links) {
+        return std::unexpected(links.error());
+    }
+    for (const QJsonValue& value : *links) {
+        const QJsonObject o = value.toObject();
+        const auto text = [&o](const char* key) {
+            return o.value(QLatin1String(key)).toString().simplified();
+        };
+        FamilyModelLabel label;
+        label.earlier = graph.find_saved(text("earlier"));
+        label.later = graph.find_saved(text("later"));
+        label.words = text("words");
+        label.sentence = text("sentence");
+        label.from_text = text("source") == QLatin1String("text");
+        label.abstract_only = o.value(QStringLiteral("abstract_only")).toBool();
+        label.provider = text("provider");
+        label.model = text("model");
+        label.answered_at = text("answered_at");
+        if (!label.model.isEmpty()) {
+            graph.set_model_label(label);
+        }
+    }
+    return {};
+}
+
+std::expected<void, QString> save_family_model_label(const std::filesystem::path& db_path,
+                                                     const FamilyGraph& graph,
+                                                     const FamilyModelLabel& label) {
+    QJsonObject o{
+        {QStringLiteral("earlier"), label.earlier},
+        {QStringLiteral("later"), label.later},
+        {QStringLiteral("provider"), label.provider},
+        {QStringLiteral("model"), label.model},
+        {QStringLiteral("answered_at"), label.answered_at},
+        {QStringLiteral("abstract_only"), label.abstract_only},
+    };
+    if (label.words.isEmpty()) {
+        o.insert(QStringLiteral("no_clear_connection"), true);
+    } else {
+        o.insert(QStringLiteral("words"), label.words);
+        o.insert(QStringLiteral("sentence"), label.sentence);
+        o.insert(QStringLiteral("source"), label.from_text ? QStringLiteral("text")
+                                                            : QStringLiteral("abstract"));
+    }
+    return replace_model_label(db_path, graph, label.earlier, label.later, o);
+}
+
+std::expected<void, QString> remove_family_model_label(const std::filesystem::path& db_path,
+                                                       const FamilyGraph& graph,
+                                                       const QString& earlier,
+                                                       const QString& later) {
+    return replace_model_label(db_path, graph, earlier, later, {});
+}
+
 QByteArray family_outside_to_json(const FamilyOutsideRecord& record) {
     QJsonArray papers;
     for (const FamilyPaper& p : record.papers) {
@@ -686,6 +859,10 @@ std::optional<FamilyOutsideRecord> family_outside_from_json(const QByteArray& js
 
 std::filesystem::path family_labels_path(const std::filesystem::path& db_path) {
     return db_path.parent_path() / "family_tree_labels.json";
+}
+
+std::filesystem::path family_model_labels_path(const std::filesystem::path& db_path) {
+    return db_path.parent_path() / "family_tree_model_labels.json";
 }
 
 std::filesystem::path family_outside_dir(const std::filesystem::path& db_path) {

@@ -61,6 +61,8 @@ void test_round_trip_and_clamping() {
     s.theme_id = QStringLiteral("warm_dark");
     s.doi_resolver = QStringLiteral("doi.org");
     s.resolve_non_pdf_on_double_click = false;
+    assert(!s.link_labels.complete());  // Mouse picks no model by itself.
+    s.link_labels = {QStringLiteral("openrouter"), QStringLiteral("maker/some-model")};
     s.pdf_open_mode = mouse::PdfOpenMode::External;
     s.pdf_color_mode = mouse::PdfColorMode::Sepia;
     s.pdf_outline_visible = true;
@@ -100,6 +102,7 @@ void test_round_trip_and_clamping() {
     assert(loaded.theme_id == QStringLiteral("warm_dark"));
     assert(loaded.doi_resolver == QStringLiteral("https://doi.org/"));
     assert(!loaded.resolve_non_pdf_on_double_click);
+    assert(loaded.link_labels == s.link_labels);
     assert(loaded.pdf_open_mode == mouse::PdfOpenMode::External);
     assert(loaded.pdf_color_mode == mouse::PdfColorMode::Sepia);
     assert(loaded.pdf_outline_visible);

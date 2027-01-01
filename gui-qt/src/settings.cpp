@@ -251,6 +251,11 @@ QString resolve_doi_url(const QString& doi,
     return tmpl + trimmed;
 }
 
+QString link_label_provider_name(const QString& provider) {
+    return provider == QLatin1String(LinkLabelChoice::kGemini) ? QStringLiteral("Gemini")
+                                                              : QStringLiteral("OpenRouter");
+}
+
 QString normalize_isbn_resolver(const QString& raw) {
     return normalize_resolver_url(raw, AppSettings::kDefaultIsbnResolver);
 }
@@ -320,6 +325,13 @@ AppSettings load_settings(const std::filesystem::path& path) {
     if (obj.value(QStringLiteral("search_resolver")).isString()) {
         settings.search_resolver =
             normalize_search_resolver(obj.value(QStringLiteral("search_resolver")).toString());
+    }
+    const QString label_provider = obj.value(QStringLiteral("link_label_provider")).toString();
+    if (label_provider == QLatin1String(LinkLabelChoice::kOpenRouter) ||
+        label_provider == QLatin1String(LinkLabelChoice::kGemini)) {
+        settings.link_labels.provider = label_provider;
+        settings.link_labels.model =
+            obj.value(QStringLiteral("link_label_model")).toString().trimmed();
     }
     if (obj.value(QStringLiteral("resolve_non_pdf_on_double_click")).isBool()) {
         settings.resolve_non_pdf_on_double_click =
@@ -598,6 +610,8 @@ bool save_settings(const std::filesystem::path& path, const AppSettings& setting
     obj.insert(QStringLiteral("isbn_resolver"), normalize_isbn_resolver(settings.isbn_resolver));
     obj.insert(QStringLiteral("search_resolver"),
                normalize_search_resolver(settings.search_resolver));
+    obj.insert(QStringLiteral("link_label_provider"), settings.link_labels.provider);
+    obj.insert(QStringLiteral("link_label_model"), settings.link_labels.model);
     obj.insert(QStringLiteral("resolve_non_pdf_on_double_click"),
                settings.resolve_non_pdf_on_double_click);
     obj.insert(QStringLiteral("pdf_open_mode"), pdf_open_mode_to_string(settings.pdf_open_mode));

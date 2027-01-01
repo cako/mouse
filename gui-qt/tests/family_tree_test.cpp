@@ -11,11 +11,18 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QDate>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QAction>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QTemporaryDir>
+#include <QToolButton>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -539,6 +546,79 @@ void test_lookup() {
     MOUSE_CHECK(!lookup.is_running() && !got && error.isEmpty());
 }
 
+/// Stands in for `mouse label-links`. Every link has text to read, except one title. Labels come
+/// from the lines of `answers`; "wait" never answers, and links beyond the last line get "fine".
+int fake_labels(const QStringList& arguments) {
+    const QDir dir(arguments.at(2));
+    const QStringList rest = arguments.mid(3);
+    QFile in;
+    if (!in.open(stdin, QIODevice::ReadOnly)) {
+        return 3;
+    }
+    const QByteArray input = in.readAll();
+    const bool check = rest.contains(QStringLiteral("--check"));
+    if (!check) {
+        QFile log(dir.filePath(QStringLiteral("log")));
+        QFile sent(dir.filePath(QStringLiteral("sent")));
+        if (!log.open(QIODevice::WriteOnly | QIODevice::Append) ||
+            !sent.open(QIODevice::WriteOnly)) {
+            return 3;
+        }
+        log.write(rest.join(QLatin1Char('|')).toUtf8() + '\n');
+        sent.write(input);
+    }
+    QFile file(dir.filePath(QStringLiteral("answers")));
+    const QList<QByteArray> answers =
+        file.open(QIODevice::ReadOnly) ? file.readAll().split('\n') : QList<QByteArray>();
+    const QJsonArray links =
+        QJsonDocument::fromJson(input).object().value(QStringLiteral("links")).toArray();
+    for (qsizetype i = 0; i < links.size(); ++i) {
+        const QString title = links.at(i)[QStringLiteral("earlier")][QStringLiteral("title")].toString();
+        QByteArray text = answers.value(i);
+        if (check) {
+            text = title.startsWith(QStringLiteral("Shortest")) ? R"({"status":"no_text"})"
+                                                                : R"({"status":"ready"})";
+        } else if (text.isEmpty()) {
+            text = R"({"status":"labelled","words":"fine","sentence":"Yes.","source":"text"})";
+        }
+        if (text == "wait") {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+        }
+        QJsonObject line = QJsonDocument::fromJson(text).object();
+        const bool error = line.contains(QStringLiteral("error"));
+        line.insert(QStringLiteral("index"), i);
+        line.insert(QStringLiteral("provider"), QStringLiteral("OpenRouter"));
+        line.insert(QStringLiteral("model"),
+                    rest.filter(QStringLiteral("--model=")).value(0).mid(8));
+        std::cout << QJsonDocument(line).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+        if (error) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+class FakeLabels {
+public:
+    explicit FakeLabels(mouse::FamilyTreeTab& tab) { serve(tab); }
+    void serve(mouse::FamilyTreeTab& tab) const {
+        tab.set_label_command_for_test(QCoreApplication::applicationFilePath(),
+                                       {QStringLiteral("--fake-labels"), dir_.path()});
+    }
+    void answer_with(const QByteArray& lines) const {
+        QFile file(dir_.filePath(QStringLiteral("answers")));
+        MOUSE_CHECK(file.open(QIODevice::WriteOnly));
+        file.write(lines);
+    }
+    [[nodiscard]] QString read(const char* name) const {
+        QFile file(dir_.filePath(QString::fromLatin1(name)));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+    }
+
+private:
+    QTemporaryDir dir_;
+};
+
 void create_library(const std::filesystem::path& path) {
     sqlite3* raw = nullptr;
     MOUSE_CHECK(sqlite3_open(path.string().c_str(), &raw) == SQLITE_OK);
@@ -597,6 +677,7 @@ void test_tab() {
     const QString g1 = QStringLiteral("g1");
     const QString vidale = QStringLiteral("doi:10.1000/fd");
     mouse::FamilyTreeTab tab(db_path, root);
+    const FakeLabels tab_labels(tab);
     tab.resize(1200, 700);
     tab.show();
     wait_until([&]() { return tab.is_loaded(); });
@@ -675,6 +756,7 @@ void test_tab_empty_sides() {
         std::filesystem::path(dir.path().toStdU16String()) / "mouse.db";
     create_library(db_path);
     mouse::FamilyTreeTab tab(db_path, QStringLiteral("g1"));
+    const FakeLabels tab_labels(tab);
     tab.show();
     wait_until([&]() { return tab.is_loaded(); });
     mouse::FamilyTreeCanvas* canvas = tab.canvas();
@@ -715,6 +797,7 @@ void test_tab_search() {
         wait_until([&]() { return tab.is_loaded(); });
     };
     mouse::FamilyTreeTab tab(db_path, root);
+    const FakeLabels tab_labels(tab);
     const FakeCommand command(*tab.lookup());
     open_tab(tab);
     mouse::FamilyTreeCanvas* canvas = tab.canvas();
@@ -756,10 +839,184 @@ void test_tab_search() {
 
     // Opening the paper again shows it without a new search.
     mouse::FamilyTreeTab again(db_path, root);
+    const FakeLabels again_labels(again);
     const FakeCommand unused(*again.lookup());
     open_tab(again);
     MOUSE_CHECK(again.canvas()->search_text() == QStringLiteral("Search again"));
     MOUSE_CHECK(unused.calls().isEmpty());
+}
+
+void test_model_labels() {
+    FamilyGraph g;
+    add_paper(g, "a", 1990);
+    add_paper(g, "b", 1995);
+    add_paper(g, "c", 1996);
+    cite(g, "a", "b", "by hand");
+    cite(g, "a", "c");
+    const QString a = QStringLiteral("a");
+    const QString b = QStringLiteral("b");
+    const QString c = QStringLiteral("c");
+    mouse::FamilyModelLabel label;
+    label.earlier = a;
+    label.later = b;
+    label.words = QStringLiteral("by model");
+    label.model = QStringLiteral("m");
+    g.set_model_label(label);
+    MOUSE_CHECK(g.link(a, b)->label == QStringLiteral("by hand") && g.link(a, b)->model.isEmpty());
+    g.clear_model_label(a, b);
+    MOUSE_CHECK(g.link(a, b)->label == QStringLiteral("by hand"));
+
+    label.later = c;
+    g.set_model_label(label);
+    MOUSE_CHECK(g.link(a, c)->label == QStringLiteral("by model"));
+    label.words.clear();
+    g.set_model_label(label);  // Finding nothing does not remove an older label.
+    MOUSE_CHECK(g.link(a, c)->label == QStringLiteral("by model"));
+    g.clear_model_label(a, c);
+    g.set_model_label(label);
+    MOUSE_CHECK(g.link(a, c)->label.isEmpty() && g.link(a, c)->no_clear_connection);
+
+    // A label stays with its paper when the paper enters the library.
+    mouse::FamilyPaper bought = outside_paper("Never seen before in this library", 2001, "10.1/x");
+    bought.id = QStringLiteral("new");
+    bought.in_library = true;
+    g.add_paper(bought);
+    MOUSE_CHECK(g.find_saved(QStringLiteral("doi:10.1/x")) == bought.id);
+    MOUSE_CHECK(g.find_saved(QStringLiteral("title:%1:2001").arg(
+                    mouse::family_title_key(bought.title))) == bought.id);
+    MOUSE_CHECK(g.find_saved(QStringLiteral("gone")).isEmpty());
+}
+
+void test_tab_labels() {
+    const QTemporaryDir dir;
+    const std::filesystem::path db_path =
+        std::filesystem::path(dir.path().toStdU16String()) / "mouse.db";
+    create_library(db_path);
+    QFile by_hand(dir.filePath(QStringLiteral("family_tree_labels.json")));
+    MOUSE_CHECK(by_hand.open(QIODevice::WriteOnly));
+    by_hand.write(R"({"links":[{"earlier":"root","later":"k1","words":"by hand"}]})");
+    by_hand.close();
+    const QString root = QStringLiteral("root");
+    const QString k1 = QStringLiteral("k1");
+    const QString vidale = QStringLiteral("doi:10.1000/fd");
+
+    mouse::FamilyTreeTab tab(db_path, root);
+    const FakeLabels command(tab);
+    std::optional<bool> settings_asked;
+    QObject::connect(&tab, &mouse::FamilyTreeTab::label_settings_requested,
+                     [&](bool needs_key) { settings_asked = needs_key; });
+    tab.resize(1200, 700);
+    tab.show();
+    auto* button = tab.findChild<QToolButton*>(QStringLiteral("familyLabelButton"));
+    auto* menu = tab.findChild<QToolButton*>(QStringLiteral("familyLabelMenu"));
+    auto* link_button = tab.findChild<QAbstractButton*>(QStringLiteral("familyLabelLink"));
+    const auto shows = [&](const char* text) { return button->text() == QLatin1String(text); };
+    const auto status = [&]() {
+        return tab.findChild<QLabel*>(QStringLiteral("topicMapStatus"))->text();
+    };
+    const auto panel = [&](const char* name) {
+        return tab.findChild<QLabel*>(QString::fromLatin1(name))->text();
+    };
+    const auto labels_on_screen = [&](const QString& text) {
+        int count = 0;
+        for (const char* child : {"k1", "k2", "k3", "k4", "k5"}) {
+            count += tab.canvas()->arrow_text(root, QString::fromLatin1(child)) == text ? 1 : 0;
+        }
+        return count + (tab.canvas()->arrow_text(vidale, root) == text ? 1 : 0);
+    };
+
+    // Opening a tree only looks for text. The hand-labelled link and the one without text
+    // do not count.
+    wait_until([&]() { return shows("Label 4 connections"); });
+    MOUSE_CHECK(button->isEnabled() && command.read("log").isEmpty());
+    button->click();
+    MOUSE_CHECK(settings_asked == false && command.read("log").isEmpty());
+    tab.set_label_choice({QStringLiteral("openrouter"), QStringLiteral("model-a")});
+    MOUSE_CHECK(button->toolTip().contains(QStringLiteral("model-a through OpenRouter")));
+    MOUSE_CHECK(button->toolTip().contains(QStringLiteral("abstracts of these papers are sent")));
+
+    // Labels appear as they arrive, and stopping keeps them.
+    command.answer_with(R"({"status":"labelled","words":"first","sentence":"S.","source":"text"}
+{"status":"no_clear_connection"}
+wait)");
+    button->click();
+    MOUSE_CHECK(shows("Stop (1 of 4)") && labels_on_screen(QStringLiteral("writing...")) == 1);
+    wait_until([&]() { return shows("Stop (3 of 4)"); });
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("first")) == 1);
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("writing...")) == 1);
+    button->click();
+    MOUSE_CHECK(shows("Label 2 connections"));
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("writing...")) == 0);
+    MOUSE_CHECK(status() == QStringLiteral("1 labelled, 1 with no clear connection"));
+    MOUSE_CHECK(command.read("log").startsWith(
+        QStringLiteral("--provider=openrouter|label-links|--model=model-a|--db|")));
+    MOUSE_CHECK(command.read("sent").contains(QStringLiteral("first arriving waves")));
+
+    // They are saved, and another tab reads them without asking again.
+    command.answer_with("");
+    {
+        mouse::FamilyTreeTab again(db_path, root);
+        command.serve(again);
+        const auto* other = again.findChild<QToolButton*>(QStringLiteral("familyLabelButton"));
+        wait_until([&]() { return other->text() == QStringLiteral("Label 2 connections"); });
+    }
+    button->click();
+    wait_until([&]() { return shows("No text to label from"); });
+    MOUSE_CHECK(!button->isEnabled() && status() == QStringLiteral("2 labelled"));
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("fine")) == 2 && menu->isHidden());
+
+    // After a change of model, an old label stays until a new one has come.
+    tab.set_label_choice({QStringLiteral("openrouter"), QStringLiteral("model-b")});
+    QAction* relabel = menu->menu()->actions().front();
+    MOUSE_CHECK(!menu->isHidden());
+    MOUSE_CHECK(relabel->text() == QStringLiteral("Relabel 4 with model-b"));
+    command.answer_with(R"({"error":{"kind":"unknown_model","status":404}})");
+    relabel->trigger();
+    wait_until([&]() { return !status().isEmpty() && !button->text().startsWith(QStringLiteral("Stop")); });
+    MOUSE_CHECK(status() == QStringLiteral(
+                                "OpenRouter no longer offers this model. Choose another in Settings."));
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("fine")) == 2);
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("first")) == 1);
+    command.answer_with("");
+    relabel->trigger();
+    wait_until([&]() { return status() == QStringLiteral("4 labelled"); });
+    MOUSE_CHECK(labels_on_screen(QStringLiteral("fine")) == 4 && menu->isHidden());
+    MOUSE_CHECK(tab.canvas()->arrow_text(root, k1) == QStringLiteral("by hand"));
+
+    // The side panel names the model, and can delete a label or ask again.
+    auto* remove = [&]() -> QAbstractButton* {
+        for (QAbstractButton* b : tab.findChildren<QAbstractButton*>()) {
+            if (b->text() == QStringLiteral("Delete label")) {
+                return b;
+            }
+        }
+        return nullptr;
+    }();
+    click(tab.canvas(), tab.canvas()->arrow_point(root, k1));
+    MOUSE_CHECK(remove->isHidden() && link_button->isHidden());
+    click(tab.canvas(), tab.canvas()->arrow_point(vidale, root));
+    MOUSE_CHECK(panel("familyPanelNote").contains(QStringLiteral("model-b through OpenRouter")));
+    MOUSE_CHECK(panel("familyPanelBody").contains(QStringLiteral("Yes.")));
+    MOUSE_CHECK(link_button->text() == QStringLiteral("Relabel"));
+    remove->click();
+    MOUSE_CHECK(panel("familyPanelTitle") == QStringLiteral("No label yet"));
+    MOUSE_CHECK(shows("Label 1 connection"));
+
+    command.answer_with(R"({"error":{"kind":"no_key","status":null}})");
+    link_button->click();
+    wait_until([&]() { return settings_asked == true; });
+    MOUSE_CHECK(status() == QStringLiteral("Mouse has no API key for OpenRouter yet."));
+
+    // A labels file Mouse cannot read is left as it is.
+    const QString saved = dir.filePath(QStringLiteral("family_tree_model_labels.json"));
+    QFile damaged(saved);
+    MOUSE_CHECK(damaged.open(QIODevice::WriteOnly));
+    damaged.write("damaged");
+    damaged.close();
+    command.answer_with("");
+    link_button->click();
+    wait_until([&]() { return status().contains(QStringLiteral("Could not read the labels")); });
+    MOUSE_CHECK(damaged.open(QIODevice::ReadOnly) && damaged.readAll() == "damaged");
 }
 
 void test_library_without_abstract_column() {
@@ -819,6 +1076,10 @@ int main(int argc, char* argv[]) {
         const QCoreApplication app(argc, argv);
         return fake_command(QCoreApplication::arguments());
     }
+    if (argc > 2 && std::string_view(argv[1]) == "--fake-labels") {
+        const QCoreApplication app(argc, argv);
+        return fake_labels(QCoreApplication::arguments());
+    }
     QApplication app(argc, argv);
     mouse::init_theme_system(app);
 
@@ -837,6 +1098,8 @@ int main(int argc, char* argv[]) {
     test_tab();
     test_tab_empty_sides();
     test_tab_search();
+    test_model_labels();
+    test_tab_labels();
     test_library_without_abstract_column();
     test_references_already_looked_up();
     std::cout << "All family tree tests passed\n";

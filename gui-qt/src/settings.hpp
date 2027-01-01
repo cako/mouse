@@ -86,6 +86,21 @@ struct TopicMapViewState {
     QString selected_doc_id;
 };
 
+/// The text model that labels connections in the family tree. Mouse picks none by itself.
+struct LinkLabelChoice {
+    static constexpr const char* kOpenRouter = "openrouter";
+    static constexpr const char* kGemini = "gemini";
+
+    QString provider;  ///< `kOpenRouter`, `kGemini` or empty.
+    QString model;     ///< The provider's own name for the model.
+
+    [[nodiscard]] bool complete() const { return !provider.isEmpty() && !model.isEmpty(); }
+    bool operator==(const LinkLabelChoice&) const = default;
+};
+
+/// "OpenRouter" or "Gemini".
+[[nodiscard]] QString link_label_provider_name(const QString& provider);
+
 struct AppSettings {
     static constexpr int kMinZoomLevel = -5;
     static constexpr int kMaxZoomLevel = 16;
@@ -101,6 +116,7 @@ struct AppSettings {
     QString isbn_resolver = QString::fromLatin1(kDefaultIsbnResolver);
     QString search_resolver = QString::fromLatin1(kDefaultSearchResolver);
     bool resolve_non_pdf_on_double_click = true;
+    LinkLabelChoice link_labels;
     PdfOpenMode pdf_open_mode = PdfOpenMode::InApp;
     PdfColorMode pdf_color_mode = PdfColorMode::Auto;
     bool pdf_outline_visible = false;

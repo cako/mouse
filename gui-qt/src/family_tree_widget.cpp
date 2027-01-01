@@ -6,6 +6,7 @@
 #include "icons.hpp"
 #include "theme.hpp"
 
+#include <QAction>
 #include <QButtonGroup>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -14,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QHelpEvent>
 #include <QLabel>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPathStroker>
@@ -193,6 +195,18 @@ void FamilyTreeCanvas::set_selected_link(const QString& earlier, const QString& 
     selected_earlier_ = earlier;
     selected_later_ = later;
     update();
+}
+
+void FamilyTreeCanvas::set_writing(const QString& earlier, const QString& later) {
+    if (writing_earlier_ == earlier && writing_later_ == later) {
+        return;
+    }
+    writing_earlier_ = earlier;
+    writing_later_ = later;
+    if (graph_) {
+        rebuild_layout();
+        update();
+    }
 }
 
 FamilyTreeCanvas::Metrics FamilyTreeCanvas::metrics() const {
@@ -428,6 +442,12 @@ void FamilyTreeCanvas::add_arrows(const Side& side) {
         arrow.inferred = link->kind == FamilyLinkKind::Inferred;
         arrow.labelled = !link->label.isEmpty();
         arrow.abstract_only = family_label_from_abstract(*graph_, *link);
+        arrow.text = link->label;
+        if (edge.earlier == writing_earlier_ && edge.later == writing_later_) {
+            arrow.text = QStringLiteral("writing...");
+            arrow.labelled = false;
+            arrow.abstract_only = false;
+        }
 
         if (edge.main) {
             const QString& near_id = forward ? edge.earlier : edge.later;
@@ -461,7 +481,6 @@ void FamilyTreeCanvas::add_arrows(const Side& side) {
                 label_left = start.x();
                 label_right = knee.x();
             }
-            arrow.text = link->label;
             const double w = label_right - label_left - em * 0.6;
             arrow.text_lines = wrap_text(arrow.text, small_font_, w, size.label_lines);
             const double h = small_fm.height() * static_cast<double>(arrow.text_lines.size());
@@ -844,6 +863,7 @@ struct FamilyTreeTab::Loaded {
     std::vector<FamilyOutsideRecord> lookups;
     QString error;
     QString warning;
+    std::uint64_t labels_version = 0;
 };
 
 FamilyTreeTab::FamilyTreeTab(std::filesystem::path db_path, const QString& doc_id, QWidget* parent)
@@ -856,6 +876,8 @@ FamilyTreeTab::FamilyTreeTab(std::filesystem::path db_path, const QString& doc_i
     worker_pool_ = new QThreadPool(this);
     worker_pool_->setMaxThreadCount(1);
     lookup_ = new FamilyLookup(this);
+    text_finder_ = new FamilyLabeller(this);
+    labeller_ = new FamilyLabeller(this);
     setup_ui();
     apply_theme();
     refresh_controls();
@@ -865,6 +887,8 @@ FamilyTreeTab::FamilyTreeTab(std::filesystem::path db_path, const QString& doc_i
 FamilyTreeTab::~FamilyTreeTab() {
     load_generation_->fetch_add(1);
     lookup_->cancel();
+    text_finder_->cancel();
+    labeller_->cancel();
     worker_pool_->clear();
     worker_pool_->waitForDone();
 }
@@ -903,6 +927,7 @@ void FamilyTreeTab::setup_ui() {
     directions->addButton(both_btn_);
     directions->addButton(ancestors_btn_);
     directions->addButton(descendants_btn_);
+    setup_labelling(toolbar);
     status_label_ = new QLabel(toolbar);
     status_label_->setObjectName(QStringLiteral("topicMapStatus"));
     status_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -913,6 +938,9 @@ void FamilyTreeTab::setup_ui() {
     bar->addWidget(both_btn_);
     bar->addWidget(ancestors_btn_);
     bar->addWidget(descendants_btn_);
+    bar->addSpacing(12);
+    bar->addWidget(label_btn_);
+    bar->addWidget(label_menu_btn_);
     bar->addWidget(status_label_, 1);
 
     splitter_ = new QSplitter(Qt::Horizontal, this);
@@ -961,6 +989,9 @@ void FamilyTreeTab::setup_ui() {
     open_btn_ = make_action(QStringLiteral("Open paper"));
     reveal_btn_ = make_action(QStringLiteral("Show in Library"));
     web_btn_ = make_action(QStringLiteral("Open web page"));
+    label_link_btn_ = make_action(QString());
+    label_link_btn_->setObjectName(QStringLiteral("familyLabelLink"));
+    delete_label_btn_ = make_action(QStringLiteral("Delete label"));
     side->addStretch(1);
     legend_ = make_label("familyPanelLegend", false);
     legend_->setText(QStringLiteral(
@@ -1037,6 +1068,11 @@ void FamilyTreeTab::setup_ui() {
         }
     });
 
+    connect(label_link_btn_, &QPushButton::clicked, this,
+            [this]() { start_labelling({{selected_earlier_, selected_later_}}); });
+    connect(delete_label_btn_, &QPushButton::clicked, this,
+            [this]() { delete_label({selected_earlier_, selected_later_}); });
+
     connect(lookup_, &FamilyLookup::failed, this, &FamilyTreeTab::set_search_error);
     connect(lookup_, &FamilyLookup::finished, this, [this](const FamilyOutsideRecord& record) {
         if (save_family_outside(db_path_, record)) {
@@ -1053,11 +1089,13 @@ void FamilyTreeTab::reload() {
         canvas_->set_message(QStringLiteral("Reading the citations in your library..."));
     }
     const QPointer<FamilyTreeTab> self(this);
-    worker_pool_->start([path = db_path_, generation, latest = load_generation_, self]() {
+    worker_pool_->start([path = db_path_, generation, latest = load_generation_,
+                         labels_version = labels_version_, self]() {
         if (latest->load() != generation) {
             return;
         }
         Loaded loaded;
+        loaded.labels_version = labels_version;
         auto db = Database::open_readonly(path);
         auto graph = db ? db->load_citation_graph()
                         : std::expected<FamilyGraph, std::string>(std::unexpected(db.error()));
@@ -1072,6 +1110,9 @@ void FamilyTreeTab::reload() {
                 graph->add_outside(record);
             }
             if (const auto labels = load_family_labels(family_labels_path(path), *graph); !labels) {
+                loaded.warning = labels.error();
+            }
+            if (const auto labels = load_family_model_labels(path, *graph); !labels) {
                 loaded.warning = labels.error();
             }
             loaded.graph = std::make_shared<const FamilyGraph>(std::move(*graph));
@@ -1096,8 +1137,16 @@ void FamilyTreeTab::apply_loaded(Loaded loaded) {
     graph_ = std::move(loaded.graph);
     warning_ = loaded.warning;
     lookups_ = std::move(loaded.lookups);
+    // Papers may have gained text since.
+    text_finder_->cancel();
+    finding_.clear();
+    has_text_.clear();
+    find_error_.clear();
     rebuild_tree(!first);
     select_paper(selected_paper_.isEmpty() ? state_.root : selected_paper_);
+    if (loaded.labels_version != labels_version_) {
+        reload();  // A label was saved while this was being read.
+    }
 }
 
 void FamilyTreeTab::rebuild_tree(bool keep_view) {
@@ -1222,7 +1271,16 @@ void FamilyTreeTab::refresh_canvas() {
             side.empty_message.clear();
         }
     }
+    shown_links_.clear();
+    for (const FamilyTreeCanvas::Side& side : sides) {
+        for (const FamilyTreeView::Edge& edge : side.visible.edges) {
+            if (edge.main) {
+                shown_links_.push_back({edge.earlier, edge.later});
+            }
+        }
+    }
     canvas_->set_content(graph_, std::move(sides), root_note);
+    find_links_with_text();
     refresh_controls();
 }
 
@@ -1261,11 +1319,15 @@ void FamilyTreeTab::refresh_controls() {
     back_btn_->setEnabled(!history_.empty());
 
     status_label_->setText(graph_ ? summary_text() : QString());
+    refresh_label_button();
 }
 
 QString FamilyTreeTab::summary_text() const {
     if (!warning_.isEmpty()) {
         return warning_;
+    }
+    if (!label_note_.isEmpty()) {
+        return label_note_;
     }
     QStringList counts;
     for (const FamilyDirection direction :
@@ -1298,6 +1360,7 @@ void FamilyTreeTab::navigate_to(const QString& id, FamilyShow show) {
     const QString target = id;
     state_.root = target;
     state_.show = show;
+    label_note_.clear();
     rebuild_tree(false);
     select_paper(target);
 }
@@ -1311,6 +1374,7 @@ void FamilyTreeTab::go_back() {
     }
     state_ = std::move(history_.back());
     history_.pop_back();
+    label_note_.clear();
     rebuild_tree(true);
     select_paper(state_.root);
 }
@@ -1355,6 +1419,8 @@ void FamilyTreeTab::show_paper_panel() {
         }
     }
     panel_note_->hide();
+    label_link_btn_->hide();
+    delete_label_btn_->hide();
     see_ancestors_btn_->setVisible(known);
     see_descendants_btn_->setVisible(known);
     open_btn_->setVisible(in_library);
@@ -1369,7 +1435,10 @@ void FamilyTreeTab::show_link_panel() {
     }
     panel_kind_->setText(QStringLiteral("%1 \u2192 %2")
                              .arg(paper_name(link->earlier), paper_name(link->later)));
-    panel_title_->setText(link->label.isEmpty() ? QStringLiteral("No label yet") : link->label);
+    const bool by_model = !link->model.isEmpty();
+    panel_title_->setText(!link->label.isEmpty()       ? link->label
+                          : link->no_clear_connection ? QStringLiteral("No clear connection found")
+                                                      : QStringLiteral("No label yet"));
 
     QStringList meta;
     if (link->kind == FamilyLinkKind::Inferred) {
@@ -1382,17 +1451,28 @@ void FamilyTreeTab::show_link_panel() {
                     .arg(paper_name(link->later), paper_name(link->earlier));
     }
     if (family_label_from_abstract(*graph_, *link)) {
-        meta << QStringLiteral("This label comes from the abstract only.");
+        meta << (by_model ? QStringLiteral("Judged from abstracts only, so less certain.")
+                          : QStringLiteral("This label comes from the abstract only."));
     }
     panel_meta_->setText(meta.join(QLatin1Char('\n')));
 
     const bool has_passage = !link->passage.isEmpty();
     panel_body_->setText(has_passage ? QStringLiteral("\u201c%1\u201d").arg(link->passage)
                                      : QStringLiteral("No passage saved for this link."));
-    panel_body_->setVisible(has_passage || link->passage_note.isEmpty());
+    panel_body_->setVisible(has_passage || (link->passage_note.isEmpty() && !by_model));
     QStringList note;
     if (has_passage) {
-        note << QStringLiteral("Passage from: %1").arg(paper_name(link->passage_from));
+        note << (link->passage_from.isEmpty()
+                     ? QStringLiteral("Passage from an abstract")
+                     : QStringLiteral("Passage from: %1").arg(paper_name(link->passage_from)));
+    }
+    if (by_model) {
+        const QDateTime answered = QDateTime::fromString(link->answered_at, Qt::ISODate);
+        note << QStringLiteral("%1 by a model: %2 through %3, %4")
+                    .arg(link->label.isEmpty() ? QStringLiteral("Judged")
+                                               : QStringLiteral("Label written"),
+                         link->model, link->provider,
+                         answered.toLocalTime().date().toString(QStringLiteral("d MMM yyyy")));
     }
     if (!link->passage_note.isEmpty()) {
         note << link->passage_note;
@@ -1403,6 +1483,345 @@ void FamilyTreeTab::show_link_panel() {
          {see_ancestors_btn_, see_descendants_btn_, open_btn_, reveal_btn_, web_btn_}) {
         button->hide();
     }
+
+    const LinkId id(link->earlier, link->later);
+    label_link_btn_->setVisible(!has_hand_label(id) && has_text_.value(id, true));
+    label_link_btn_->setEnabled(!job_);
+    label_link_btn_->setText(!by_model                ? QStringLiteral("Label this connection")
+                             : link->label.isEmpty() ? QStringLiteral("Try again")
+                                                     : QStringLiteral("Relabel"));
+    label_link_btn_->setToolTip(label_btn_->toolTip());
+    delete_label_btn_->setVisible(by_model && !link->label.isEmpty());
+    delete_label_btn_->setEnabled(!job_);
+}
+
+void FamilyTreeTab::setup_labelling(QFrame* toolbar) {
+    label_btn_ = new QToolButton(toolbar);
+    label_btn_->setObjectName(QStringLiteral("familyLabelButton"));
+    label_btn_->setAutoRaise(true);
+    connect(label_btn_, &QToolButton::clicked, this, [this]() {
+        if (job_) {
+            stop_labelling(label_result_text(*job_));
+        } else {
+            start_labelling(links_to_label());
+        }
+    });
+
+    label_menu_btn_ = new QToolButton(toolbar);
+    label_menu_btn_->setObjectName(QStringLiteral("familyLabelMenu"));
+    label_menu_btn_->setText(QStringLiteral("\u22ef"));
+    label_menu_btn_->setToolTip(QStringLiteral("Labels written by another model"));
+    label_menu_btn_->setAutoRaise(true);
+    label_menu_btn_->setPopupMode(QToolButton::InstantPopup);
+    auto* menu = new QMenu(label_menu_btn_);
+    relabel_action_ = menu->addAction(QString());
+    label_menu_btn_->setMenu(menu);
+    connect(relabel_action_, &QAction::triggered, this,
+            [this]() { start_labelling(links_to_relabel()); });
+
+    connect(text_finder_, &FamilyLabeller::answered, this, [this](const FamilyLabelAnswer& answer) {
+        const auto index = static_cast<std::size_t>(answer.index);
+        if (index < finding_.size()) {
+            has_text_.insert(finding_[index], answer.status == FamilyLabelAnswer::Status::Ready);
+        }
+    });
+    const auto found = [this]() {
+        for (const LinkId& id : std::exchange(finding_, {})) {
+            if (!has_text_.contains(id)) {
+                has_text_.insert(id, false);
+            }
+        }
+        find_links_with_text();
+        refresh_controls();
+        show_link_panel();
+    };
+    connect(text_finder_, &FamilyLabeller::finished, this, found);
+    connect(text_finder_, &FamilyLabeller::failed, this, [this](const QString& message, bool) {
+        finding_.clear();
+        find_error_ = message;
+        refresh_controls();
+    });
+
+    connect(labeller_, &FamilyLabeller::answered, this, &FamilyTreeTab::take_answer);
+    connect(labeller_, &FamilyLabeller::finished, this, [this]() {
+        if (job_) {
+            stop_labelling(label_result_text(*job_));
+        }
+    });
+    connect(labeller_, &FamilyLabeller::failed, this, [this](const QString& message, bool needs_key) {
+        stop_labelling(message);
+        if (needs_key) {
+            emit label_settings_requested(true);
+        }
+    });
+}
+
+void FamilyTreeTab::set_label_command_for_test(const QString& program,
+                                               const QStringList& arguments) {
+    text_finder_->set_command_for_test(program, arguments);
+    labeller_->set_command_for_test(program, arguments);
+}
+
+void FamilyTreeTab::set_label_choice(const LinkLabelChoice& choice) {
+    label_choice_ = choice;
+    refresh_controls();
+    show_link_panel();
+}
+
+bool FamilyTreeTab::has_hand_label(const LinkId& id) const {
+    const FamilyLink* link = graph_ ? graph_->link(id.first, id.second) : nullptr;
+    return link != nullptr && !link->label.isEmpty() && link->model.isEmpty();
+}
+
+std::vector<FamilyTreeTab::LinkId> FamilyTreeTab::links_to_label() const {
+    std::vector<LinkId> links;
+    for (const LinkId& id : shown_links_) {
+        const FamilyLink* link = graph_ ? graph_->link(id.first, id.second) : nullptr;
+        if (link != nullptr && link->label.isEmpty() && !link->no_clear_connection &&
+            has_text_.value(id, false)) {
+            links.push_back(id);
+        }
+    }
+    return links;
+}
+
+std::vector<FamilyTreeTab::LinkId> FamilyTreeTab::links_to_relabel() const {
+    std::vector<LinkId> links;
+    if (!label_choice_.complete()) {
+        return links;
+    }
+    const QString provider = link_label_provider_name(label_choice_.provider);
+    for (const LinkId& id : shown_links_) {
+        const FamilyLink* link = graph_ ? graph_->link(id.first, id.second) : nullptr;
+        if (link != nullptr && !link->model.isEmpty() && has_text_.value(id, false) &&
+            (link->model != label_choice_.model || link->provider != provider)) {
+            links.push_back(id);
+        }
+    }
+    return links;
+}
+
+void FamilyTreeTab::prepare_links(
+    const std::vector<LinkId>& links,
+    std::function<void(const std::vector<FamilyLinkEnds>&)> then) {
+    std::vector<FamilyLinkEnds> ends;
+    ends.reserve(links.size());
+    for (const LinkId& id : links) {
+        const FamilyPaper* earlier = graph_->paper(id.first);
+        const FamilyPaper* later = graph_->paper(id.second);
+        ends.push_back({earlier != nullptr ? *earlier : FamilyPaper{},
+                        later != nullptr ? *later : FamilyPaper{}});
+    }
+    const QPointer<FamilyTreeTab> self(this);
+    worker_pool_->start([path = db_path_, ends = std::move(ends), then = std::move(then),
+                         self]() mutable {
+        const auto db = Database::open_readonly_lightweight(
+            path, Database::SchemaCaps{.has_references_graph = true});
+        for (FamilyLinkEnds& link : ends) {
+            for (FamilyPaper* paper : {&link.earlier, &link.later}) {
+                if (!db || paper->in_library || paper->reference_row.isEmpty()) {
+                    continue;
+                }
+                const QString stored =
+                    db->reference_abstract(paper->reference_row.toUtf8().toStdString());
+                if (!stored.isEmpty()) {
+                    paper->abstract_text = stored;
+                }
+            }
+        }
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [self, ends = std::move(ends), then = std::move(then)]() {
+                if (!self.isNull()) {
+                    then(ends);
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void FamilyTreeTab::find_links_with_text() {
+    if (!finding_.empty() || !find_error_.isEmpty()) {
+        return;
+    }
+    for (const LinkId& id : shown_links_) {
+        if (!has_text_.contains(id) && !has_hand_label(id)) {
+            finding_.push_back(id);
+        }
+    }
+    if (finding_.empty()) {
+        return;
+    }
+    prepare_links(finding_, [this, asked = finding_](const std::vector<FamilyLinkEnds>& ends) {
+        // A reload may have started the search again.
+        if (asked == finding_ && !text_finder_->is_running()) {
+            text_finder_->check(db_path_, ends);
+        }
+    });
+}
+
+void FamilyTreeTab::start_labelling(std::vector<LinkId> links) {
+    if (job_ || links.empty() || !graph_) {
+        return;
+    }
+    if (!label_choice_.complete()) {
+        emit label_settings_requested(false);
+        return;
+    }
+    label_note_.clear();
+    job_ = LabelJob{.links = std::move(links), .choice = label_choice_};
+    const std::uint64_t id = ++job_id_;
+    mark_writing();
+    refresh_controls();
+    show_link_panel();
+    prepare_links(job_->links, [this, id](const std::vector<FamilyLinkEnds>& ends) {
+        if (job_ && id == job_id_) {
+            labeller_->label(db_path_, ends, job_->choice);
+        }
+    });
+}
+
+void FamilyTreeTab::stop_labelling(const QString& message) {
+    labeller_->cancel();
+    job_.reset();
+    label_note_ = message;
+    mark_writing();
+    refresh_controls();
+    show_link_panel();
+}
+
+void FamilyTreeTab::mark_writing() {
+    const LinkId now = job_ && job_->done < job_->links.size() ? job_->links[job_->done] : LinkId();
+    canvas_->set_writing(now.first, now.second);
+}
+
+void FamilyTreeTab::change_graph(const std::function<void(FamilyGraph&)>& change) {
+    auto changed = std::make_shared<FamilyGraph>(*graph_);
+    change(*changed);
+    graph_ = std::move(changed);
+    ++labels_version_;
+    refresh_canvas();
+    show_link_panel();
+}
+
+void FamilyTreeTab::take_answer(const FamilyLabelAnswer& answer) {
+    using Status = FamilyLabelAnswer::Status;
+    const auto index = static_cast<std::size_t>(answer.index);
+    if (!job_ || index >= job_->links.size()) {
+        return;
+    }
+    job_->done = index + 1;
+    mark_writing();
+    if (answer.status != Status::Labelled && answer.status != Status::NoClearConnection) {
+        ++(answer.status == Status::Unusable ? job_->unusable : job_->without_text);
+        refresh_controls();
+        return;
+    }
+    FamilyModelLabel label;
+    label.earlier = job_->links[index].first;
+    label.later = job_->links[index].second;
+    label.words = answer.status == Status::Labelled ? answer.words : QString();
+    label.sentence = answer.sentence;
+    label.from_text = answer.from_text;
+    label.abstract_only = answer.abstract_only;
+    label.provider = answer.provider;
+    label.model = answer.model;
+    label.answered_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    ++(label.words.isEmpty() ? job_->unclear : job_->labelled);
+
+    const FamilyLink* link = graph_->link(label.earlier, label.later);
+    const bool keeps_old = label.words.isEmpty() && link != nullptr && !link->label.isEmpty();
+    if (link == nullptr || keeps_old || has_hand_label(job_->links[index])) {
+        refresh_controls();
+        return;
+    }
+    if (const auto saved = save_family_model_label(db_path_, *graph_, label); !saved) {
+        stop_labelling(saved.error());
+        return;
+    }
+    change_graph([&label](FamilyGraph& graph) { graph.set_model_label(label); });
+}
+
+void FamilyTreeTab::delete_label(const LinkId& id) {
+    if (!graph_ || job_ || has_hand_label(id)) {
+        return;
+    }
+    if (const auto removed = remove_family_model_label(db_path_, *graph_, id.first, id.second);
+        !removed) {
+        label_note_ = removed.error();
+        refresh_controls();
+        return;
+    }
+    label_note_.clear();
+    change_graph([&id](FamilyGraph& graph) { graph.clear_model_label(id.first, id.second); });
+}
+
+QString FamilyTreeTab::label_result_text(const LabelJob& job) const {
+    QStringList parts{QStringLiteral("%1 labelled").arg(job.labelled)};
+    if (job.unclear > 0) {
+        parts << QStringLiteral("%1 with no clear connection").arg(job.unclear);
+    }
+    if (job.unusable > 0) {
+        parts << QStringLiteral("%1 with an unusable answer").arg(job.unusable);
+    }
+    if (job.without_text > 0) {
+        parts << QStringLiteral("%1 without text").arg(job.without_text);
+    }
+    return parts.join(QStringLiteral(", "));
+}
+
+void FamilyTreeTab::refresh_label_button() {
+    const QString provider = link_label_provider_name(label_choice_.provider);
+    const QString privacy =
+        label_choice_.complete()
+            ? QStringLiteral("Asks %1 through %2 to describe each connection in a few words. "
+                             "Passages and abstracts of these papers are sent there.")
+                  .arg(label_choice_.model, provider)
+            : QStringLiteral("Asks a text model to describe each connection in a few words. "
+                             "Passages and abstracts of these papers are sent to its provider. "
+                             "You choose the model first.");
+    const std::size_t relabel = links_to_relabel().size();
+    label_menu_btn_->setVisible(!job_ && relabel > 0);
+    relabel_action_->setText(
+        QStringLiteral("Relabel %1 with %2").arg(relabel).arg(label_choice_.model));
+    relabel_action_->setToolTip(privacy);
+
+    if (job_) {
+        label_btn_->setText(QStringLiteral("Stop (%1 of %2)")
+                                .arg(std::min(job_->done + 1, job_->links.size()))
+                                .arg(job_->links.size()));
+        label_btn_->setToolTip(QStringLiteral("Labels already written are kept."));
+        label_btn_->setEnabled(true);
+        return;
+    }
+    const std::size_t count = links_to_label().size();
+    label_btn_->setEnabled(count > 0);
+    label_btn_->setToolTip(privacy);
+    if (count > 0) {
+        label_btn_->setText(count == 1 ? QStringLiteral("Label 1 connection")
+                                       : QStringLiteral("Label %1 connections").arg(count));
+        return;
+    }
+    if (!find_error_.isEmpty() || !finding_.empty() || shown_links_.empty()) {
+        label_btn_->setText(QStringLiteral("Label connections"));
+        label_btn_->setToolTip(!find_error_.isEmpty() ? find_error_
+                               : !finding_.empty()
+                                   ? QStringLiteral("Looking for text to label from...")
+                                   : QStringLiteral("There are no connections on screen."));
+        return;
+    }
+    const auto without_label = std::count_if(
+        shown_links_.begin(), shown_links_.end(), [this](const LinkId& id) {
+            const FamilyLink* link = graph_ ? graph_->link(id.first, id.second) : nullptr;
+            return link != nullptr && link->label.isEmpty() && !link->no_clear_connection;
+        });
+    label_btn_->setText(without_label > 0 ? QStringLiteral("No text to label from")
+                                          : QStringLiteral("All labelled"));
+    label_btn_->setToolTip(
+        without_label > 0
+            ? QStringLiteral("Mouse has no passage and no two abstracts for the connections "
+                             "without a label, or they are not between papers.")
+            : QStringLiteral("Every connection on screen has a label or was judged unclear."));
 }
 
 void FamilyTreeTab::search_online() {
