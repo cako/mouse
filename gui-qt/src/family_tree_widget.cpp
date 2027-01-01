@@ -22,7 +22,9 @@
 #include <QPainterPathStroker>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QShortcut>
+#include <QSplitter>
 #include <QTextLayout>
 #include <QThreadPool>
 #include <QTimer>
@@ -1378,17 +1380,30 @@ void FamilyTreeTab::setup_ui() {
     bar->addWidget(status_label_, 1);
     bar->addWidget(legend_btn_);
 
-    canvas_ = new FamilyTreeCanvas(this);
+    splitter_ = new QSplitter(Qt::Vertical, this);
+    splitter_->setObjectName(QStringLiteral("familyTreeSplitter"));
+    splitter_->setChildrenCollapsible(false);
 
-    details_bar_ = new QFrame(this);
+    canvas_ = new FamilyTreeCanvas(splitter_);
+
+    details_bar_ = new QFrame(splitter_);
     details_bar_->setObjectName(QStringLiteral("familyDetailsBar"));
-    auto* details_layout = new QVBoxLayout(details_bar_);
+    details_bar_->setMinimumHeight(72);
+    auto* details_outer = new QVBoxLayout(details_bar_);
+    details_outer->setContentsMargins(0, 0, 0, 0);
+    details_outer->setSpacing(0);
+    auto* details_scroll = new QScrollArea(details_bar_);
+    details_scroll->setFrameShape(QFrame::NoFrame);
+    details_scroll->setWidgetResizable(true);
+    details_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* details_content = new QWidget(details_scroll);
+    auto* details_layout = new QVBoxLayout(details_content);
     details_layout->setContentsMargins(16, 10, 12, 10);
     details_layout->setSpacing(4);
     auto* header_row = new QHBoxLayout();
     header_row->setSpacing(10);
-    const auto make_label = [this](const char* name, bool selectable) {
-        auto* label = new QLabel(details_bar_);
+    const auto make_label = [details_content](const char* name, bool selectable) {
+        auto* label = new QLabel(details_content);
         label->setObjectName(QString::fromLatin1(name));
         label->setTextFormat(Qt::PlainText);
         label->setWordWrap(true);
@@ -1402,7 +1417,7 @@ void FamilyTreeTab::setup_ui() {
     panel_meta_ = make_label("familyPanelMeta", true);
     panel_body_ = make_label("familyPanelBody", true);
     panel_note_ = make_label("familyPanelNote", true);
-    details_close_btn_ = new QToolButton(details_bar_);
+    details_close_btn_ = new QToolButton(details_content);
     details_close_btn_->setObjectName(QStringLiteral("familyDetailsClose"));
     details_close_btn_->setText(QStringLiteral("\u00d7"));
     details_close_btn_->setToolTip(QStringLiteral("Close details"));
@@ -1414,11 +1429,18 @@ void FamilyTreeTab::setup_ui() {
     details_layout->addLayout(header_row);
     details_layout->addWidget(panel_body_);
     details_layout->addWidget(panel_note_);
+    details_layout->addStretch(1);
+    details_scroll->setWidget(details_content);
+    details_outer->addWidget(details_scroll);
     details_bar_->hide();
 
+    splitter_->addWidget(canvas_);
+    splitter_->addWidget(details_bar_);
+    splitter_->setStretchFactor(0, 1);
+    splitter_->setStretchFactor(1, 0);
+
     root_layout->addWidget(toolbar);
-    root_layout->addWidget(canvas_, 1);
-    root_layout->addWidget(details_bar_);
+    root_layout->addWidget(splitter_, 1);
 
     connect(back_btn_, &QToolButton::clicked, this, &FamilyTreeTab::go_back);
     connect(both_btn_, &QToolButton::clicked, this,
@@ -1563,7 +1585,9 @@ void FamilyTreeTab::apply_loaded(Loaded loaded) {
     has_text_.clear();
     find_error_.clear();
     rebuild_tree(!first);
-    select_paper(selected_paper_.isEmpty() ? state_.root : selected_paper_);
+    selected_paper_ = selected_paper_.isEmpty() ? state_.root : selected_paper_;
+    canvas_->set_selected_paper(selected_paper_);
+    show_paper_panel(false);
     if (loaded.labels_version != labels_version_) {
         reload();  // A label was saved while this was being read.
     }
@@ -1826,7 +1850,7 @@ void FamilyTreeTab::select_link(const QString& earlier, const QString& later, bo
         selected_earlier_.clear();
         selected_later_.clear();
         canvas_->set_selected_links({});
-        details_bar_->hide();
+        hide_details_bar();
         refresh_link_actions();
         return;
     }
@@ -1854,7 +1878,7 @@ void FamilyTreeTab::clear_selection() {
     selected_later_.clear();
     selected_links_.clear();
     canvas_->set_selected_links({});
-    details_bar_->hide();
+    hide_details_bar();
     refresh_link_actions();
 }
 
@@ -1974,7 +1998,20 @@ void FamilyTreeTab::show_link_menu(const QString& earlier,
     menu.exec(global_pos);
 }
 
+void FamilyTreeTab::show_details_bar() {
+    if (!details_bar_->isHidden()) {
+        return;
+    }
+    const int total = std::max(splitter_->height(), last_details_height_ + 200);
+    const int bottom = std::clamp(last_details_height_, 72, std::max(72, total / 2));
+    details_bar_->show();
+    splitter_->setSizes({total - bottom, bottom});
+}
+
 void FamilyTreeTab::hide_details_bar() {
+    if (!details_bar_->isHidden() && details_bar_->height() >= 72) {
+        last_details_height_ = details_bar_->height();
+    }
     details_bar_->hide();
 }
 
@@ -2036,7 +2073,7 @@ void FamilyTreeTab::refresh_link_actions() {
     delete_label_btn_->setEnabled(!job_);
 }
 
-void FamilyTreeTab::show_paper_panel() {
+void FamilyTreeTab::show_paper_panel(bool open_bar) {
     const FamilyPaper* p = graph_ ? graph_->paper(selected_paper_) : nullptr;
     const bool known = p != nullptr;
     const bool in_library = known && p->in_library;
@@ -2050,15 +2087,19 @@ void FamilyTreeTab::show_paper_panel() {
     panel_note_->hide();
     label_link_btn_->hide();
     delete_label_btn_->hide();
-    if (known && !in_library) {
-        details_bar_->show();
-        if (p->reference_row.isEmpty()) {
-            show_abstract(p->abstract_text);
-        } else {
-            read_stored_abstract(*p);
-        }
+    if (!known) {
+        hide_details_bar();
+        return;
+    }
+    if (open_bar) {
+        show_details_bar();
+    } else if (details_bar_->isHidden()) {
+        return;
+    }
+    if (!in_library && p->reference_row.isEmpty()) {
+        show_abstract(p->abstract_text);
     } else {
-        details_bar_->hide();
+        read_stored_abstract(*p);
     }
 }
 
@@ -2071,7 +2112,7 @@ void FamilyTreeTab::show_link_panel() {
                                           : QStringLiteral("None ready to label"));
         panel_body_->hide();
         panel_note_->hide();
-        details_bar_->show();
+        show_details_bar();
         refresh_link_actions();
         return;
     }
@@ -2126,7 +2167,7 @@ void FamilyTreeTab::show_link_panel() {
     }
     panel_note_->setText(note.join(QLatin1Char('\n')));
     panel_note_->setVisible(!note.isEmpty());
-    details_bar_->show();
+    show_details_bar();
 
     refresh_link_actions();
 }
@@ -2497,11 +2538,15 @@ void FamilyTreeTab::show_abstract(const QString& text) {
 
 void FamilyTreeTab::read_stored_abstract(const FamilyPaper& paper) {
     const QPointer<FamilyTreeTab> self(this);
-    worker_pool_->start([path = db_path_, id = paper.id, row = paper.reference_row,
-                         fallback = paper.abstract_text, self]() {
+    worker_pool_->start([path = db_path_, id = paper.id, in_library = paper.in_library,
+                         row = paper.reference_row, fallback = paper.abstract_text, self]() {
         QString text;
-        if (const auto db = Database::open_readonly_lightweight(
-                path, Database::SchemaCaps{.has_references_graph = true})) {
+        if (in_library) {
+            if (const auto db = Database::open_readonly_lightweight(path, Database::SchemaCaps{})) {
+                text = db->document_abstract(id.toUtf8().toStdString());
+            }
+        } else if (const auto db = Database::open_readonly_lightweight(
+                       path, Database::SchemaCaps{.has_references_graph = true})) {
             text = db->reference_abstract(row.toUtf8().toStdString());
         }
         if (text.isEmpty()) {

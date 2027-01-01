@@ -701,8 +701,9 @@ void test_tab() {
         MOUSE_CHECK(found == 1);
     };
 
-    // No right panel or duplicate See ancestors/descendants buttons.
-    MOUSE_CHECK(tab.findChild<QSplitter*>() == nullptr);
+    // No horizontal right panel or duplicate See ancestors/descendants buttons.
+    auto* splitter = tab.findChild<QSplitter*>(QStringLiteral("familyTreeSplitter"));
+    MOUSE_CHECK(splitter != nullptr && splitter->orientation() == Qt::Vertical);
     auto* details_bar = tab.findChild<QFrame*>(QStringLiteral("familyDetailsBar"));
     MOUSE_CHECK(details_bar != nullptr && details_bar->isHidden());
     for (QAbstractButton* button : tab.findChildren<QAbstractButton*>()) {
@@ -792,8 +793,9 @@ void test_tab() {
         }
         menu->close();
     });
-    QContextMenuEvent focus_ctx(QContextMenuEvent::Mouse, k1_pos.toPoint(),
-                                canvas->mapToGlobal(k1_pos.toPoint()));
+    const QPointF focus_pos = canvas->card_rect(k1).center();
+    QContextMenuEvent focus_ctx(QContextMenuEvent::Mouse, focus_pos.toPoint(),
+                                canvas->mapToGlobal(focus_pos.toPoint()));
     QApplication::sendEvent(canvas, &focus_ctx);
     MOUSE_CHECK(tab.root_id() == k1 && tab.showing() == FamilyShow::Both);
     tab.go_back();
@@ -816,8 +818,15 @@ void test_tab() {
         return panel_text("familyPanelBody").contains(QStringLiteral("first arriving waves"));
     });
 
-    // Clicking a library paper hides the details bar again.
+    // Clicking a library paper shows the bottom details bar and loads its abstract status.
     click(canvas, canvas->card_rect(k1).center());
+    MOUSE_CHECK(!details_bar->isHidden());
+    MOUSE_CHECK(panel_text("familyPanelKind") == QStringLiteral("In your library"));
+    wait_until([&]() {
+        return !panel_text("familyPanelBody").isEmpty();
+    });
+    // Clicking empty background hides the details bar.
+    click(canvas, QPointF(5.0, 5.0));
     MOUSE_CHECK(details_bar->isHidden());
 
     // Scroll-wheel zoom anchors at the cursor and drag panning moves freely like a 2D map.

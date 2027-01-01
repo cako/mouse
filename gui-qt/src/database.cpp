@@ -6452,6 +6452,17 @@ QString Database::reference_abstract(std::string_view row_id) const {
     return column_qstring(stmt->get(), 0).trimmed();
 }
 
+QString Database::document_abstract(std::string_view doc_id) const {
+    if (!caps_.has_abstract_text_col && !column_exists(db_.get(), "documents", "abstract_text")) {
+        return {};
+    }
+    auto stmt = prepare_stmt(db_.get(), "SELECT abstract_text FROM documents WHERE id = ?1");
+    if (!stmt || !bind_utf8(stmt->get(), 1, doc_id) || sqlite3_step(stmt->get()) != SQLITE_ROW) {
+        return {};
+    }
+    return column_qstring(stmt->get(), 0).trimmed();
+}
+
 std::expected<std::vector<TopicMapInputDoc>, std::string> Database::load_topic_map_inputs() const {
     auto all_res = list_all();
     if (!all_res) {

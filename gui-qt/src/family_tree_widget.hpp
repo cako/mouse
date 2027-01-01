@@ -29,6 +29,7 @@ class QLabel;
 class QMouseEvent;
 class QPaintEvent;
 class QResizeEvent;
+class QSplitter;
 class QThreadPool;
 class QToolButton;
 class QWheelEvent;
@@ -314,11 +315,12 @@ private:
     void clear_selection();
     void show_card_menu(const QString& id, const QPoint& global_pos);
     void show_link_menu(const QString& earlier, const QString& later, const QPoint& global_pos);
-    void show_paper_panel();
+    void show_paper_panel(bool open_bar = true);
     void show_abstract(const QString& text);
     void read_stored_abstract(const FamilyPaper& paper);
     void show_link_panel();
     void refresh_link_actions();
+    void show_details_bar();
     void hide_details_bar();
     void setup_labelling(QFrame* toolbar);
     /// Reads the abstracts the papers still need and then calls `then` with the links.
@@ -392,9 +394,11 @@ private:
     QToolButton* legend_btn_ = nullptr;
     QAction* relabel_action_ = nullptr;
     QLabel* status_label_ = nullptr;
+    QSplitter* splitter_ = nullptr;
     FamilyTreeCanvas* canvas_ = nullptr;
 
     QFrame* details_bar_ = nullptr;
+    int last_details_height_ = 160;
     QLabel* panel_kind_ = nullptr;
     QLabel* panel_title_ = nullptr;
     QLabel* panel_meta_ = nullptr;

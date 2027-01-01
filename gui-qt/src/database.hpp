@@ -272,6 +272,9 @@ public:
     /// The abstract stored on one `references_graph` row; empty if there is none (yet).
     [[nodiscard]] QString reference_abstract(std::string_view row_id) const;
 
+    /// The abstract stored on one `documents` row; empty if there is none.
+    [[nodiscard]] QString document_abstract(std::string_view doc_id) const;
+
     /// Hybrid semantic chunk MaxSim + FTS5 BM25 + RRF search across `document_chunks` & `documents_fts`.
     [[nodiscard]] std::expected<AiHybridSearchResult, std::string> search_hybrid_ai(
         const AiHybridQuery& query,
