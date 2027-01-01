@@ -4485,6 +4485,39 @@ void MainWindow::open_family_tree(const QString& doc_id) {
             [this](const QString& id) { open_paper_by_id_in_tab(id); });
     connect(tab, &FamilyTreeTab::paper_reveal_in_library_requested, this,
             &MainWindow::select_paper_by_id);
+    connect(tab, &FamilyTreeTab::outside_paper_resolve_requested, this,
+            [this](const FamilyPaper& paper) {
+                if (!settings_.resolve_non_pdf_on_double_click) {
+                    statusBar()->showMessage(
+                        QStringLiteral("Paper is not in library (double-click lookup disabled)."),
+                        4000);
+                    return;
+                }
+                UrlTemplateVars vars;
+                vars.doi = paper.doi.trimmed();
+                vars.title = paper.title;
+                vars.authors = paper.authors;
+                if (paper.year.has_value() && *paper.year > 0) {
+                    vars.year = QString::number(*paper.year);
+                }
+                QUrl url;
+                QString label;
+                if (!vars.doi.isEmpty()) {
+                    url = QUrl(resolve_doi_url(vars.doi, settings_.doi_resolver, vars));
+                    label = QStringLiteral("DOI");
+                } else if (!vars.title.trimmed().isEmpty()) {
+                    url = QUrl(resolve_search_url(vars, settings_.search_resolver));
+                    label = QStringLiteral("search");
+                }
+                if (url.isValid() && !label.isEmpty()) {
+                    QDesktopServices::openUrl(url);
+                    statusBar()->showMessage(
+                        QStringLiteral("Not in library — opening %1 in browser.").arg(label), 4000);
+                } else {
+                    statusBar()->showMessage(
+                        QStringLiteral("No DOI or title available to look up."), 4000);
+                }
+            });
     connect(tab, &FamilyTreeTab::web_page_requested, this,
             [](const QUrl& url) { QDesktopServices::openUrl(url); });
 

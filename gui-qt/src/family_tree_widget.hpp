@@ -267,6 +267,7 @@ public:
 signals:
     void paper_open_requested(const QString& doc_id);
     void paper_reveal_in_library_requested(const QString& doc_id);
+    void outside_paper_resolve_requested(const FamilyPaper& paper);
     void web_page_requested(const QUrl& url);
     void title_changed(const QString& title);
     /// Labelling needs a model to be chosen first, or an API key for the chosen one.

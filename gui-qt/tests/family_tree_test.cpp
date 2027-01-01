@@ -972,6 +972,22 @@ void test_tab_search() {
     click(canvas, canvas->button_rect(root, ButtonKind::More, kRight).center());
     MOUSE_CHECK(canvas->card_rect(outside).isValid());
 
+    // Double-clicking a paper outside the library asks to resolve it via resolvers.
+    QString opened_outside_id;
+    mouse::FamilyPaper resolved_outside;
+    QObject::connect(&tab, &mouse::FamilyTreeTab::paper_open_requested,
+                     [&](const QString& id) { opened_outside_id = id; });
+    QObject::connect(&tab, &mouse::FamilyTreeTab::outside_paper_resolve_requested,
+                     [&](const mouse::FamilyPaper& p) { resolved_outside = p; });
+    const QPointF outside_pos = canvas->card_rect(outside).center();
+    QMouseEvent dbl_outside(QEvent::MouseButtonDblClick, outside_pos,
+                            canvas->mapToGlobal(outside_pos), Qt::LeftButton, Qt::LeftButton,
+                            Qt::NoModifier);
+    QApplication::sendEvent(canvas, &dbl_outside);
+    MOUSE_CHECK(opened_outside_id.isEmpty());
+    MOUSE_CHECK(!resolved_outside.in_library);
+    MOUSE_CHECK(resolved_outside.doi == QStringLiteral("10.1000/new"));
+
     // Opening the paper again shows it without a new search.
     mouse::FamilyTreeTab again(db_path, root);
     const FakeLabels again_labels(again);

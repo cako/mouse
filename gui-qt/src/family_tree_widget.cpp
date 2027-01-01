@@ -1458,8 +1458,13 @@ void FamilyTreeTab::setup_ui() {
     connect(canvas_, &FamilyTreeCanvas::paper_clicked, this, &FamilyTreeTab::select_paper);
     connect(canvas_, &FamilyTreeCanvas::paper_double_clicked, this, [this](const QString& id) {
         const FamilyPaper* p = graph_ ? graph_->paper(id) : nullptr;
-        if (p != nullptr && p->in_library) {
+        if (p == nullptr) {
+            return;
+        }
+        if (p->in_library) {
             emit paper_open_requested(id);
+        } else {
+            emit outside_paper_resolve_requested(*p);
         }
     });
     connect(canvas_, &FamilyTreeCanvas::link_clicked, this, &FamilyTreeTab::select_link);
