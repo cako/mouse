@@ -846,6 +846,7 @@ void MainWindow::setup_ui() {
                                        QDockWidget::DockWidgetClosable);
     import_activity_ = new ImportActivityWidget(db_path_, import_activity_dock_);
     import_activity_dock_->setWidget(import_activity_);
+    import_activity_dock_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
     library_dock_host_->addDockWidget(Qt::BottomDockWidgetArea, import_activity_dock_);
     import_activity_dock_->setVisible(false);
     connect(import_activity_, &ImportActivityWidget::drawer_visibility_requested, this,

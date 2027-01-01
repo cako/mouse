@@ -120,6 +120,7 @@ void ImportActivityWidget::setup_ui() {
     header->setSpacing(8);
 
     header_label_ = new QLabel(QStringLiteral("Import Activity"), this);
+    header_label_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     QFont hf = header_label_->font();
     hf.setBold(true);
     header_label_->setFont(hf);
@@ -188,6 +189,7 @@ void ImportActivityWidget::setup_ui() {
     bars_row->setSpacing(10);
     auto make_mini_bar = [this](const QString& label_text, QProgressBar*& bar_out) {
         auto* lbl = new QLabel(label_text, this);
+        lbl->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         bar_out = new QProgressBar(this);
         bar_out->setTextVisible(true);
         bar_out->setMaximumHeight(14);
@@ -205,11 +207,13 @@ void ImportActivityWidget::setup_ui() {
     bars_row->addLayout(make_mini_bar(QStringLiteral("Embedded"), embedded_bar_), 1);
     root->addLayout(bars_row);
 
-    root->addWidget(table_);
+    root->addWidget(table_, 1);
 
     stats_label_ = new QLabel(QStringLiteral(""), this);
     stats_label_->setObjectName(QStringLiteral("importStatsLabel"));
+    stats_label_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     root->addWidget(stats_label_);
+    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
 
     status_pill_ = new QToolButton(this);
     status_pill_->setObjectName(QStringLiteral("importStatusPill"));
