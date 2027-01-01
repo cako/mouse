@@ -1108,6 +1108,7 @@ impl Document {
     /// Infers document type based on metadata fields, venue, journal, and title.
     pub fn infer_document_type(&self) -> DocumentType {
         let venue_lower = self.venue.as_deref().unwrap_or("").to_lowercase();
+        let venue_short_lower = self.venue_short.as_deref().unwrap_or("").to_lowercase();
         let journal_lower = self.journal.as_deref().unwrap_or("").to_lowercase();
         let publisher_lower = self.publisher.as_deref().unwrap_or("").to_lowercase();
         let title_lower = self.title.to_lowercase();
@@ -1148,7 +1149,10 @@ impl Document {
         }
 
         // 4. Conference Proceedings
-        if is_conference_venue(&venue_lower) || is_conference_venue(&journal_lower) {
+        if is_conference_venue(&venue_lower)
+            || is_conference_venue(&journal_lower)
+            || is_conference_venue(&venue_short_lower)
+        {
             return DocumentType::ConferenceProceedings;
         }
 
@@ -1157,24 +1161,26 @@ impl Document {
             matches!(c, std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("books"))
         });
         let has_journal_signal = !journal_lower.is_empty()
+            || self.volume.as_deref().is_some_and(|v| !v.trim().is_empty())
             || (self.doi.is_some() && !self.doi.as_deref().is_some_and(is_preprint_doi));
-        let is_book_related = self.isbn.is_some()
-            || (has_books_dir && !has_journal_signal)
-            || venue_lower.contains("book")
-            || publisher_lower.contains("press")
-            || publisher_lower.contains("springer")
-            || venue_lower.contains("in:")
-            || venue_lower.contains("in ")
+        let is_book_venue = venue_lower.contains("book")
             || venue_lower.contains("chapter")
             || venue_lower.contains("handbook")
-            || venue_lower.contains("advances in");
+            || venue_lower.contains("monograph")
+            || venue_lower.starts_with("in:")
+            || venue_lower.contains(" in:");
+        let is_book_related = self.isbn.is_some()
+            || (has_books_dir && !has_journal_signal)
+            || is_book_venue
+            || (!has_journal_signal
+                && (publisher_lower.contains("press") || publisher_lower.contains("springer")));
 
         if is_book_related {
-            // Classify as Book Chapter if page numbers or chapter indicators are present, otherwise Book
+            // Classify as Book Chapter if explicit chapter indicators or page ranges are present
             let has_chapter_indicators = self.pages.is_some()
                 || venue_lower.contains("chapter")
-                || venue_lower.contains("in:")
-                || venue_lower.contains("in ")
+                || venue_lower.starts_with("in:")
+                || venue_lower.contains(" in:")
                 || venue_lower.contains("handbook")
                 || title_lower.contains("chapter");
 
@@ -2308,6 +2314,7 @@ pub fn is_conference_venue(venue: &str) -> bool {
         || low.contains("congress")
         || low.contains("iclr")
         || low.contains("neurips")
+        || low.contains("neural information processing systems")
         || low.contains("icml")
         || low.contains("cvpr")
         || low.contains("eccv")

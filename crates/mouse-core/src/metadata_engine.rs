@@ -712,31 +712,42 @@ impl MetadataEngine {
                 }
             }
 
-            if !resolved_via_api {
-                tracing::info!("CrossRef DOI unresolved; trying OpenAlex DOI: {}", d);
+            // CrossRef frequently omits abstracts and arXiv IDs (e.g. NeurIPS proceedings).
+            // Backfill those from OpenAlex even when CrossRef resolved the DOI.
+            if !resolved_via_api || abstract_text.is_none() || enriched_arxiv.is_none() {
+                if resolved_via_api {
+                    tracing::info!(
+                        "CrossRef DOI {} missing abstract/arXiv ID; checking OpenAlex to backfill...",
+                        d
+                    );
+                } else {
+                    tracing::info!("CrossRef DOI unresolved; trying OpenAlex DOI: {}", d);
+                }
                 if let Ok(oa_meta) = self.openalex.fetch_by_doi(d) {
                     if enriched_title
                         .as_deref()
                         .map(|local_t| titles_compatible(local_t, &oa_meta.title))
                         .unwrap_or(true)
                     {
-                        if enriched_title.is_none() || !resolved_via_api {
-                            enriched_title = Some(clean_title(&oa_meta.title));
-                        }
-                        if !oa_meta.authors.is_empty() {
-                            enriched_authors = oa_meta.authors;
-                        }
-                        if oa_meta.publication_date.is_some() {
-                            enriched_pub_date = oa_meta.publication_date;
-                        }
-                        if oa_meta.year.is_some() {
-                            enriched_year = oa_meta.year;
-                        }
-                        if oa_meta.venue.is_some() {
-                            enriched_venue = oa_meta.venue;
-                        }
-                        if oa_meta.publisher.is_some() {
-                            enriched_publisher = oa_meta.publisher;
+                        if !resolved_via_api {
+                            if enriched_title.is_none() {
+                                enriched_title = Some(clean_title(&oa_meta.title));
+                            }
+                            if !oa_meta.authors.is_empty() {
+                                enriched_authors = oa_meta.authors;
+                            }
+                            if oa_meta.publication_date.is_some() {
+                                enriched_pub_date = oa_meta.publication_date;
+                            }
+                            if oa_meta.year.is_some() {
+                                enriched_year = oa_meta.year;
+                            }
+                            if oa_meta.venue.is_some() {
+                                enriched_venue = oa_meta.venue;
+                            }
+                            if oa_meta.publisher.is_some() {
+                                enriched_publisher = oa_meta.publisher;
+                            }
                         }
                         if !oa_meta.author_keywords.is_empty() {
                             enriched_keywords.extend(oa_meta.author_keywords);
@@ -1514,6 +1525,33 @@ impl MetadataEngine {
                 }
                 sources.push("CrossRef (DOI)".to_string());
                 resolved = true;
+
+                // CrossRef frequently omits abstracts and arXiv IDs (e.g. NeurIPS proceedings).
+                // Backfill those from OpenAlex even when CrossRef resolved the DOI.
+                if updated.abstract_text.is_none() || updated.arxiv_id.is_none() {
+                    tracing::info!(
+                        "CrossRef DOI {} missing abstract/arXiv ID; checking OpenAlex to backfill...",
+                        d
+                    );
+                    if let Ok(oa_meta) = self.openalex.fetch_by_doi(d) {
+                        let mut backfilled = false;
+                        if updated.abstract_text.is_none() && oa_meta.abstract_text.is_some() {
+                            updated.abstract_text = oa_meta.abstract_text;
+                            backfilled = true;
+                        }
+                        if updated.arxiv_id.is_none() && oa_meta.arxiv_id.is_some() {
+                            updated.arxiv_id = oa_meta.arxiv_id;
+                            backfilled = true;
+                        }
+                        if !oa_meta.author_keywords.is_empty() {
+                            updated.author_keywords.extend(oa_meta.author_keywords);
+                            updated.author_keywords.dedup();
+                        }
+                        if backfilled {
+                            sources.push("OpenAlex (DOI backfill)".to_string());
+                        }
+                    }
+                }
             } else {
                 tracing::info!("CrossRef DOI {} unresolved; trying OpenAlex...", d);
                 if let Ok(oa_meta) = self.openalex.fetch_by_doi(d) {

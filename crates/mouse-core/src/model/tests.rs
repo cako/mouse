@@ -296,10 +296,53 @@ fn test_document_type_inference() {
     chapter.pages = Some("120-155".into());
     assert_eq!(chapter.doc_type(), DocumentType::BookChapter);
 
+    // Journals with "in" / "Advances in" in their venue name must stay JournalArticle
+    for (id, venue, doi) in [
+        (
+            "j1",
+            "Bulletin of the Seismological Society of America",
+            "10.1785/bssa0800020395",
+        ),
+        (
+            "j2",
+            "Communications in Mathematical Sciences",
+            "10.4310/cms.2016.v14.n8.a9",
+        ),
+        (
+            "j3",
+            "Advances in Applied Mathematics",
+            "10.1006/aama.1994.1008",
+        ),
+        (
+            "j4",
+            "Computing in Science & Engineering",
+            "10.1109/mcse.2006.49",
+        ),
+    ] {
+        let mut j = mock_document(id, "Sample Article");
+        j.venue = Some(venue.into());
+        j.doi = Some(doi.into());
+        assert_eq!(j.doc_type(), DocumentType::JournalArticle, "venue={venue}");
+    }
+
     // 5. Conference Proceedings
     let mut conf = mock_document("cf1", "Deep Residual Learning");
     conf.venue = Some("CVPR Proceedings".into());
     assert_eq!(conf.doc_type(), DocumentType::ConferenceProceedings);
+
+    let mut neurips = mock_document("cf2", "Perception Encoder");
+    neurips.venue = Some("Advances in Neural Information Processing Systems".into());
+    neurips.publisher =
+        Some("Neural Information Processing Systems Foundation, Inc. (NeurIPS)".into());
+    assert_eq!(neurips.doc_type(), DocumentType::ConferenceProceedings);
+
+    let mut neurips_short = mock_document("cf3", "Some Paper");
+    neurips_short.venue = Some("Advances in Neural Information Processing Systems".into());
+    neurips_short.venue_short = Some("NeurIPS".into());
+    assert_eq!(
+        neurips_short.doc_type(),
+        DocumentType::ConferenceProceedings
+    );
 
     // 6. Preprints (arXiv, bioRxiv, EarthArXiv, SSRN, etc.)
     let mut biorxiv_doc = mock_document("pre1", "Genomic Architecture of Adaptation");
