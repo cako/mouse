@@ -121,7 +121,6 @@ private:
     void setup_ui();
     void setup_menu_bar();
     void setup_shortcuts();
-    void refresh_unresolved_badge_count();
     void update_window_controls();
     void update_title_brand_geometry();
 #ifdef Q_OS_WIN
@@ -289,7 +288,6 @@ private:
     TopicMapTab* map_tab_ = nullptr;
     QLineEdit* search_edit_ = nullptr;
     QToolButton* ai_search_btn_ = nullptr;
-    QToolButton* no_pdf_btn_ = nullptr;
     QToolButton* add_filter_btn_ = nullptr;
     QToolButton* update_pill_ = nullptr;
     QAction* update_act_ = nullptr;
@@ -298,8 +296,6 @@ private:
     SearchCompleterPopup* completer_popup_ = nullptr;
     SearchFilterPopover* filter_popover_ = nullptr;
     CompletionContext active_completion_ctx_;
-    QToolButton* unresolved_btn_ = nullptr;
-    QToolButton* unembedded_btn_ = nullptr;
     QAction* merge_menu_act_ = nullptr;
     QAction* delete_menu_act_ = nullptr;
     QFrame* relation_banner_ = nullptr;

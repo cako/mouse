@@ -662,97 +662,6 @@ void MainWindow::setup_ui() {
         qApp->installEventFilter(this);
     }
 
-    unresolved_btn_ = new QToolButton(search_row_wrap);
-    unresolved_btn_->setText(QStringLiteral("Needs Review"));
-    unresolved_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    unresolved_btn_->setIconSize(QSize(14, 14));
-    unresolved_btn_->setToolTip(
-        QStringLiteral("Filter to unresolved and pending documents — press F5 to refresh"));
-    unresolved_btn_->setCheckable(true);
-    unresolved_btn_->setAutoRaise(false);
-    unresolved_btn_->setFocusPolicy(Qt::NoFocus);
-    unresolved_btn_->setObjectName(QStringLiteral("unresolvedButton"));
-    connect(unresolved_btn_, &QToolButton::toggled, this, [this](bool) {
-        focus_table_on_search_done_ = false;
-        search_timer_->stop();
-        refresh_active_search();
-    });
-    search_row->addWidget(unresolved_btn_);
-
-    no_pdf_btn_ = new QToolButton(search_row_wrap);
-    no_pdf_btn_->setText(QStringLiteral("Needs PDF"));
-    no_pdf_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    no_pdf_btn_->setIconSize(QSize(14, 14));
-    no_pdf_btn_->setToolTip(
-        QStringLiteral("Filter to documents without a local PDF/DjVu file (-has:pdf)"));
-    no_pdf_btn_->setCheckable(true);
-    no_pdf_btn_->setAutoRaise(false);
-    no_pdf_btn_->setFocusPolicy(Qt::NoFocus);
-    no_pdf_btn_->setObjectName(QStringLiteral("unresolvedButton"));
-    connect(no_pdf_btn_, &QToolButton::clicked, this, [this](bool checked) {
-        if (search_edit_ == nullptr) {
-            return;
-        }
-        std::string q = search_edit_->text().toUtf8().toStdString();
-        const ParsedQuery parsed = parse_search_query(q);
-        std::vector<std::pair<std::size_t, std::size_t>> spans;
-        auto mark = [&](const QueryNode& n) {
-            if (n.kind == QueryNode::Kind::Not && n.children.size() == 1 &&
-                n.children.front().kind == QueryNode::Kind::Predicate &&
-                n.children.front().predicate.kind == QualifierKind::Has &&
-                n.children.front().predicate.value == "pdf") {
-                spans.emplace_back(n.span_start, n.span_end);
-            }
-        };
-        if (parsed.root.has_value()) {
-            if (parsed.root->kind == QueryNode::Kind::And) {
-                for (const QueryNode& c : parsed.root->children) {
-                    mark(c);
-                }
-            } else {
-                mark(*parsed.root);
-            }
-        }
-        std::sort(spans.begin(), spans.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (const auto& [s, e] : spans) {
-            if (s <= e && e <= q.size()) {
-                q.erase(s, e - s);
-            }
-        }
-        QString next = QString::fromStdString(q).simplified();
-        if (checked) {
-            next = next.isEmpty() ? QStringLiteral("-has:pdf")
-                                  : (next + QStringLiteral(" -has:pdf"));
-        }
-        {
-            const QSignalBlocker blocker(search_edit_);
-            search_edit_->setText(next);
-            search_edit_->setCursorPosition(next.size());
-        }
-        update_chip_bar();
-        search_timer_->stop();
-        refresh_active_search();
-    });
-    search_row->addWidget(no_pdf_btn_);
-
-    unembedded_btn_ = new QToolButton(search_row_wrap);
-    unembedded_btn_->setText(QStringLiteral("Needs Embed"));
-    unembedded_btn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    unembedded_btn_->setIconSize(QSize(14, 14));
-    unembedded_btn_->setToolTip(
-        QStringLiteral("Filter to documents without embeddings — press F5 to refresh"));
-    unembedded_btn_->setCheckable(true);
-    unembedded_btn_->setAutoRaise(false);
-    unembedded_btn_->setFocusPolicy(Qt::NoFocus);
-    unembedded_btn_->setObjectName(QStringLiteral("unresolvedButton"));
-    connect(unembedded_btn_, &QToolButton::toggled, this, [this](bool) {
-        focus_table_on_search_done_ = false;
-        search_timer_->stop();
-        refresh_active_search();
-    });
-    search_row->addWidget(unembedded_btn_);
-
     relation_banner_ = new QFrame(central_host);
     relation_banner_->setObjectName(QStringLiteral("relationBanner"));
     auto* banner_vbox = new QVBoxLayout(relation_banner_);
@@ -1081,14 +990,6 @@ void MainWindow::setup_ui() {
         if (search_edit_ != nullptr) {
             const QSignalBlocker blocker(search_edit_);
             search_edit_->clear();
-        }
-        if (unresolved_btn_ != nullptr) {
-            const QSignalBlocker blocker(unresolved_btn_);
-            unresolved_btn_->setChecked(false);
-        }
-        if (unembedded_btn_ != nullptr) {
-            const QSignalBlocker blocker(unembedded_btn_);
-            unembedded_btn_->setChecked(false);
         }
         clear_relation_mode();
     });
@@ -2130,21 +2031,6 @@ void MainWindow::refresh_theme_icons() {
     if (filter_popover_ != nullptr) {
         filter_popover_->refresh_theme_icons();
     }
-    if (unresolved_btn_ != nullptr) {
-        const bool has_any = unresolved_btn_->isEnabled();
-        unresolved_btn_->setIcon(
-            icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
-    }
-    if (no_pdf_btn_ != nullptr) {
-        no_pdf_btn_->setIcon(icon(IconId::FileText,
-                                  no_pdf_btn_->isChecked() ? t.status_danger : t.status_warning,
-                                  14));
-    }
-    if (unembedded_btn_ != nullptr) {
-        const bool has_any = unembedded_btn_->isEnabled();
-        unembedded_btn_->setIcon(
-            icon(IconId::Sparkles, has_any ? t.accent : t.text_disabled, 14));
-    }
     if (relation_clear_btn_ != nullptr) {
         relation_clear_btn_->setIcon(icon(IconId::Close, t.text_secondary, 13));
     }
@@ -2294,15 +2180,6 @@ void MainWindow::apply_zoom(bool show_status) {
     details_widget_->apply_font(zoomed);
     references_widget_->apply_font(zoomed);
     thumbnail_widget_->apply_font(zoomed);
-    if (unresolved_btn_ != nullptr) {
-        unresolved_btn_->setFont(zoomed);
-    }
-    if (unembedded_btn_ != nullptr) {
-        unembedded_btn_->setFont(zoomed);
-    }
-    if (no_pdf_btn_ != nullptr) {
-        no_pdf_btn_->setFont(zoomed);
-    }
 
     const QFontMetrics fm(zoomed);
     const int ctrl_h = std::max(30, fm.height() + 14);
@@ -2312,15 +2189,6 @@ void MainWindow::apply_zoom(bool show_status) {
     }
     if (add_filter_btn_ != nullptr) {
         add_filter_btn_->setFixedHeight(ctrl_h);
-    }
-    if (unresolved_btn_ != nullptr) {
-        unresolved_btn_->setFixedHeight(ctrl_h);
-    }
-    if (unembedded_btn_ != nullptr) {
-        unembedded_btn_->setFixedHeight(ctrl_h);
-    }
-    if (no_pdf_btn_ != nullptr) {
-        no_pdf_btn_->setFixedHeight(ctrl_h);
     }
     const int min_row_h = ThemeManager::instance().tokens().table_row_height;
     table_view_->verticalHeader()->setDefaultSectionSize(std::max(min_row_h, fm.height() + 14));
@@ -2492,14 +2360,6 @@ void MainWindow::restore_layout() {
                 parse_search_query(ls.search_query.trimmed().toUtf8().toStdString());
             chip_bar_->set_state(parsed.chips, parsed.warnings);
         }
-    }
-    if (unresolved_btn_ != nullptr && ls.unresolved_filter) {
-        const QSignalBlocker blocker(unresolved_btn_);
-        unresolved_btn_->setChecked(true);
-    }
-    if (unembedded_btn_ != nullptr && ls.unembedded_filter) {
-        const QSignalBlocker blocker(unembedded_btn_);
-        unembedded_btn_->setChecked(true);
     }
     if (inspector_tabs_ != nullptr && ls.inspector_tab_index >= 0 &&
         ls.inspector_tab_index < inspector_tabs_->count()) {
@@ -2872,12 +2732,6 @@ void MainWindow::capture_layout_into_settings() {
         }
         if (search_edit_ != nullptr) {
             ls.search_query = search_edit_->text();
-        }
-        if (unresolved_btn_ != nullptr) {
-            ls.unresolved_filter = unresolved_btn_->isChecked();
-        }
-        if (unembedded_btn_ != nullptr) {
-            ls.unembedded_filter = unembedded_btn_->isChecked();
         }
         settings_.library_state = std::move(ls);
     }
@@ -3615,11 +3469,8 @@ void MainWindow::sync_library_filter_to_map() {
         return;
     }
     const QString query = (search_edit_ != nullptr) ? search_edit_->text().trimmed() : QString();
-    const bool unresolved_only = (unresolved_btn_ != nullptr) && unresolved_btn_->isChecked();
-    const bool unembedded_only = (unembedded_btn_ != nullptr) && unembedded_btn_->isChecked();
     const bool has_relation = (relation_mode_ != RelationMode::None);
-    const bool active =
-        !query.isEmpty() || unresolved_only || unembedded_only || has_relation || ai_search_mode_;
+    const bool active = !query.isEmpty() || has_relation || ai_search_mode_;
     if (!active) {
         map_tab_->set_library_filter(false, {}, {});
         return;
@@ -3640,12 +3491,6 @@ void MainWindow::sync_library_filter_to_map() {
     }
     if (!query.isEmpty()) {
         parts.push_back(query);
-    }
-    if (unresolved_only) {
-        parts.push_back(QStringLiteral("Needs Review"));
-    }
-    if (unembedded_only) {
-        parts.push_back(QStringLiteral("Needs Embed"));
     }
     map_tab_->set_library_filter(true, ids, parts.join(QStringLiteral(" · ")));
 }
@@ -3880,7 +3725,6 @@ void MainWindow::reload_database() {
         filter_popover_->set_facets(search_facets_);
     }
     reset_relation_banner();
-    refresh_unresolved_badge_count();
     if (import_activity_ != nullptr) {
         import_activity_->refresh_action_states();
     }
@@ -3891,70 +3735,13 @@ void MainWindow::reload_database() {
     }
 }
 
-void MainWindow::refresh_unresolved_badge_count() {
-    if (!db_ || unresolved_btn_ == nullptr) {
-        return;
-    }
-    auto all_res = db_->list_all();
-    if (!all_res) {
-        return;
-    }
-    int unresolved_count = 0;
-    int pending_count = 0;
-    for (const Paper& p : *all_res) {
-        if (p.enrichment_status == EnrichmentStatus::Unresolved) {
-            ++unresolved_count;
-        } else if (p.enrichment_status == EnrichmentStatus::Pending) {
-            ++pending_count;
-        }
-    }
-    const int total_review = unresolved_count + pending_count;
-    const bool has_any = (total_review > 0);
-    if (total_review > 0) {
-        unresolved_btn_->setText(QStringLiteral("Needs Review (%1)").arg(total_review));
-    } else {
-        unresolved_btn_->setText(QStringLiteral("Needs Review"));
-    }
-    unresolved_btn_->setEnabled(has_any || unresolved_btn_->isChecked());
-    const ThemeTokens& t = ThemeManager::instance().tokens();
-    unresolved_btn_->setIcon(
-        icon(IconId::AlertTriangle, has_any ? t.status_warning : t.text_disabled, 14));
-    unresolved_btn_->setToolTip(
-        QStringLiteral("Filter to documents needing review: %1 unresolved, %2 pending enrichment — press F5 to refresh")
-            .arg(unresolved_count)
-            .arg(pending_count));
-
-    if (unembedded_btn_ != nullptr) {
-        const int unembedded_count = db_->count_unembedded_documents();
-        const bool has_unembedded = (unembedded_count > 0);
-        if (has_unembedded) {
-            unembedded_btn_->setText(QStringLiteral("Needs Embed (%1)").arg(unembedded_count));
-        } else {
-            unembedded_btn_->setText(QStringLiteral("Needs Embed"));
-        }
-        unembedded_btn_->setEnabled(has_unembedded || unembedded_btn_->isChecked());
-        unembedded_btn_->setIcon(
-            icon(IconId::Sparkles, has_unembedded ? t.accent : t.text_disabled, 14));
-        unembedded_btn_->setToolTip(
-            QStringLiteral("Filter to %1 document(s) without embeddings — press F5 to refresh")
-                .arg(unembedded_count));
-    }
-}
-
 void MainWindow::run_query(bool immediate_sync) {
     if (!db_) {
         return;
     }
 
     const QString query_text = search_edit_->text();
-    std::string query_utf8 = query_text.toUtf8().toStdString();
-    if (unembedded_btn_ != nullptr && unembedded_btn_->isChecked()) {
-        if (!query_utf8.empty()) {
-            query_utf8 = "(" + query_utf8 + ") is:unembedded";
-        } else {
-            query_utf8 = "is:unembedded";
-        }
-    }
+    const std::string query_utf8 = query_text.toUtf8().toStdString();
     const std::uint64_t gen =
         search_gen_->fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -4002,18 +3789,6 @@ void MainWindow::on_search_finished(std::uint64_t gen,
 
     db_->attach_enrichment_status(*res);
 
-    const bool filter_unresolved = (unresolved_btn_ != nullptr && unresolved_btn_->isChecked());
-    if (filter_unresolved) {
-        std::erase_if(*res, [](const Paper& p) {
-            return p.enrichment_status == EnrichmentStatus::Enriched;
-        });
-        std::ranges::stable_sort(*res, [](const Paper& a, const Paper& b) {
-            const int rank_a = (a.enrichment_status == EnrichmentStatus::Unresolved) ? 0 : 1;
-            const int rank_b = (b.enrichment_status == EnrichmentStatus::Unresolved) ? 0 : 1;
-            return rank_a < rank_b;
-        });
-    }
-
     const auto count = res->size();
     const std::string query_utf8 = query_text.toUtf8().toStdString();
     const ParsedQuery parsed = parse_search_query(query_utf8);
@@ -4036,7 +3811,7 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     } else if (parsed.root.has_value() && header != nullptr) {
         // Preserve FTS5 BM25 ranking during active search; allow manual header sorting anytime.
         header->setSortIndicatorShown(false);
-    } else if (header != nullptr && !filter_unresolved) {
+    } else if (header != nullptr) {
         const QSignalBlocker blocker(header);
         const int restore_col =
             (sort_col > PaperTableModel::ColSimilarity && sort_col < PaperTableModel::ColCount)
@@ -4079,12 +3854,9 @@ void MainWindow::on_search_finished(std::uint64_t gen,
     update_merge_action_state();
 
     const QString db_display = QString::fromStdString(db_path_.string());
-    const QString filter_tag =
-        filter_unresolved ? QStringLiteral(" [Unresolved filter]") : QString();
     if (!parsed.root.has_value()) {
-        statusBar()->showMessage(QStringLiteral("%1 documents%2  |  %3 ms  |  %4")
+        statusBar()->showMessage(QStringLiteral("%1 documents  |  %2 ms  |  %3")
                                      .arg(count)
-                                     .arg(filter_tag)
                                      .arg(elapsed_ms, 0, 'f', 1)
                                      .arg(db_display));
     } else {
@@ -4095,9 +3867,9 @@ void MainWindow::on_search_finished(std::uint64_t gen,
                                    .arg(parsed.chips.size() == 1 ? QStringLiteral("filter")
                                                                  : QStringLiteral("filters")));
         }
-        statusBar()->showMessage(QStringLiteral("%1 matches%2%3  |  %4 ms  |  %5")
+        statusBar()->showMessage(QStringLiteral("%1 matches%2  |  %3 ms  |  %4")
                                      .arg(count)
-                                     .arg(filter_info, filter_tag)
+                                     .arg(filter_info)
                                      .arg(elapsed_ms, 0, 'f', 1)
                                      .arg(db_display));
     }
@@ -4990,31 +4762,6 @@ void MainWindow::update_chip_bar() {
     }
     const ParsedQuery parsed = parse_search_query(search_edit_->text().toUtf8().toStdString());
     chip_bar_->set_state(parsed.chips, parsed.warnings);
-    if (no_pdf_btn_ != nullptr) {
-        bool has_neg_pdf = false;
-        auto check = [&](const QueryNode& n) {
-            if (n.kind == QueryNode::Kind::Not && n.children.size() == 1 &&
-                n.children.front().kind == QueryNode::Kind::Predicate &&
-                n.children.front().predicate.kind == QualifierKind::Has &&
-                n.children.front().predicate.value == "pdf") {
-                has_neg_pdf = true;
-            }
-        };
-        if (parsed.root.has_value()) {
-            if (parsed.root->kind == QueryNode::Kind::And) {
-                for (const QueryNode& c : parsed.root->children) {
-                    check(c);
-                }
-            } else {
-                check(*parsed.root);
-            }
-        }
-        const QSignalBlocker blocker(no_pdf_btn_);
-        no_pdf_btn_->setChecked(has_neg_pdf);
-        const ThemeTokens& t = ThemeManager::instance().tokens();
-        no_pdf_btn_->setIcon(
-            icon(IconId::FileText, has_neg_pdf ? t.status_danger : t.status_warning, 14));
-    }
 }
 
 void MainWindow::trigger_autocomplete(bool manual_trigger) {
@@ -5392,7 +5139,6 @@ void MainWindow::start_ai_hybrid_retrieval(std::uint64_t gen,
     }
     hq.explicit_filter_query = explicit_filter_query;
     hq.inferred_filter_query = build_inferred_filter_query(understanding.filters);
-    hq.unresolved_only = (unresolved_btn_ != nullptr && unresolved_btn_->isChecked());
 
     ai_lexical_terms_ = hq.lexical_terms;
 
@@ -5720,12 +5466,6 @@ void MainWindow::open_settings_page(SettingsPage page) {
             set_resolve_non_pdf_on_double_click(settings_.resolve_non_pdf_on_double_click);
             if (search_edit_ != nullptr) {
                 search_edit_->clear();
-            }
-            if (unresolved_btn_ != nullptr) {
-                unresolved_btn_->setChecked(false);
-            }
-            if (unembedded_btn_ != nullptr) {
-                unembedded_btn_->setChecked(false);
             }
             if (inspector_tabs_ != nullptr) {
                 inspector_tabs_->setCurrentIndex(0);
