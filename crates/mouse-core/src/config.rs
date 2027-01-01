@@ -4,6 +4,31 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Preferred LLM provider when credentials exist for both in the same source tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmProviderPriority {
+    #[default]
+    Gemini,
+    OpenRouter,
+}
+
+fn default_llm_model_gemini() -> String {
+    crate::llm_extractor::GEMINI_DEFAULT_MODEL.to_string()
+}
+
+fn default_llm_model_openrouter() -> String {
+    crate::llm_extractor::OPENROUTER_DEFAULT_MODEL.to_string()
+}
+
+fn default_embedding_model_gemini() -> String {
+    crate::embeddings::EMBEDDING_MODEL_ID.to_string()
+}
+
+fn default_embedding_model_openrouter() -> String {
+    crate::embeddings::OPENROUTER_EMBEDDING_MODEL.to_string()
+}
+
 /// Shared configuration stored at `~/.mouse/config.json` and read by both `mouse-cli` and `gui-qt`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -20,6 +45,21 @@ pub struct MouseConfig {
     pub auto_embed: bool,
     /// Automatically watch `inbox_dir` while the desktop app is open.
     pub watch_inbox: bool,
+    /// Provider priority when both Gemini and OpenRouter keys are available in the same tier.
+    #[serde(default)]
+    pub llm_provider_priority: LlmProviderPriority,
+    /// Unified text/vision/search model for direct Google Gemini API.
+    #[serde(default = "default_llm_model_gemini")]
+    pub llm_model_gemini: String,
+    /// Unified text/vision/search model for OpenRouter API.
+    #[serde(default = "default_llm_model_openrouter")]
+    pub llm_model_openrouter: String,
+    /// Embedding model for direct Google Gemini API (kept separate from text model).
+    #[serde(default = "default_embedding_model_gemini")]
+    pub embedding_model_gemini: String,
+    /// Embedding model for OpenRouter API (kept separate from text model).
+    #[serde(default = "default_embedding_model_openrouter")]
+    pub embedding_model_openrouter: String,
 }
 
 impl Default for MouseConfig {
@@ -31,6 +71,11 @@ impl Default for MouseConfig {
             auto_enrich: true,
             auto_embed: false,
             watch_inbox: true,
+            llm_provider_priority: LlmProviderPriority::default(),
+            llm_model_gemini: default_llm_model_gemini(),
+            llm_model_openrouter: default_llm_model_openrouter(),
+            embedding_model_gemini: default_embedding_model_gemini(),
+            embedding_model_openrouter: default_embedding_model_openrouter(),
         }
     }
 }
@@ -349,6 +394,7 @@ mod tests {
             auto_enrich: false,
             auto_embed: true,
             watch_inbox: false,
+            ..MouseConfig::default()
         };
         save_config_to(&path, &cfg).unwrap();
         assert_eq!(load_config_from(&path), cfg);

@@ -1,5 +1,6 @@
 #include "gemini_client.hpp"
 #include "secret_store.hpp"
+#include "settings.hpp"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -276,11 +277,25 @@ namespace {
     return QString::fromUtf8(GeminiClient::kOpenRouterApiBaseUrl);
 }
 
-[[nodiscard]] QString openrouter_model_or_default(const char* env_name, const char* fallback) {
+[[nodiscard]] QString openrouter_model_or_default(const char* env_name, const QString& fallback) {
     if (const auto custom = SecretStore::resolve_config_var(QString::fromUtf8(env_name))) {
         return *custom;
     }
-    return QString::fromUtf8(fallback);
+    return fallback;
+}
+
+[[nodiscard]] QString gemini_text_model() {
+    if (const auto custom = SecretStore::resolve_config_var(QStringLiteral("GEMINI_MODEL"))) {
+        if (!custom->trimmed().isEmpty()) {
+            return custom->trimmed();
+        }
+    }
+    return load_library_config().llm_model_gemini;
+}
+
+[[nodiscard]] QString openrouter_text_model() {
+    return openrouter_model_or_default("OPENROUTER_MODEL",
+                                       load_library_config().llm_model_openrouter);
 }
 
 [[nodiscard]] QNetworkRequest make_openrouter_request(const QUrl& url,
@@ -843,14 +858,13 @@ void GeminiClient::dispatch_understand_query(
     QNetworkRequest req;
     QByteArray body;
     if (provider == LlmProvider::OpenRouter) {
-        const QString model =
-            openrouter_model_or_default("OPENROUTER_MODEL", kOpenRouterDefaultLlmModel);
+        const QString model = openrouter_text_model();
         const QUrl url(openrouter_base_url() + QStringLiteral("/chat/completions"));
         req = make_openrouter_request(url, current_key, 12000);
         body = build_openrouter_understand_query_body(raw_query, model);
     } else {
         const QUrl url = build_endpoint_url(
-            QStringLiteral("models/%1:generateContent").arg(QString::fromUtf8(kDefaultLlmModel)),
+            QStringLiteral("models/%1:generateContent").arg(gemini_text_model()),
             current_key);
         req = QNetworkRequest(url);
         req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -915,11 +929,12 @@ void GeminiClient::embed_queries(
         return;
     }
     const QString clean = api_key.trimmed();
-    const auto custom_or_model =
+    const auto cfg = load_library_config();
+    const auto custom_or_env =
         SecretStore::resolve_config_var(QStringLiteral("OPENROUTER_EMBEDDING_MODEL"));
-    const QString or_model = custom_or_model.value_or(QString::fromUtf8(kOpenRouterEmbeddingModel));
+    const QString or_model = custom_or_env.value_or(cfg.embedding_model_openrouter);
     const bool allow_or_fallback =
-        !custom_or_model.has_value() && or_model == QString::fromUtf8(kOpenRouterEmbeddingModel);
+        !custom_or_env.has_value() && or_model == QString::fromUtf8(kOpenRouterEmbeddingModel);
     dispatch_embed_queries(
         provider, {clean}, clean, texts, or_model, allow_or_fallback, std::move(callback));
 }
@@ -1031,14 +1046,13 @@ void GeminiClient::dispatch_synthesize_answer(
     QNetworkRequest req;
     QByteArray body;
     if (provider == LlmProvider::OpenRouter) {
-        const QString model =
-            openrouter_model_or_default("OPENROUTER_MODEL", kOpenRouterDefaultLlmModel);
+        const QString model = openrouter_text_model();
         const QUrl url(openrouter_base_url() + QStringLiteral("/chat/completions"));
         req = make_openrouter_request(url, current_key, 18000);
         body = build_openrouter_synthesize_answer_body(raw_query, candidates, model);
     } else {
         const QUrl url = build_endpoint_url(
-            QStringLiteral("models/%1:generateContent").arg(QString::fromUtf8(kDefaultLlmModel)),
+            QStringLiteral("models/%1:generateContent").arg(gemini_text_model()),
             current_key);
         req = QNetworkRequest(url);
         req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -1368,8 +1382,7 @@ void GeminiClient::lookup_doi_with_search(
 
     const QString clean = api_key.trimmed();
     if (provider == LlmProvider::OpenRouter) {
-        const QString model =
-            openrouter_model_or_default("OPENROUTER_SEARCH_MODEL", kOpenRouterGroundedSearchModel);
+        const QString model = openrouter_text_model();
         const QByteArray body =
             build_openrouter_doi_search_grounding_body(norm_doi, title_hint, author_hint, model);
         dispatch_doi_search_grounding(provider, {clean}, clean, norm_doi, body, model, false,
@@ -1377,7 +1390,7 @@ void GeminiClient::lookup_doi_with_search(
     } else {
         const QByteArray body = build_doi_search_grounding_body(norm_doi, title_hint, author_hint);
         dispatch_doi_search_grounding(provider, {clean}, clean, norm_doi, body,
-                                      QString::fromUtf8(kGroundedSearchModel), true,
+                                      gemini_text_model(), false,
                                       std::move(callback));
     }
 }

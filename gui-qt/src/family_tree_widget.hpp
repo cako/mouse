@@ -250,6 +250,7 @@ private:
         std::size_t done = 0;
         int labelled = 0;
         int unclear = 0;
+        int cut_off = 0;
         int unusable = 0;
         int without_text = 0;
     };

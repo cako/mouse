@@ -1,9 +1,12 @@
 use crate::llm_extractor::{
-    find_llm_credential, is_openrouter_key, LlmCredential, LlmProvider, OPENROUTER_API_BASE_URL,
+    find_llm_credential, find_llm_keys_for_provider, is_openrouter_key, LlmCredential, LlmProvider,
+    OPENROUTER_API_BASE_URL,
 };
 use crate::vector_search::l2_normalize;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Canonical model identifier stored in SQLite (`document_chunks.model` and `reference_embeddings.model`).
@@ -60,19 +63,27 @@ impl GeminiTaskType {
 #[derive(Clone)]
 pub struct GeminiEmbeddingClient {
     provider: LlmProvider,
-    api_key: String,
+    api_keys: Vec<String>,
+    active_key_idx: Arc<AtomicUsize>,
     client: reqwest::blocking::Client,
     base_url: String,
+    gemini_model: String,
     openrouter_model: String,
     openrouter_model_custom: bool,
 }
 
 impl GeminiEmbeddingClient {
     /// Initializes the client using the highest-priority LLM credential
-    /// (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`).
+    /// (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `OPENROUTER_API_KEY`).
     pub fn new() -> Result<Self, EmbeddingError> {
         let cred = find_llm_credential().ok_or(EmbeddingError::NoApiKey)?;
-        Ok(Self::with_credential(cred))
+        let mut keys = find_llm_keys_for_provider(cred.provider);
+        if let Some(pos) = keys.iter().position(|k| k == &cred.api_key) {
+            keys.rotate_left(pos);
+        } else {
+            keys.insert(0, cred.api_key.clone());
+        }
+        Ok(Self::with_credential_and_pool(cred, keys))
     }
 
     /// Initializes the client with an explicit API key (auto-detecting `sk-or-` as OpenRouter).
@@ -91,7 +102,13 @@ impl GeminiEmbeddingClient {
 
     /// Initializes the client with an explicit `LlmCredential`.
     pub fn with_credential(cred: LlmCredential) -> Self {
+        let key = cred.api_key.clone();
+        Self::with_credential_and_pool(cred, vec![key])
+    }
+
+    fn with_credential_and_pool(cred: LlmCredential, api_keys: Vec<String>) -> Self {
         let client = crate::create_blocking_http_client(120, Some("Mouse/0.1"));
+        let cfg = crate::config::load_config();
         let base_url = match cred.provider {
             LlmProvider::Gemini => "https://generativelanguage.googleapis.com/v1beta".to_string(),
             LlmProvider::OpenRouter => crate::http_client::find_env_var(&["OPENROUTER_BASE_URL"])
@@ -99,19 +116,55 @@ impl GeminiEmbeddingClient {
                 .trim_end_matches('/')
                 .to_string(),
         };
-        let custom_or_model = crate::http_client::find_env_var(&["OPENROUTER_EMBEDDING_MODEL"]);
-        let openrouter_model_custom = custom_or_model.is_some();
-        let openrouter_model =
-            custom_or_model.unwrap_or_else(|| OPENROUTER_EMBEDDING_MODEL.to_string());
+        let gemini_model = crate::http_client::find_env_var(&["GEMINI_EMBEDDING_MODEL"])
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let m = cfg.embedding_model_gemini.trim();
+                (!m.is_empty()).then(|| m.to_string())
+            })
+            .unwrap_or_else(|| EMBEDDING_MODEL_ID.to_string());
+        let custom_or_env = crate::http_client::find_env_var(&["OPENROUTER_EMBEDDING_MODEL"])
+            .filter(|s| !s.trim().is_empty());
+        let custom_or_cfg = {
+            let m = cfg.embedding_model_openrouter.trim();
+            (!m.is_empty() && m != OPENROUTER_EMBEDDING_MODEL).then(|| m.to_string())
+        };
+        let openrouter_model_custom = custom_or_env.is_some() || custom_or_cfg.is_some();
+        let openrouter_model = custom_or_env
+            .or(custom_or_cfg)
+            .unwrap_or_else(|| OPENROUTER_EMBEDDING_MODEL.to_string());
+
+        let keys = if api_keys.is_empty() {
+            vec![cred.api_key]
+        } else {
+            api_keys
+        };
 
         Self {
             provider: cred.provider,
-            api_key: cred.api_key,
+            api_keys: keys,
+            active_key_idx: Arc::new(AtomicUsize::new(0)),
             client,
             base_url,
+            gemini_model,
             openrouter_model,
             openrouter_model_custom,
         }
+    }
+
+    fn current_api_key(&self) -> &str {
+        let idx = self.active_key_idx.load(Ordering::Relaxed) % self.api_keys.len();
+        &self.api_keys[idx]
+    }
+
+    fn rotate_api_key(&self) -> bool {
+        if self.api_keys.len() <= 1 {
+            return false;
+        }
+        let prev = self.active_key_idx.load(Ordering::Relaxed);
+        let next = (prev + 1) % self.api_keys.len();
+        self.active_key_idx.store(next, Ordering::Relaxed);
+        true
     }
 
     /// Returns the active LLM provider (`Gemini` or `OpenRouter`).
@@ -176,17 +229,22 @@ impl GeminiEmbeddingClient {
 
     fn send_with_retries(
         &self,
-        url: &str,
+        url_template: &str,
         body: &Value,
         openrouter_auth: bool,
     ) -> Result<(u16, String), EmbeddingError> {
         let mut attempt = 0u32;
+        let mut rotated_keys = 0usize;
         loop {
             attempt += 1;
             let client = self.client.clone();
-            let url_clone = url.to_string();
+            let api_key = self.current_api_key().to_string();
+            let url_clone = if openrouter_auth {
+                url_template.to_string()
+            } else {
+                format!("{url_template}?key={api_key}")
+            };
             let body_clone = body.clone();
-            let api_key = self.api_key.clone();
 
             let (status_code, retry_after_secs, text_res) = crate::run_blocking_safe(move || {
                 let mut req = client.post(&url_clone).json(&body_clone);
@@ -217,6 +275,16 @@ impl GeminiEmbeddingClient {
                 return Ok((status_code, resp_body));
             }
 
+            if status_code == 429 && rotated_keys + 1 < self.api_keys.len() && self.rotate_api_key()
+            {
+                rotated_keys += 1;
+                tracing::info!(
+                    "{} embedding key hit HTTP 429; rotating to next key in pool",
+                    self.provider.display_name()
+                );
+                continue;
+            }
+
             let retryable = (status_code == 429 && !is_daily_quota_error(&resp_body))
                 || matches!(status_code, 502 | 503 | 504);
             if retryable && attempt <= 4 {
@@ -237,16 +305,18 @@ impl GeminiEmbeddingClient {
         texts: &[String],
         task_type: GeminiTaskType,
     ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        let url = format!(
-            "{}/{}:batchEmbedContents?key={}",
-            self.base_url, GEMINI_EMBEDDING_MODEL_RESOURCE, self.api_key
-        );
+        let model_resource = if self.gemini_model.starts_with("models/") {
+            self.gemini_model.clone()
+        } else {
+            format!("models/{}", self.gemini_model)
+        };
+        let url = format!("{}/{model_resource}:batchEmbedContents", self.base_url);
 
         let requests: Vec<Value> = texts
             .iter()
             .map(|text| {
                 json!({
-                    "model": GEMINI_EMBEDDING_MODEL_RESOURCE,
+                    "model": model_resource,
                     "content": {
                         "parts": [{ "text": text }]
                     },

@@ -31,6 +31,7 @@ struct FamilyLabelAnswer {
         NotAPaper,          ///< Books, slides and other documents are never sent.
         Labelled,
         NoClearConnection,
+        CutOff,             ///< The model ran out of room before its answer was complete.
         Unusable,           ///< The model's answer did not hold up against the text.
     };
     int index = -1;

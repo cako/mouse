@@ -271,7 +271,7 @@ void test_openrouter_support() {
         QStringLiteral("reverse time migration"));
     const QJsonDocument uq_doc = QJsonDocument::fromJson(uq_req);
     assert(uq_doc.object().value(QStringLiteral("model")).toString() ==
-           QStringLiteral("google/gemini-2.5-flash-lite"));
+           QStringLiteral("google/gemini-3.8-flash"));
     assert(uq_doc.object()
                .value(QStringLiteral("response_format"))
                .toObject()

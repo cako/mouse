@@ -2,6 +2,7 @@
 
 #include "gemini_client.hpp"
 #include "secret_store.hpp"
+#include "settings.hpp"
 
 #include <QComboBox>
 #include <QFormLayout>
@@ -18,14 +19,24 @@ namespace mouse {
 
 namespace {
 
-/// The text models Mouse already uses elsewhere. Any other model can be typed in.
+/// The unified text model Mouse is configured to use. Any other model can be typed in.
 [[nodiscard]] QStringList known_models(const QString& provider) {
+    const auto cfg = load_library_config();
     if (provider == QLatin1String(LinkLabelChoice::kOpenRouter)) {
-        return {QString::fromLatin1(GeminiClient::kOpenRouterDefaultLlmModel)};
+        QStringList out{cfg.llm_model_openrouter};
+        const QString def = QString::fromLatin1(GeminiClient::kOpenRouterDefaultLlmModel);
+        if (!out.contains(def)) {
+            out << def;
+        }
+        return out;
     }
     if (provider == QLatin1String(LinkLabelChoice::kGemini)) {
-        return {QString::fromLatin1(GeminiClient::kDefaultLlmModel),
-                QString::fromLatin1(GeminiClient::kGroundedSearchModel)};
+        QStringList out{cfg.llm_model_gemini};
+        const QString def = QString::fromLatin1(GeminiClient::kDefaultLlmModel);
+        if (!out.contains(def)) {
+            out << def;
+        }
+        return out;
     }
     return {};
 }

@@ -22,23 +22,25 @@ struct KeyringEntry {
     key: Option<String>,
 }
 
-/// Parses a keyring payload stored by `mouse-gui-qt`'s `SecretStore`.
+/// Parses a keyring payload stored by `mouse-gui-qt`'s `SecretStore` and returns all
+/// deduplicated keys with the `active` key placed first.
 ///
 /// Supports both:
 /// - Multi-key JSON pool: `{"keys":[{"label":"...","key":"..."},...],"active":N}`
 /// - Legacy plain-text single key (any non-empty string not starting with `{`)
-///
-/// Deduplicates keys in order and adjusts `active` to match the deduplicated list,
-/// returning `None` if empty or malformed.
-pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
+pub(crate) fn parse_keyring_pool_all(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     if trimmed.starts_with('{') {
-        let pool: KeyringPool = serde_json::from_str(trimmed).ok()?;
-        let entries = pool.keys?;
+        let Ok(pool) = serde_json::from_str::<KeyringPool>(trimmed) else {
+            return Vec::new();
+        };
+        let Some(entries) = pool.keys else {
+            return Vec::new();
+        };
         let raw_active = pool.active.unwrap_or(0);
 
         let mut deduped: Vec<String> = Vec::new();
@@ -63,13 +65,34 @@ pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
         }
 
         if deduped.is_empty() {
-            return None;
+            return Vec::new();
         }
         let idx = resolved_active.min(deduped.len() - 1);
-        return deduped.into_iter().nth(idx);
+        deduped.rotate_left(idx);
+        return deduped;
     }
 
-    Some(trimmed.to_string())
+    vec![trimmed.to_string()]
+}
+
+/// Parses a keyring payload stored by `mouse-gui-qt`'s `SecretStore`.
+///
+/// Returns only the active key (see [`parse_keyring_pool_all`] for the full ordered pool).
+#[cfg(test)]
+pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
+    parse_keyring_pool_all(raw).into_iter().next()
+}
+
+/// Reads the full ordered API key pool for `username` from the OS keyring (active key first).
+///
+/// Setting the environment variable `MOUSE_NO_KEYRING` skips the keyring, so that tests
+/// cannot reach the user's real keys.
+pub fn read_keyring_keys(username: &str) -> Vec<String> {
+    if std::env::var_os("MOUSE_NO_KEYRING").is_some() {
+        return Vec::new();
+    }
+    let uname = username.to_string();
+    crate::http_client::run_blocking_safe(move || read_keyring_keys_blocking(&uname))
 }
 
 /// Reads the active API key for `username` from the OS keyring.
@@ -84,11 +107,7 @@ pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
 /// Setting the environment variable `MOUSE_NO_KEYRING` skips the keyring, so that tests
 /// cannot reach the user's real keys.
 pub fn read_keyring_key(username: &str) -> Option<String> {
-    if std::env::var_os("MOUSE_NO_KEYRING").is_some() {
-        return None;
-    }
-    let uname = username.to_string();
-    crate::http_client::run_blocking_safe(move || read_keyring_key_blocking(&uname))
+    read_keyring_keys(username).into_iter().next()
 }
 
 /// Reads the active Gemini API key from the OS keyring (`username = "gemini_api_key"`).
@@ -96,9 +115,19 @@ pub fn read_keyring_gemini_key() -> Option<String> {
     read_keyring_key("gemini_api_key")
 }
 
+/// Reads all Gemini API keys from the OS keyring (active key first).
+pub fn read_keyring_gemini_keys() -> Vec<String> {
+    read_keyring_keys("gemini_api_key")
+}
+
 /// Reads the active OpenRouter API key from the OS keyring (`username = "openrouter_api_key"`).
 pub fn read_keyring_openrouter_key() -> Option<String> {
     read_keyring_key("openrouter_api_key")
+}
+
+/// Reads all OpenRouter API keys from the OS keyring (active key first).
+pub fn read_keyring_openrouter_keys() -> Vec<String> {
+    read_keyring_keys("openrouter_api_key")
 }
 
 /// Reads the Mathpix App ID from the OS keyring (`username = "mathpix_app_id"`).
@@ -122,7 +151,7 @@ pub fn read_keyring_s2_key() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_keyring_key_blocking(username: &str) -> Option<String> {
+fn read_keyring_keys_blocking(username: &str) -> Vec<String> {
     use std::collections::HashMap;
 
     use secret_service::blocking::SecretService;
@@ -132,7 +161,7 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         Ok(ss) => ss,
         Err(e) => {
             tracing::debug!("OS keyring unavailable (SecretService::connect): {e}");
-            return None;
+            return Vec::new();
         }
     };
 
@@ -140,7 +169,7 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!("OS keyring default collection unavailable: {e}");
-            return None;
+            return Vec::new();
         }
     };
 
@@ -148,13 +177,13 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         Ok(true) => {
             if let Err(e) = collection.unlock() {
                 tracing::debug!("OS keyring default collection unlock failed: {e}");
-                return None;
+                return Vec::new();
             }
         }
         Ok(false) => {}
         Err(e) => {
             tracing::debug!("OS keyring collection lock check failed: {e}");
-            return None;
+            return Vec::new();
         }
     }
 
@@ -167,19 +196,19 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         Ok(items) => items,
         Err(e) => {
             tracing::debug!("OS keyring search_items failed: {e}");
-            return None;
+            return Vec::new();
         }
     };
 
     let Some(item) = items.into_iter().next() else {
         tracing::debug!("OS keyring has no entry for mouse/{username}");
-        return None;
+        return Vec::new();
     };
 
     if matches!(item.is_locked(), Ok(true)) {
         if let Err(e) = item.unlock() {
             tracing::debug!("OS keyring item unlock failed: {e}");
-            return None;
+            return Vec::new();
         }
     }
 
@@ -187,7 +216,7 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::debug!("OS keyring get_secret failed: {e}");
-            return None;
+            return Vec::new();
         }
     };
 
@@ -195,15 +224,15 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("OS keyring secret is not valid UTF-8: {e}");
-            return None;
+            return Vec::new();
         }
     };
 
-    parse_keyring_pool(&raw)
+    parse_keyring_pool_all(&raw)
 }
 
 #[cfg(target_os = "windows")]
-fn read_keyring_key_blocking(username: &str) -> Option<String> {
+fn read_keyring_keys_blocking(username: &str) -> Vec<String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -226,7 +255,7 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
         } else {
             tracing::debug!("Windows Credential Manager read error: {err}");
         }
-        return None;
+        return Vec::new();
     }
 
     let raw = if !cred.is_null() {
@@ -243,20 +272,20 @@ fn read_keyring_key_blocking(username: &str) -> Option<String> {
             Ok(s) => s,
             Err(e) => {
                 tracing::debug!("OS keyring secret is not valid UTF-8: {e}");
-                return None;
+                return Vec::new();
             }
         }
     } else {
-        return None;
+        return Vec::new();
     };
 
-    parse_keyring_pool(&raw)
+    parse_keyring_pool_all(&raw)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn read_keyring_key_blocking(username: &str) -> Option<String> {
+fn read_keyring_keys_blocking(username: &str) -> Vec<String> {
     tracing::debug!("OS keyring reading is not implemented on this platform for mouse/{username}");
-    None
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -310,5 +339,18 @@ mod tests {
     fn out_of_bounds_active_clamps_to_first_or_last() {
         let payload = r#"{"keys":[{"label":"A","key":"AIzaFirst"},{"label":"B","key":"AIzaSecond"}],"active":99}"#;
         assert_eq!(parse_keyring_pool(payload), Some("AIzaFirst".to_string()));
+    }
+
+    #[test]
+    fn pool_all_returns_active_key_first_then_remaining() {
+        let payload = r#"{"keys":[{"label":"A","key":"AIzaFirst"},{"label":"B","key":"AIzaSecond"},{"label":"C","key":"AIzaThird"}],"active":1}"#;
+        assert_eq!(
+            super::parse_keyring_pool_all(payload),
+            vec![
+                "AIzaSecond".to_string(),
+                "AIzaThird".to_string(),
+                "AIzaFirst".to_string(),
+            ]
+        );
     }
 }

@@ -110,7 +110,11 @@ fn collect(db: &Database, link: Link) -> Result<Result<LinkEvidence, &'static st
 }
 
 fn ask(evidence: &LinkEvidence, model: &GeminiExtractor) -> Result<Value, Value> {
-    let (verdict, reply) = evidence.ask(model).map_err(|e| describe(&e))?;
+    let (verdict, reply) = match evidence.ask(model) {
+        Ok(answer) => answer,
+        Err(LlmError::CutOff) => return Ok(json!({ "status": "cut_off" })),
+        Err(e) => return Err(describe(&e)),
+    };
     let mut line = match verdict {
         LabelVerdict::Label {
             words,
@@ -139,12 +143,13 @@ fn describe(error: &LlmError) -> Value {
         LlmError::Status(429, _) => "rate_limited",
         LlmError::Status(401 | 403, _) => "key_rejected",
         LlmError::Status(402, _) => "no_credit",
-        LlmError::Status(404, _) => "unknown_model",
+        LlmError::UnknownModel { .. } => "unknown_model",
         LlmError::Status(..) => "status",
-        LlmError::Json(_) => "bad_answer",
+        LlmError::Json(_) | LlmError::CutOff => "bad_answer",
     };
     let status = match error {
-        LlmError::Status(code, _) => Some(code),
+        LlmError::Status(code, _) => Some(*code),
+        LlmError::UnknownModel { .. } => Some(404),
         _ => None,
     };
     json!({ "kind": kind, "status": status })

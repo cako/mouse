@@ -501,13 +501,60 @@ QWidget* SettingsDialog::build_api_keys_page() {
     vbox->setContentsMargins(0, 0, 0, 0);
     vbox->setSpacing(10);
 
-    auto* title = new QLabel(QStringLiteral("API Keys"), page);
+    auto* title = new QLabel(QStringLiteral("API Keys & Models"), page);
     page_titles_.push_back(title);
     QFont tf = title->font();
     tf.setPointSizeF(tf.pointSizeF() + 2.0);
     tf.setBold(true);
     title->setFont(tf);
     vbox->addWidget(title);
+
+    auto* models_note = new QLabel(
+        QStringLiteral("Shared with <code>mouse</code> CLI via <code>~/.mouse/config.json</code>. "
+                       "All text, vision, search, and label tasks share one model per provider; "
+                       "only embeddings are configured separately."),
+        page);
+    models_note->setWordWrap(true);
+    models_note->setTextFormat(Qt::RichText);
+    vbox->addWidget(models_note);
+
+    auto* models_form = new QFormLayout();
+    models_form->setHorizontalSpacing(10);
+    models_form->setVerticalSpacing(6);
+
+    llm_priority_combo_ = new QComboBox(page);
+    llm_priority_combo_->setObjectName(QStringLiteral("llmProviderPriority"));
+    llm_priority_combo_->addItem(QStringLiteral("Google Gemini first (free tier)"),
+                                 QStringLiteral("gemini"));
+    llm_priority_combo_->addItem(QStringLiteral("OpenRouter first"),
+                                 QStringLiteral("openrouter"));
+    models_form->addRow(QStringLiteral("Provider Priority:"), llm_priority_combo_);
+
+    llm_model_gemini_edit_ = new QLineEdit(page);
+    llm_model_gemini_edit_->setObjectName(QStringLiteral("llmModelGemini"));
+    llm_model_gemini_edit_->setPlaceholderText(
+        QString::fromLatin1(LibraryConfig::kDefaultLlmModelGemini));
+    models_form->addRow(QStringLiteral("Gemini Model:"), llm_model_gemini_edit_);
+
+    llm_model_openrouter_edit_ = new QLineEdit(page);
+    llm_model_openrouter_edit_->setObjectName(QStringLiteral("llmModelOpenRouter"));
+    llm_model_openrouter_edit_->setPlaceholderText(
+        QString::fromLatin1(LibraryConfig::kDefaultLlmModelOpenRouter));
+    models_form->addRow(QStringLiteral("OpenRouter Model:"), llm_model_openrouter_edit_);
+
+    embedding_model_gemini_edit_ = new QLineEdit(page);
+    embedding_model_gemini_edit_->setObjectName(QStringLiteral("embeddingModelGemini"));
+    embedding_model_gemini_edit_->setPlaceholderText(
+        QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelGemini));
+    models_form->addRow(QStringLiteral("Gemini Embedding:"), embedding_model_gemini_edit_);
+
+    embedding_model_openrouter_edit_ = new QLineEdit(page);
+    embedding_model_openrouter_edit_->setObjectName(QStringLiteral("embeddingModelOpenRouter"));
+    embedding_model_openrouter_edit_->setPlaceholderText(
+        QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelOpenRouter));
+    models_form->addRow(QStringLiteral("OpenRouter Embedding:"), embedding_model_openrouter_edit_);
+
+    vbox->addLayout(models_form);
 
     api_keys_widget_ = new ApiKeysDialog(page, /*allow_keyring=*/true, /*embedded=*/true);
     vbox->addWidget(api_keys_widget_, 1);
@@ -581,6 +628,13 @@ void SettingsDialog::load_library_config() {
     bool auto_enrich = true;
     bool auto_embed = false;
     bool watch_inbox = true;
+    QString llm_priority = QString::fromLatin1(LibraryConfig::kDefaultLlmProviderPriority);
+    QString llm_model_gemini = QString::fromLatin1(LibraryConfig::kDefaultLlmModelGemini);
+    QString llm_model_openrouter = QString::fromLatin1(LibraryConfig::kDefaultLlmModelOpenRouter);
+    QString embedding_model_gemini =
+        QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelGemini);
+    QString embedding_model_openrouter =
+        QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelOpenRouter);
 
     QFile f(QString::fromStdString(config_path_.string()));
     if (f.open(QIODevice::ReadOnly)) {
@@ -606,6 +660,30 @@ void SettingsDialog::load_library_config() {
             if (obj.contains(QStringLiteral("watch_inbox"))) {
                 watch_inbox = obj.value(QStringLiteral("watch_inbox")).toBool(watch_inbox);
             }
+            const QString raw_prio =
+                obj.value(QStringLiteral("llm_provider_priority")).toString().trimmed().toLower();
+            if (raw_prio == QLatin1String("openrouter") || raw_prio == QLatin1String("gemini")) {
+                llm_priority = raw_prio;
+            }
+            const QString raw_gm = obj.value(QStringLiteral("llm_model_gemini")).toString().trimmed();
+            if (!raw_gm.isEmpty()) {
+                llm_model_gemini = raw_gm;
+            }
+            const QString raw_om =
+                obj.value(QStringLiteral("llm_model_openrouter")).toString().trimmed();
+            if (!raw_om.isEmpty()) {
+                llm_model_openrouter = raw_om;
+            }
+            const QString raw_ge =
+                obj.value(QStringLiteral("embedding_model_gemini")).toString().trimmed();
+            if (!raw_ge.isEmpty()) {
+                embedding_model_gemini = raw_ge;
+            }
+            const QString raw_oe =
+                obj.value(QStringLiteral("embedding_model_openrouter")).toString().trimmed();
+            if (!raw_oe.isEmpty()) {
+                embedding_model_openrouter = raw_oe;
+            }
         }
     }
 
@@ -615,6 +693,12 @@ void SettingsDialog::load_library_config() {
     auto_enrich_check_->setChecked(auto_enrich);
     auto_embed_check_->setChecked(auto_embed);
     watch_inbox_check_->setChecked(watch_inbox);
+    const int prio_idx = llm_priority_combo_->findData(llm_priority);
+    llm_priority_combo_->setCurrentIndex(prio_idx >= 0 ? prio_idx : 0);
+    llm_model_gemini_edit_->setText(llm_model_gemini);
+    llm_model_openrouter_edit_->setText(llm_model_openrouter);
+    embedding_model_gemini_edit_->setText(embedding_model_gemini);
+    embedding_model_openrouter_edit_->setText(embedding_model_openrouter);
 }
 
 bool SettingsDialog::save_library_config() {
@@ -645,6 +729,24 @@ bool SettingsDialog::save_library_config() {
     obj.insert(QStringLiteral("auto_enrich"), auto_enrich_check_->isChecked());
     obj.insert(QStringLiteral("auto_embed"), auto_embed_check_->isChecked());
     obj.insert(QStringLiteral("watch_inbox"), watch_inbox_check_->isChecked());
+    const QString prio = llm_priority_combo_->currentData().toString();
+    obj.insert(QStringLiteral("llm_provider_priority"),
+               prio.isEmpty() ? QString::fromLatin1(LibraryConfig::kDefaultLlmProviderPriority)
+                              : prio);
+    const QString gm = llm_model_gemini_edit_->text().trimmed();
+    obj.insert(QStringLiteral("llm_model_gemini"),
+               gm.isEmpty() ? QString::fromLatin1(LibraryConfig::kDefaultLlmModelGemini) : gm);
+    const QString om = llm_model_openrouter_edit_->text().trimmed();
+    obj.insert(QStringLiteral("llm_model_openrouter"),
+               om.isEmpty() ? QString::fromLatin1(LibraryConfig::kDefaultLlmModelOpenRouter) : om);
+    const QString ge = embedding_model_gemini_edit_->text().trimmed();
+    obj.insert(QStringLiteral("embedding_model_gemini"),
+               ge.isEmpty() ? QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelGemini)
+                            : ge);
+    const QString oe = embedding_model_openrouter_edit_->text().trimmed();
+    obj.insert(QStringLiteral("embedding_model_openrouter"),
+               oe.isEmpty() ? QString::fromLatin1(LibraryConfig::kDefaultEmbeddingModelOpenRouter)
+                            : oe);
 
     QFile f(QString::fromStdString(config_path_.string()));
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

@@ -174,9 +174,19 @@ struct UrlTemplateVars {
 struct LibraryConfig {
     static constexpr const char* kDefaultLibraryDir = "~/Mouseion";
     static constexpr const char* kDefaultFilenameTemplate = "{author} - {year} - {title}";
+    static constexpr const char* kDefaultLlmProviderPriority = "gemini";
+    static constexpr const char* kDefaultLlmModelGemini = "gemini-3.8-flash";
+    static constexpr const char* kDefaultLlmModelOpenRouter = "google/gemini-3.8-flash";
+    static constexpr const char* kDefaultEmbeddingModelGemini = "gemini-embedding-2";
+    static constexpr const char* kDefaultEmbeddingModelOpenRouter = "google/gemini-embedding-2";
 
     QString library_dir = QString::fromLatin1(kDefaultLibraryDir);
     QString filename_template = QString::fromLatin1(kDefaultFilenameTemplate);
+    QString llm_provider_priority = QString::fromLatin1(kDefaultLlmProviderPriority);
+    QString llm_model_gemini = QString::fromLatin1(kDefaultLlmModelGemini);
+    QString llm_model_openrouter = QString::fromLatin1(kDefaultLlmModelOpenRouter);
+    QString embedding_model_gemini = QString::fromLatin1(kDefaultEmbeddingModelGemini);
+    QString embedding_model_openrouter = QString::fromLatin1(kDefaultEmbeddingModelOpenRouter);
 };
 
 [[nodiscard]] std::filesystem::path default_library_config_path();

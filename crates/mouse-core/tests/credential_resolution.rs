@@ -113,48 +113,51 @@ fn test_find_gemini_api_key_from_dotenv_file() {
 #[test]
 fn test_find_openrouter_and_llm_credential_precedence() {
     let guard = EnvGuard::lock();
+    let mouse_dir = guard.path().join(".mouse");
+    std::fs::create_dir_all(&mouse_dir).expect("Failed to create .mouse dir");
 
-    // 1. .env file: OPENROUTER_API_KEY beats GEMINI_API_KEY even if GEMINI appears first
+    // 1. Default priority in the same .env tier: Gemini beats OpenRouter.
     std::fs::write(
         guard.path().join(".env"),
-        "GEMINI_API_KEY=AIzaDotEnv\nOPENROUTER_API_KEY=sk-or-v1-dotenv\n",
+        "OPENROUTER_API_KEY=sk-or-v1-dotenv\nGEMINI_API_KEY=AIzaDotEnv\n",
     )
     .expect("Failed to write .env");
     assert!(find_openrouter_api_key().as_deref() == Some("sk-or-v1-dotenv"));
+    assert!(find_llm_credential() == credential(LlmProvider::Gemini, "AIzaDotEnv"));
+
+    // 2. Setting llm_provider_priority="openrouter" in config.json flips same-tier precedence.
+    std::fs::write(
+        mouse_dir.join("config.json"),
+        r#"{"llm_provider_priority":"openrouter"}"#,
+    )
+    .expect("Failed to write config.json");
     assert!(find_llm_credential() == credential(LlmProvider::OpenRouter, "sk-or-v1-dotenv"));
 
-    // 2. Env GEMINI_API_KEY beats .env OPENROUTER_API_KEY (Environment > .env)
+    // 3. Env GEMINI_API_KEY beats .env OPENROUTER_API_KEY (Environment > .env).
     std::env::set_var("GEMINI_API_KEY", "AIzaFromEnv");
     assert!(find_llm_credential() == credential(LlmProvider::Gemini, "AIzaFromEnv"));
 
-    // 3. Env OPENROUTER_API_KEY beats Env GEMINI_API_KEY (same tier)
+    // 4. Env OPENROUTER_API_KEY beats Env GEMINI_API_KEY when config prefers OpenRouter.
     std::env::set_var("OPENROUTER_API_KEY", "sk-or-v1-env");
     assert!(find_llm_credential() == credential(LlmProvider::OpenRouter, "sk-or-v1-env"));
 
-    // 4. MOUSE_LLM_PROVIDER=gemini forces Gemini even when OPENROUTER_API_KEY is set
+    // 5. MOUSE_LLM_PROVIDER=gemini forces Gemini even when config prefers OpenRouter.
     std::env::set_var("MOUSE_LLM_PROVIDER", "gemini");
     assert!(find_llm_credential() == credential(LlmProvider::Gemini, "AIzaFromEnv"));
 
-    // 5. sk-or- key pasted into GEMINI_API_KEY auto-detects as OpenRouter
-    std::env::remove_var("OPENROUTER_API_KEY");
+    // 6. Back to default priority (Gemini first): Env Gemini beats Env OpenRouter.
     std::env::remove_var("MOUSE_LLM_PROVIDER");
+    std::fs::write(
+        mouse_dir.join("config.json"),
+        r#"{"llm_provider_priority":"gemini"}"#,
+    )
+    .expect("Failed to write config.json");
+    assert!(find_llm_credential() == credential(LlmProvider::Gemini, "AIzaFromEnv"));
+
+    // 7. sk-or- key pasted into GEMINI_API_KEY auto-detects as OpenRouter.
+    std::env::remove_var("OPENROUTER_API_KEY");
     std::env::set_var("GEMINI_API_KEY", "sk-or-v1-pasted-in-gemini");
     assert!(
         find_llm_credential() == credential(LlmProvider::OpenRouter, "sk-or-v1-pasted-in-gemini")
-    );
-
-    // 6. ~/.mouse/.env OPENROUTER_API_KEY beats ./.env GEMINI_API_KEY
-    std::env::remove_var("GEMINI_API_KEY");
-    std::fs::write(guard.path().join(".env"), "GEMINI_API_KEY=AIzaRepoDotEnv\n")
-        .expect("Failed to write repo .env");
-    let mouse_dir = guard.path().join(".mouse");
-    std::fs::create_dir_all(&mouse_dir).expect("Failed to create .mouse dir");
-    std::fs::write(
-        mouse_dir.join(".env"),
-        "OPENROUTER_API_KEY=sk-or-v1-home-mouse-dotenv\n",
-    )
-    .expect("Failed to write ~/.mouse/.env");
-    assert!(
-        find_llm_credential() == credential(LlmProvider::OpenRouter, "sk-or-v1-home-mouse-dotenv")
     );
 }

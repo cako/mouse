@@ -1713,7 +1713,9 @@ void FamilyTreeTab::take_answer(const FamilyLabelAnswer& answer) {
     job_->done = index + 1;
     mark_writing();
     if (answer.status != Status::Labelled && answer.status != Status::NoClearConnection) {
-        ++(answer.status == Status::Unusable ? job_->unusable : job_->without_text);
+        ++(answer.status == Status::Unusable ? job_->unusable
+           : answer.status == Status::CutOff ? job_->cut_off
+                                             : job_->without_text);
         refresh_controls();
         return;
     }
@@ -1760,6 +1762,9 @@ QString FamilyTreeTab::label_result_text(const LabelJob& job) const {
     QStringList parts{QStringLiteral("%1 labelled").arg(job.labelled)};
     if (job.unclear > 0) {
         parts << QStringLiteral("%1 with no clear connection").arg(job.unclear);
+    }
+    if (job.cut_off > 0) {
+        parts << QStringLiteral("%1 with a cut-off answer").arg(job.cut_off);
     }
     if (job.unusable > 0) {
         parts << QStringLiteral("%1 with an unusable answer").arg(job.unusable);

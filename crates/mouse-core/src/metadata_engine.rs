@@ -1045,7 +1045,12 @@ impl MetadataEngine {
                                     abstract_text = s2_meta.abstract_text;
                                 }
                                 resolved_via_api = true;
-                            } else if let Ok(Some(grounded)) = llm.lookup_doi_with_search(d) {
+                            } else if let Some(grounded) =
+                                llm.lookup_doi_with_search(d).unwrap_or_else(|e| {
+                                    tracing::warn!("Web search for {d} failed: {e}");
+                                    None
+                                })
+                            {
                                 if enriched_title.is_none()
                                     || enriched_title.as_deref() == Some("Untitled")
                                 {

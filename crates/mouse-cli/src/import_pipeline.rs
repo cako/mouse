@@ -946,6 +946,7 @@ mod tests {
             auto_enrich: true,
             auto_embed: false,
             watch_inbox: true,
+            ..MouseConfig::default()
         };
         let db = Database::open_in_memory().unwrap();
 

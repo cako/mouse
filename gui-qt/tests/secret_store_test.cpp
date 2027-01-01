@@ -293,42 +293,44 @@ void test_openrouter_and_llm_precedence() {
     mouse::SecretStore::clear_rate_limits(mouse::ApiService::OpenRouter);
     mouse::SecretStore::clear_rate_limits(mouse::ApiService::Gemini);
 
-    // 1. In the same .env tier, OpenRouter is preferred over Gemini.
+    // 1. Default priority in the same .env tier: Gemini is preferred over OpenRouter.
     const auto resolved_dotenv = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
-    assert(resolved_dotenv.service == mouse::ApiService::OpenRouter);
-    assert(resolved_dotenv.secret.value == QStringLiteral("sk-or-v1-dotenv"));
+    assert(resolved_dotenv.service == mouse::ApiService::Gemini);
+    assert(resolved_dotenv.secret.value == QStringLiteral("AIzaDotEnv"));
 
-    // 2. If OpenRouter key is rate-limited in the same tier while Gemini is healthy, Gemini is chosen.
-    mouse::SecretStore::report_key_rate_limited(
-        mouse::ApiService::OpenRouter, QStringLiteral("sk-or-v1-dotenv"), 60);
+    // 2. If all Gemini keys in the same tier are rate-limited while OpenRouter is healthy, OpenRouter is chosen.
+    for (const auto& entry :
+         mouse::SecretStore::resolve_api_keys(mouse::ApiService::Gemini, {env_path}, false)) {
+        mouse::SecretStore::report_key_rate_limited(mouse::ApiService::Gemini, entry.value, 60);
+    }
     const auto resolved_failover = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
-    assert(resolved_failover.service == mouse::ApiService::Gemini);
-    assert(resolved_failover.secret.value == QStringLiteral("AIzaDotEnv"));
-    mouse::SecretStore::clear_rate_limits(mouse::ApiService::OpenRouter);
+    assert(resolved_failover.service == mouse::ApiService::OpenRouter);
+    assert(resolved_failover.secret.value == QStringLiteral("sk-or-v1-dotenv"));
+    mouse::SecretStore::clear_rate_limits(mouse::ApiService::Gemini);
 
-    // 3. Env Gemini beats .env OpenRouter (Environment > DotEnvFile).
-    qputenv("GEMINI_API_KEY", "AIzaFromEnv");
-    const auto resolved_env_gem = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
-    assert(resolved_env_gem.service == mouse::ApiService::Gemini);
-    assert(resolved_env_gem.secret.value == QStringLiteral("AIzaFromEnv"));
-
-    // 4. Env OpenRouter beats Env Gemini.
+    // 3. Environment variable API keys are ignored by the Qt app.
     qputenv("OPENROUTER_API_KEY", "sk-or-v1-env");
-    const auto resolved_env_or = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
-    assert(resolved_env_or.service == mouse::ApiService::OpenRouter);
-    assert(resolved_env_or.secret.value == QStringLiteral("sk-or-v1-env"));
+    qputenv("GEMINI_API_KEY", "AIzaFromEnv");
+    const auto resolved_ignores_env = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_ignores_env.service == mouse::ApiService::Gemini);
+    assert(resolved_ignores_env.secret.value == QStringLiteral("AIzaDotEnv"));
 
-    // 5. MOUSE_LLM_PROVIDER=gemini forces Gemini even when OPENROUTER_API_KEY is set.
-    qputenv("MOUSE_LLM_PROVIDER", "gemini");
-    const auto resolved_forced_gem = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
-    assert(resolved_forced_gem.service == mouse::ApiService::Gemini);
-    assert(resolved_forced_gem.secret.value == QStringLiteral("AIzaFromEnv"));
+    // 4. MOUSE_LLM_PROVIDER=openrouter still forces OpenRouter provider selection.
+    qputenv("MOUSE_LLM_PROVIDER", "openrouter");
+    const auto resolved_forced_or = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    assert(resolved_forced_or.service == mouse::ApiService::OpenRouter);
+    assert(resolved_forced_or.secret.value == QStringLiteral("sk-or-v1-dotenv"));
 
-    // 6. sk-or- key in GEMINI_API_KEY auto-detects as OpenRouter.
+    // 5. sk-or- key in GEMINI_API_KEY slot auto-detects as OpenRouter (from .env file).
     qunsetenv("OPENROUTER_API_KEY");
+    qunsetenv("GEMINI_API_KEY");
     qunsetenv("MOUSE_LLM_PROVIDER");
-    qputenv("GEMINI_API_KEY", "sk-or-v1-in-gemini-slot");
-    const auto resolved_prefix = mouse::SecretStore::resolve_llm_api_key({env_path}, false);
+    const std::filesystem::path prefix_env = tmp.path / "prefix.env";
+    {
+        std::ofstream ofs(prefix_env);
+        ofs << "GEMINI_API_KEY=sk-or-v1-in-gemini-slot\n";
+    }
+    const auto resolved_prefix = mouse::SecretStore::resolve_llm_api_key({prefix_env}, false);
     assert(resolved_prefix.service == mouse::ApiService::OpenRouter);
     assert(resolved_prefix.secret.value == QStringLiteral("sk-or-v1-in-gemini-slot"));
 }

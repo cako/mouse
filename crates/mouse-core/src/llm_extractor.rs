@@ -2,6 +2,7 @@ use crate::model::{Author, ReferenceNode};
 use crate::publisher::normalize_publisher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -23,8 +24,10 @@ pub struct LlmExtractedMetadata {
 
 pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const OPENROUTER_API_BASE_URL: &str = "https://openrouter.ai/api/v1";
-pub const OPENROUTER_DEFAULT_MODEL: &str = "google/gemini-2.5-flash-lite";
-pub const OPENROUTER_DEFAULT_SEARCH_MODEL: &str = "google/gemini-2.5-flash";
+/// The text model of each provider, for every task. Keep both in step with `GeminiClient` in
+/// `gui-qt/src/gemini_client.hpp`.
+pub const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
+pub const OPENROUTER_DEFAULT_MODEL: &str = "google/gemini-3.8-flash";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProvider {
@@ -57,6 +60,13 @@ pub enum LlmError {
     NoApiKey,
     Network(String),
     Status(u16, String),
+    /// The provider does not offer this model, or no longer.
+    UnknownModel {
+        provider: LlmProvider,
+        model: String,
+    },
+    /// The answer reached the length limit before it was complete.
+    CutOff,
     Json(String),
 }
 
@@ -68,7 +78,15 @@ impl std::fmt::Display for LlmError {
                 "No OPENROUTER_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY found in environment, keyring, or .env"
             ),
             LlmError::Network(s) => write!(f, "Network error: {s}"),
+            LlmError::Status(402, s) => write!(f, "Not enough credit at the model provider: {s}"),
             LlmError::Status(c, s) => write!(f, "API status {c}: {s}"),
+            LlmError::UnknownModel { provider, model } => write!(
+                f,
+                "{} no longer offers the model {model}. Choose another one, for OpenRouter with \
+                 OPENROUTER_MODEL or OPENROUTER_SEARCH_MODEL in ~/.mouse/.env",
+                provider.display_name()
+            ),
+            LlmError::CutOff => write!(f, "The model's answer was cut off"),
             LlmError::Json(s) => write!(f, "JSON error: {s}"),
         }
     }
@@ -86,14 +104,43 @@ pub struct ChatReply {
     pub cost_usd: Option<f64>,
 }
 
+/// Longest answers, thinking included. Without a limit, OpenRouter refuses a request unless the
+/// credit covers the longest answer the model could give.
+const SHORT_ANSWER_MAX_TOKENS: u32 = 4000;
+const SEARCH_ANSWER_MAX_TOKENS: u32 = 8000;
+
 /// Least time between two requests to one provider, over all Mouse processes.
 const LLM_REQUEST_SPACING: Duration = Duration::from_millis(250);
 /// How often a "too many requests" answer is waited out.
 const LLM_MAX_RETRIES: usize = 3;
 
+/// Room for an answer that repeats a paper's references as JSON.
+fn extraction_max_tokens(prompt_len: usize) -> u32 {
+    (4000 + prompt_len / 2).min(64_000) as u32
+}
+
+/// Limits the answer's length and asks for as little thinking as the model allows. OpenRouter
+/// uses the closest setting the model has.
+fn limit_openrouter_answer(body: &mut Value, max_tokens: u32) {
+    body["max_tokens"] = json!(max_tokens);
+    body["reasoning"] = json!({ "effort": "minimal" });
+}
+
+/// Fails when either provider says the answer stopped at the length limit.
+fn check_complete(resp_json: &Value) -> Result<(), LlmError> {
+    let reason = |path| resp_json.pointer(path).and_then(Value::as_str);
+    if reason("/candidates/0/finishReason") == Some("MAX_TOKENS")
+        || reason("/choices/0/finish_reason") == Some("length")
+    {
+        return Err(LlmError::CutOff);
+    }
+    Ok(())
+}
+
 pub struct GeminiExtractor {
     provider: LlmProvider,
-    api_key: String,
+    api_keys: Vec<String>,
+    active_key_idx: AtomicUsize,
     client: reqwest::blocking::Client,
     model: String,
     search_model: String,
@@ -105,38 +152,82 @@ impl GeminiExtractor {
     /// (OpenRouter or Gemini) from environment, OS keyring, or `.env`.
     pub fn new() -> Result<Self, LlmError> {
         let cred = find_llm_credential().ok_or(LlmError::NoApiKey)?;
-        Ok(Self::with_credential(cred))
+        let mut keys = find_llm_keys_for_provider(cred.provider);
+        // Ensure the resolved primary credential is tried first.
+        if let Some(pos) = keys.iter().position(|k| k == &cred.api_key) {
+            keys.rotate_left(pos);
+        } else {
+            keys.insert(0, cred.api_key.clone());
+        }
+        Ok(Self::with_credential_and_pool(cred, keys))
     }
 
     /// Initializes the extractor with an explicit `LlmCredential`.
     pub fn with_credential(cred: LlmCredential) -> Self {
+        let key = cred.api_key.clone();
+        Self::with_credential_and_pool(cred, vec![key])
+    }
+
+    fn with_credential_and_pool(cred: LlmCredential, api_keys: Vec<String>) -> Self {
         let client = crate::create_blocking_http_client(120, Some("Mouse/0.1"));
-        let (model, search_model, base_url) = match cred.provider {
-            LlmProvider::Gemini => (
-                "gemini-flash-lite-latest".to_string(),
-                "gemini-flash-latest".to_string(),
-                GEMINI_API_BASE_URL.to_string(),
-            ),
-            LlmProvider::OpenRouter => (
-                crate::http_client::find_env_var(&["OPENROUTER_MODEL"])
-                    .unwrap_or_else(|| OPENROUTER_DEFAULT_MODEL.to_string()),
-                crate::http_client::find_env_var(&["OPENROUTER_SEARCH_MODEL"])
-                    .unwrap_or_else(|| OPENROUTER_DEFAULT_SEARCH_MODEL.to_string()),
-                crate::http_client::find_env_var(&["OPENROUTER_BASE_URL"])
+        let cfg = crate::config::load_config();
+        let (model, base_url) = match cred.provider {
+            LlmProvider::Gemini => {
+                let model = crate::http_client::find_env_var(&["GEMINI_MODEL"])
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let m = cfg.llm_model_gemini.trim();
+                        (!m.is_empty()).then(|| m.to_string())
+                    })
+                    .unwrap_or_else(|| GEMINI_DEFAULT_MODEL.to_string());
+                (model, GEMINI_API_BASE_URL.to_string())
+            }
+            LlmProvider::OpenRouter => {
+                let model = crate::http_client::find_env_var(&["OPENROUTER_MODEL"])
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let m = cfg.llm_model_openrouter.trim();
+                        (!m.is_empty()).then(|| m.to_string())
+                    })
+                    .unwrap_or_else(|| OPENROUTER_DEFAULT_MODEL.to_string());
+                let base_url = crate::http_client::find_env_var(&["OPENROUTER_BASE_URL"])
                     .unwrap_or_else(|| OPENROUTER_API_BASE_URL.to_string())
                     .trim_end_matches('/')
-                    .to_string(),
-            ),
+                    .to_string();
+                (model, base_url)
+            }
+        };
+
+        let keys = if api_keys.is_empty() {
+            vec![cred.api_key]
+        } else {
+            api_keys
         };
 
         Self {
             provider: cred.provider,
-            api_key: cred.api_key,
+            api_keys: keys,
+            active_key_idx: AtomicUsize::new(0),
             client,
+            search_model: model.clone(),
             model,
-            search_model,
             base_url,
         }
+    }
+
+    fn current_api_key(&self) -> &str {
+        let idx = self.active_key_idx.load(Ordering::Relaxed) % self.api_keys.len();
+        &self.api_keys[idx]
+    }
+
+    fn rotate_api_key(&self) -> bool {
+        if self.api_keys.len() <= 1 {
+            return false;
+        }
+        let prev = self.active_key_idx.load(Ordering::Relaxed);
+        let next = (prev + 1) % self.api_keys.len();
+        self.active_key_idx.store(next, Ordering::Relaxed);
+        true
     }
 
     /// Overrides the API base URL (useful for testing against mock servers).
@@ -165,76 +256,123 @@ impl GeminiExtractor {
 
     fn send_json_post(
         &self,
-        url: &str,
+        url_template: &str,
         body: &Value,
         openrouter_auth: bool,
     ) -> Result<(u16, String), LlmError> {
-        let client = self.client.clone();
-        let url_owned = url.to_string();
-        let body_owned = body.clone();
-        let api_key = self.api_key.clone();
         let limiter_name = match self.provider {
             LlmProvider::Gemini => "gemini-text",
             LlmProvider::OpenRouter => "openrouter-text",
         };
         // Gemini's request URL carries the API key, so it must never reach a message or a log.
         let network_error = |e: reqwest::Error| LlmError::Network(e.without_url().to_string());
-        let (status_code, text_res) = crate::run_blocking_safe(move || {
-            static LAST_LLM_REQ: Mutex<Option<Instant>> = Mutex::new(None);
-            let sent = crate::http_client::send_with_global_backoff(
-                limiter_name,
-                &LAST_LLM_REQ,
-                LLM_REQUEST_SPACING,
-                LLM_MAX_RETRIES,
-                || {
-                    let req = client.post(&url_owned).json(&body_owned);
-                    if openrouter_auth {
-                        req.bearer_auth(&api_key)
-                            .header("HTTP-Referer", "https://github.com/cako/mouse")
-                            .header("X-Title", "Mouse")
-                    } else {
-                        req
-                    }
-                },
-            );
-            let resp = match sent {
-                Ok(r) => r,
-                Err(e) => return (0, Err(network_error(e))),
+        let max_key_attempts = self.api_keys.len().max(1);
+        let mut last_res = (0u16, String::new());
+
+        for key_attempt in 0..max_key_attempts {
+            let client = self.client.clone();
+            let api_key = self.current_api_key().to_string();
+            let url_owned = if openrouter_auth {
+                url_template.to_string()
+            } else {
+                format!("{url_template}?key={api_key}")
             };
-            let code = resp.status().as_u16();
-            let txt = resp.text().map_err(network_error);
-            (code, txt)
-        });
-        let text = text_res?;
-        Ok((status_code, text))
+            let body_owned = body.clone();
+            let (status_code, text_res) = crate::run_blocking_safe(move || {
+                static LAST_LLM_REQ: Mutex<Option<Instant>> = Mutex::new(None);
+                let sent = crate::http_client::send_with_global_backoff(
+                    limiter_name,
+                    &LAST_LLM_REQ,
+                    LLM_REQUEST_SPACING,
+                    LLM_MAX_RETRIES,
+                    || {
+                        let req = client.post(&url_owned).json(&body_owned);
+                        if openrouter_auth {
+                            req.bearer_auth(&api_key)
+                                .header("HTTP-Referer", "https://github.com/cako/mouse")
+                                .header("X-Title", "Mouse")
+                        } else {
+                            req
+                        }
+                    },
+                );
+                let resp = match sent {
+                    Ok(r) => r,
+                    Err(e) => return (0, Err(network_error(e))),
+                };
+                let code = resp.status().as_u16();
+                let txt = resp.text().map_err(network_error);
+                (code, txt)
+            });
+            let text = text_res?;
+            if status_code == 429 && key_attempt + 1 < max_key_attempts && self.rotate_api_key() {
+                tracing::info!(
+                    "{} key hit HTTP 429; rotating to next key in pool",
+                    self.provider.display_name()
+                );
+                last_res = (status_code, text);
+                continue;
+            }
+            return Ok((status_code, text));
+        }
+
+        Ok(last_res)
     }
 
-    /// Sends one prompt that asks for a JSON object.
+    /// Sends a prompt whose answer is a short JSON object, with as little thinking as possible.
     pub fn ask_for_json(&self, prompt: &str) -> Result<ChatReply, LlmError> {
-        self.post_chat(prompt, true)
+        self.post_chat(prompt, true, SHORT_ANSWER_MAX_TOKENS)
+    }
+
+    /// The error for an answer that is not a success.
+    fn status_error(&self, model: &str, status: u16, text: String) -> LlmError {
+        // OpenRouter also answers 404 when the account's privacy settings rule out a model.
+        if status == 404 && !text.contains("data policy") {
+            return LlmError::UnknownModel {
+                provider: self.provider,
+                model: model.to_string(),
+            };
+        }
+        LlmError::Status(status, text)
     }
 
     fn post_chat_text(&self, prompt: &str, json_object_mode: bool) -> Result<String, LlmError> {
-        Ok(self.post_chat(prompt, json_object_mode)?.text)
+        let max_tokens = extraction_max_tokens(prompt.len());
+        Ok(self.post_chat(prompt, json_object_mode, max_tokens)?.text)
     }
 
-    fn post_chat(&self, prompt: &str, json_object_mode: bool) -> Result<ChatReply, LlmError> {
+    fn gemini_generation_config(&self, max_tokens: u32) -> Value {
+        let mut config = json!({
+            "responseMimeType": "application/json",
+            "maxOutputTokens": max_tokens,
+        });
+        // Older models reject this setting.
+        if self.model.starts_with("gemini-3") {
+            config["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+        }
+        config
+    }
+
+    fn post_chat(
+        &self,
+        prompt: &str,
+        json_object_mode: bool,
+        max_tokens: u32,
+    ) -> Result<ChatReply, LlmError> {
         match self.provider {
             LlmProvider::Gemini => {
-                let url = format!(
-                    "{}/models/{}:generateContent?key={}",
-                    self.base_url, self.model, self.api_key
-                );
+                let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
                 let body = json!({
                     "contents": [{ "parts": [{ "text": prompt }] }],
-                    "generationConfig": { "responseMimeType": "application/json" }
+                    "generationConfig": self.gemini_generation_config(max_tokens)
                 });
                 let (status_code, text) = self.send_json_post(&url, &body, false)?;
                 if !(200..300).contains(&status_code) {
-                    return Err(LlmError::Status(status_code, text));
+                    return Err(self.status_error(&self.model, status_code, text));
                 }
                 let resp_json: Value =
                     serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                check_complete(&resp_json)?;
                 let text = resp_json
                     .pointer("/candidates/0/content/parts/0/text")
                     .and_then(|t| t.as_str())
@@ -260,12 +398,14 @@ impl GeminiExtractor {
                 if json_object_mode {
                     body["response_format"] = json!({ "type": "json_object" });
                 }
+                limit_openrouter_answer(&mut body, max_tokens);
                 let (status_code, text) = self.send_json_post(&url, &body, true)?;
                 if !(200..300).contains(&status_code) {
-                    return Err(LlmError::Status(status_code, text));
+                    return Err(self.status_error(&self.model, status_code, text));
                 }
                 let resp_json: Value =
                     serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                check_complete(&resp_json)?;
                 let count =
                     |path: &str| resp_json.pointer(path).and_then(Value::as_u64).unwrap_or(0);
                 Ok(ChatReply {
@@ -283,6 +423,7 @@ impl GeminiExtractor {
         image_bytes: &[Vec<u8>],
         prompt: &str,
     ) -> Result<String, LlmError> {
+        let max_tokens = SHORT_ANSWER_MAX_TOKENS + 6000 * image_bytes.len() as u32;
         match self.provider {
             LlmProvider::Gemini => {
                 let mut parts = Vec::with_capacity(image_bytes.len() + 1);
@@ -296,20 +437,18 @@ impl GeminiExtractor {
                 }
                 parts.push(json!({ "text": prompt }));
 
-                let url = format!(
-                    "{}/models/{}:generateContent?key={}",
-                    self.base_url, self.model, self.api_key
-                );
+                let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
                 let body = json!({
                     "contents": [{ "parts": parts }],
-                    "generationConfig": { "responseMimeType": "application/json" }
+                    "generationConfig": self.gemini_generation_config(max_tokens)
                 });
                 let (status_code, text) = self.send_json_post(&url, &body, false)?;
                 if !(200..300).contains(&status_code) {
-                    return Err(LlmError::Status(status_code, text));
+                    return Err(self.status_error(&self.model, status_code, text));
                 }
                 let resp_json: Value =
                     serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                check_complete(&resp_json)?;
                 resp_json
                     .pointer("/candidates/0/content/parts/0/text")
                     .and_then(|t| t.as_str())
@@ -335,16 +474,18 @@ impl GeminiExtractor {
                 }));
 
                 let url = format!("{}/chat/completions", self.base_url);
-                let body = json!({
+                let mut body = json!({
                     "model": self.model,
                     "messages": [{ "role": "user", "content": content_parts }],
                 });
+                limit_openrouter_answer(&mut body, max_tokens);
                 let (status_code, text) = self.send_json_post(&url, &body, true)?;
                 if !(200..300).contains(&status_code) {
-                    return Err(LlmError::Status(status_code, text));
+                    return Err(self.status_error(&self.model, status_code, text));
                 }
                 let resp_json: Value =
                     serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+                check_complete(&resp_json)?;
                 extract_openrouter_content(&resp_json)
             }
         }
@@ -748,15 +889,19 @@ Rules:\n\
                 "model": self.search_model,
                 "messages": [{ "role": "user", "content": prompt }],
             });
+            limit_openrouter_answer(&mut body, SEARCH_ANSWER_MAX_TOKENS);
             if !self.search_model.ends_with(":online") {
                 body["plugins"] = json!([{ "id": "web", "max_results": 5 }]);
             }
             let (status_code, text) = self.send_json_post(&url, &body, true)?;
             if !(200..300).contains(&status_code) {
-                return Err(LlmError::Status(status_code, text));
+                return Err(self.status_error(&self.search_model, status_code, text));
             }
             let resp_json: Value =
                 serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
+            check_complete(&resp_json)?;
+            let cost = resp_json.pointer("/usage/cost").and_then(Value::as_f64);
+            tracing::info!("Web search with {}: {cost:?} US dollars", self.search_model);
             let content = extract_openrouter_content(&resp_json)?;
             return parse_grounded_search_text(&content, expected_doi.as_deref());
         }
@@ -782,10 +927,7 @@ Rules:\n\
 
         let mut last_err: Option<LlmError> = None;
         for model in models {
-            let url = format!(
-                "{}/models/{}:generateContent?key={}",
-                self.base_url, model, self.api_key
-            );
+            let url = format!("{}/models/{}:generateContent", self.base_url, model);
             let (status_code, text) = match self.send_json_post(&url, &body, false) {
                 Ok(res) => res,
                 Err(e) => {
@@ -795,7 +937,7 @@ Rules:\n\
             };
 
             if status_code == 404 {
-                last_err = Some(LlmError::Status(status_code, text));
+                last_err = Some(self.status_error(&model, status_code, text));
                 continue;
             }
             if !(200..300).contains(&status_code) {
@@ -1413,12 +1555,64 @@ pub fn find_openrouter_api_key() -> Option<String> {
     crate::http_client::find_env_var_in_dotenv(&["OPENROUTER_API_KEY"])
 }
 
-/// Resolves the highest-priority LLM credential across OpenRouter and Gemini.
+/// Collects all unique API keys for `provider` across Environment, OS keyring pool, and `.env`
+/// files, ordered highest-priority (and active pool key) first.
+pub fn find_llm_keys_for_provider(provider: LlmProvider) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |k: String| {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|existing| existing == trimmed) {
+            keys.push(trimmed.to_string());
+        }
+    };
+
+    match provider {
+        LlmProvider::Gemini => {
+            for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+                if let Some(val) = read_non_empty_env(name) {
+                    if !is_openrouter_key(&val) {
+                        push_unique(val);
+                    }
+                }
+            }
+            #[cfg(feature = "keyring")]
+            for k in crate::keyring::read_keyring_gemini_keys() {
+                if !is_openrouter_key(&k) {
+                    push_unique(k);
+                }
+            }
+            if let Some(val) =
+                crate::http_client::find_env_var_in_dotenv(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+            {
+                if !is_openrouter_key(&val) {
+                    push_unique(val);
+                }
+            }
+        }
+        LlmProvider::OpenRouter => {
+            if let Some(val) = read_non_empty_env("OPENROUTER_API_KEY") {
+                push_unique(val);
+            }
+            #[cfg(feature = "keyring")]
+            for k in crate::keyring::read_keyring_openrouter_keys() {
+                push_unique(k);
+            }
+            if let Some(val) = crate::http_client::find_env_var_in_dotenv(&["OPENROUTER_API_KEY"]) {
+                push_unique(val);
+            }
+        }
+    }
+
+    keys
+}
+
+/// Resolves the highest-priority LLM credential across Gemini and OpenRouter.
 ///
 /// Precedence:
 /// 1. Optional `MOUSE_LLM_PROVIDER` (`"openrouter"` or `"gemini"`, env or `.env`) forces that provider.
 /// 2. Otherwise checks source tiers in order: **Environment > OS Keyring > `.env` files**.
-///    Within the same tier, `OPENROUTER_API_KEY` is preferred over `GEMINI_API_KEY`/`GOOGLE_API_KEY`.
+///    Within the same tier, order is controlled by `llm_provider_priority` in `~/.mouse/config.json`
+///    (default: **Gemini first**, then OpenRouter).
 /// 3. Any key starting with `"sk-or-"` is treated as `LlmProvider::OpenRouter`.
 pub fn find_llm_credential() -> Option<LlmCredential> {
     if let Some(pref) = crate::http_client::find_env_var(&["MOUSE_LLM_PROVIDER"]) {
@@ -1434,44 +1628,76 @@ pub fn find_llm_credential() -> Option<LlmCredential> {
         }
     }
 
+    let prefer_openrouter = matches!(
+        crate::config::load_config().llm_provider_priority,
+        crate::config::LlmProviderPriority::OpenRouter
+    );
+    let tier_order = if prefer_openrouter {
+        [LlmProvider::OpenRouter, LlmProvider::Gemini]
+    } else {
+        [LlmProvider::Gemini, LlmProvider::OpenRouter]
+    };
+
+    let check_env = |p: LlmProvider| match p {
+        LlmProvider::OpenRouter => {
+            read_non_empty_env("OPENROUTER_API_KEY").map(|k| LlmCredential {
+                provider: LlmProvider::OpenRouter,
+                api_key: k,
+            })
+        }
+        LlmProvider::Gemini => ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+            .into_iter()
+            .find_map(read_non_empty_env)
+            .map(|k| provider_for_key(LlmProvider::Gemini, k)),
+    };
+
+    #[cfg(feature = "keyring")]
+    let check_keyring = |p: LlmProvider| match p {
+        LlmProvider::OpenRouter => {
+            crate::keyring::read_keyring_openrouter_key().map(|k| LlmCredential {
+                provider: LlmProvider::OpenRouter,
+                api_key: k,
+            })
+        }
+        LlmProvider::Gemini => crate::keyring::read_keyring_gemini_key()
+            .map(|k| provider_for_key(LlmProvider::Gemini, k)),
+    };
+
+    let check_dotenv = |p: LlmProvider| match p {
+        LlmProvider::OpenRouter => {
+            crate::http_client::find_env_var_in_dotenv(&["OPENROUTER_API_KEY"]).map(|k| {
+                LlmCredential {
+                    provider: LlmProvider::OpenRouter,
+                    api_key: k,
+                }
+            })
+        }
+        LlmProvider::Gemini => {
+            crate::http_client::find_env_var_in_dotenv(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+                .map(|k| provider_for_key(LlmProvider::Gemini, k))
+        }
+    };
+
     // Tier 1: Process environment
-    if let Some(k) = read_non_empty_env("OPENROUTER_API_KEY") {
-        return Some(LlmCredential {
-            provider: LlmProvider::OpenRouter,
-            api_key: k,
-        });
-    }
-    for name in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
-        if let Some(k) = read_non_empty_env(name) {
-            return Some(provider_for_key(LlmProvider::Gemini, k));
+    for p in tier_order {
+        if let Some(c) = check_env(p) {
+            return Some(c);
         }
     }
 
     // Tier 2: OS keyring
     #[cfg(feature = "keyring")]
-    {
-        if let Some(k) = crate::keyring::read_keyring_openrouter_key() {
-            return Some(LlmCredential {
-                provider: LlmProvider::OpenRouter,
-                api_key: k,
-            });
-        }
-        if let Some(k) = crate::keyring::read_keyring_gemini_key() {
-            return Some(provider_for_key(LlmProvider::Gemini, k));
+    for p in tier_order {
+        if let Some(c) = check_keyring(p) {
+            return Some(c);
         }
     }
 
-    // Tier 3: .env files (OPENROUTER_API_KEY across all dotenv candidates beats Gemini in dotenv)
-    if let Some(val) = crate::http_client::find_env_var_in_dotenv(&["OPENROUTER_API_KEY"]) {
-        return Some(LlmCredential {
-            provider: LlmProvider::OpenRouter,
-            api_key: val,
-        });
-    }
-    if let Some(val) =
-        crate::http_client::find_env_var_in_dotenv(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
-    {
-        return Some(provider_for_key(LlmProvider::Gemini, val));
+    // Tier 3: .env files
+    for p in tier_order {
+        if let Some(c) = check_dotenv(p) {
+            return Some(c);
+        }
     }
 
     None
@@ -1614,6 +1840,29 @@ pub fn try_repair_json_array(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_missing_model_and_cut_off_answer_are_named() {
+        let llm = GeminiExtractor::with_credential(LlmCredential {
+            provider: LlmProvider::OpenRouter,
+            api_key: "test".to_string(),
+        });
+        let gone = llm.status_error("maker/old", 404, "No endpoints found".to_string());
+        assert!(gone
+            .to_string()
+            .starts_with("OpenRouter no longer offers the model maker/old."));
+        let blocked = llm.status_error("maker/old", 404, "… your data policy".to_string());
+        assert!(matches!(blocked, LlmError::Status(404, _)));
+
+        let cut = [
+            json!({ "choices": [{ "finish_reason": "length" }] }),
+            json!({ "candidates": [{ "finishReason": "MAX_TOKENS" }] }),
+        ];
+        assert!(cut
+            .iter()
+            .all(|r| matches!(check_complete(r), Err(LlmError::CutOff))));
+        assert!(check_complete(&json!({ "choices": [{ "finish_reason": "stop" }] })).is_ok());
+    }
 
     #[test]
     fn test_looks_like_no_references_prose() {

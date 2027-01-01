@@ -28,7 +28,7 @@ constexpr int kUsageError = 2;
         return QStringLiteral("%1 rejected the API key. Check it in Settings.").arg(provider);
     }
     if (kind == QLatin1String("no_credit")) {
-        return QStringLiteral("There is no credit left at %1.").arg(provider);
+        return QStringLiteral("Not enough credit at %1. Add some on its website.").arg(provider);
     }
     if (kind == QLatin1String("rate_limited")) {
         return QStringLiteral("%1 is getting too many requests. Try again in a minute.")
@@ -83,6 +83,8 @@ std::optional<FamilyLabelAnswer> parse_label_answer(const QJsonObject& line) {
         answer.status = Status::Labelled;
     } else if (status == QLatin1String("no_clear_connection")) {
         answer.status = Status::NoClearConnection;
+    } else if (status == QLatin1String("cut_off")) {
+        answer.status = Status::CutOff;
     } else if (status == QLatin1String("rejected")) {
         answer.status = Status::Unusable;
     } else {

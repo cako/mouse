@@ -75,13 +75,13 @@ public:
     static constexpr const char* kEmbeddingModelId = "gemini-embedding-2";
     static constexpr const char* kEmbeddingModelResource = "models/gemini-embedding-2";
     static constexpr int kEmbeddingDim = 768;
-    static constexpr const char* kDefaultLlmModel = "gemini-flash-lite-latest";
-    static constexpr const char* kGroundedSearchModel = "gemini-flash-latest";
+    static constexpr const char* kDefaultLlmModel = "gemini-3.8-flash";
+    static constexpr const char* kGroundedSearchModel = "gemini-3.8-flash";
     static constexpr const char* kApiBaseUrl = "https://generativelanguage.googleapis.com/v1beta";
 
     static constexpr const char* kOpenRouterApiBaseUrl = "https://openrouter.ai/api/v1";
-    static constexpr const char* kOpenRouterDefaultLlmModel = "google/gemini-2.5-flash-lite";
-    static constexpr const char* kOpenRouterGroundedSearchModel = "google/gemini-2.5-flash";
+    static constexpr const char* kOpenRouterDefaultLlmModel = "google/gemini-3.8-flash";
+    static constexpr const char* kOpenRouterGroundedSearchModel = "google/gemini-3.8-flash";
     static constexpr const char* kOpenRouterEmbeddingModel = "google/gemini-embedding-2";
     static constexpr const char* kOpenRouterEmbeddingFallbackModel =
         "google/gemini-embedding-2-preview";

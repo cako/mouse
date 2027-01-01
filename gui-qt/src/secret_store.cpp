@@ -1,4 +1,5 @@
 #include "secret_store.hpp"
+#include "settings.hpp"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -929,37 +930,6 @@ struct ServiceSpec {
     return out;
 }
 
-[[nodiscard]] std::vector<std::pair<QString, QString>> collect_env_var_keys(const ServiceSpec& spec) {
-    std::vector<std::pair<QString, QString>> raw_hits;
-    auto push_single = [&](const QString& var_name) {
-        const QString clean = qEnvironmentVariable(var_name.toUtf8().constData()).trimmed();
-        if (!clean.isEmpty()) {
-            raw_hits.emplace_back(var_name, clean);
-        }
-    };
-    auto push_list = [&](const QString& var_name) {
-        const QString env_val = qEnvironmentVariable(var_name.toUtf8().constData());
-        if (!env_val.isEmpty()) {
-            for (const QString& item : split_env_list_values(env_val)) {
-                raw_hits.emplace_back(var_name, item);
-            }
-        }
-    };
-
-    for (const QString& sname : spec.single_env_names) {
-        push_single(sname);
-    }
-    for (const QString& lname : spec.list_env_names) {
-        push_list(lname);
-    }
-    for (const QString& sname : spec.single_env_names) {
-        for (int idx = 1; idx <= 20; ++idx) {
-            push_single(QStringLiteral("%1_%2").arg(sname).arg(idx));
-        }
-    }
-    return raw_hits;
-}
-
 [[nodiscard]] std::vector<std::filesystem::path> build_dotenv_candidates(
     const std::vector<std::filesystem::path>& extra_env_files) {
     std::vector<std::filesystem::path> candidates = extra_env_files;
@@ -1262,10 +1232,6 @@ std::vector<ResolvedKeyEntry> SecretStore::resolve_api_keys(
             out.push_back(ResolvedKeyEntry{lbl, clean, src, detail});
         }
     };
-
-    for (const auto& [var_name, val] : collect_env_var_keys(spec)) {
-        append_unique(var_name, val, SecretSource::Environment, var_name);
-    }
 
     if (allow_keyring && is_keyring_available()) {
         const auto kr_res = get_keyring_secret(
@@ -1658,27 +1624,60 @@ ResolvedLlmSecret SecretStore::resolve_llm_api_key(
         return std::nullopt;
     };
 
-    for (SecretSource tier :
-         {SecretSource::Environment, SecretSource::OsKeyring, SecretSource::DotEnvFile}) {
-        if (auto or_hit = pick_healthy_in_tier(ApiService::OpenRouter, or_entries, tier)) {
-            return ResolvedLlmSecret{ApiService::OpenRouter, std::move(*or_hit)};
+    const bool prefer_openrouter =
+        load_library_config().llm_provider_priority == QLatin1String("openrouter");
+
+    auto pick_tier = [&](SecretSource tier) -> std::optional<ResolvedLlmSecret> {
+        if (prefer_openrouter) {
+            if (auto or_hit = pick_healthy_in_tier(ApiService::OpenRouter, or_entries, tier)) {
+                return ResolvedLlmSecret{ApiService::OpenRouter, std::move(*or_hit)};
+            }
+            if (auto gem_hit = pick_healthy_in_tier(ApiService::Gemini, gem_entries, tier)) {
+                return finalize_gemini(std::move(*gem_hit));
+            }
+        } else {
+            if (auto gem_hit = pick_healthy_in_tier(ApiService::Gemini, gem_entries, tier)) {
+                return finalize_gemini(std::move(*gem_hit));
+            }
+            if (auto or_hit = pick_healthy_in_tier(ApiService::OpenRouter, or_entries, tier)) {
+                return ResolvedLlmSecret{ApiService::OpenRouter, std::move(*or_hit)};
+            }
         }
-        if (auto gem_hit = pick_healthy_in_tier(ApiService::Gemini, gem_entries, tier)) {
-            return finalize_gemini(std::move(*gem_hit));
+        return std::nullopt;
+    };
+
+    for (SecretSource tier : {SecretSource::OsKeyring, SecretSource::DotEnvFile}) {
+        if (auto hit = pick_tier(tier)) {
+            return std::move(*hit);
         }
     }
 
-    if (!or_entries.empty()) {
-        return ResolvedLlmSecret{
-            ApiService::OpenRouter,
-            ResolvedSecret{or_entries.front().value, or_entries.front().source,
-                           or_entries.front().source_detail},
-        };
-    }
-    if (!gem_entries.empty()) {
-        return finalize_gemini(ResolvedSecret{
-            gem_entries.front().value, gem_entries.front().source,
-            gem_entries.front().source_detail});
+    if (prefer_openrouter) {
+        if (!or_entries.empty()) {
+            return ResolvedLlmSecret{
+                ApiService::OpenRouter,
+                ResolvedSecret{or_entries.front().value, or_entries.front().source,
+                               or_entries.front().source_detail},
+            };
+        }
+        if (!gem_entries.empty()) {
+            return finalize_gemini(ResolvedSecret{
+                gem_entries.front().value, gem_entries.front().source,
+                gem_entries.front().source_detail});
+        }
+    } else {
+        if (!gem_entries.empty()) {
+            return finalize_gemini(ResolvedSecret{
+                gem_entries.front().value, gem_entries.front().source,
+                gem_entries.front().source_detail});
+        }
+        if (!or_entries.empty()) {
+            return ResolvedLlmSecret{
+                ApiService::OpenRouter,
+                ResolvedSecret{or_entries.front().value, or_entries.front().source,
+                               or_entries.front().source_detail},
+            };
+        }
     }
 
     return {};

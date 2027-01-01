@@ -886,6 +886,30 @@ LibraryConfig load_library_config(const std::filesystem::path& config_path) {
     if (!raw_tpl.isEmpty()) {
         cfg.filename_template = raw_tpl;
     }
+    const QString raw_priority =
+        obj.value(QStringLiteral("llm_provider_priority")).toString().trimmed().toLower();
+    if (raw_priority == QLatin1String("openrouter") || raw_priority == QLatin1String("gemini")) {
+        cfg.llm_provider_priority = raw_priority;
+    }
+    const QString raw_gem_model = obj.value(QStringLiteral("llm_model_gemini")).toString().trimmed();
+    if (!raw_gem_model.isEmpty()) {
+        cfg.llm_model_gemini = raw_gem_model;
+    }
+    const QString raw_or_model =
+        obj.value(QStringLiteral("llm_model_openrouter")).toString().trimmed();
+    if (!raw_or_model.isEmpty()) {
+        cfg.llm_model_openrouter = raw_or_model;
+    }
+    const QString raw_gem_emb =
+        obj.value(QStringLiteral("embedding_model_gemini")).toString().trimmed();
+    if (!raw_gem_emb.isEmpty()) {
+        cfg.embedding_model_gemini = raw_gem_emb;
+    }
+    const QString raw_or_emb =
+        obj.value(QStringLiteral("embedding_model_openrouter")).toString().trimmed();
+    if (!raw_or_emb.isEmpty()) {
+        cfg.embedding_model_openrouter = raw_or_emb;
+    }
     return cfg;
 }
 
