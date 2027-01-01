@@ -62,6 +62,28 @@ struct ScopedFlag {
     ~ScopedFlag() { flag = prev; }
 };
 
+struct HorizontalAlignment {
+    double scroll_x = 0.0;
+    double shift_x = 0.0;
+};
+
+HorizontalAlignment compute_horizontal_alignment(double target_base_x,
+                                                 double vp_w,
+                                                 const QScrollBar* hbar) {
+    const double desired_hbar = target_base_x - 0.5 * vp_w;
+    if (hbar != nullptr && hbar->maximum() > hbar->minimum()) {
+        const double clamped_hbar = std::clamp(
+            desired_hbar,
+            static_cast<double>(hbar->minimum()),
+            static_cast<double>(hbar->maximum()));
+        const double shift = clamped_hbar - desired_hbar;
+        return HorizontalAlignment{clamped_hbar, std::abs(shift) <= 0.5 ? 0.0 : shift};
+    }
+    const double current_hbar = (hbar != nullptr) ? static_cast<double>(hbar->value()) : 0.0;
+    const double shift = current_hbar - desired_hbar;
+    return HorizontalAlignment{current_hbar, std::abs(shift) <= 0.5 ? 0.0 : shift};
+}
+
 QThreadPool* mupdf_render_pool() {
     static QPointer<QThreadPool> pool;
     if (pool.isNull()) {
@@ -987,7 +1009,13 @@ void MuPdfView::set_zoom_mode(PdfZoomMode mode) {
     }
     zoom_mode_ = mode;
     invalidate_renders();
-    rebuild_layout();
+    {
+        ScopedFlag guard(programmatic_scroll_);
+        rebuild_layout();
+        if (column_mode_ && column_context_visible_) {
+            snap_horizontal_to_active_column();
+        }
+    }
     if (viewport() != nullptr) {
         viewport()->update();
     }
@@ -1004,8 +1032,13 @@ void MuPdfView::set_zoom_factor(double factor) {
     zoom_mode_ = PdfZoomMode::Custom;
     zoom_factor_ = clamped;
     invalidate_renders();
-    ScopedFlag guard(programmatic_scroll_);
-    rebuild_layout();
+    {
+        ScopedFlag guard(programmatic_scroll_);
+        rebuild_layout();
+        if (column_mode_ && column_context_visible_) {
+            snap_horizontal_to_active_column();
+        }
+    }
     if (viewport() != nullptr) {
         viewport()->update();
     }
@@ -2654,20 +2687,14 @@ void MuPdfView::animate_to_column(int page, int col_idx, bool align_bottom) {
     const double center_frac = 0.5 * (seg.left_frac + seg.right_frac);
     const double target_base_x = g.base_x + center_frac * g.doc_rect.width();
     auto* hbar = horizontalScrollBar();
-    const bool scrollable = (hbar != nullptr && hbar->maximum() > hbar->minimum());
-    if (scrollable) {
+    const HorizontalAlignment align = compute_horizontal_alignment(target_base_x, vp_w, hbar);
+    if (hbar != nullptr) {
         smooth_pos_x_ = static_cast<double>(hbar->value());
-        smooth_target_x_ = std::clamp(
-            target_base_x - 0.5 * vp_w,
-            static_cast<double>(hbar->minimum()),
-            static_cast<double>(hbar->maximum()));
-        smooth_target_shift_x_ = 0.0;
+        smooth_target_x_ = align.scroll_x;
     } else {
-        const double raw_shift = 0.5 * vp_w - target_base_x;
-        smooth_target_shift_x_ =
-            std::clamp(raw_shift, -0.45 * g.doc_rect.width(), 0.45 * g.doc_rect.width());
         smooth_pos_x_ = smooth_target_x_ = 0.0;
     }
+    smooth_target_shift_x_ = align.shift_x;
 
     column_pan_active_ = true;
     column_pan_cooldown_.start();
@@ -2690,20 +2717,14 @@ void MuPdfView::pan_horizontal_to_active_column() {
     const double vp_w = static_cast<double>(viewport()->width());
 
     auto* hbar = horizontalScrollBar();
-    const bool scrollable = (hbar != nullptr && hbar->maximum() > hbar->minimum());
-    if (scrollable) {
+    const HorizontalAlignment align = compute_horizontal_alignment(target_base_x, vp_w, hbar);
+    if (hbar != nullptr) {
         smooth_pos_x_ = static_cast<double>(hbar->value());
-        smooth_target_x_ = std::clamp(
-            target_base_x - 0.5 * vp_w,
-            static_cast<double>(hbar->minimum()),
-            static_cast<double>(hbar->maximum()));
-        smooth_target_shift_x_ = 0.0;
+        smooth_target_x_ = align.scroll_x;
     } else {
-        const double raw_shift = 0.5 * vp_w - target_base_x;
-        smooth_target_shift_x_ =
-            std::clamp(raw_shift, -0.45 * g.doc_rect.width(), 0.45 * g.doc_rect.width());
         smooth_pos_x_ = smooth_target_x_ = 0.0;
     }
+    smooth_target_shift_x_ = align.shift_x;
     if (auto* vbar = verticalScrollBar();
         smooth_scroll_timer_ == nullptr || !smooth_scroll_timer_->isActive()) {
         if (vbar != nullptr) {
@@ -2729,30 +2750,18 @@ void MuPdfView::snap_horizontal_to_active_column() {
     const double vp_w = static_cast<double>(viewport()->width());
 
     auto* hbar = horizontalScrollBar();
-    const bool scrollable = (hbar != nullptr && hbar->maximum() > hbar->minimum());
-    if (scrollable) {
-        if (std::abs(content_shift_x_) > 1e-4) {
-            content_shift_x_ = 0.0;
-            smooth_target_shift_x_ = 0.0;
-            for (PageGeometry& pg : layout_) {
-                pg.doc_rect.moveLeft(pg.base_x);
-            }
-        }
-        const int desired = std::clamp(
-            static_cast<int>(std::lround(target_base_x - 0.5 * vp_w)),
-            hbar->minimum(),
-            hbar->maximum());
+    const HorizontalAlignment align = compute_horizontal_alignment(target_base_x, vp_w, hbar);
+    if (hbar != nullptr) {
         ScopedFlag guard(applying_content_frame_);
-        hbar->setValue(desired);
+        hbar->setValue(static_cast<int>(std::lround(align.scroll_x)));
         smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
-    } else {
-        const double raw_shift = 0.5 * vp_w - target_base_x;
-        const double new_shift =
-            std::clamp(raw_shift, -0.45 * g.doc_rect.width(), 0.45 * g.doc_rect.width());
-        content_shift_x_ = smooth_target_shift_x_ = new_shift;
-        for (PageGeometry& pg : layout_) {
-            pg.doc_rect.moveLeft(pg.base_x + content_shift_x_);
-        }
+    }
+    const double actual_hbar = (hbar != nullptr) ? static_cast<double>(hbar->value()) : 0.0;
+    const double raw_shift = actual_hbar + 0.5 * vp_w - target_base_x;
+    const double new_shift = (std::abs(raw_shift) <= 0.5) ? 0.0 : raw_shift;
+    content_shift_x_ = smooth_target_shift_x_ = new_shift;
+    for (PageGeometry& pg : layout_) {
+        pg.doc_rect.moveLeft(pg.base_x + content_shift_x_);
     }
 }
 
@@ -2775,6 +2784,17 @@ std::optional<MuPdfView::ScrollAnchor> MuPdfView::scroll_anchor(int zero_page) c
                             -0.5, 1.5);
     }
     return ScrollAnchor{g.page, y_frac, x_frac};
+}
+
+std::optional<QRectF> MuPdfView::page_viewport_rect(int zero_page) const {
+    if (layout_.empty() || zero_page < 0 || zero_page >= static_cast<int>(layout_.size())) {
+        return std::nullopt;
+    }
+    const double sx =
+        horizontalScrollBar() ? static_cast<double>(horizontalScrollBar()->value()) : 0.0;
+    const double sy =
+        verticalScrollBar() ? static_cast<double>(verticalScrollBar()->value()) : 0.0;
+    return layout_[static_cast<std::size_t>(zero_page)].doc_rect.translated(-sx, -sy);
 }
 
 void MuPdfView::restore_scroll_anchor(int zero_page,
@@ -3615,30 +3635,19 @@ void MuPdfView::apply_content_center(double content_center_frac,
     const double vp_w = static_cast<double>(viewport()->width());
 
     auto* hbar = horizontalScrollBar();
-    const bool scrollable = (hbar != nullptr && hbar->maximum() > hbar->minimum());
-    if (scrollable) {
-        smooth_target_shift_x_ = 0.0;
-        if (std::abs(content_shift_x_) > 1e-4) {
-            content_shift_x_ = 0.0;
-            for (PageGeometry& g : layout_) {
-                g.doc_rect.moveLeft(g.base_x);
-            }
-            viewport()->update();
-        }
-        const int min_v = hbar->minimum();
-        const int max_v = hbar->maximum();
-        const int desired = std::clamp(
-            static_cast<int>(std::lround(target_base_x - 0.5 * vp_w)), min_v, max_v);
+    const HorizontalAlignment align = compute_horizontal_alignment(target_base_x, vp_w, hbar);
+    if (hbar != nullptr) {
+        const int desired = static_cast<int>(std::lround(align.scroll_x));
         if (hbar->value() != desired) {
             ScopedFlag content_guard(applying_content_frame_);
             hbar->setValue(desired);
         }
         smooth_pos_x_ = smooth_target_x_ = static_cast<double>(hbar->value());
-        return;
     }
 
-    const double raw_shift = 0.5 * vp_w - target_base_x;
-    const double new_shift = std::clamp(raw_shift, -0.45 * page_width, 0.45 * page_width);
+    const double actual_hbar = (hbar != nullptr) ? static_cast<double>(hbar->value()) : 0.0;
+    const double raw_shift = actual_hbar + 0.5 * vp_w - target_base_x;
+    const double new_shift = (std::abs(raw_shift) <= 0.5) ? 0.0 : raw_shift;
     if (std::abs(new_shift - content_shift_x_) > 0.25) {
         content_shift_x_ = new_shift;
         smooth_target_shift_x_ = content_shift_x_;
@@ -3998,6 +4007,9 @@ void MuPdfView::resizeEvent(QResizeEvent* event) {
         return;
     }
     rebuild_layout();
+    if (column_mode_ && column_context_visible_) {
+        snap_horizontal_to_active_column();
+    }
     update_current_page();
     if (viewport() != nullptr) {
         viewport()->update();

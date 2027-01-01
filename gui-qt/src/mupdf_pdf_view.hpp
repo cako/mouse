@@ -132,6 +132,7 @@ public:
     };
 
     [[nodiscard]] std::optional<ScrollAnchor> scroll_anchor(int zero_page = -1) const;
+    [[nodiscard]] std::optional<QRectF> page_viewport_rect(int zero_page) const;
     void restore_scroll_anchor(int zero_page,
                                double y_frac,
                                std::optional<double> x_frac = std::nullopt);

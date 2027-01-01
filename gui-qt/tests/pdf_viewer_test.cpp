@@ -1338,6 +1338,84 @@ int main(int argc, char* argv[]) {
         QCoreApplication::processEvents();
         MOUSE_REQUIRE(col_view->active_column_index() == 1);
 
+        // 5. Center + Columns keeps the active column strictly centered at every zoom level
+        //    (zoomed out non-scrollable, intermediate scrollable where hbar clamps, and zoomed in).
+        col_view->set_column_context_visible(true);
+        const auto check_active_col_centered = [&](double zoom, const char* label) -> int {
+            col_view->set_zoom_factor(zoom);
+            QCoreApplication::processEvents();
+            const int active = col_view->active_column_index();
+            const auto& seg = segs_two[static_cast<std::size_t>(active)];
+            const double center_frac = 0.5 * (seg.left_frac + seg.right_frac);
+            const auto vp_rect = col_view->page_viewport_rect(0);
+            MOUSE_REQUIRE(vp_rect.has_value());
+            const double col_center_vp_x = vp_rect->left() + center_frac * vp_rect->width();
+            const double vp_mid_x = 0.5 * static_cast<double>(col_view->viewport()->width());
+            if (std::abs(col_center_vp_x - vp_mid_x) > 1.0) {
+                std::cerr << "Center+Columns off-center (" << label << ", zoom=" << zoom
+                          << ", col=" << active << "): col_center=" << col_center_vp_x
+                          << " vp_mid=" << vp_mid_x << "\n";
+                return 1;
+            }
+            return 0;
+        };
+        for (double zoom : {0.35, 0.75, 1.05, 1.25, 1.6, 2.5}) {
+            MOUSE_REQUIRE(check_active_col_centered(zoom, "col1") == 0);
+        }
+        // Switch back to column 0 by using a fresh column view at the left column.
+        auto* col0_view = new MuPdfView();
+        col0_view->resize(800, 600);
+        col0_view->set_document(backend);
+        col0_view->show();
+        QCoreApplication::processEvents();
+        col0_view->set_page_segments(0, segs_two);
+        col0_view->set_column_context_visible(true);
+        col0_view->set_column_mode(true);
+        QCoreApplication::processEvents();
+        MOUSE_REQUIRE(col0_view->active_column_index() == 0);
+        for (double zoom : {0.35, 0.75, 1.05, 1.25, 1.6, 2.5}) {
+            col0_view->set_zoom_factor(zoom);
+            QCoreApplication::processEvents();
+            const auto& seg = segs_two[0];
+            const double center_frac = 0.5 * (seg.left_frac + seg.right_frac);
+            const auto vp_rect = col0_view->page_viewport_rect(0);
+            MOUSE_REQUIRE(vp_rect.has_value());
+            const double col_center_vp_x = vp_rect->left() + center_frac * vp_rect->width();
+            const double vp_mid_x = 0.5 * static_cast<double>(col0_view->viewport()->width());
+            MOUSE_REQUIRE(std::abs(col_center_vp_x - vp_mid_x) <= 1.0);
+        }
+        // Also verify set_zoom_anchored keeps the column centered.
+        col0_view->set_zoom_anchored(1.2, QPointF(150.0, 200.0));
+        QCoreApplication::processEvents();
+        {
+            const auto& seg = segs_two[0];
+            const double center_frac = 0.5 * (seg.left_frac + seg.right_frac);
+            const auto vp_rect = col0_view->page_viewport_rect(0);
+            MOUSE_REQUIRE(vp_rect.has_value());
+            const double col_center_vp_x = vp_rect->left() + center_frac * vp_rect->width();
+            const double vp_mid_x = 0.5 * static_cast<double>(col0_view->viewport()->width());
+            MOUSE_REQUIRE(std::abs(col_center_vp_x - vp_mid_x) <= 1.0);
+        }
+        // Also verify extreme narrow column (near left edge) is still centered when zoomed out.
+        const std::vector<MuPdfView::ReadingSegment> segs_edge{
+            MuPdfView::ReadingSegment{0, 0.01, 0.09, 0.0, 1.0, 0, 2},
+            MuPdfView::ReadingSegment{0, 0.91, 0.99, 0.0, 1.0, 1, 2},
+        };
+        col0_view->set_page_segments(0, segs_edge);
+        col0_view->set_zoom_factor(0.5);
+        QCoreApplication::processEvents();
+        {
+            const auto& seg = segs_edge[0];
+            const double center_frac = 0.5 * (seg.left_frac + seg.right_frac);
+            const auto vp_rect = col0_view->page_viewport_rect(0);
+            MOUSE_REQUIRE(vp_rect.has_value());
+            const double col_center_vp_x = vp_rect->left() + center_frac * vp_rect->width();
+            const double vp_mid_x = 0.5 * static_cast<double>(col0_view->viewport()->width());
+            MOUSE_REQUIRE(std::abs(col_center_vp_x - vp_mid_x) <= 1.0);
+        }
+        delete col0_view;
+        QCoreApplication::processEvents();
+
         col_view->set_column_mode(false);
         QCoreApplication::processEvents();
         MOUSE_REQUIRE(!col_view->column_mode());
