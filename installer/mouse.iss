@@ -41,11 +41,28 @@ Name: "{autodesktop}\Mouse"; Filename: "{app}\mouse-qt.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\mouse-qt.exe"; Description: "Launch Mouse"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\mouse-qt.exe"; Flags: nowait skipifnotsilent; Check: RelaunchRequested
 
 [Registry]
 Root: HKA; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Code]
+function RelaunchRequested: Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to ParamCount do
+  begin
+    if (CompareText(ParamStr(I), '/RELAUNCH') = 0) or
+       (CompareText(ParamStr(I), '/RESTARTAPPLICATIONS') = 0) then
+    begin
+      Result := True;
+      exit;
+    end;
+  end;
+  Result := False;
+end;
+
 function NeedsAddPath(Param: string): Boolean;
 var
   OrigPath: string;

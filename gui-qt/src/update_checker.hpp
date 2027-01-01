@@ -48,6 +48,7 @@ public:
                                                           const QString& asset_name);
     [[nodiscard]] static bool verify_file_sha256(const QString& file_path,
                                                  const QString& expected_hex);
+    [[nodiscard]] static QStringList windows_installer_args();
 
 signals:
     void update_available(const mouse::UpdateInfo& info);

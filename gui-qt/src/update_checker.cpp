@@ -157,6 +157,16 @@ void UpdateChecker::check_for_updates(bool manual) {
     });
 }
 
+QStringList UpdateChecker::windows_installer_args() {
+    return {
+        QStringLiteral("/SILENT"),
+        QStringLiteral("/SUPPRESSMSGBOXES"),
+        QStringLiteral("/CLOSEAPPLICATIONS"),
+        QStringLiteral("/NORESTART"),
+        QStringLiteral("/RELAUNCH"),
+    };
+}
+
 void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
     if (install_in_progress_) {
         emit install_failed(QStringLiteral("An update installation is already in progress."));
@@ -219,9 +229,7 @@ void UpdateChecker::download_and_install_windows(const UpdateInfo& info) {
                         return;
                     }
 
-                    const bool started = QProcess::startDetached(
-                        dest, {QStringLiteral("/SILENT"), QStringLiteral("/CLOSEAPPLICATIONS"),
-                               QStringLiteral("/RESTARTAPPLICATIONS")});
+                    const bool started = QProcess::startDetached(dest, windows_installer_args());
                     if (!started) {
                         emit install_failed(QStringLiteral("Could not launch installer: %1").arg(dest));
                         return;
@@ -383,7 +391,13 @@ void UpdateChecker::download_and_install_linux(const UpdateInfo& info) {
                         return;
                     }
 
-                    QProcess::startDetached(bin_dir + QStringLiteral("/mouse-qt"), {});
+                    const QString relaunch_bin = bin_dir + QStringLiteral("/mouse-qt");
+                    if (!QProcess::startDetached(relaunch_bin, {})) {
+                        emit install_failed(
+                            QStringLiteral("Update installed, but failed to relaunch %1.")
+                                .arg(relaunch_bin));
+                        return;
+                    }
                     emit ready_to_restart();
                 });
     });

@@ -310,6 +310,10 @@ void test_update_checker_helpers() {
            QStringLiteral("c1f4632a870545b2f4dd78f0bfa1bbc314af1c63d4c3108eddf138bb0f79d303"));
     assert(mouse::UpdateChecker::extract_sha256_for_asset(sums, QStringLiteral("missing.exe"))
                .isEmpty());
+    const QStringList win_args = mouse::UpdateChecker::windows_installer_args();
+    assert(win_args.contains(QStringLiteral("/SILENT")));
+    assert(win_args.contains(QStringLiteral("/CLOSEAPPLICATIONS")));
+    assert(win_args.contains(QStringLiteral("/RELAUNCH")));
 }
 
 void test_crash_logger() {
