@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QToolButton>
 #include <QWidget>
+#include <array>
 #include <filesystem>
 
 class QFileSystemWatcher;
@@ -111,10 +112,28 @@ private:
         QString doc_id;
     };
 
+    enum class BgTaskKind {
+        Enrich = 0,
+        Embed = 1,
+        Mathpix = 2,
+    };
+
+    struct BgTaskState {
+        QPointer<QProcess> process;
+        QString label;
+        bool running = false;
+    };
+
     void setup_ui();
     void start_cli(const QStringList& args, const QString& start_msg, bool quiet = false);
-    void start_bg_cli(const QStringList& args, const QString& task_label, const QString& start_msg);
-    void finish_bg_cli();
+    void start_bg_cli(BgTaskKind kind,
+                      const QStringList& args,
+                      const QString& task_label,
+                      const QString& start_msg);
+    void finish_bg_cli(BgTaskKind kind);
+    [[nodiscard]] bool is_bg_running(BgTaskKind kind) const noexcept;
+    [[nodiscard]] bool any_bg_running() const noexcept;
+    [[nodiscard]] QStringList active_bg_labels() const;
     void handle_stdout_chunk();
     void handle_json_line(const QByteArray& line);
     void upsert_row(const QString& key,
@@ -152,19 +171,17 @@ private:
     QPushButton* close_btn_ = nullptr;
     QTableWidget* table_ = nullptr;
     QPointer<QProcess> process_;
-    QPointer<QProcess> bg_process_;
+    std::array<BgTaskState, 3> bg_tasks_;
     QFileSystemWatcher* inbox_watcher_ = nullptr;
     QTimer* inbox_debounce_timer_ = nullptr;
     QTimer* stats_tick_timer_ = nullptr;
     QTimer* bg_poll_timer_ = nullptr;
     QElapsedTimer run_timer_;
     QString watched_inbox_dir_;
-    QString bg_task_label_;
     QByteArray stdout_buffer_;
     QHash<QString, RowState> rows_;
     QHash<QString, QString> doc_id_to_key_;
     bool running_ = false;
-    bool bg_running_ = false;
     bool pending_inbox_sync_ = false;
     bool kick_bg_after_import_ = false;
     bool pending_bg_embed_ = false;

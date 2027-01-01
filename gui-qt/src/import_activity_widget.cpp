@@ -56,16 +56,21 @@ ImportActivityWidget::ImportActivityWidget(std::filesystem::path db_path, QWidge
     bg_poll_timer_ = new QTimer(this);
     bg_poll_timer_->setInterval(2000);
     connect(bg_poll_timer_, &QTimer::timeout, this, [this]() {
-        if (!bg_running_) {
+        if (!any_bg_running()) {
             bg_poll_timer_->stop();
             return;
         }
+        const int prev_enrich = pending_enrich_count_;
+        const int prev_embed = pending_embed_count_;
         refresh_action_states();
         update_summary_pill();
+        if (pending_enrich_count_ != prev_enrich || pending_embed_count_ != prev_embed) {
+            emit library_changed();
+        }
     });
     // Defer DB pending counts + queue seeding until after the main window is visible.
     QTimer::singleShot(50, this, [this]() {
-        if (!running_ && !bg_running_) {
+        if (!running_ && !any_bg_running()) {
             refresh_action_states();
         }
     });
@@ -108,7 +113,9 @@ ImportActivityWidget::~ImportActivityWidget() {
         }
     };
     stop_proc(process_);
-    stop_proc(bg_process_);
+    for (auto& task : bg_tasks_) {
+        stop_proc(task.process);
+    }
 }
 
 void ImportActivityWidget::setup_ui() {
@@ -397,7 +404,7 @@ void ImportActivityWidget::enrich_pending(bool force) {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args,
+    start_bg_cli(BgTaskKind::Enrich, args,
                  force ? QStringLiteral("Re-enriching") : QStringLiteral("Enriching"),
                  force ? QStringLiteral("Re-enriching all documents…")
                        : QStringLiteral("Enriching pending documents…"));
@@ -420,7 +427,7 @@ void ImportActivityWidget::enrich_document(const QString& doc_id, bool force) {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args,
+    start_bg_cli(BgTaskKind::Enrich, args,
                  force ? QStringLiteral("Re-enriching document")
                        : QStringLiteral("Enriching document"),
                  QStringLiteral("Enriching document metadata and references…"));
@@ -436,7 +443,7 @@ void ImportActivityWidget::embed_pending(bool force) {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args,
+    start_bg_cli(BgTaskKind::Embed, args,
                  force ? QStringLiteral("Re-embedding") : QStringLiteral("Embedding"),
                  force ? QStringLiteral("Re-embedding all documents…")
                        : QStringLiteral("Embedding pending documents…"));
@@ -458,7 +465,7 @@ void ImportActivityWidget::embed_document(const QString& doc_id, bool force) {
     if (!db_path_.empty()) {
         args << QStringLiteral("--db") << QString::fromStdString(db_path_.string());
     }
-    start_bg_cli(args,
+    start_bg_cli(BgTaskKind::Embed, args,
                  force ? QStringLiteral("Re-embedding document")
                        : QStringLiteral("Embedding document"),
                  force ? QStringLiteral("Re-embedding document…")
@@ -474,7 +481,7 @@ void ImportActivityWidget::show_drawer() {
 }
 
 bool ImportActivityWidget::maybe_start_mathpix_catchup() {
-    if (mathpix_catchup_attempted_ || running_ || bg_running_) {
+    if (mathpix_catchup_attempted_ || running_ || any_bg_running()) {
         return false;
     }
     mathpix_catchup_attempted_ = true;
@@ -534,7 +541,7 @@ bool ImportActivityWidget::maybe_start_mathpix_catchup() {
         QString::fromStdString(db_path_.string()),
     };
     start_bg_cli(
-        args, QStringLiteral("Mathpix OCR"),
+        BgTaskKind::Mathpix, args, QStringLiteral("Mathpix OCR"),
         QStringLiteral("Resuming %1 pending Mathpix OCR document(s)...")
             .arg(pending_mathpix));
     return true;
@@ -542,7 +549,7 @@ bool ImportActivityWidget::maybe_start_mathpix_catchup() {
 
 void ImportActivityWidget::resume_pending_if_enabled() {
     refresh_action_states();
-    if (running_ || bg_running_) {
+    if (running_ || any_bg_running()) {
         return;
     }
     if (auto_enrich_ && pending_enrich_count_ > 0) {
@@ -634,6 +641,7 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
 
     const QString exe = resolve_mouse_cli();
     auto* proc = new QProcess(this);
+    configure_hidden_console(proc);
     process_ = proc;
     proc->setProcessChannelMode(QProcess::SeparateChannels);
     const QPointer<QProcess> proc_guard(proc);
@@ -682,16 +690,18 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
                     pending_inbox_sync_ = false;
                     sync_inbox(/*quiet=*/true);
                 }
-                if (should_kick_bg && !bg_running_) {
-                    if (auto_enrich_ && pending_enrich_count_ > 0) {
+                if (should_kick_bg) {
+                    if (auto_enrich_ && pending_enrich_count_ > 0 &&
+                        !is_bg_running(BgTaskKind::Enrich)) {
                         pending_bg_embed_ = auto_embed_ && has_embedding_key_;
                         enrich_pending();
-                    } else if (auto_embed_ && pending_embed_count_ > 0 && has_embedding_key_) {
+                    } else if (auto_embed_ && pending_embed_count_ > 0 && has_embedding_key_ &&
+                               !is_bg_running(BgTaskKind::Embed)) {
                         embed_pending();
                     }
                 }
                 if (exit_status == QProcess::NormalExit && exit_code == 0 && !running_ &&
-                    !bg_running_ && !pending_bg_embed_ && !pending_inbox_sync_ &&
+                    !any_bg_running() && !pending_bg_embed_ && !pending_inbox_sync_ &&
                     pending_embed_count_ == 0 && !rows_.isEmpty()) {
                     bool has_unembedded_active = false;
                     bool has_embedded = false;
@@ -747,23 +757,48 @@ void ImportActivityWidget::start_cli(const QStringList& args, const QString& sta
     proc->start(exe, args);
 }
 
-void ImportActivityWidget::start_bg_cli(const QStringList& args,
+bool ImportActivityWidget::is_bg_running(BgTaskKind kind) const noexcept {
+    return bg_tasks_[static_cast<std::size_t>(kind)].running;
+}
+
+bool ImportActivityWidget::any_bg_running() const noexcept {
+    for (const auto& task : bg_tasks_) {
+        if (task.running) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QStringList ImportActivityWidget::active_bg_labels() const {
+    QStringList labels;
+    for (const auto& task : bg_tasks_) {
+        if (task.running && !task.label.isEmpty()) {
+            labels << task.label;
+        }
+    }
+    return labels;
+}
+
+void ImportActivityWidget::start_bg_cli(BgTaskKind kind,
+                                        const QStringList& args,
                                         const QString& task_label,
                                         const QString& start_msg) {
-    if (bg_running_) {
+    BgTaskState& task = bg_tasks_[static_cast<std::size_t>(kind)];
+    if (task.running) {
         emit status_message(
-            QStringLiteral("%1 is already running — wait for it to finish.").arg(bg_task_label_));
+            QStringLiteral("%1 is already running — wait for it to finish.").arg(task.label));
         return;
     }
-    if (bg_process_ != nullptr) {
-        disconnect(bg_process_, nullptr, this, nullptr);
-        bg_process_->deleteLater();
-        bg_process_ = nullptr;
+    if (task.process != nullptr) {
+        disconnect(task.process, nullptr, this, nullptr);
+        task.process->deleteLater();
+        task.process = nullptr;
     }
 
-    bg_running_ = true;
-    bg_task_label_ = task_label;
-    if (bg_poll_timer_ != nullptr) {
+    task.running = true;
+    task.label = task_label;
+    if (bg_poll_timer_ != nullptr && !bg_poll_timer_->isActive()) {
         bg_poll_timer_->start();
     }
     update_action_buttons();
@@ -771,20 +806,22 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
 
     const QString exe = resolve_mouse_cli();
     auto* bg_proc = new QProcess(this);
-    bg_process_ = bg_proc;
+    configure_hidden_console(bg_proc);
+    task.process = bg_proc;
     bg_proc->setProcessChannelMode(QProcess::SeparateChannels);
     const QPointer<QProcess> bg_guard(bg_proc);
 
     connect(bg_proc, &QProcess::finished, this,
-            [this, bg_guard, task_label](int exit_code, QProcess::ExitStatus exit_status) {
-                if (bg_guard != bg_process_) {
+            [this, kind, bg_guard, task_label](int exit_code, QProcess::ExitStatus exit_status) {
+                BgTaskState& slot = bg_tasks_[static_cast<std::size_t>(kind)];
+                if (bg_guard != slot.process) {
                     return;
                 }
                 const QString err = bg_guard
                                         ? QString::fromUtf8(bg_guard->readAllStandardError()).trimmed()
                                         : QString();
                 const bool ok = (exit_status == QProcess::NormalExit && exit_code == 0);
-                finish_bg_cli();
+                finish_bg_cli(kind);
                 if (ok) {
                     emit status_message(QStringLiteral("%1 finished.").arg(task_label));
                 } else {
@@ -794,24 +831,28 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
                             : QStringLiteral("%1 failed: %2").arg(task_label, err));
                 }
                 emit library_changed();
-                if (pending_bg_embed_) {
+                if (kind == BgTaskKind::Enrich && pending_bg_embed_) {
                     pending_bg_embed_ = false;
-                    if (pending_embed_count_ > 0 && has_embedding_key_) {
+                    if (pending_embed_count_ > 0 && has_embedding_key_ &&
+                        !is_bg_running(BgTaskKind::Embed)) {
                         embed_pending();
                     }
                 }
-                if (ok && !running_ && !bg_running_ && !pending_bg_embed_ &&
+                if (ok && !running_ && !any_bg_running() && !pending_bg_embed_ &&
                     !pending_inbox_sync_ && pending_embed_count_ == 0) {
                     set_drawer_visible(false);
                 }
             });
     connect(bg_proc, &QProcess::errorOccurred, this,
-            [this, bg_guard](QProcess::ProcessError err) {
-                if (bg_guard != bg_process_ || err != QProcess::FailedToStart) {
+            [this, kind, bg_guard](QProcess::ProcessError err) {
+                BgTaskState& slot = bg_tasks_[static_cast<std::size_t>(kind)];
+                if (bg_guard != slot.process || err != QProcess::FailedToStart) {
                     return;
                 }
-                pending_bg_embed_ = false;
-                finish_bg_cli();
+                if (kind == BgTaskKind::Enrich) {
+                    pending_bg_embed_ = false;
+                }
+                finish_bg_cli(kind);
                 emit status_message(
                     QStringLiteral("Could not start `mouse` CLI. Build or add it to PATH."));
             });
@@ -824,10 +865,11 @@ void ImportActivityWidget::start_bg_cli(const QStringList& args,
     bg_proc->start(exe, args);
 }
 
-void ImportActivityWidget::finish_bg_cli() {
-    bg_running_ = false;
-    bg_task_label_.clear();
-    if (bg_poll_timer_ != nullptr) {
+void ImportActivityWidget::finish_bg_cli(BgTaskKind kind) {
+    BgTaskState& task = bg_tasks_[static_cast<std::size_t>(kind)];
+    task.running = false;
+    task.label.clear();
+    if (bg_poll_timer_ != nullptr && !any_bg_running()) {
         bg_poll_timer_->stop();
     }
     refresh_action_states();
@@ -986,7 +1028,7 @@ void ImportActivityWidget::show_table_context_menu(const QPoint& pos) {
 }
 
 void ImportActivityWidget::update_activity_indicator() {
-    const bool active = running_ || bg_running_;
+    const bool active = running_ || any_bg_running();
     if (activity_bar_ != nullptr) {
         activity_bar_->setVisible(active);
     }
@@ -1128,9 +1170,15 @@ void ImportActivityWidget::update_summary_pill() {
                                      : QStringLiteral("Clean Duplicates"));
     }
 
+    const QStringList bg_labels = active_bg_labels();
     if (parts.isEmpty()) {
-        if (bg_running_) {
-            const QString bg_text = QStringLiteral("%1…").arg(bg_task_label_);
+        if (!bg_labels.isEmpty()) {
+            QStringList bg_parts;
+            bg_parts.reserve(bg_labels.size());
+            for (const QString& label : bg_labels) {
+                bg_parts << QStringLiteral("%1…").arg(label);
+            }
+            const QString bg_text = bg_parts.join(QStringLiteral(" · "));
             if (status_pill_ != nullptr) {
                 status_pill_->setVisible(true);
                 status_pill_->setText(bg_text);
@@ -1171,8 +1219,13 @@ void ImportActivityWidget::update_summary_pill() {
     }
 
     QString summary = parts.join(QStringLiteral(" · "));
-    if (bg_running_) {
-        summary = QStringLiteral("%1… · %2").arg(bg_task_label_, summary);
+    if (!bg_labels.isEmpty()) {
+        QStringList bg_parts;
+        bg_parts.reserve(bg_labels.size());
+        for (const QString& label : bg_labels) {
+            bg_parts << QStringLiteral("%1…").arg(label);
+        }
+        summary = QStringLiteral("%1 · %2").arg(bg_parts.join(QStringLiteral(" · ")), summary);
     }
     if (status_pill_ != nullptr) {
         status_pill_->setVisible(true);
@@ -1266,7 +1319,7 @@ void ImportActivityWidget::refresh_action_states() {
                 }
             }
             sync_row_stages_from_db(raw_db.get());
-            if (!running_ && !bg_running_ && rows_.isEmpty()) {
+            if (!running_ && !any_bg_running() && rows_.isEmpty()) {
                 seed_pending_rows_from_db(raw_db.get(), has_key);
             }
         }
@@ -1432,12 +1485,15 @@ void ImportActivityWidget::set_action_states(int pending_enrich_count,
 }
 
 void ImportActivityWidget::update_action_buttons() {
-    const bool busy = running_ || bg_running_;
+    const bool enrich_busy = running_ || is_bg_running(BgTaskKind::Enrich);
+    const bool embed_busy = running_ || is_bg_running(BgTaskKind::Embed);
     if (enrich_btn_ != nullptr) {
-        const bool enable = !busy && pending_enrich_count_ > 0;
+        const bool enable = !enrich_busy && pending_enrich_count_ > 0;
         enrich_btn_->setEnabled(enable);
-        if (busy) {
-            enrich_btn_->setToolTip(QStringLiteral("Wait for the current task to finish"));
+        if (is_bg_running(BgTaskKind::Enrich)) {
+            enrich_btn_->setToolTip(QStringLiteral("Enrichment is currently running"));
+        } else if (running_) {
+            enrich_btn_->setToolTip(QStringLiteral("Wait for the current import to finish"));
         } else if (pending_enrich_count_ == 0) {
             enrich_btn_->setToolTip(QStringLiteral("All documents are already enriched"));
         } else {
@@ -1447,10 +1503,12 @@ void ImportActivityWidget::update_action_buttons() {
         }
     }
     if (embed_btn_ != nullptr) {
-        const bool enable = !busy && pending_embed_count_ > 0 && has_embedding_key_;
+        const bool enable = !embed_busy && pending_embed_count_ > 0 && has_embedding_key_;
         embed_btn_->setEnabled(enable);
-        if (busy) {
-            embed_btn_->setToolTip(QStringLiteral("Wait for the current task to finish"));
+        if (is_bg_running(BgTaskKind::Embed)) {
+            embed_btn_->setToolTip(QStringLiteral("Embedding is currently running"));
+        } else if (running_) {
+            embed_btn_->setToolTip(QStringLiteral("Wait for the current import to finish"));
         } else if (!has_embedding_key_) {
             embed_btn_->setToolTip(
                 QStringLiteral("No API key configured — add a Gemini or OpenRouter key in Settings"));
