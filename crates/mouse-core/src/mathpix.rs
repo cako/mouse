@@ -265,6 +265,291 @@ pub fn current_mathpix_usage() -> MathpixUsage {
     )
 }
 
+/// Result of scanning a PDF locally to identify pages that contain mathematical equations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathPageScan {
+    pub total_pages: usize,
+    /// 1-based sorted, deduplicated page numbers containing math signals.
+    pub math_pages: Vec<usize>,
+}
+
+impl MathPageScan {
+    /// Formats `math_pages` into a compact Mathpix `page_ranges` string (e.g. `"1-3,5,7-8"`).
+    pub fn format_page_ranges(&self) -> Option<String> {
+        format_page_ranges(&self.math_pages)
+    }
+}
+
+/// Formats a slice of 1-based page numbers into a compact range string (e.g. `"1-3,5,7-8"`).
+pub fn format_page_ranges(pages: &[usize]) -> Option<String> {
+    let mut sorted: Vec<usize> = pages.iter().copied().filter(|&p| p >= 1).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut ranges: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &p in &sorted[1..] {
+        if p == end + 1 {
+            end = p;
+        } else {
+            ranges.push(if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            });
+            start = p;
+            end = p;
+        }
+    }
+    ranges.push(if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    });
+    Some(ranges.join(","))
+}
+
+fn is_math_font_name(font_name: &str) -> bool {
+    let upper = font_name.to_ascii_uppercase();
+    const MATH_FONT_TOKENS: &[&str] = &[
+        "CMMI",
+        "CMSY",
+        "CMEX",
+        "MSAM",
+        "MSBM",
+        "MT2",
+        "MTSYN",
+        "MTEX",
+        "STIX",
+        "EULER",
+        "CAMBRIAMATH",
+        "LATINMODERNMATH",
+        "SYMBOLMT",
+        "MATHJAX",
+        "EUCLIDMATH",
+        "TXSY",
+        "PXSY",
+    ];
+    MATH_FONT_TOKENS.iter().any(|tok| upper.contains(tok))
+}
+
+fn is_math_or_greek_char(c: char) -> bool {
+    matches!(
+        c,
+        '±' | '×'
+            | '÷'
+            | '¬'
+            | '∂'
+            | '∇'
+            | '∑'
+            | '∫'
+            | '∏'
+            | '√'
+            | '∞'
+            | '≤'
+            | '≥'
+            | '≠'
+            | '≈'
+            | '≡'
+            | '∈'
+            | '∉'
+            | '⊂'
+            | '⊃'
+            | '∪'
+            | '∩'
+            | '→'
+            | '⇒'
+            | '⇔'
+            | '∝'
+            | '∥'
+            | '⊥'
+            | '\u{0391}'..='\u{03C9}'
+            | '\u{03D0}'..='\u{03D6}'
+            | '\u{2200}'..='\u{22FF}'
+            | '\u{27C0}'..='\u{27EF}'
+            | '\u{2900}'..='\u{297F}'
+            | '\u{2A00}'..='\u{2AFF}'
+    )
+}
+
+/// Returns `true` if a page's extracted text or embedded font names indicate mathematical equations.
+pub fn page_has_math_signals(text: &str, font_names: &[String]) -> bool {
+    if font_names.iter().any(|f| is_math_font_name(f)) {
+        return true;
+    }
+
+    let mut math_chars = 0usize;
+    let mut pua_chars = 0usize;
+    let mut equals_count = 0usize;
+    for c in text.chars() {
+        if is_math_or_greek_char(c) {
+            math_chars += 1;
+        } else if ('\u{E000}'..='\u{F8FF}').contains(&c) {
+            pua_chars += 1;
+        } else if c == '=' {
+            equals_count += 1;
+        }
+    }
+
+    if math_chars >= 3 || pua_chars >= 2 {
+        return true;
+    }
+
+    if equals_count >= 2 {
+        let has_eq_number = text.lines().any(|line| {
+            let t = line.trim();
+            t.ends_with(')')
+                && t.rfind('(').is_some_and(|idx| {
+                    let inside = &t[idx + 1..t.len() - 1];
+                    !inside.is_empty()
+                        && inside.len() <= 6
+                        && inside
+                            .bytes()
+                            .next()
+                            .is_some_and(|b| b.is_ascii_digit() && b != b'0')
+                        && inside
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || b == b'.' || b.is_ascii_lowercase())
+                })
+        });
+        if has_eq_number || (equals_count >= 3 && math_chars >= 1) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn extract_page_font_names(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok((Some(resources), _)) = doc.get_page_resources(page_id) else {
+        return names;
+    };
+    let Ok(font_obj) = resources.get(b"Font") else {
+        return names;
+    };
+    let font_dict = match font_obj {
+        lopdf::Object::Dictionary(d) => d,
+        lopdf::Object::Reference(id) => match doc.get_dictionary(*id) {
+            Ok(d) => d,
+            Err(_) => return names,
+        },
+        _ => return names,
+    };
+    for (_key, val) in font_dict.iter() {
+        let resolved = doc.dereference(val).map(|(_, o)| o).unwrap_or(val);
+        if let Ok(fd) = resolved.as_dict() {
+            if let Ok(base_font) = fd.get(b"BaseFont") {
+                if let Ok(name) = base_font.as_name() {
+                    names.push(String::from_utf8_lossy(name).to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Scans a PDF locally using pure-Rust `pdf_oxide` and `lopdf` to find pages likely containing equations.
+///
+/// Returns `None` if the PDF cannot be opened or appears to be an image-only scan with no text layer
+/// and no font metadata (so callers safely fall back to sending the full PDF to Mathpix).
+pub fn detect_math_pages(path: &Path) -> Option<MathPageScan> {
+    let oxide_doc = pdf_oxide::PdfDocument::open(path).ok();
+    let lopdf_doc = lopdf::Document::load(path).ok();
+
+    let lopdf_pages = lopdf_doc.as_ref().map(|d| d.get_pages());
+    let total_pages = oxide_doc
+        .as_ref()
+        .and_then(|d| d.page_count().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| lopdf_pages.as_ref().map(|p| p.len()).filter(|&n| n > 0))?;
+
+    let mut math_pages = Vec::new();
+    let mut saw_any_text = false;
+    let mut saw_any_fonts = false;
+
+    for page_num in 1..=total_pages {
+        let text = oxide_doc
+            .as_ref()
+            .and_then(|d| d.extract_text(page_num - 1).ok())
+            .unwrap_or_default();
+        if !text.trim().is_empty() {
+            saw_any_text = true;
+        }
+
+        let font_names = match (lopdf_doc.as_ref(), lopdf_pages.as_ref()) {
+            (Some(doc), Some(pages)) => pages
+                .get(&(page_num as u32))
+                .map(|&pid| extract_page_font_names(doc, pid))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if !font_names.is_empty() {
+            saw_any_fonts = true;
+        }
+
+        if page_has_math_signals(&text, &font_names) {
+            math_pages.push(page_num);
+        }
+    }
+
+    if !saw_any_text && !saw_any_fonts {
+        return None;
+    }
+
+    Some(MathPageScan {
+        total_pages,
+        math_pages,
+    })
+}
+
+/// Splices Mathpix `.mmd` output for a subset of 1-based `math_pages` back into `local_pages` text.
+///
+/// Mathpix separates PDF pages with form-feed (`\f`). When the chunk count matches `math_pages.len()`,
+/// each math page is replaced in place; otherwise, non-math pages keep their local text and the Mathpix
+/// output is appended under a labeled section so no content is lost.
+pub fn splice_mathpix_pages(
+    local_pages: &[String],
+    math_pages: &[usize],
+    mathpix_mmd: &str,
+) -> String {
+    let mmd_chunks: Vec<&str> = mathpix_mmd
+        .split('\u{000C}')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if !math_pages.is_empty() && mmd_chunks.len() == math_pages.len() {
+        let mut out: Vec<String> = local_pages.to_vec();
+        for (&page_num, chunk) in math_pages.iter().zip(mmd_chunks.iter()) {
+            if let Some(slot) = page_num.checked_sub(1).and_then(|i| out.get_mut(i)) {
+                *slot = (*chunk).to_string();
+            }
+        }
+        return out
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+
+    let math_set: std::collections::HashSet<usize> = math_pages.iter().copied().collect();
+    let mut parts: Vec<String> = Vec::new();
+    for (idx, page_text) in local_pages.iter().enumerate() {
+        if !math_set.contains(&(idx + 1)) && !page_text.trim().is_empty() {
+            parts.push(page_text.trim().to_string());
+        }
+    }
+    if !mathpix_mmd.trim().is_empty() {
+        parts.push(mathpix_mmd.trim().to_string());
+    }
+    parts.join("\n\n")
+}
+
 /// Estimates a PDF's page count using `lopdf`, returning `1` if the file cannot be inspected quickly.
 pub fn estimate_pdf_pages(path: &Path) -> u64 {
     lopdf::Document::load(path)
@@ -362,7 +647,7 @@ impl MathpixClient {
         self.cache_dir.join(format!("{safe_key}.mmd"))
     }
 
-    /// Converts a local PDF file to Mathpix Markdown (`.mmd`).
+    /// Converts a local PDF file (all pages) to Mathpix Markdown (`.mmd`).
     ///
     /// - If `cache_key` is provided and `!force`, returns any cached `.mmd` without calling the API.
     /// - Checks the monthly page quota before uploading.
@@ -373,10 +658,34 @@ impl MathpixClient {
         cache_key: Option<&str>,
         force: bool,
     ) -> Result<MathpixPdfResult, MathpixError> {
+        self.convert_pdf_pages(pdf_path, cache_key, force, None)
+    }
+
+    /// Converts a local PDF file (or only the specified 1-based `page_ranges`) to Mathpix Markdown (`.mmd`).
+    ///
+    /// Passing `Some(&[])` returns immediately without calling the API or consuming quota.
+    pub fn convert_pdf_pages(
+        &self,
+        pdf_path: &Path,
+        cache_key: Option<&str>,
+        force: bool,
+        page_ranges: Option<&[usize]>,
+    ) -> Result<MathpixPdfResult, MathpixError> {
         if !crate::scanner::is_pdf_path(pdf_path) {
             return Err(MathpixError::UnsupportedFormat(
                 pdf_path.display().to_string(),
             ));
+        }
+
+        if let Some(pages) = page_ranges {
+            if pages.is_empty() {
+                return Ok(MathpixPdfResult {
+                    pdf_id: "skipped:no_math_pages".to_string(),
+                    mmd: String::new(),
+                    num_pages: 0,
+                    cached: false,
+                });
+            }
         }
 
         if let Some(key) = cache_key {
@@ -395,7 +704,15 @@ impl MathpixClient {
             }
         }
 
-        let estimated_pages = estimate_pdf_pages(pdf_path);
+        let range_str = page_ranges.and_then(format_page_ranges);
+        let estimated_pages = page_ranges
+            .map(|p| {
+                let mut uniq = p.to_vec();
+                uniq.sort_unstable();
+                uniq.dedup();
+                uniq.len() as u64
+            })
+            .unwrap_or_else(|| estimate_pdf_pages(pdf_path));
         let mut usage = self.usage();
         usage.check_quota(estimated_pages)?;
 
@@ -410,7 +727,15 @@ impl MathpixClient {
             .to_string();
 
         let upload_url = format!("{}/v3/pdf", self.base_url);
-        let options_json = r#"{"math_inline_delimiters":["$","$"],"math_display_delimiters":["$$","$$"],"rm_spaces":true}"#.to_string();
+        let mut options = serde_json::json!({
+            "math_inline_delimiters": ["$", "$"],
+            "math_display_delimiters": ["$$", "$$"],
+            "rm_spaces": true,
+        });
+        if let Some(ref rs) = range_str {
+            options["page_ranges"] = serde_json::Value::String(rs.clone());
+        }
+        let options_json = options.to_string();
 
         let upload_resp = send_with_global_backoff(
             "mathpix",

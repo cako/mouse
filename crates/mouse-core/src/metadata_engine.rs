@@ -2152,8 +2152,53 @@ impl MetadataEngine {
         let client = crate::mathpix::MathpixClient::from_env()?;
         let path = doc.file_path.clone();
         let cache_key = doc.id.clone();
+
+        let scan = if crate::scanner::is_pdf_path(&path) {
+            crate::mathpix::detect_math_pages(&path)
+        } else {
+            None
+        };
+
+        if let Some(ref s) = scan {
+            if s.math_pages.is_empty() && !force {
+                let mut updated = doc.clone();
+                updated.tags.retain(|t| t != "fulltext:mathpix_pending");
+                if !updated
+                    .tags
+                    .iter()
+                    .any(|t| t == "fulltext:mathpix_skipped_no_math")
+                {
+                    updated
+                        .tags
+                        .push("fulltext:mathpix_skipped_no_math".to_string());
+                }
+                let _ = self.db.upsert_document(&updated);
+                return Ok((
+                    updated,
+                    crate::mathpix::MathpixPdfResult {
+                        pdf_id: "skipped:no_math_pages".to_string(),
+                        mmd: String::new(),
+                        num_pages: 0,
+                        cached: false,
+                    },
+                ));
+            }
+        }
+
+        let selective_pages = scan
+            .as_ref()
+            .filter(|s| !s.math_pages.is_empty() && s.math_pages.len() < s.total_pages)
+            .map(|s| s.math_pages.clone());
+
+        let pages_for_call = selective_pages.clone();
+        let path_for_call = path.clone();
         let res = match crate::http_client::run_blocking_safe(move || {
-            client.convert_pdf(&path, Some(&cache_key), force)
+            client.convert_pdf_pages(
+                &path_for_call,
+                Some(&cache_key),
+                force,
+                pages_for_call.as_deref(),
+            )
         }) {
             Ok(r) => r,
             Err(err @ crate::mathpix::MathpixError::MonthlyQuotaExceeded { .. }) => {
@@ -2167,13 +2212,24 @@ impl MetadataEngine {
             Err(err) => return Err(err),
         };
 
+        let final_mmd = if let (Some(ref s), Some(ref math_pages)) = (&scan, &selective_pages) {
+            let local_pages: Vec<String> = (1..=s.total_pages)
+                .map(|p| extract_pages_text(&path, p, p).unwrap_or_default())
+                .collect();
+            crate::mathpix::splice_mathpix_pages(&local_pages, math_pages, &res.mmd)
+        } else {
+            res.mmd.clone()
+        };
+
         let mut updated = doc.clone();
-        updated.decompiled_content = Some(res.mmd.clone());
+        updated.decompiled_content = Some(final_mmd.clone());
         if updated.tex_content.is_none() {
-            updated.fulltext_content = Some(res.mmd.clone());
+            updated.fulltext_content = Some(final_mmd);
             updated.fulltext_format = FulltextFormat::Decompiled;
         }
-        updated.tags.retain(|t| t != "fulltext:mathpix_pending");
+        updated
+            .tags
+            .retain(|t| t != "fulltext:mathpix_pending" && t != "fulltext:mathpix_skipped_no_math");
         if !updated.tags.iter().any(|t| t == "fulltext:mathpix") {
             updated.tags.push("fulltext:mathpix".to_string());
         }
@@ -2997,41 +3053,85 @@ pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
     extract_pdf_pages_ocr(path, 1, 1)
 }
 
-/// Extract plain text for an inclusive 1-based page range from a PDF (`pdftotext`) or DjVu (`djvutxt`).
-fn extract_pages_text(path: &Path, start_page: usize, end_page: usize) -> Option<String> {
+/// Extract plain text for an inclusive 1-based page range using pure-Rust `pdf_oxide`.
+fn extract_pages_text_with_pdf_oxide(
+    path: &Path,
+    start_page: usize,
+    end_page: usize,
+) -> Option<String> {
+    let doc = pdf_oxide::PdfDocument::open(path).ok()?;
+    let page_count = doc.page_count().ok()?;
+    if page_count == 0 {
+        return None;
+    }
+    let start_idx = start_page.max(1).saturating_sub(1);
+    if start_idx >= page_count {
+        return None;
+    }
+    let end_idx = end_page.min(page_count);
+    let mut text = String::new();
+    for i in start_idx..end_idx {
+        if let Ok(page_text) = doc.extract_text(i) {
+            text.push_str(&page_text);
+            text.push('\n');
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Extract plain text for an inclusive 1-based page range from a PDF (pure-Rust `pdf_oxide` first,
+/// with `pdftotext` fallback) or DjVu (`djvutxt`).
+pub(crate) fn extract_pages_text(
+    path: &Path,
+    start_page: usize,
+    end_page: usize,
+) -> Option<String> {
     let start = start_page.max(1);
     if end_page < start {
         return None;
     }
 
-    let output = if crate::scanner::is_djvu_path(path) {
+    if crate::scanner::is_djvu_path(path) {
         let page_spec = if start == end_page {
             start.to_string()
         } else {
             format!("{start}-{end_page}")
         };
-        std::process::Command::new("djvutxt")
+        let output = std::process::Command::new("djvutxt")
             .arg(format!("-page={page_spec}"))
             .arg(path)
             .output()
-            .ok()?
-    } else {
-        std::process::Command::new("pdftotext")
-            .arg("-f")
-            .arg(start.to_string())
-            .arg("-l")
-            .arg(end_page.to_string())
-            .arg(path)
-            .arg("-")
-            .output()
-            .ok()?
-    };
-
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        None
+            .ok()?;
+        return output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).to_string());
     }
+
+    // Native pure-Rust extraction first so Linux and Windows behave identically without Poppler.
+    if let Some(text) = extract_pages_text_with_pdf_oxide(path, start, end_page) {
+        return Some(text);
+    }
+
+    // Fallback to Poppler `pdftotext` when `pdf_oxide` cannot parse/extract usable text.
+    if let Ok(output) = std::process::Command::new("pdftotext")
+        .arg("-f")
+        .arg(start.to_string())
+        .arg("-l")
+        .arg(end_page.to_string())
+        .arg(path)
+        .arg("-")
+        .output()
+    {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+    }
+
+    None
 }
 
 /// Extract text from first 2 pages using pdftotext/djvutxt, falling back to page 1 OCR if text is empty or corrupted
@@ -3807,6 +3907,171 @@ fn extract_djvu_embedded_info(
     (title, authors, keywords, year, raw_info)
 }
 
+fn parse_pdfinfo_lines(raw_info: &str) -> (Option<String>, Vec<Author>, Vec<String>, Option<i32>) {
+    let mut title = None;
+    let mut authors = Vec::new();
+    let mut keywords = Vec::new();
+    let mut year = None;
+
+    for line in raw_info.lines() {
+        if let Some(val) = line.strip_prefix("Title:") {
+            let t = val.trim();
+            let cleaned = if t.contains('|') {
+                t.split('|').next().unwrap_or(t).trim()
+            } else {
+                t
+            };
+            if is_valid_embedded_title(cleaned) {
+                title = Some(clean_title(cleaned));
+            }
+        } else if let Some(val) = line.strip_prefix("Author:") {
+            let a = val.trim();
+            if !a.is_empty() {
+                authors = crate::scanner::parse_authors_string(a);
+            }
+        } else if let Some(val) = line.strip_prefix("Keywords:") {
+            let kw = val.trim();
+            if !kw.is_empty() {
+                keywords = kw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        } else if let Some(val) = line.strip_prefix("CreationDate:") {
+            let date_str = val.trim();
+            static PDF_DATE_RE: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"^D:((?:19|20)\d{2})").unwrap());
+            static YR_RE: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
+            if let Some(c) = PDF_DATE_RE
+                .captures(date_str)
+                .or_else(|| YR_RE.captures(date_str))
+            {
+                year = c[1].parse().ok();
+            }
+        }
+    }
+
+    (title, authors, keywords, year)
+}
+
+/// Extract any DOI / basic Dublin Core metadata present in a PDF catalog XMP `/Metadata` stream.
+fn extract_xmp_metadata_lines(doc: &lopdf::Document, existing_keys: &[&str]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(catalog) = doc.catalog() else {
+        return lines;
+    };
+    let Ok(meta_ref) = catalog.get(b"Metadata") else {
+        return lines;
+    };
+    let meta_obj = doc
+        .dereference(meta_ref)
+        .map(|(_, obj)| obj)
+        .unwrap_or(meta_ref);
+    let lopdf::Object::Stream(stream) = meta_obj else {
+        return lines;
+    };
+    let bytes = stream
+        .decompressed_content()
+        .unwrap_or_else(|_| stream.content.clone());
+    let xmp = String::from_utf8_lossy(&bytes);
+    if xmp.trim().is_empty() {
+        return lines;
+    }
+
+    static XMP_DOI_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<prism:doi>\s*([^<]+?)\s*</prism:doi>").unwrap());
+    static XMP_DC_TITLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<dc:title>.*?<rdf:li[^>]*>\s*([^<]+?)\s*</rdf:li>.*?</dc:title>").unwrap()
+    });
+    static XMP_PDF_KW_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<pdf:Keywords>\s*([^<]+?)\s*</pdf:Keywords>").unwrap());
+
+    if !existing_keys.contains(&"Title") {
+        if let Some(cap) = XMP_DC_TITLE_RE.captures(&xmp) {
+            let t = crate::text_utils::unescape_html(cap[1].trim());
+            if !t.is_empty() {
+                lines.push(format!("Title: {t}"));
+            }
+        }
+    }
+    if !existing_keys.contains(&"Keywords") {
+        if let Some(cap) = XMP_PDF_KW_RE.captures(&xmp) {
+            let kw = crate::text_utils::unescape_html(cap[1].trim());
+            if !kw.is_empty() {
+                lines.push(format!("Keywords: {kw}"));
+            }
+        }
+    }
+    if let Some(cap) = XMP_DOI_RE.captures(&xmp) {
+        let doi = clean_doi(&crate::text_utils::unescape_html(cap[1].trim()));
+        if !doi.is_empty() {
+            lines.push(format!("Subject: doi:{doi}"));
+        }
+    } else if !existing_keys.contains(&"Subject") {
+        if let Some(cap) = DOI_RE.captures(&xmp) {
+            let doi = clean_doi(&cap[1]);
+            if !doi.is_empty() {
+                lines.push(format!("Subject: doi:{doi}"));
+            }
+        }
+    }
+    lines
+}
+
+/// Extract embedded PDF `/Info` + XMP metadata in `pdfinfo`-compatible `Key: Value` format
+/// using pure-Rust `lopdf`.
+fn extract_pdf_raw_info_with_lopdf(path: &Path) -> Option<String> {
+    let doc = lopdf::Document::load(path).ok()?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<&str> = Vec::new();
+
+    if let Ok(info_obj) = doc.trailer.get(b"Info") {
+        let info_dict = match info_obj {
+            lopdf::Object::Dictionary(d) => Some(d),
+            lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
+            _ => None,
+        };
+        if let Some(dict) = info_dict {
+            const KEYS: [&str; 8] = [
+                "Title",
+                "Subject",
+                "Keywords",
+                "Author",
+                "Creator",
+                "Producer",
+                "CreationDate",
+                "ModDate",
+            ];
+            for key in KEYS {
+                if let Ok(val_obj) = dict.get(key.as_bytes()) {
+                    let resolved = doc
+                        .dereference(val_obj)
+                        .map(|(_, obj)| obj)
+                        .unwrap_or(val_obj);
+                    if let Ok(decoded) = lopdf::decode_text_string(resolved) {
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            lines.push(format!("{key}: {trimmed}"));
+                            seen_keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    lines.extend(extract_xmp_metadata_lines(&doc, &seen_keys));
+
+    let page_count = doc.get_pages().len();
+    if page_count > 0 {
+        lines.push(format!("Pages: {page_count}"));
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub fn extract_pdf_embedded_info(
     path: &Path,
 ) -> (
@@ -3820,55 +4085,20 @@ pub fn extract_pdf_embedded_info(
         return extract_djvu_embedded_info(path);
     }
 
-    let output = std::process::Command::new("pdfinfo")
-        .arg(path)
-        .output()
-        .ok();
-    let mut title = None;
-    let mut authors = Vec::new();
-    let mut keywords = Vec::new();
-    let mut year = None;
-    let mut raw_info = String::new();
+    // Native pure-Rust `lopdf` first (reads `/Info` + XMP `/Metadata`), `pdfinfo` as fallback.
+    let mut raw_info = extract_pdf_raw_info_with_lopdf(path).unwrap_or_default();
 
-    if let Some(out) = output {
-        if out.status.success() {
-            raw_info = String::from_utf8_lossy(&out.stdout).to_string();
-            for line in raw_info.lines() {
-                if let Some(val) = line.strip_prefix("Title:") {
-                    let t = val.trim();
-                    let cleaned = if t.contains('|') {
-                        t.split('|').next().unwrap_or(t).trim()
-                    } else {
-                        t
-                    };
-                    if is_valid_embedded_title(cleaned) {
-                        title = Some(clean_title(cleaned));
-                    }
-                } else if let Some(val) = line.strip_prefix("Author:") {
-                    let a = val.trim();
-                    if !a.is_empty() {
-                        authors = crate::scanner::parse_authors_string(a);
-                    }
-                } else if let Some(val) = line.strip_prefix("Keywords:") {
-                    let kw = val.trim();
-                    if !kw.is_empty() {
-                        keywords = kw
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                    }
-                } else if let Some(val) = line.strip_prefix("CreationDate:") {
-                    let date_str = val.trim();
-                    static YR_RE: LazyLock<Regex> =
-                        LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
-                    if let Some(c) = YR_RE.captures(date_str) {
-                        year = c[1].parse().ok();
-                    }
-                }
-            }
-        }
+    if raw_info.trim().is_empty() {
+        raw_info = std::process::Command::new("pdfinfo")
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+            .unwrap_or_default();
     }
+
+    let (title, authors, keywords, year) = parse_pdfinfo_lines(&raw_info);
     (title, authors, keywords, year, raw_info)
 }
 
@@ -3891,18 +4121,37 @@ pub fn get_pdf_page_count(path: &Path) -> Option<usize> {
         return None;
     }
 
-    let output = std::process::Command::new("pdfinfo")
-        .arg(path)
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("Pages:") {
-                return rest.trim().parse().ok();
+    // Native pure-Rust page count first (`pdf_oxide`, then `lopdf`), `pdfinfo` as fallback.
+    if let Some(count) = pdf_oxide::PdfDocument::open(path)
+        .ok()
+        .and_then(|d| d.page_count().ok())
+        .filter(|&count| count > 0)
+    {
+        return Some(count);
+    }
+    if let Some(count) = lopdf::Document::load(path)
+        .ok()
+        .map(|d| d.get_pages().len())
+        .filter(|&count| count > 0)
+    {
+        return Some(count);
+    }
+
+    if let Ok(output) = std::process::Command::new("pdfinfo").arg(path).output() {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Pages:") {
+                    if let Ok(count) = rest.trim().parse::<usize>() {
+                        if count > 0 {
+                            return Some(count);
+                        }
+                    }
+                }
             }
         }
     }
+
     None
 }
 

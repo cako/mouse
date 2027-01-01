@@ -1238,3 +1238,159 @@ fn test_references_are_sparse() {
     ];
     assert!(!references_are_sparse(&rich));
 }
+
+#[test]
+fn test_pure_rust_pdf_info_and_page_text_fallbacks() {
+    use lopdf::{
+        content::{Content, Operation},
+        dictionary, Document as LopdfDoc, Object, Stream, StringFormat,
+    };
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pdf_path = dir.path().join("elsevier_style.pdf");
+
+    let mut pdf = LopdfDoc::with_version("1.5");
+    let pages_id = pdf.new_object_id();
+    let font_id = pdf.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources_id = pdf.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => font_id,
+        },
+    });
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![72.into(), 720.into()]),
+            Operation::new(
+                "Tj",
+                vec![Object::string_literal(
+                    "http://dx.doi.org/10.1016/j.ecresq.2014.02.003",
+                )],
+            ),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    let content_id = pdf.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+    let page_id = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => resources_id,
+        "Contents" => content_id,
+    });
+    let pages = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+    };
+    pdf.objects.insert(pages_id, Object::Dictionary(pages));
+    let catalog_id = pdf.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    let info_id = pdf.add_object(dictionary! {
+        "Title" => Object::String(
+            b"The cognitive development of young dual language learners: A critical review".to_vec(),
+            StringFormat::Literal,
+        ),
+        "Subject" => Object::String(
+            b"Early Childhood Research Quarterly, 29 (2014) 699-714. doi:10.1016/j.ecresq.2014.02.003".to_vec(),
+            StringFormat::Literal,
+        ),
+        "Author" => Object::String(b"Raluca Barac".to_vec(), StringFormat::Literal),
+        "Keywords" => Object::String(
+            b"Bilingualism, Dual language learner, Review".to_vec(),
+            StringFormat::Literal,
+        ),
+        "CreationDate" => Object::String(b"D:20140919075221-07'00'".to_vec(), StringFormat::Literal),
+    });
+    pdf.trailer.set("Root", catalog_id);
+    pdf.trailer.set("Info", info_id);
+    pdf.save(&pdf_path).expect("save synthetic pdf");
+
+    let raw_info = extract_pdf_raw_info_with_lopdf(&pdf_path).expect("lopdf info");
+    assert!(raw_info.contains("doi:10.1016/j.ecresq.2014.02.003"));
+    assert!(raw_info.contains("Pages: 1"));
+
+    let (title, authors, keywords, year) = parse_pdfinfo_lines(&raw_info);
+    assert_eq!(
+        title.as_deref(),
+        Some("The cognitive development of young dual language learners: A critical review")
+    );
+    assert_eq!(authors.len(), 1);
+    assert_eq!(authors[0].last_name, "Barac");
+    assert_eq!(
+        keywords,
+        vec!["Bilingualism", "Dual language learner", "Review"]
+    );
+    assert_eq!(year, Some(2014));
+
+    assert_eq!(
+        extract_doi_from_context("1-s2.0-S0885200614000088-main.pdf", "", Some(&raw_info)),
+        Some("10.1016/j.ecresq.2014.02.003".to_string())
+    );
+
+    let oxide_text =
+        extract_pages_text_with_pdf_oxide(&pdf_path, 1, 1).expect("pdf_oxide page 1 text");
+    assert!(
+        oxide_text.contains("10.1016/j.ecresq.2014.02.003"),
+        "expected DOI in pdf_oxide text, got: {oxide_text:?}"
+    );
+    assert_eq!(get_pdf_page_count(&pdf_path), Some(1));
+}
+
+#[test]
+fn test_lopdf_xmp_doi_fallback() {
+    use lopdf::{dictionary, Document as LopdfDoc, Object, Stream};
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pdf_path = dir.path().join("xmp_only.pdf");
+
+    let mut pdf = LopdfDoc::with_version("1.5");
+    let pages_id = pdf.new_object_id();
+    let page_id = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+    pdf.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">XMP Only Paper</rdf:li></rdf:Alt></dc:title>
+      <prism:doi>10.1016/j.ecresq.2014.02.003</prism:doi>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>"#;
+    let xmp_id = pdf.add_object(Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        xmp.to_vec(),
+    ));
+    let catalog_id = pdf.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "Metadata" => xmp_id,
+    });
+    pdf.trailer.set("Root", catalog_id);
+    pdf.save(&pdf_path).expect("save xmp pdf");
+
+    let (title, _, _, _, raw_info) = extract_pdf_embedded_info(&pdf_path);
+    assert_eq!(title.as_deref(), Some("XMP Only Paper"));
+    assert_eq!(
+        extract_doi_from_context("xmp_only.pdf", "", Some(&raw_info)),
+        Some("10.1016/j.ecresq.2014.02.003".to_string())
+    );
+}

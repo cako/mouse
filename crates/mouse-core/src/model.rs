@@ -1559,21 +1559,10 @@ impl Document {
     /// Extracts text from the first pages of the PDF if not already loaded.
     pub fn extract_text_snippet(&mut self) -> Option<&str> {
         if self.fulltext_content.is_none() && self.file_path.exists() {
-            if let Ok(output) = std::process::Command::new("pdftotext")
-                .arg("-f")
-                .arg("1")
-                .arg("-l")
-                .arg("2")
-                .arg(&self.file_path)
-                .arg("-")
-                .output()
-            {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).to_string();
-                    self.text_content = Some(text.clone());
-                    self.fulltext_content = Some(text);
-                    self.fulltext_format = FulltextFormat::Txt;
-                }
+            if let Some(text) = crate::metadata_engine::extract_pages_text(&self.file_path, 1, 2) {
+                self.text_content = Some(text.clone());
+                self.fulltext_content = Some(text);
+                self.fulltext_format = FulltextFormat::Txt;
             }
         }
         self.fulltext_content.as_deref()

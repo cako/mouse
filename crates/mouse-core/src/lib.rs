@@ -69,9 +69,11 @@ pub use lookup::{
 };
 pub use mathpix::{
     configured_monthly_page_limit, configured_rate_limit_per_min, current_mathpix_usage,
-    default_mathpix_cache_dir, default_mathpix_usage_path, find_mathpix_credentials, MathpixClient,
-    MathpixCredentials, MathpixError, MathpixPdfResult, MathpixUsage, DEFAULT_MATHPIX_BASE_URL,
-    DEFAULT_MATHPIX_MONTHLY_PAGE_LIMIT, DEFAULT_MATHPIX_RATE_LIMIT_PER_MIN,
+    default_mathpix_cache_dir, default_mathpix_usage_path, detect_math_pages,
+    find_mathpix_credentials, format_page_ranges, page_has_math_signals, splice_mathpix_pages,
+    MathPageScan, MathpixClient, MathpixCredentials, MathpixError, MathpixPdfResult, MathpixUsage,
+    DEFAULT_MATHPIX_BASE_URL, DEFAULT_MATHPIX_MONTHLY_PAGE_LIMIT,
+    DEFAULT_MATHPIX_RATE_LIMIT_PER_MIN,
 };
 pub use metadata_engine::{
     compute_path_hash, estimate_reference_count, extract_fulltext_detailed,
