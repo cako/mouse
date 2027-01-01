@@ -3079,8 +3079,9 @@ fn extract_pages_text_with_pdf_oxide(
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Extract plain text for an inclusive 1-based page range from a PDF (pure-Rust `pdf_oxide` first,
-/// with `pdftotext` fallback) or DjVu (`djvutxt`).
+/// Extract plain text for an inclusive 1-based page range from a PDF (`pdftotext` when available
+/// for best multi-column layout fidelity, with pure-Rust `pdf_oxide` fallback for Windows/no-Poppler)
+/// or DjVu (`djvutxt`).
 pub(crate) fn extract_pages_text(
     path: &Path,
     start_page: usize,
@@ -3108,12 +3109,6 @@ pub(crate) fn extract_pages_text(
             .then(|| String::from_utf8_lossy(&output.stdout).to_string());
     }
 
-    // Native pure-Rust extraction first so Linux and Windows behave identically without Poppler.
-    if let Some(text) = extract_pages_text_with_pdf_oxide(path, start, end_page) {
-        return Some(text);
-    }
-
-    // Fallback to Poppler `pdftotext` when `pdf_oxide` cannot parse/extract usable text.
     if let Ok(output) = std::process::Command::new("pdftotext")
         .arg("-f")
         .arg(start.to_string())
@@ -3131,7 +3126,7 @@ pub(crate) fn extract_pages_text(
         }
     }
 
-    None
+    extract_pages_text_with_pdf_oxide(path, start, end_page)
 }
 
 /// Extract text from first 2 pages using pdftotext/djvutxt, falling back to page 1 OCR if text is empty or corrupted
