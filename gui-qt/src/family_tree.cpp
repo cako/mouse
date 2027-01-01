@@ -283,6 +283,7 @@ void FamilyGraph::set_model_label(const FamilyModelLabel& label) {
     }
     link.label = label.words;
     link.passage = label.sentence;
+    link.summary = label.summary;
     link.passage_from = label.from_text ? label.later : QString();
     link.abstract_only = label.abstract_only;
     link.provider = label.provider;
@@ -789,6 +790,7 @@ std::expected<void, QString> load_family_model_labels(const std::filesystem::pat
         label.later = graph.find_saved(text("later"));
         label.words = text("words");
         label.sentence = text("sentence");
+        label.summary = text("summary");
         label.from_text = text("source") == QLatin1String("text");
         label.abstract_only = o.value(QStringLiteral("abstract_only")).toBool();
         label.provider = text("provider");
@@ -817,6 +819,9 @@ std::expected<void, QString> save_family_model_label(const std::filesystem::path
     } else {
         o.insert(QStringLiteral("words"), label.words);
         o.insert(QStringLiteral("sentence"), label.sentence);
+        if (!label.summary.isEmpty()) {
+            o.insert(QStringLiteral("summary"), label.summary);
+        }
         o.insert(QStringLiteral("source"), label.from_text ? QStringLiteral("text")
                                                             : QStringLiteral("abstract"));
     }

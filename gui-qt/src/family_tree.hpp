@@ -48,6 +48,7 @@ struct FamilyLink {
     QString label;
     QString passage;
     QString passage_note;
+    QString summary;
     QString passage_from;
     FamilyLinkKind kind = FamilyLinkKind::Cited;
     bool passing_mention = false;
@@ -67,6 +68,7 @@ struct FamilyModelLabel {
     QString later;
     QString words;
     QString sentence;
+    QString summary;
     bool from_text = false;      ///< The sentence is from the later paper's text, not an abstract.
     bool abstract_only = false;  ///< The model saw nothing but abstracts.
     QString provider;

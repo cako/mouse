@@ -94,6 +94,7 @@ std::optional<FamilyLabelAnswer> parse_label_answer(const QJsonObject& line) {
         return std::nullopt;
     }
     answer.words = line.value(QStringLiteral("words")).toString().simplified();
+    answer.summary = line.value(QStringLiteral("summary")).toString().simplified();
     answer.sentence = line.value(QStringLiteral("sentence")).toString().simplified();
     answer.from_text = line.value(QStringLiteral("source")).toString() == QLatin1String("text");
     answer.abstract_only = line.value(QStringLiteral("abstract_only")).toBool();

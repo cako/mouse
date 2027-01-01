@@ -118,10 +118,20 @@ fn ask(evidence: &LinkEvidence, model: &GeminiExtractor) -> Result<Value, Value>
     let mut line = match verdict {
         LabelVerdict::Label {
             words,
+            summary,
             sentence,
             source,
         } => {
-            json!({ "status": "labelled", "words": words, "sentence": sentence, "source": source })
+            let mut obj = json!({
+                "status": "labelled",
+                "words": words,
+                "sentence": sentence,
+                "source": source,
+            });
+            if !summary.is_empty() {
+                obj["summary"] = json!(summary);
+            }
+            obj
         }
         LabelVerdict::NoClearConnection => json!({ "status": "no_clear_connection" }),
         LabelVerdict::Rejected(reason) => json!({ "status": "rejected", "reason": reason }),

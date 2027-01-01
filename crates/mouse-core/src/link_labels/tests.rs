@@ -61,6 +61,7 @@ fn a_label_needs_a_sentence_from_the_text() {
         e.judge(&answer("extends it to 3-D", quoted)),
         LabelVerdict::Label {
             words: "extends it to 3-D".into(),
+            summary: String::new(),
             sentence: quoted.into(),
             source: LabelSource::Text
         }
@@ -96,7 +97,7 @@ fn labels_from_the_abstract_say_so() {
 #[test]
 fn bad_answers_give_no_label() {
     let e = evidence();
-    let long = "extends the older method to 3-D models everywhere";
+    let long = "extends the older method to 3-D models everywhere across every possible dataset";
     assert!(matches!(
         e.judge(&answer(long, "x")),
         LabelVerdict::Rejected(_)

@@ -38,6 +38,7 @@ struct FamilyLabelAnswer {
     int index = -1;
     Status status = Status::NoText;
     QString words;
+    QString summary;
     QString sentence;
     bool from_text = false;
     bool abstract_only = false;

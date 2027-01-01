@@ -2144,10 +2144,18 @@ void FamilyTreeTab::show_link_panel() {
     }
     panel_meta_->setText(meta.join(QLatin1Char('\n')));
 
+    QStringList body_parts;
+    if (!link->summary.isEmpty()) {
+        body_parts << link->summary;
+    }
     const bool has_passage = !link->passage.isEmpty();
-    panel_body_->setText(has_passage ? QStringLiteral("\u201c%1\u201d").arg(link->passage)
-                                     : QStringLiteral("No passage saved for this link."));
-    panel_body_->setVisible(has_passage || (link->passage_note.isEmpty() && !by_model));
+    if (has_passage) {
+        body_parts << QStringLiteral("\u201c%1\u201d").arg(link->passage);
+    } else if (body_parts.isEmpty() && link->passage_note.isEmpty() && !by_model) {
+        body_parts << QStringLiteral("No passage saved for this link.");
+    }
+    panel_body_->setText(body_parts.join(QStringLiteral("\n\n")));
+    panel_body_->setVisible(!body_parts.isEmpty());
     QStringList note;
     if (has_passage) {
         note << (link->passage_from.isEmpty()
@@ -2400,6 +2408,7 @@ void FamilyTreeTab::take_answer(const FamilyLabelAnswer& answer) {
     label.earlier = job_->links[index].first;
     label.later = job_->links[index].second;
     label.words = answer.status == Status::Labelled ? answer.words : QString();
+    label.summary = answer.status == Status::Labelled ? answer.summary : QString();
     label.sentence = answer.sentence;
     label.from_text = answer.from_text;
     label.abstract_only = answer.abstract_only;

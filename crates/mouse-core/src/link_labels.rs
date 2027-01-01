@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 const MIN_LABEL_WORDS: usize = 2;
-const MAX_LABEL_WORDS: usize = 6;
+const MAX_LABEL_WORDS: usize = 10;
 const MIN_EVIDENCE_CHARS: usize = 20;
 const MAX_PASSAGES: usize = 10;
 const MAX_PASSAGE_CHARS: usize = 900;
@@ -66,6 +66,7 @@ pub enum LabelSource {
 pub enum LabelVerdict {
     Label {
         words: String,
+        summary: String,
         sentence: String,
         source: LabelSource,
     },
@@ -146,8 +147,9 @@ impl LinkEvidence {
             return LabelVerdict::NoClearConnection;
         }
         if !(MIN_LABEL_WORDS..=MAX_LABEL_WORDS).contains(&words.split(' ').count()) {
-            return LabelVerdict::Rejected("label is not 2 to 6 words");
+            return LabelVerdict::Rejected("label is not 2 to 10 words");
         }
+        let summary = field("summary").unwrap_or_default();
         let sentence = field("sentence").unwrap_or_default();
         let wanted = comparable(&sentence);
         let holds = |text: &str| comparable(text).contains(&wanted);
@@ -163,6 +165,7 @@ impl LinkEvidence {
         };
         LabelVerdict::Label {
             words,
+            summary,
             sentence,
             source,
         }
@@ -188,16 +191,18 @@ Work in this order:
 3. Only if "who" is "later", write the label. Otherwise the label is null.
 
 The label:
-- has 2 to 6 words, never more; plain, everyday words; no author names, years or formulas
-- starts with a verb such as "extends", "replaces", "tests", "drops"; its subject is the later paper
-- calls the earlier paper's work "it", if it mentions it at all
+- has 2 to 10 words, never more; concise and specific; no author names, years or formulas
+- starts with a verb such as "extends", "scales", "replaces", "adds", "tests", "drops"; its subject is the later paper
+- may name key technical concepts (e.g. "register tokens", "Gram anchoring", "image tokenizer") instead of forcing "it"
 - is specific: say which change, use or finding, not "builds on it", "cites it" or "uses its method"
-Examples from another field: "tests it on sea ice", "drops its steady-state assumption", "finds it fails in winter".
+Examples: "tests it on sea ice under drift", "adds register tokens to remove attention artifacts", "scales ViT pretraining to 7B with Gram anchoring".
+
+Also write "summary": one crisp sentence (15 to 35 words) explaining what the later paper took from, changed, or found relative to the earlier paper.
 
 A null label is appropriate only when neither the passages nor the later paper's abstract show what the later paper specifically does with or changes relative to the earlier work (for example, a bare passing mention or list of unrelated prior work).
 
 Answer with one JSON object:
-{"sentence": "the sentence, copied exactly, character by character, from DATA", "who": "later, earlier or others", "label": "the label, or null"}"#;
+{"sentence": "the sentence, copied exactly, character by character, from DATA", "who": "later, earlier or others", "label": "the label, or null", "summary": "one-sentence explanation, or null"}"#;
 
 /// Papers may be sent to a model provider; books, reports, slides and untyped documents may not.
 pub fn may_be_sent(doc: &Document) -> bool {
