@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 const MIN_LABEL_WORDS: usize = 2;
 const MAX_LABEL_WORDS: usize = 6;
 const MIN_EVIDENCE_CHARS: usize = 20;
-const MAX_PASSAGES: usize = 5;
+const MAX_PASSAGES: usize = 10;
 const MAX_PASSAGE_CHARS: usize = 900;
 const MAX_ABSTRACT_CHARS: usize = 2500;
 /// How far after the author's name the year may stand, as in "Vinje, Iversen and Gjøystdal (1993)".
@@ -194,7 +194,7 @@ The label:
 - is specific: say which change, use or finding, not "builds on it", "cites it" or "uses its method"
 Examples from another field: "tests it on sea ice", "drops its steady-state assumption", "finds it fails in winter".
 
-A null label is a good answer. Most citations are passing mentions, lists of earlier work or general background, and those get null. So does anything that is not clear from the text.
+A null label is appropriate only when neither the passages nor the later paper's abstract show what the later paper specifically does with or changes relative to the earlier work (for example, a bare passing mention or list of unrelated prior work).
 
 Answer with one JSON object:
 {"sentence": "the sentence, copied exactly, character by character, from DATA", "who": "later, earlier or others", "label": "the label, or null"}"#;
@@ -283,7 +283,46 @@ pub fn citing_passages(text: &str, first_author: &str, year: Option<i32>) -> Vec
             }
             covered = end;
         }
-        passages.truncate(MAX_PASSAGES);
+        if passages.len() > MAX_PASSAGES {
+            // Prefer passages where the authors describe their own work rather than pure background.
+            let score = |p: &str| -> i32 {
+                let lower = p.to_ascii_lowercase();
+                let cues = [
+                    " we ",
+                    " our ",
+                    "this paper",
+                    "this work",
+                    "unlike ",
+                    "instead ",
+                    "extend",
+                    "scale",
+                    "replace",
+                    "adopt",
+                    "train",
+                    "distill",
+                    "modif",
+                    "improv",
+                    "propos",
+                    "anchor",
+                    "follow",
+                    "base ",
+                    "based on",
+                ];
+                cues.iter().filter(|c| lower.contains(**c)).count() as i32
+            };
+            let mut ranked: Vec<(usize, i32, String)> = passages
+                .into_iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let s = score(&p);
+                    (idx, s, p)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(MAX_PASSAGES);
+            ranked.sort_by_key(|(idx, _, _)| *idx);
+            passages = ranked.into_iter().map(|(_, _, p)| p).collect();
+        }
         for passage in &mut passages {
             *passage = clip(passage, MAX_PASSAGE_CHARS);
         }
