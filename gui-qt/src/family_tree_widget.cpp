@@ -239,14 +239,14 @@ FamilyTreeCanvas::Metrics FamilyTreeCanvas::metrics() const {
     const double em = QFontMetricsF(title_font_).height();
     if (orientation_ == FamilyOrientation::Vertical) {
         if (sides_.size() > 1) {
-            return {em, em * 12.5, em * 6.0, em * 1.8, 2};
+            return {em, em * 12.5, em * 6.8, em * 1.8, 3};
         }
-        return {em, em * 14.5, em * 6.5, em * 2.2, 2};
+        return {em, em * 14.5, em * 7.2, em * 2.2, 3};
     }
     if (sides_.size() > 1) {
         return {em, em * 11.0, em * 12.0, em * 2.0, 3};
     }
-    return {em, em * 14.5, em * 14.0, em * 3.0, 2};
+    return {em, em * 14.5, em * 14.0, em * 3.0, 3};
 }
 
 void FamilyTreeCanvas::rebuild_layout() {
