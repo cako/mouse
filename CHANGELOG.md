@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16] - 2027-01-01
+
+### Added
+- **Citation Family Tree in onboarding wizard & README (`gui-qt`, `docs`)**: Added a dedicated **Family** showcase step with labeled dark/light screenshots to the 7-step setup wizard, added native `1920×1040` PNG screenshots to the 1×4 README gallery, and documented `mouse cited-by` and `mouse label-links`.
+- **Family tree revamp & link labelling (`gui-qt`, `mouse-cli`, `mouse-core`)**: Added 2D pan/zoom navigation, orientation setting, multi-link selection, `Ctrl+A`/`Escape` shortcuts, a **Focus tree here** card context action, a resizable details bar with library abstracts, a 30s per-link timeout in `FamilyLabeller`, 3-line arrow labels, 2–10 word concept labels with a 1-sentence summary, and passage ranking by contribution cues (up to `MAX_PASSAGES = 20`).
+- **Unified ModelPicker & OpenRouter pricing (`gui-qt`)**: Unified model selection with a shared `ModelPicker`, provider default override, and OpenRouter models sorted cheapest-first with average pricing shown in the dropdown.
+- **Filter & Mathpix routing (`gui-qt`, `mouse-core`)**: Added the `has:mathpix` pill to the `+Filter` search popover, default Mathpix routing, and cross-platform pending quota catch-up.
+
+### Changed
+- **Onboarding API Keys step (`gui-qt`)**: Renamed **AI Keys** to **API Keys**, displayed both **Gemini** and **OpenRouter** key fields side by side with always-visible signup links, added Mathpix to the optional keys note, removed `.env` wording, switched the Ready preview to a 2×2 grid, and made embeddings copy model-agnostic.
+- **Toolbar cleanup (`gui-qt`)**: Removed redundant Needs Review, PDF, and Embed toolbar buttons.
+
+### Fixed
+- **Metadata & citation resolution (`mouse-core`, `mouse-cli`)**: Backfilled missing abstracts and arXiv IDs from OpenAlex, tightened document type inference, resolved arXiv DOI/version references, used temperature `0` for JSON link labels, and fell back to `year+1` when matching citations.
+- **Vertical arrow rendering (`gui-qt`)**: Fixed vertical arrow layout in the family tree.
+
 ## [0.1.15] - 2026-12-31
 
 Happy New Years!
