@@ -80,7 +80,13 @@ pub(crate) fn parse_keyring_pool(raw: &str) -> Option<String> {
 ///
 /// Returns `None` and logs at `tracing::debug!` on any error (keyring unavailable,
 /// collection locked, item missing, or invalid payload).
+///
+/// Setting the environment variable `MOUSE_NO_KEYRING` skips the keyring, so that tests
+/// cannot reach the user's real keys.
 pub fn read_keyring_key(username: &str) -> Option<String> {
+    if std::env::var_os("MOUSE_NO_KEYRING").is_some() {
+        return None;
+    }
     let uname = username.to_string();
     crate::http_client::run_blocking_safe(move || read_keyring_key_blocking(&uname))
 }
