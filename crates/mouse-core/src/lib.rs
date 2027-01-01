@@ -11,6 +11,7 @@ pub mod http_client;
 pub mod isbn;
 #[cfg(feature = "keyring")]
 pub mod keyring;
+pub mod link_labels;
 pub mod llm_extractor;
 pub mod lookup;
 pub mod mathpix;

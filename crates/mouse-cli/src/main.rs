@@ -1,5 +1,6 @@
 mod cited_by;
 mod import_pipeline;
+mod label_links;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use colored::*;
@@ -317,6 +318,22 @@ enum Commands {
         /// Output the papers as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Label citation links with a text model: what the later paper did with the earlier one.
+    /// Reads the links as JSON from stdin, prints one JSON line per link, never writes the database
+    LabelLinks {
+        /// Text model to ask, by the provider's name for it (see also --provider)
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Only tell which links have text to read; sends nothing
+        #[arg(long)]
+        check: bool,
+
+        /// Path to SQLite database (default: ~/.mouse/mouse.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
 
     /// Import one or more PDF/DjVu files or folders into the managed library (copies by default)
@@ -1011,6 +1028,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json,
             };
             if !tokio::task::spawn_blocking(move || cited_by::run(&args)).await? {
+                std::process::exit(1);
+            }
+        }
+        Commands::LabelLinks { model, check, db } => {
+            let args = label_links::LabelLinksArgs { model, check, db };
+            if !tokio::task::spawn_blocking(move || label_links::run(&args)).await? {
                 std::process::exit(1);
             }
         }

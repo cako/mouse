@@ -2,6 +2,8 @@ use crate::model::{Author, ReferenceNode};
 use crate::publisher::normalize_publisher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmExtractedMetadata {
@@ -74,6 +76,21 @@ impl std::fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
+/// A model's answer, with what the provider says it used.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChatReply {
+    pub text: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// In US dollars. Only OpenRouter reports it.
+    pub cost_usd: Option<f64>,
+}
+
+/// Least time between two requests to one provider, over all Mouse processes.
+const LLM_REQUEST_SPACING: Duration = Duration::from_millis(250);
+/// How often a "too many requests" answer is waited out.
+const LLM_MAX_RETRIES: usize = 3;
+
 pub struct GeminiExtractor {
     provider: LlmProvider,
     api_key: String,
@@ -128,6 +145,16 @@ impl GeminiExtractor {
         self
     }
 
+    /// Uses `model` instead of the provider's default for text work.
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
+        self
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     pub fn provider(&self) -> LlmProvider {
         self.provider
     }
@@ -146,27 +173,52 @@ impl GeminiExtractor {
         let url_owned = url.to_string();
         let body_owned = body.clone();
         let api_key = self.api_key.clone();
+        let limiter_name = match self.provider {
+            LlmProvider::Gemini => "gemini-text",
+            LlmProvider::OpenRouter => "openrouter-text",
+        };
+        // Gemini's request URL carries the API key, so it must never reach a message or a log.
+        let network_error = |e: reqwest::Error| LlmError::Network(e.without_url().to_string());
         let (status_code, text_res) = crate::run_blocking_safe(move || {
-            let mut req = client.post(&url_owned).json(&body_owned);
-            if openrouter_auth {
-                req = req
-                    .bearer_auth(&api_key)
-                    .header("HTTP-Referer", "https://github.com/cako/mouse")
-                    .header("X-Title", "Mouse");
-            }
-            let resp = match req.send() {
+            static LAST_LLM_REQ: Mutex<Option<Instant>> = Mutex::new(None);
+            let sent = crate::http_client::send_with_global_backoff(
+                limiter_name,
+                &LAST_LLM_REQ,
+                LLM_REQUEST_SPACING,
+                LLM_MAX_RETRIES,
+                || {
+                    let req = client.post(&url_owned).json(&body_owned);
+                    if openrouter_auth {
+                        req.bearer_auth(&api_key)
+                            .header("HTTP-Referer", "https://github.com/cako/mouse")
+                            .header("X-Title", "Mouse")
+                    } else {
+                        req
+                    }
+                },
+            );
+            let resp = match sent {
                 Ok(r) => r,
-                Err(e) => return (0, Err(LlmError::Network(e.to_string()))),
+                Err(e) => return (0, Err(network_error(e))),
             };
             let code = resp.status().as_u16();
-            let txt = resp.text().map_err(|e| LlmError::Network(e.to_string()));
+            let txt = resp.text().map_err(network_error);
             (code, txt)
         });
         let text = text_res?;
         Ok((status_code, text))
     }
 
+    /// Sends one prompt that asks for a JSON object.
+    pub fn ask_for_json(&self, prompt: &str) -> Result<ChatReply, LlmError> {
+        self.post_chat(prompt, true)
+    }
+
     fn post_chat_text(&self, prompt: &str, json_object_mode: bool) -> Result<String, LlmError> {
+        Ok(self.post_chat(prompt, json_object_mode)?.text)
+    }
+
+    fn post_chat(&self, prompt: &str, json_object_mode: bool) -> Result<ChatReply, LlmError> {
         match self.provider {
             LlmProvider::Gemini => {
                 let url = format!(
@@ -183,13 +235,21 @@ impl GeminiExtractor {
                 }
                 let resp_json: Value =
                     serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-                resp_json
+                let text = resp_json
                     .pointer("/candidates/0/content/parts/0/text")
                     .and_then(|t| t.as_str())
                     .map(str::to_string)
                     .ok_or_else(|| {
                         LlmError::Json("Missing candidate text in Gemini response".to_string())
-                    })
+                    })?;
+                let count =
+                    |path: &str| resp_json.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+                Ok(ChatReply {
+                    text,
+                    input_tokens: count("/usageMetadata/promptTokenCount"),
+                    output_tokens: count("/usageMetadata/candidatesTokenCount"),
+                    cost_usd: None,
+                })
             }
             LlmProvider::OpenRouter => {
                 let url = format!("{}/chat/completions", self.base_url);
@@ -206,7 +266,14 @@ impl GeminiExtractor {
                 }
                 let resp_json: Value =
                     serde_json::from_str(&text).map_err(|e| LlmError::Json(e.to_string()))?;
-                extract_openrouter_content(&resp_json)
+                let count =
+                    |path: &str| resp_json.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+                Ok(ChatReply {
+                    text: extract_openrouter_content(&resp_json)?,
+                    input_tokens: count("/usage/prompt_tokens"),
+                    output_tokens: count("/usage/completion_tokens"),
+                    cost_usd: resp_json.pointer("/usage/cost").and_then(Value::as_f64),
+                })
             }
         }
     }
