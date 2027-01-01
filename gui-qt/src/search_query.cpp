@@ -95,8 +95,8 @@ constexpr std::array<QualifierAlias, 27> kQualifierAliases{{
 
 [[nodiscard]] bool is_valid_has_value(std::string_view val) {
     const std::string lower = to_ascii_lower(trim_ascii(val));
-    static constexpr std::array<std::string_view, 15> kAllowed{{
-        "pdf", "abstract", "abs", "text", "fulltext", "tex", "doi", "arxiv",
+    static constexpr std::array<std::string_view, 16> kAllowed{{
+        "pdf", "abstract", "abs", "text", "fulltext", "tex", "mathpix", "doi", "arxiv",
         "embedding", "embeddings", "emb", "refs", "references", "citations", "cited",
     }};
     return std::ranges::find(kAllowed, lower) != kAllowed.end();

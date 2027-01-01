@@ -389,9 +389,10 @@ SearchFilterPopover::SearchFilterPopover(QWidget* parent) : QFrame(parent) {
     auto* has_row_2 = new QHBoxLayout();
     has_row_2->setContentsMargins(0, 0, 0, 0);
     has_row_2->setSpacing(6);
-    static constexpr std::array<PillDef, 9> kHasDefs{{
+    static constexpr std::array<PillDef, 10> kHasDefs{{
         {"PDF", "pdf"},
         {"TeX", "tex"},
+        {"Mathpix", "mathpix"},
         {"Abstract", "abstract"},
         {"Full text", "text"},
         {"DOI", "doi"},

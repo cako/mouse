@@ -1461,6 +1461,14 @@ void compile_predicate_sql(const QueryPredicate& pred,
                 } else {
                     sql.push_back('0');
                 }
+            } else if (v == "mathpix") {
+                if (caps.has_decompiled_content_col) {
+                    sql.append(
+                        "((d.decompiled_content IS NOT NULL AND TRIM(d.decompiled_content) != '') "
+                        "OR COALESCE(d.tags, '') LIKE '%\"fulltext:mathpix\"%')");
+                } else {
+                    sql.append("(COALESCE(d.tags, '') LIKE '%\"fulltext:mathpix\"%')");
+                }
             } else if (v == "doi") {
                 if (caps.has_doi_col) {
                     sql.append("(d.doi IS NOT NULL AND TRIM(d.doi) != '')");

@@ -1260,7 +1260,7 @@ void test_search_filter_popover(QApplication& app) {
     MOUSE_CHECK(found_exclude);
 
     const auto pills = popover.findChildren<QToolButton*>(QStringLiteral("filterTogglePill"));
-    MOUSE_CHECK(pills.size() == 13);
+    MOUSE_CHECK(pills.size() == 14);
     QToolButton* pdf_pill = nullptr;
     QToolButton* tex_pill = nullptr;
     QToolButton* unres_pill = nullptr;

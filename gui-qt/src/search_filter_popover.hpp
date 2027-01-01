@@ -92,7 +92,7 @@ private:
     QComboBox* cited_by_combo_ = nullptr;
 
     std::array<TogglePill, 4> is_pills_{};
-    std::array<TogglePill, 9> has_pills_{};
+    std::array<TogglePill, 10> has_pills_{};
 };
 
 }  // namespace mouse
