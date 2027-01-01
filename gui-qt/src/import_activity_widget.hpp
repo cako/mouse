@@ -133,7 +133,6 @@ private:
     void set_drawer_visible(bool visible);
     void toggle_drawer();
     void clear_finished();
-    [[nodiscard]] static QString resolve_mouse_cli();
     [[nodiscard]] static QString stage_label(Stage stage);
     [[nodiscard]] static Stage parse_stage(const QString& raw);
 

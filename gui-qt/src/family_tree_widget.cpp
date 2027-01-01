@@ -8,6 +8,7 @@
 
 #include <QButtonGroup>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QFontMetricsF>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -40,10 +41,6 @@ namespace {
 constexpr double kMargin = 28.0;
 constexpr double kCardPadding = 10.0;
 constexpr std::size_t kMaxHistory = 50;
-
-[[nodiscard]] QString not_labelled_yet() {
-    return QStringLiteral("not labelled yet");
-}
 
 [[nodiscard]] QString direction_name(FamilyDirection direction) {
     return direction == FamilyDirection::Descendants ? QStringLiteral("descendants")
@@ -464,10 +461,9 @@ void FamilyTreeCanvas::add_arrows(const Side& side) {
                 label_left = start.x();
                 label_right = knee.x();
             }
-            arrow.text = arrow.labelled ? link->label : not_labelled_yet();
+            arrow.text = link->label;
             const double w = label_right - label_left - em * 0.6;
-            arrow.text_lines = wrap_text(arrow.text, arrow.labelled ? small_font_ : small_italic_font_,
-                                         w, size.label_lines);
+            arrow.text_lines = wrap_text(arrow.text, small_font_, w, size.label_lines);
             const double h = small_fm.height() * static_cast<double>(arrow.text_lines.size());
             arrow.text_rect = QRectF(label_left + em * 0.3, y - h - 4.0, w, h);
         } else {
@@ -553,9 +549,9 @@ QRectF FamilyTreeCanvas::generation_rect(int generation) const {
     return rect.translated(offset_);
 }
 
-QString FamilyTreeCanvas::search_text(FamilyDirection direction) const {
+QString FamilyTreeCanvas::search_text() const {
     for (const Button& button : buttons_) {
-        if (button.kind == ButtonKind::Search && button.direction == direction) {
+        if (button.kind == ButtonKind::Search) {
             return button.text;
         }
     }
@@ -820,7 +816,7 @@ void FamilyTreeCanvas::mouseReleaseEvent(QMouseEvent* event) {
             case ButtonKind::Open: emit open_requested(hit.id, hit.direction); break;
             case ButtonKind::Close: emit close_requested(hit.id, hit.direction); break;
             case ButtonKind::More: emit more_requested(hit.id, hit.direction); break;
-            case ButtonKind::Search: emit search_requested(hit.direction); break;
+            case ButtonKind::Search: emit search_requested(); break;
         }
     } else if (const int c = card_at(pos); c >= 0) {
         const QString id = cards_[static_cast<std::size_t>(c)].id;
@@ -1012,12 +1008,12 @@ void FamilyTreeTab::setup_ui() {
                 refresh_canvas();
             });
     connect(canvas_, &FamilyTreeCanvas::search_requested, this,
-            [this](FamilyDirection direction) {
+            [this]() {
                 if (lookup_->is_running()) {
                     lookup_->cancel();
                     refresh_canvas();
                 } else {
-                    search_online(direction);
+                    search_online();
                 }
             });
     connect(canvas_, &FamilyTreeCanvas::pan_requested, this, [this](const QPoint& delta) {
@@ -1041,25 +1037,12 @@ void FamilyTreeTab::setup_ui() {
         }
     });
 
-    connect(lookup_, &FamilyLookup::progress, this, [this](const QString& message) {
-        search_progress_ = message;
-        refresh_canvas();
-    });
-    connect(lookup_, &FamilyLookup::failed, this,
-            [this](const QString& message) { set_search_error(searching_for_, message); });
+    connect(lookup_, &FamilyLookup::failed, this, &FamilyTreeTab::set_search_error);
     connect(lookup_, &FamilyLookup::finished, this, [this](const FamilyOutsideRecord& record) {
-        FamilyOutsideRecord merged = record;
-        if (const FamilyOutsideRecord* before = saved_lookup(record.direction);
-            before != nullptr && before->subject_id == record.subject_id && !record.tried.isEmpty()) {
-            // Title lookups come in batches; keep the earlier ones.
-            merged.papers.insert(merged.papers.begin(), before->papers.begin(), before->papers.end());
-            merged.tried = before->tried + merged.tried;
-        }
-        if (save_family_outside(db_path_, merged)) {
+        if (save_family_outside(db_path_, record)) {
             reload();
         } else {
-            set_search_error(record.direction,
-                             QStringLiteral("Could not save what OpenAlex returned."));
+            set_search_error(QStringLiteral("Could not save what OpenAlex returned."));
         }
     });
 }
@@ -1163,84 +1146,51 @@ const FamilyTree& FamilyTreeTab::tree(FamilyDirection direction) const noexcept 
 }
 
 QString FamilyTreeTab::empty_message(const std::vector<FamilyDirection>& sides) const {
-    QStringList names;
-    for (const FamilyDirection direction : sides) {
-        names.append(direction_name(direction));
+    const QString no_references = QStringLiteral(
+        "Mouse has no reference list for this paper. To look for one, right-click it in the "
+        "Library and choose \"Enrich Metadata\".");
+    const QString no_citing = QStringLiteral("Mouse knows no later paper citing this one.");
+    if (sides.size() > 1) {
+        return no_references + QStringLiteral("\n\n") + no_citing;
     }
-    return QStringLiteral("Mouse knows no %1 of this paper.").arg(names.join(QStringLiteral(" or ")));
+    return sides.front() == FamilyDirection::Ancestors ? no_references : no_citing;
 }
 
-std::vector<FamilyPaper> FamilyTreeTab::unknown_references() const {
-    // Mouse fills in abstracts for references with a DOI by itself. That leaves the others.
-    const FamilyOutsideRecord* before = saved_lookup(FamilyDirection::Ancestors);
-    std::vector<FamilyPaper> unknown;
-    for (const QString& id : graph_->step(state_.root, FamilyDirection::Ancestors)) {
-        const FamilyPaper* reference = graph_->paper(id);
-        if (!reference->in_library && reference->doi.isEmpty() && !reference->looked_up &&
-            reference->abstract_text.isEmpty() &&
-            (before == nullptr || !before->tried.contains(id))) {
-            unknown.push_back(*reference);
-        }
-    }
-    return unknown;
-}
-
-FamilyTreeCanvas::Search FamilyTreeTab::search_state(FamilyDirection direction) const {
-    const bool forward = direction == FamilyDirection::Descendants;
+FamilyTreeCanvas::Search FamilyTreeTab::search_state() const {
     if (lookup_->is_running()) {
-        // One search at a time, so the other side offers none meanwhile.
-        return direction == searching_for_
-                   ? FamilyTreeCanvas::Search{search_progress_, QStringLiteral("Stop searching"), {}}
-                   : FamilyTreeCanvas::Search{};
+        return {QStringLiteral("Asking OpenAlex which papers cite this one..."),
+                QStringLiteral("Stop searching"),
+                {}};
     }
-
     FamilyTreeCanvas::Search search;
-    if (const FamilyOutsideRecord* saved = saved_lookup(direction); saved != nullptr) {
-        // A search for known references adds details to them; any other search adds papers.
-        qsizetype found = static_cast<qsizetype>(saved->papers.size());
-        if (saved->tried.isEmpty()) {
-            const QStringList step = graph_->step(state_.root, direction);
-            found = std::count_if(step.cbegin(), step.cend(), [&](const QString& id) {
-                const FamilyLink* l =
-                    forward ? graph_->link(state_.root, id) : graph_->link(id, state_.root);
-                return l != nullptr && l->from_index;
-            });
-        }
+    search.action = QStringLiteral("Find more papers citing this (OpenAlex)");
+    search.tooltip = QStringLiteral("Sends this paper's title or DOI to OpenAlex.");
+    if (const FamilyOutsideRecord* saved = saved_lookup(); saved != nullptr) {
+        const QStringList step = graph_->step(state_.root, FamilyDirection::Descendants);
+        const auto found = std::count_if(step.cbegin(), step.cend(), [this](const QString& id) {
+            return graph_->link(state_.root, id)->from_index;
+        });
         search.status = found == 0 ? QStringLiteral("Nothing new found")
                                    : QStringLiteral("%1 found").arg(found);
-        if (forward && saved->total > static_cast<int>(saved->papers.size())) {
+        if (saved->total > static_cast<int>(saved->papers.size())) {
             search.status += QStringLiteral(" among the %1 most cited of %2")
                                  .arg(saved->papers.size())
                                  .arg(saved->total);
         }
+        const QDateTime fetched = QDateTime::fromString(saved->fetched_at, Qt::ISODate);
+        search.status += QStringLiteral(" on ") +
+                         fetched.toLocalTime().date().toString(QStringLiteral("d MMM yyyy"));
+        search.action = QStringLiteral("Search again");
     }
-
-    const bool by_title =
-        !forward && graph_->has_stored_references(state_.root);
-    if (by_title) {
-        if (const std::size_t count = unknown_references().size(); count > 0) {
-            search.action = count == 1
-                                ? QStringLiteral("Find details of 1 reference (OpenAlex)")
-                                : QStringLiteral("Find details of %1 references (OpenAlex)").arg(count);
-            search.tooltip = QStringLiteral(
-                "Some references are known by title only. This sends their titles to OpenAlex "
-                "to find their abstracts and DOIs.");
-        }
-    } else if (saved_lookup(direction) == nullptr) {
-        search.action = forward ? QStringLiteral("Find more papers citing this (OpenAlex)")
-                                : QStringLiteral("Find missing references (OpenAlex)");
-        search.tooltip = QStringLiteral("Sends this paper's title or DOI to OpenAlex.");
-    }
-    if (search_error_root_ == state_.root && search_error_side_ == direction) {
+    if (search_error_root_ == state_.root) {
         search.status = search_error_;
     }
     return search;
 }
 
-void FamilyTreeTab::set_search_error(FamilyDirection direction, const QString& message) {
+void FamilyTreeTab::set_search_error(const QString& message) {
     search_error_ = message;
     search_error_root_ = state_.root;
-    search_error_side_ = direction;
     refresh_canvas();
 }
 
@@ -1262,7 +1212,8 @@ void FamilyTreeTab::refresh_canvas() {
             message = empty_message({direction});
         }
         sides.push_back({direction, state_.view(direction).visible(*graph_, side), message,
-                         search_state(direction)});
+                         direction == FamilyDirection::Descendants ? search_state()
+                                                                   : FamilyTreeCanvas::Search{}});
     }
     QString root_note;
     if (empty.size() == 2) {
@@ -1418,15 +1369,17 @@ void FamilyTreeTab::show_link_panel() {
     }
     panel_kind_->setText(QStringLiteral("%1 \u2192 %2")
                              .arg(paper_name(link->earlier), paper_name(link->later)));
-    panel_title_->setText(link->label.isEmpty() ? QStringLiteral("Not labelled yet") : link->label);
+    panel_title_->setText(link->label.isEmpty() ? QStringLiteral("No label yet") : link->label);
 
     QStringList meta;
     if (link->kind == FamilyLinkKind::Inferred) {
         meta << QStringLiteral("No citation found: this link is inferred.");
     } else if (link->from_index) {
-        meta << QStringLiteral("The later paper cites the earlier one, according to OpenAlex.");
+        meta << QStringLiteral("%1 cites %2, according to OpenAlex.")
+                    .arg(paper_name(link->later), paper_name(link->earlier));
     } else {
-        meta << QStringLiteral("The later paper cites the earlier one.");
+        meta << QStringLiteral("%1 cites %2.")
+                    .arg(paper_name(link->later), paper_name(link->earlier));
     }
     if (family_label_from_abstract(*graph_, *link)) {
         meta << QStringLiteral("This label comes from the abstract only.");
@@ -1452,32 +1405,32 @@ void FamilyTreeTab::show_link_panel() {
     }
 }
 
-void FamilyTreeTab::search_online(FamilyDirection direction) {
+void FamilyTreeTab::search_online() {
     const FamilyPaper* p = graph_ ? graph_->paper(state_.root) : nullptr;
     if (p == nullptr) {
         return;
     }
-    searching_for_ = direction;
     search_error_root_.clear();
-    if (direction == FamilyDirection::Descendants || !graph_->has_stored_references(p->id)) {
-        lookup_->start(*p, direction);
-    } else {
-        lookup_->start_titles(p->id, unknown_references());
-    }
+    lookup_->start(*p);
+    refresh_canvas();
 }
 
-const FamilyOutsideRecord* FamilyTreeTab::saved_lookup(FamilyDirection direction) const {
-    const auto it = std::find_if(lookups_.begin(), lookups_.end(), [&](const auto& record) {
-        return record.subject_id == state_.root && record.direction == direction;
+const FamilyOutsideRecord* FamilyTreeTab::saved_lookup() const {
+    const auto it = std::find_if(lookups_.begin(), lookups_.end(), [this](const auto& record) {
+        return record.subject_id == state_.root;
     });
     return it == lookups_.end() ? nullptr : &*it;
 }
 
 void FamilyTreeTab::show_abstract(const QString& text) {
     const FamilyPaper* p = graph_ ? graph_->paper(selected_paper_) : nullptr;
-    const QString none = p != nullptr && p->looked_up
-                             ? QStringLiteral("No abstract was found for this paper.")
-                             : QStringLiteral("Mouse has no abstract for this paper yet.");
+    const QString none =
+        p != nullptr && p->looked_up
+            ? QStringLiteral("No abstract was found for this paper.")
+            : (p != nullptr && p->doi.isEmpty()
+                   ? QStringLiteral("Mouse has no details for this paper yet, only what the "
+                                    "reference list says.")
+                   : QStringLiteral("Mouse has no abstract for this paper yet."));
     panel_body_->setText(text.isEmpty() ? none : QStringLiteral("Abstract:\n") + text);
     panel_body_->show();
 }

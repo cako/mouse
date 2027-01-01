@@ -1,12 +1,12 @@
 #include "import_activity_widget.hpp"
 #include "database.hpp"
+#include "mouse_cli.hpp"
 #include "secret_store.hpp"
 
 #include <sqlite3.h>
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QClipboard>
-#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -20,7 +20,6 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QStandardPaths>
 #include <QStyle>
 #include <QTableWidget>
 #include <QTimer>
@@ -219,34 +218,6 @@ void ImportActivityWidget::setup_ui() {
     status_pill_->setVisible(false);
     status_pill_->setToolTip(QStringLiteral("Show or hide import activity"));
     connect(status_pill_, &QToolButton::clicked, this, &ImportActivityWidget::toggle_drawer);
-}
-
-QString ImportActivityWidget::resolve_mouse_cli() {
-    const QString in_path = QStandardPaths::findExecutable(QStringLiteral("mouse"));
-    if (!in_path.isEmpty()) {
-        return in_path;
-    }
-    const QString app_dir = QCoreApplication::applicationDirPath();
-    const QStringList candidates = {
-#ifdef Q_OS_WIN
-        app_dir + QStringLiteral("/mouse.exe"),
-        app_dir + QStringLiteral("/../target/release/mouse.exe"),
-        app_dir + QStringLiteral("/../target/debug/mouse.exe"),
-#else
-        app_dir + QStringLiteral("/mouse"),
-        app_dir + QStringLiteral("/../target/release/mouse"),
-        app_dir + QStringLiteral("/../target/debug/mouse"),
-        app_dir + QStringLiteral("/../../target/release/mouse"),
-        app_dir + QStringLiteral("/../../target/debug/mouse"),
-#endif
-    };
-    for (const QString& c : candidates) {
-        const QFileInfo fi(c);
-        if (fi.exists() && fi.isExecutable()) {
-            return fi.canonicalFilePath();
-        }
-    }
-    return QStringLiteral("mouse");
 }
 
 ImportActivityWidget::Stage ImportActivityWidget::parse_stage(const QString& raw) {

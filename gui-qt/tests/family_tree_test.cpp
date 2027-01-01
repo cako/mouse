@@ -10,17 +10,21 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QDate>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QLabel>
 #include <QMouseEvent>
-#include <QTcpServer>
-#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include <sqlite3.h>
+#include <string_view>
+#include <thread>
 
 #define MOUSE_CHECK(cond)                                                               \
     do {                                                                                \
@@ -375,7 +379,6 @@ void test_outside_papers() {
     mouse::FamilyOutsideRecord record;
     record.subject_id = QStringLiteral("root");
     record.total = 3;
-    record.tried = {QStringLiteral("x")};
     record.papers = {outside_paper("Never seen before in this library", 2001),
                      outside_paper("A Long Enough Title, for Paper <i>known</i>", 1995),
                      outside_paper("Something else", 0, "https://doi.org/10.1000/abc")};
@@ -383,7 +386,6 @@ void test_outside_papers() {
 
     const auto copy = mouse::family_outside_from_json(mouse::family_outside_to_json(record));
     MOUSE_CHECK(copy.has_value() && copy->papers.size() == 3 && copy->total == 3);
-    MOUSE_CHECK(copy->tried == record.tried && copy->direction == FamilyDirection::Descendants);
     g.add_outside(*copy);
     MOUSE_CHECK(g.paper_count() == 4);
 
@@ -432,117 +434,109 @@ void wait_until(const std::function<bool()>& done) {
     }
 }
 
-/// Answers every request with the first canned body whose key appears in the request line.
-class FakeIndex final : public QTcpServer {
+/// What `fake_command` prints for a search that finds one paper.
+constexpr const char* kOneCitingPaper = R"({"openalex_id":"W9","total":321,"works":[
+    {"openalex_id":"https://openalex.org/W2","doi":"10.1000/new","title":"A paper from outside",
+     "authors":["A","B","C","D","E"],"year":2001,"cited_by_count":7,"abstract":"Hello world"}]})";
+
+/// Stands in for the mouse command when this test program starts itself: writes its arguments
+/// beside the answer file, then prints the answer. An empty answer never comes.
+int fake_command(const QStringList& arguments) {
+    const QString& path = arguments.at(2);
+    QFile log(path + QStringLiteral(".log"));
+    QFile answer(path);
+    if (!log.open(QIODevice::WriteOnly | QIODevice::Append) || !answer.open(QIODevice::ReadOnly)) {
+        return 3;
+    }
+    log.write(arguments.mid(3).join(QLatin1Char('|')).toUtf8() + '\n');
+    log.close();
+    const QByteArray text = answer.readAll();
+    if (text.isEmpty()) {
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+    }
+    if (text == "old") {
+        return 2;
+    }
+    std::cout << text.toStdString();
+    return text.contains("\"error\"") ? 1 : 0;
+}
+
+class FakeCommand {
 public:
-    explicit FakeIndex(std::vector<std::pair<QByteArray, QByteArray>> answers)
-        : answers_(std::move(answers)) {
-        MOUSE_CHECK(listen(QHostAddress::LocalHost));
-        connect(this, &QTcpServer::newConnection, this, [this]() {
-            QTcpSocket* socket = nextPendingConnection();
-            connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-                const QByteArray request = socket->readAll();
-                requests.append(request);
-                QByteArray body = R"({"meta":{"count":0},"results":[]})";
-                for (const auto& [key, answer] : answers_) {
-                    if (request.contains(key)) {
-                        body = answer;
-                        break;
-                    }
-                }
-                const QByteArray status =
-                    body.isEmpty() ? "429 Too Many Requests\r\nRetry-After: 40000" : "200 OK";
-                socket->write("HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: " +
-                              QByteArray::number(body.size()) + "\r\n\r\n" + body);
-                socket->disconnectFromHost();
-            });
-        });
+    explicit FakeCommand(mouse::FamilyLookup& lookup) {
+        lookup.set_command_for_test(QCoreApplication::applicationFilePath(),
+                                    {QStringLiteral("--fake-command"), path()});
     }
-    [[nodiscard]] QUrl url() const {
-        return QUrl(QStringLiteral("http://127.0.0.1:%1/works").arg(serverPort()));
+    void answer_with(const QByteArray& text) const {
+        QFile file(path());
+        MOUSE_CHECK(file.open(QIODevice::WriteOnly));
+        file.write(text);
     }
-    QList<QByteArray> requests;
+    [[nodiscard]] QStringList calls() const {
+        QFile file(path() + QStringLiteral(".log"));
+        return file.open(QIODevice::ReadOnly)
+                   ? QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)
+                   : QStringList();
+    }
 
 private:
-    std::vector<std::pair<QByteArray, QByteArray>> answers_;
+    [[nodiscard]] QString path() const { return dir_.filePath(QStringLiteral("answer.json")); }
+    QTemporaryDir dir_;
 };
 
-mouse::FamilyPaper subject_paper() {
-    mouse::FamilyPaper p;
-    p.id = QStringLiteral("root");
-    p.title = QStringLiteral("A long enough title for paper root");
-    p.doi = QStringLiteral("10.1000/root");
-    return p;
-}
-
-mouse::FamilyOutsideRecord run_lookup(const FakeIndex& index,
-                                      const std::function<void(mouse::FamilyLookup&)>& start) {
+void test_lookup() {
     mouse::FamilyLookup lookup;
-    lookup.set_endpoint_for_test(index.url(), 0);
+    const FakeCommand command(lookup);
     std::optional<mouse::FamilyOutsideRecord> got;
+    QString error;
     QObject::connect(&lookup, &mouse::FamilyLookup::finished,
                      [&](const mouse::FamilyOutsideRecord& r) { got = r; });
-    start(lookup);
-    wait_until([&]() { return got.has_value(); });
-    return *got;
-}
-
-void test_lookup() {
-    const FakeIndex index({
-        {"doi%3A", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W9",
-            "title":"Root","referenced_works":["https://openalex.org/W1"]}]})"},
-        {"openalex%3AW1", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W1",
-            "title":"Parent","publication_year":1980,"cited_by_count":7,
-            "abstract_inverted_index":{"world":[1],"Hello":[0]}}]})"},
-        {"cites%3AW9", R"({"meta":{"count":321},"results":[{"id":"https://openalex.org/W2",
-            "title":"Child"}]})"},
-    });
-    const auto parents = run_lookup(index, [](mouse::FamilyLookup& lookup) {
-        lookup.start(subject_paper(), FamilyDirection::Ancestors);
-    });
-    MOUSE_CHECK(parents.papers.size() == 1 && parents.total == 1);
-    MOUSE_CHECK(parents.papers.front().abstract_text == QStringLiteral("Hello world"));
-    MOUSE_CHECK(parents.papers.front().index_id == QStringLiteral("W1"));
-    const auto children = run_lookup(index, [](mouse::FamilyLookup& lookup) {
-        lookup.start(subject_paper(), FamilyDirection::Descendants);
-    });
-    MOUSE_CHECK(children.papers.size() == 1 && children.total == 321);
-    MOUSE_CHECK(index.requests.size() == 4);
-    for (const QByteArray& request : index.requests) {
-        const QByteArray lower = request.toLower();
-        MOUSE_CHECK(lower.contains("user-agent: academic-metadata-client/1.0"));
-        MOUSE_CHECK(!lower.contains("mailto") && !lower.contains("api_key") &&
-                    !lower.contains("mouse"));
-    }
-}
-
-void test_lookup_by_title() {
-    const FakeIndex index({
-        {"Shortest", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W5",
-            "title":"Shortest path calculation of seismic rays","publication_year":1991}]})"},
-    });
-    auto found = outside_paper("Shortest path calculation of seismic rays", 1991);
-    found.id = QStringLiteral("one");
-    auto missing = outside_paper("Wavefront diagrams in seismic interpretation", 1930);
-    missing.id = QStringLiteral("two");
-    const auto got = run_lookup(index, [&](mouse::FamilyLookup& lookup) {
-        lookup.start_titles(QStringLiteral("root"), {found, missing});
-    });
-    MOUSE_CHECK(got.papers.size() == 1 && got.papers.front().index_id == QStringLiteral("W5"));
-    MOUSE_CHECK(got.papers.front().id == QStringLiteral("one"));
-    MOUSE_CHECK(got.tried == QStringList({QStringLiteral("one"), QStringLiteral("two")}));
-}
-
-void test_lookup_failure() {
-    FakeIndex index({{"works", QByteArray()}});
-    mouse::FamilyLookup lookup;
-    lookup.set_endpoint_for_test(index.url(), 0);
-    QString error;
     QObject::connect(&lookup, &mouse::FamilyLookup::failed, [&](const QString& e) { error = e; });
-    lookup.start(subject_paper(), FamilyDirection::Descendants);
-    wait_until([&]() { return !error.isEmpty(); });
-    MOUSE_CHECK(error.contains(QStringLiteral("free daily limit is used up")));
-    MOUSE_CHECK(!lookup.is_running());
+    mouse::FamilyPaper subject;
+    subject.id = QStringLiteral("root");
+    subject.title = QStringLiteral("--A title");
+    subject.authors = QStringLiteral("Vetle Vinje, Einar Iversen");
+    subject.doi = QStringLiteral("https://doi.org/10.1000/root");
+
+    command.answer_with(kOneCitingPaper);
+    lookup.start(subject);
+    MOUSE_CHECK(lookup.is_running());
+    wait_until([&]() { return got.has_value(); });
+    MOUSE_CHECK(!lookup.is_running() && error.isEmpty());
+    MOUSE_CHECK(command.calls() ==
+                QStringList(QStringLiteral(
+                    "cited-by|--json|--title=--A title|--author=Vinje|--|10.1000/root")));
+    MOUSE_CHECK(got->subject_id == subject.id && got->total == 321 && got->papers.size() == 1);
+    const mouse::FamilyPaper& paper = got->papers.front();
+    MOUSE_CHECK(paper.index_id == QStringLiteral("W2") && paper.year == 2001);
+    MOUSE_CHECK(paper.authors == QStringLiteral("A, B, C, D et al.") && !paper.in_library);
+    MOUSE_CHECK(paper.abstract_text == QStringLiteral("Hello world"));
+
+    const auto error_for = [&](const QByteArray& answer) {
+        command.answer_with(answer);
+        error.clear();
+        lookup.start(subject);
+        wait_until([&]() { return !error.isEmpty(); });
+        MOUSE_CHECK(!lookup.is_running());
+        return error;
+    };
+    // Only the provider's own word makes it the daily limit.
+    MOUSE_CHECK(error_for(R"({"error":{"kind":"daily_limit","retry_after_secs":40000}})")
+                    .contains(QStringLiteral("free daily limit is used up")));
+    MOUSE_CHECK(!error_for(R"({"error":{"kind":"rate_limited","status":429}})")
+                     .contains(QStringLiteral("daily limit")));
+    MOUSE_CHECK(error_for(R"({"error":{"kind":"network"}})")
+                    .contains(QStringLiteral("Could not reach")));
+    MOUSE_CHECK(error_for("old").contains(QStringLiteral("older than this app")));
+
+    // Cancelling reports nothing.
+    command.answer_with("");
+    got.reset();
+    error.clear();
+    lookup.start(subject);
+    lookup.cancel();
+    QCoreApplication::processEvents();
+    MOUSE_CHECK(!lookup.is_running() && !got && error.isEmpty());
 }
 
 void create_library(const std::filesystem::path& path) {
@@ -625,9 +619,10 @@ void test_tab() {
     MOUSE_CHECK(tab.showing() == FamilyShow::Both);
     MOUSE_CHECK(canvas->card_rect(vidale).right() < canvas->card_rect(root).left());
     MOUSE_CHECK(canvas->card_rect(root).right() < canvas->card_rect(k1).left());
-    MOUSE_CHECK(canvas->arrow_text(vidale, root) == QStringLiteral("not labelled yet"));
+    MOUSE_CHECK(canvas->arrow_text(vidale, root).isEmpty());
+    MOUSE_CHECK(!canvas->arrow_point(vidale, root).isNull());
     MOUSE_CHECK(canvas->arrow_text(root, k1) == QStringLiteral("spaces the rays evenly"));
-    MOUSE_CHECK(canvas->arrow_text(root, QStringLiteral("k5")) == QStringLiteral("not labelled yet"));
+    MOUSE_CHECK(canvas->arrow_text(root, QStringLiteral("k5")).isEmpty());
     MOUSE_CHECK(canvas->button_rect(root, ButtonKind::More, kRight).isValid());
     MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kLeft).isValid());
 
@@ -635,6 +630,9 @@ void test_tab() {
     MOUSE_CHECK(panel_text("familyPanelTitle") == QStringLiteral("spaces the rays evenly"));
     MOUSE_CHECK(panel_text("familyPanelBody").contains(QStringLiteral("A passage.")));
     MOUSE_CHECK(panel_text("familyPanelNote").contains(QStringLiteral("Lambare, 1994")));
+    click(canvas, canvas->arrow_point(root, QStringLiteral("k5")));
+    MOUSE_CHECK(panel_text("familyPanelTitle") == QStringLiteral("No label yet"));
+    MOUSE_CHECK(panel_text("familyPanelMeta").contains(QStringLiteral(" cites Vinje, 1993.")));
 
     // Outside papers show Mouse's own abstract, without any request.
     click(canvas, canvas->card_rect(vidale).center());
@@ -664,9 +662,10 @@ void test_tab() {
     MOUSE_CHECK(canvas->card_rect(g1).isValid());
     MOUSE_CHECK(!canvas->button_rect(root, ButtonKind::More, kRight).isValid());
 
+    press(QStringLiteral("Ancestors"));
+    MOUSE_CHECK(canvas->card_rect(k1).isNull() && canvas->search_text().isEmpty());
     press(QStringLiteral("Descendants"));
     MOUSE_CHECK(canvas->card_rect(vidale).isNull() && canvas->card_rect(k1).isValid());
-    MOUSE_CHECK(canvas->search_text(kLeft).isEmpty());
     press(QStringLiteral("Both"));
 }
 
@@ -683,8 +682,8 @@ void test_tab_empty_sides() {
     // One empty side has a short note, with the search under it.
     MOUSE_CHECK(canvas->card_rect(QStringLiteral("k1")).isValid());
     MOUSE_CHECK(canvas->note_texts() ==
-                QStringList(QStringLiteral("Mouse knows no descendants of this paper.")));
-    MOUSE_CHECK(canvas->search_text(FamilyDirection::Descendants) ==
+                QStringList(QStringLiteral("Mouse knows no later paper citing this one.")));
+    MOUSE_CHECK(canvas->search_text() ==
                 QStringLiteral("Find more papers citing this (OpenAlex)"));
 
     // Two empty sides share one note.
@@ -697,73 +696,70 @@ void test_tab_empty_sides() {
     }
     tab.reload();
     wait_until([&]() { return canvas->card_rect(QStringLiteral("k1")).isNull(); });
-    MOUSE_CHECK(canvas->note_texts() ==
-                QStringList(QStringLiteral("Mouse knows no ancestors or descendants of this paper.")));
-    MOUSE_CHECK(canvas->search_text(FamilyDirection::Ancestors) ==
-                QStringLiteral("Find missing references (OpenAlex)"));
+    MOUSE_CHECK(canvas->note_texts().size() == 1);
+    MOUSE_CHECK(canvas->note_texts().front().contains(QStringLiteral("no reference list")));
+    MOUSE_CHECK(canvas->note_texts().front().contains(QStringLiteral("no later paper")));
 }
 
 void test_tab_search() {
     using ButtonKind = mouse::FamilyTreeCanvas::ButtonKind;
-    constexpr auto kLeft = FamilyDirection::Ancestors;
     constexpr auto kRight = FamilyDirection::Descendants;
     const QTemporaryDir dir;
     const std::filesystem::path db_path =
         std::filesystem::path(dir.path().toStdU16String()) / "mouse.db";
     create_library(db_path);
-    mouse::FamilyTreeTab tab(db_path, QStringLiteral("root"));
-    tab.resize(1200, 700);
-    tab.show();
-    wait_until([&]() { return tab.is_loaded(); });
+    const QString root = QStringLiteral("root");
+    const auto open_tab = [&](mouse::FamilyTreeTab& tab) {
+        tab.resize(1200, 700);
+        tab.show();
+        wait_until([&]() { return tab.is_loaded(); });
+    };
+    mouse::FamilyTreeTab tab(db_path, root);
+    const FakeCommand command(*tab.lookup());
+    open_tab(tab);
     mouse::FamilyTreeCanvas* canvas = tab.canvas();
-    const auto search = [&](FamilyDirection side) {
-        click(canvas, canvas->button_rect(QString(), ButtonKind::Search, side).center());
+    const auto search = [&]() {
+        click(canvas, canvas->button_rect(QString(), ButtonKind::Search, kRight).center());
     };
     const auto has_note = [&](const QString& text) {
         return !canvas->note_texts().filter(text).isEmpty();
     };
+    const QString offer = QStringLiteral("Find more papers citing this (OpenAlex)");
+    MOUSE_CHECK(canvas->search_text() == offer);
 
-    // The used-up daily limit is explained in place, and nothing was asked before the click.
-    const FakeIndex refusing({{"GET", ""}});
-    tab.lookup()->set_endpoint_for_test(refusing.url(), 0);
-    QCoreApplication::processEvents();
-    MOUSE_CHECK(refusing.requests.isEmpty());
-    search(kRight);
-    MOUSE_CHECK(canvas->search_text(kRight) == QStringLiteral("Stop searching"));
-    MOUSE_CHECK(canvas->search_text(kLeft).isEmpty());
+    // It can be stopped.
+    command.answer_with("");
+    search();
+    MOUSE_CHECK(canvas->search_text() == QStringLiteral("Stop searching"));
+    search();
+    MOUSE_CHECK(canvas->search_text() == offer && !tab.lookup()->is_running());
+
+    // The used-up daily limit is explained in place.
+    command.answer_with(R"({"error":{"kind":"daily_limit","retry_after_secs":40000}})");
+    search();
     wait_until([&]() { return has_note(QStringLiteral("free daily limit is used up")); });
-    MOUSE_CHECK(canvas->search_text(kRight) ==
-                QStringLiteral("Find more papers citing this (OpenAlex)"));
+    MOUSE_CHECK(canvas->search_text() == offer);
 
-    // What a search finds is drawn and saved, and the search gives way to its result.
-    const FakeIndex index({
-        {"title.search%3ATravel", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W9",
-            "title":"Traveltime estimation using wavefront construction","publication_year":1993}]})"},
-        {"cites%3AW9", R"({"meta":{"count":1},"results":[{"id":"https://openalex.org/W2",
-            "title":"A paper from outside","publication_year":2001}]})"},
-    });
-    tab.lookup()->set_endpoint_for_test(index.url(), 0);
-    search(kRight);
-    wait_until([&]() { return has_note(QStringLiteral("1 found")); });
+    // What a search finds is drawn and saved, with its date.
+    command.answer_with(kOneCitingPaper);
+    search();
+    wait_until([&]() { return has_note(QStringLiteral("1 found among the 1 most cited of 321")); });
     MOUSE_CHECK(!has_note(QStringLiteral("daily limit")));
-    MOUSE_CHECK(canvas->search_text(kRight).isEmpty());
-    MOUSE_CHECK(mouse::load_family_outside(db_path).size() == 1);
+    MOUSE_CHECK(has_note(QString::number(QDate::currentDate().year())));
+    MOUSE_CHECK(canvas->search_text() == QStringLiteral("Search again"));
     // It comes after the five library papers, behind "+n".
-    const QString outside = QStringLiteral("title:apaperfromoutside:2001");
+    const QString outside = QStringLiteral("doi:10.1000/new");
     MOUSE_CHECK(canvas->card_rect(outside).isNull());
     MOUSE_CHECK(has_note(QStringLiteral("2 more, 1 not in your library")));
-    click(canvas, canvas->button_rect(QStringLiteral("root"), ButtonKind::More, kRight).center());
+    click(canvas, canvas->button_rect(root, ButtonKind::More, kRight).center());
     MOUSE_CHECK(canvas->card_rect(outside).isValid());
 
-    // On the left, only the reference known by title alone is asked about.
-    const qsizetype asked = index.requests.size();
-    MOUSE_CHECK(canvas->search_text(kLeft) ==
-                QStringLiteral("Find details of 1 reference (OpenAlex)"));
-    search(kLeft);
-    wait_until([&]() { return has_note(QStringLiteral("Nothing new found")); });
-    MOUSE_CHECK(index.requests.size() == asked + 1);
-    MOUSE_CHECK(canvas->search_text(kLeft).isEmpty());
-    MOUSE_CHECK(canvas->card_rect(outside).isValid());
+    // Opening the paper again shows it without a new search.
+    mouse::FamilyTreeTab again(db_path, root);
+    const FakeCommand unused(*again.lookup());
+    open_tab(again);
+    MOUSE_CHECK(again.canvas()->search_text() == QStringLiteral("Search again"));
+    MOUSE_CHECK(unused.calls().isEmpty());
 }
 
 void test_library_without_abstract_column() {
@@ -819,6 +815,10 @@ void test_references_already_looked_up() {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc > 2 && std::string_view(argv[1]) == "--fake-command") {
+        const QCoreApplication app(argc, argv);
+        return fake_command(QCoreApplication::arguments());
+    }
     QApplication app(argc, argv);
     mouse::init_theme_system(app);
 
@@ -834,8 +834,6 @@ int main(int argc, char* argv[]) {
     test_labels_file();
     test_outside_papers();
     test_lookup();
-    test_lookup_by_title();
-    test_lookup_failure();
     test_tab();
     test_tab_empty_sides();
     test_tab_search();

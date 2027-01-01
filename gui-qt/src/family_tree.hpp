@@ -55,15 +55,13 @@ struct FamilyLink {
     bool from_index = false;
 };
 
-/// Saved result of asking OpenAlex for one paper's ancestors or descendants. It only holds what
-/// mouse.db does not: citing papers, and references Mouse could not look up by DOI.
+/// Saved result of asking OpenAlex which papers cite one paper. mouse.db only knows the references
+/// of library papers, so it holds no citing papers from outside the library.
 struct FamilyOutsideRecord {
     QString subject_id;
-    FamilyDirection direction = FamilyDirection::Descendants;
     QString fetched_at;
     std::vector<FamilyPaper> papers;
-    QStringList tried;  ///< References already asked about, found or not.
-    int total = 0;      ///< How many papers OpenAlex counts, which can be more than it returned.
+    int total = 0;  ///< How many papers OpenAlex counts, which can be more than it returned.
 };
 
 /// Papers and earlier-to-later links, merged from Mouse, the labels file and saved lookups.
@@ -86,9 +84,6 @@ public:
 
     /// The paper with this title, or an empty string.
     [[nodiscard]] QString find_by_title(const QString& title) const;
-
-    /// True if Mouse itself, not an OpenAlex lookup, knows a reference of `id`.
-    [[nodiscard]] bool has_stored_references(const QString& id) const;
 
     [[nodiscard]] const FamilyPaper* paper(const QString& id) const;
     [[nodiscard]] const FamilyLink* link(const QString& earlier, const QString& later) const;

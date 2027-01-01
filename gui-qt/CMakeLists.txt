@@ -78,6 +78,8 @@ add_library(mouse_qt_core STATIC
     src/family_tree.cpp
     src/gemini_client.hpp
     src/gemini_client.cpp
+    src/mouse_cli.hpp
+    src/mouse_cli.cpp
     src/search_query.hpp
     src/search_query.cpp
     src/secret_store.hpp
@@ -238,7 +240,7 @@ add_executable(mouse_qt_family_tree_tests
     src/family_tree_widget.hpp
     src/family_tree_widget.cpp
 )
-target_link_libraries(mouse_qt_family_tree_tests PRIVATE mouse_qt_style Qt6::Network)
+target_link_libraries(mouse_qt_family_tree_tests PRIVATE mouse_qt_style)
 mouse_configure_warnings(mouse_qt_family_tree_tests)
 add_test(NAME family_tree_test COMMAND mouse_qt_family_tree_tests)
 set_tests_properties(family_tree_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

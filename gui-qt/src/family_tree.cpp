@@ -22,16 +22,13 @@ namespace mouse {
 
 namespace {
 
+constexpr QLatin1StringView kOutsideSuffix("-descendants");
+
 constexpr qsizetype kMinTitleKeyLength = 15;
 constexpr int kMaxTitleYearGap = 2;
 
 [[nodiscard]] QString qpath(const std::filesystem::path& path) {
     return QString::fromStdU16String(path.u16string());
-}
-
-[[nodiscard]] QString direction_name(FamilyDirection direction) {
-    return direction == FamilyDirection::Ancestors ? QStringLiteral("ancestors")
-                                                   : QStringLiteral("descendants");
 }
 
 [[nodiscard]] QJsonObject paper_to_json(const FamilyPaper& p) {
@@ -263,12 +260,11 @@ void FamilyGraph::add_outside(const FamilyOutsideRecord& record) {
     if (record.subject_id.isEmpty()) {
         return;
     }
-    const bool forward = record.direction == FamilyDirection::Descendants;
     for (const FamilyPaper& paper : record.papers) {
         const QString id = add_outside_paper(paper);
         FamilyLink link;
-        link.earlier = forward ? record.subject_id : id;
-        link.later = forward ? id : record.subject_id;
+        link.earlier = record.subject_id;
+        link.later = id;
         link.from_index = true;
         add_link(std::move(link));
     }
@@ -276,14 +272,6 @@ void FamilyGraph::add_outside(const FamilyOutsideRecord& record) {
 
 QString FamilyGraph::find_by_title(const QString& title) const {
     return by_title_.value(family_title_key(title)).value(0);
-}
-
-bool FamilyGraph::has_stored_references(const QString& id) const {
-    const QStringList references = earlier_.value(id);
-    return std::any_of(references.begin(), references.end(), [&](const QString& earlier) {
-        const FamilyLink* l = link(earlier, id);
-        return l != nullptr && !l->from_index;
-    });
 }
 
 const FamilyPaper* FamilyGraph::paper(const QString& id) const {
@@ -677,10 +665,8 @@ QByteArray family_outside_to_json(const FamilyOutsideRecord& record) {
     QJsonObject o;
     o.insert(QStringLiteral("version"), 1);
     o.insert(QStringLiteral("subject_id"), record.subject_id);
-    o.insert(QStringLiteral("direction"), direction_name(record.direction));
     o.insert(QStringLiteral("fetched_at"), record.fetched_at);
     o.insert(QStringLiteral("papers"), papers);
-    o.insert(QStringLiteral("tried"), QJsonArray::fromStringList(record.tried));
     o.insert(QStringLiteral("total"), record.total);
     return QJsonDocument(o).toJson(QJsonDocument::Compact);
 }
@@ -692,15 +678,8 @@ std::optional<FamilyOutsideRecord> family_outside_from_json(const QByteArray& js
     if (record.subject_id.isEmpty() || o.value(QStringLiteral("version")).toInt() != 1) {
         return std::nullopt;
     }
-    if (o.value(QStringLiteral("direction")).toString() ==
-        direction_name(FamilyDirection::Ancestors)) {
-        record.direction = FamilyDirection::Ancestors;
-    }
     record.fetched_at = o.value(QStringLiteral("fetched_at")).toString();
     record.papers = papers_from_json(o.value(QStringLiteral("papers")).toArray());
-    for (const QJsonValue& id : o.value(QStringLiteral("tried")).toArray()) {
-        record.tried.append(id.toString());
-    }
     record.total = o.value(QStringLiteral("total")).toInt();
     return record;
 }
@@ -719,7 +698,7 @@ bool save_family_outside(const std::filesystem::path& db_path, const FamilyOutsi
         QString::fromLatin1(
             QCryptographicHash::hash(record.subject_id.toUtf8(), QCryptographicHash::Sha1).toHex())
             .left(16) +
-        QLatin1Char('-') + direction_name(record.direction);
+        kOutsideSuffix;
     const QDir dir(qpath(family_outside_dir(db_path)));
     if (record.subject_id.isEmpty() || !dir.mkpath(QStringLiteral("."))) {
         return false;
@@ -736,7 +715,7 @@ std::vector<FamilyOutsideRecord> load_family_outside(const std::filesystem::path
     std::vector<FamilyOutsideRecord> records;
     const QDir dir(qpath(family_outside_dir(db_path)));
     const QFileInfoList files =
-        dir.entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+        dir.entryInfoList({QLatin1Char('*') + kOutsideSuffix + QStringLiteral(".json")}, QDir::Files, QDir::Name);
     for (const QFileInfo& info : files) {
         QFile file(info.filePath());
         if (!file.open(QIODevice::ReadOnly)) {

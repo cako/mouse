@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const OPENALEX_SELECT_FIELDS: &str = "id,doi,title,publication_year,publication_date,authorships,primary_location,cited_by_count,abstract_inverted_index,keywords,type,ids";
+const OPENALEX_WORKS_URL: &str = "https://api.openalex.org/works";
+/// Largest page OpenAlex serves in one request.
+const MAX_PER_PAGE: usize = 200;
 const MAX_ABSTRACT_POSITIONS: usize = 20_000;
 
 #[derive(Debug, Clone)]
@@ -46,15 +49,39 @@ impl std::fmt::Display for OpenAlexError {
 
 impl std::error::Error for OpenAlexError {}
 
+impl OpenAlexError {
+    /// Seconds until the free daily budget resets, if OpenAlex refused because it is used up.
+    pub fn daily_limit_reset_secs(&self) -> Option<u64> {
+        let OpenAlexError::Status(429, body) = self else {
+            return None;
+        };
+        let body: Value = serde_json::from_str(body).ok()?;
+        if body.get("reason")?.as_str()? != "daily_budget" {
+            return None;
+        }
+        Some(body.get("retryAfter").and_then(Value::as_u64).unwrap_or(0))
+    }
+}
+
+/// Works citing one paper, most cited first. `total` can exceed `works.len()`.
+#[derive(Debug, Clone)]
+pub struct CitingWorks {
+    pub openalex_id: String,
+    pub total: u64,
+    pub works: Vec<OpenAlexMetadata>,
+}
+
 impl From<reqwest::Error> for OpenAlexError {
     fn from(e: reqwest::Error) -> Self {
-        OpenAlexError::Network(e.to_string())
+        // The request URL carries the API key, so it must never reach a message or a log.
+        OpenAlexError::Network(e.without_url().to_string())
     }
 }
 
 pub struct OpenAlexClient {
     client: reqwest::blocking::Client,
     api_key: Option<String>,
+    works_url: String,
 }
 
 impl Default for OpenAlexClient {
@@ -85,7 +112,17 @@ impl OpenAlexClient {
             12,
             Some("Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)"),
         );
-        Self { client, api_key }
+        Self {
+            client,
+            api_key,
+            works_url: OPENALEX_WORKS_URL.to_string(),
+        }
+    }
+
+    /// Overrides the `/works` URL (useful for testing against mock servers).
+    pub fn with_works_url(mut self, works_url: impl Into<String>) -> Self {
+        self.works_url = works_url.into().trim_end_matches('/').to_string();
+        self
     }
 
     /// Fetches the list of `referenced_works` OpenAlex IDs (`W...`) for a single DOI.
@@ -95,7 +132,7 @@ impl OpenAlexClient {
         if clean_doi.is_empty() {
             return Err(OpenAlexError::NotFound);
         }
-        let url = format!("https://api.openalex.org/works/https://doi.org/{clean_doi}");
+        let url = format!("{}/https://doi.org/{clean_doi}", self.works_url);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
 
@@ -116,7 +153,7 @@ impl OpenAlexClient {
             }
             let body: Value = resp
                 .json()
-                .map_err(|e| OpenAlexError::Json(e.to_string()))?;
+                .map_err(|e| OpenAlexError::Json(e.without_url().to_string()))?;
             let ids = body
                 .get("referenced_works")
                 .and_then(|v| v.as_array())
@@ -146,7 +183,7 @@ impl OpenAlexClient {
         if !short_id.starts_with('W') {
             return Err(OpenAlexError::NotFound);
         }
-        let url = format!("https://api.openalex.org/works/{short_id}");
+        let url = format!("{}/{short_id}", self.works_url);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
 
@@ -169,7 +206,7 @@ impl OpenAlexClient {
             }
             let body: Value = resp
                 .json()
-                .map_err(|e| OpenAlexError::Json(e.to_string()))?;
+                .map_err(|e| OpenAlexError::Json(e.without_url().to_string()))?;
             parse_openalex_work(&body)
         })
     }
@@ -180,7 +217,7 @@ impl OpenAlexClient {
         if clean_doi.is_empty() {
             return Err(OpenAlexError::NotFound);
         }
-        let url = format!("https://api.openalex.org/works/https://doi.org/{clean_doi}");
+        let url = format!("{}/https://doi.org/{clean_doi}", self.works_url);
         let client = self.client.clone();
         let api_key = self.api_key.clone();
 
@@ -203,7 +240,7 @@ impl OpenAlexClient {
             }
             let work: Value = resp
                 .json()
-                .map_err(|e| OpenAlexError::Json(e.to_string()))?;
+                .map_err(|e| OpenAlexError::Json(e.without_url().to_string()))?;
             parse_openalex_work(&work)
         })
     }
@@ -236,11 +273,12 @@ impl OpenAlexClient {
             let filter_val = format!("doi:{}", chunk.join("|"));
             let client_c = client.clone();
             let api_key_c = api_key.clone();
+            let works_url = self.works_url.clone();
             let per_page = chunk.len().to_string();
 
             let res: Result<Value, OpenAlexError> = crate::run_blocking_safe(move || {
                 wait_for_openalex_rate_limit();
-                let mut req = client_c.get("https://api.openalex.org/works").query(&[
+                let mut req = client_c.get(&works_url).query(&[
                     ("filter", filter_val.as_str()),
                     ("per-page", per_page.as_str()),
                     ("select", OPENALEX_SELECT_FIELDS),
@@ -254,7 +292,8 @@ impl OpenAlexClient {
                     let body = resp.text().unwrap_or_default();
                     return Err(OpenAlexError::Status(status.as_u16(), body));
                 }
-                resp.json().map_err(|e| OpenAlexError::Json(e.to_string()))
+                resp.json()
+                    .map_err(|e| OpenAlexError::Json(e.without_url().to_string()))
             });
 
             match res {
@@ -296,10 +335,11 @@ impl OpenAlexClient {
         let api_key = self.api_key.clone();
         let title_owned = title.to_string();
         let author_owned = author.to_string();
+        let works_url = self.works_url.clone();
 
         crate::run_blocking_safe(move || {
             wait_for_openalex_rate_limit();
-            let mut req = client.get("https://api.openalex.org/works").query(&[
+            let mut req = client.get(&works_url).query(&[
                 ("filter", filter_val.as_str()),
                 ("per-page", "5"),
                 ("select", OPENALEX_SELECT_FIELDS),
@@ -315,7 +355,7 @@ impl OpenAlexClient {
             }
             let body_val: Value = resp
                 .json()
-                .map_err(|e| OpenAlexError::Json(e.to_string()))?;
+                .map_err(|e| OpenAlexError::Json(e.without_url().to_string()))?;
             let Some(items) = body_val.get("results").and_then(|v| v.as_array()) else {
                 return Ok(None);
             };
@@ -323,6 +363,99 @@ impl OpenAlexClient {
                 return parse_openalex_work(best).map(Some);
             }
             Ok(None)
+        })
+    }
+
+    /// Finds one paper by OpenAlex ID, DOI or title, whichever identifies it first.
+    ///
+    /// ID and DOI lookups are free single-record requests, so the title search comes last.
+    fn find_work(
+        &self,
+        query: &str,
+        title: &str,
+        author: &str,
+    ) -> Result<OpenAlexMetadata, OpenAlexError> {
+        let query = query.trim();
+        let is_id = query
+            .strip_prefix('W')
+            .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()));
+        if is_id {
+            return self.fetch_work_by_id(query);
+        }
+        let is_doi = normalize_doi(query).starts_with("10.");
+        if is_doi {
+            match self.fetch_by_doi(query) {
+                Err(OpenAlexError::NotFound) => {}
+                other => return other,
+            }
+        }
+        let title = if title.trim().is_empty() && !is_doi {
+            query
+        } else {
+            title
+        };
+        self.search_bibliographic(title, author)?
+            .ok_or(OpenAlexError::NotFound)
+    }
+
+    /// Fetches up to `limit` (at most 200) works citing the paper named by `query`, which is an
+    /// OpenAlex ID, a DOI or a title. `title` and `author` are the fallback for an unknown DOI.
+    pub fn fetch_citing_works(
+        &self,
+        query: &str,
+        title: &str,
+        author: &str,
+        limit: usize,
+    ) -> Result<CitingWorks, OpenAlexError> {
+        let subject = self.find_work(query, title, author)?;
+        let openalex_id = subject
+            .openalex_id
+            .as_deref()
+            .and_then(|id| id.rsplit('/').next())
+            .filter(|id| id.starts_with('W'))
+            .ok_or(OpenAlexError::NotFound)?
+            .to_string();
+        let filter_val = format!("cites:{openalex_id}");
+        let per_page = limit.clamp(1, MAX_PER_PAGE).to_string();
+        let works_url = self.works_url.clone();
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+
+        crate::run_blocking_safe(move || {
+            wait_for_openalex_rate_limit();
+            let mut req = client.get(&works_url).query(&[
+                ("filter", filter_val.as_str()),
+                ("sort", "cited_by_count:desc"),
+                ("per-page", per_page.as_str()),
+                ("select", OPENALEX_SELECT_FIELDS),
+            ]);
+            if let Some(ref key) = api_key {
+                req = req.query(&[("api_key", key.as_str())]);
+            }
+            let resp = req.send()?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().unwrap_or_default();
+                return Err(OpenAlexError::Status(status.as_u16(), body));
+            }
+            let body: Value = resp
+                .json()
+                .map_err(|e| OpenAlexError::Json(e.without_url().to_string()))?;
+            let works = body
+                .get("results")
+                .and_then(|r| r.as_array())
+                .ok_or_else(|| OpenAlexError::Json("missing results".to_string()))?
+                .iter()
+                .filter_map(|work| parse_openalex_work(work).ok())
+                .collect();
+            Ok(CitingWorks {
+                openalex_id,
+                total: body
+                    .pointer("/meta/count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                works,
+            })
         })
     }
 }
@@ -657,126 +790,4 @@ pub fn select_best_openalex_candidate<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn test_reconstruct_abstract() {
-        let idx = json!({
-            "Linearized": [0],
-            "inversion": [1],
-            "beyond": [2],
-            "migration.": [3]
-        });
-        assert_eq!(
-            reconstruct_abstract(&idx).as_deref(),
-            Some("Linearized inversion beyond migration.")
-        );
-        assert_eq!(reconstruct_abstract(&json!({})), None);
-    }
-
-    #[test]
-    fn test_sanitize_openalex_filter_value() {
-        assert_eq!(
-            sanitize_openalex_filter_value("Linearized inversion: a step, (beyond) 'migration'"),
-            "Linearized inversion a step beyond migration"
-        );
-    }
-
-    #[test]
-    fn test_parse_openalex_work() {
-        let work = json!({
-            "id": "https://openalex.org/W2118597633",
-            "doi": "https://doi.org/10.1111/j.1365-246x.1989.tb01700.x",
-            "title": "Linearized inversion: a significant step<sup>*</sup> beyond pre-stack &amp; post-stack migration",
-            "publication_year": 1989,
-            "publication_date": "1989-11-01",
-            "type": "article",
-            "cited_by_count": 42,
-            "ids": {
-                "arxiv": "https://arxiv.org/abs/1706.03762"
-            },
-            "authorships": [
-                {
-                    "author": { "display_name": "A. Bourgeois" },
-                    "raw_author_name": "A. Bourgeois"
-                },
-                {
-                    "author": { "display_name": "Patrick Lailly" }
-                }
-            ],
-            "primary_location": {
-                "source": {
-                    "display_name": "Geophysical Journal International",
-                    "host_organization_name": "Oxford University Press"
-                }
-            },
-            "keywords": [
-                { "display_name": "Seismic inversion" }
-            ],
-            "abstract_inverted_index": {
-                "We": [0],
-                "study": [1],
-                "inversion.": [2]
-            }
-        });
-
-        let meta = parse_openalex_work(&work).expect("parse openalex work");
-        assert_eq!(
-            meta.title,
-            "Linearized inversion: a significant step beyond pre-stack & post-stack migration"
-        );
-        assert_eq!(meta.authors.len(), 2);
-        assert_eq!(meta.authors[1].last_name, "Lailly");
-        assert_eq!(meta.year, Some(1989));
-        assert_eq!(meta.publication_date.as_deref(), Some("1989-11-01"));
-        assert_eq!(
-            meta.venue.as_deref(),
-            Some("Geophysical Journal International")
-        );
-        assert_eq!(meta.publisher.as_deref(), Some("Oxford University Press"));
-        assert_eq!(
-            meta.doi.as_deref(),
-            Some("10.1111/j.1365-246x.1989.tb01700.x")
-        );
-        assert_eq!(meta.arxiv_id.as_deref(), Some("1706.03762"));
-        assert_eq!(meta.author_keywords, vec!["Seismic inversion"]);
-        assert_eq!(meta.abstract_text.as_deref(), Some("We study inversion."));
-        assert_eq!(meta.global_citations, Some(42));
-    }
-
-    #[test]
-    fn test_select_best_openalex_candidate_accepts_match_and_rejects_unrelated() {
-        let items = vec![
-            json!({
-                "title": "How Real are the Real Numbers in Physics",
-                "cited_by_count": 100,
-                "authorships": [{ "author": { "display_name": "Someone Else" } }]
-            }),
-            json!({
-                "title": "Linearized inversion: a significant step beyond pre-stack migration",
-                "cited_by_count": 33,
-                "authorships": [{ "author": { "display_name": "Patrick Lailly" } }]
-            }),
-        ];
-
-        let matched = select_best_openalex_candidate(
-            &items,
-            "Linearized inversion: a significant step beyond pre-stack migration",
-            "Lailly",
-        );
-        assert!(matched.is_some());
-        assert_eq!(
-            matched
-                .unwrap()
-                .get("cited_by_count")
-                .and_then(|v| v.as_i64()),
-            Some(33)
-        );
-
-        let rejected =
-            select_best_openalex_candidate(&items, "How Real are the Real Numbers", "Sher");
-        assert!(rejected.is_none());
-    }
-}
+mod tests;

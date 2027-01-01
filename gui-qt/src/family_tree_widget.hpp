@@ -47,9 +47,9 @@ public:
         Open,
         Close,
         More,
-        Search,  ///< The online search at the end of a side's list.
+        Search,  ///< The online search at the end of the descendants.
     };
-    /// What the end of a side's list says about searching online. Empty texts are not drawn.
+    /// What the end of the descendants says about searching online. Empty texts are not drawn.
     struct Search {
         QString status;
         QString action;
@@ -85,7 +85,7 @@ public:
     [[nodiscard]] QRectF generation_rect(int generation) const;
     /// Every note on the canvas: empty sides, what "+n" holds, results of a search.
     [[nodiscard]] QStringList note_texts() const;
-    [[nodiscard]] QString search_text(FamilyDirection direction) const;
+    [[nodiscard]] QString search_text() const;
 
 signals:
     void paper_clicked(const QString& id);
@@ -93,7 +93,7 @@ signals:
     void open_requested(const QString& id, mouse::FamilyDirection direction);
     void close_requested(const QString& id, mouse::FamilyDirection direction);
     void more_requested(const QString& id, mouse::FamilyDirection direction);
-    void search_requested(mouse::FamilyDirection direction);
+    void search_requested();
     void pan_requested(const QPoint& delta);
 
 protected:
@@ -253,15 +253,13 @@ private:
     void show_abstract(const QString& text);
     void read_stored_abstract(const FamilyPaper& paper);
     void show_link_panel();
-    void search_online(FamilyDirection direction);
-    /// References of the current paper that Mouse knows by little more than a title.
-    [[nodiscard]] std::vector<FamilyPaper> unknown_references() const;
-    [[nodiscard]] FamilyTreeCanvas::Search search_state(FamilyDirection direction) const;
-    void set_search_error(FamilyDirection direction, const QString& message);
+    void search_online();
+    [[nodiscard]] FamilyTreeCanvas::Search search_state() const;
+    void set_search_error(const QString& message);
     [[nodiscard]] QString paper_name(const QString& id) const;
     [[nodiscard]] QString summary_text() const;
-    /// The saved lookup for the current paper in `direction`, or null.
-    [[nodiscard]] const FamilyOutsideRecord* saved_lookup(FamilyDirection direction) const;
+    /// The saved search for papers citing the current one, or null.
+    [[nodiscard]] const FamilyOutsideRecord* saved_lookup() const;
 
     std::filesystem::path db_path_;
     std::shared_ptr<const FamilyGraph> graph_;
@@ -269,11 +267,8 @@ private:
     FamilyPair trees_;
     State state_;
     std::vector<State> history_;
-    FamilyDirection searching_for_ = FamilyDirection::Descendants;
-    QString search_progress_;
     QString search_error_;
     QString search_error_root_;
-    FamilyDirection search_error_side_ = FamilyDirection::Descendants;
     QString warning_;
 
     QString selected_paper_;
