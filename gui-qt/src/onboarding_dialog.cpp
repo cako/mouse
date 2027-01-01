@@ -36,20 +36,22 @@ constexpr auto kDefaultLibraryDir = "~/Mouseion";
 constexpr auto kDefaultInboxDir = "~/Mouseion/Inbox";
 constexpr auto kDefaultTemplate = "{author} - {year} - {title}";
 
-constexpr std::array<const char*, 4> kSlideKeys = {
+constexpr std::array<const char*, 5> kSlideKeys = {
     "library",
     "reader",
     "map",
+    "family",
     "import",
 };
 
-constexpr std::array<const char*, 3> kSlideHeadlines = {
+constexpr std::array<const char*, 4> kSlideHeadlines = {
     "Your Research Library, Supercharged",
     "Distraction-Free Tabbed Reader",
     "Interactive Semantic Topic Map",
+    "Citation Family Tree",
 };
 
-constexpr std::array<const char*, 3> kSlideDescriptions = {
+constexpr std::array<const char*, 4> kSlideDescriptions = {
     "<div style='line-height:150%;'>"
     "• <b>Instant full-text search</b> across titles, authors, abstracts, and full PDF/DjVu text.<br/>"
     "• <b>Auto-metadata &amp; citations:</b> fetch DOIs, arXiv IDs, ISBNs, and reference graphs automatically.<br/>"
@@ -65,6 +67,11 @@ constexpr std::array<const char*, 3> kSlideDescriptions = {
     "• <b>Explore related papers:</b> filter by topic group, zoom into clusters, and open papers directly.<br/>"
     "• <b>Powered by Gemini Embedding 2:</b> add a Gemini or OpenRouter key in <b>AI Keys</b> to generate your map."
     "</div>",
+    "<div style='line-height:150%;'>"
+    "• <b>Trace research lineage:</b> see ancestors and descendants around any paper, vertical or horizontal.<br/>"
+    "• <b>Discover gaps:</b> spot cited papers not yet in your library and fetch more citing work from OpenAlex.<br/>"
+    "• <b>Labelled connections:</b> optionally ask an AI model to summarize how each paper builds on another."
+    "</div>",
 };
 
 QString expand_tilde_qstring(const QString& raw) {
@@ -78,7 +85,7 @@ QString expand_tilde_qstring(const QString& raw) {
 }
 
 QString onboarding_asset_path(int slide_index, bool is_dark) {
-    const int clamped = std::clamp(slide_index, 0, 3);
+    const int clamped = std::clamp(slide_index, 0, static_cast<int>(kSlideKeys.size()) - 1);
     return QStringLiteral(":/onboarding/%1-%2.jpg")
         .arg(QLatin1String(kSlideKeys[static_cast<std::size_t>(clamped)]),
              is_dark ? QStringLiteral("dark") : QStringLiteral("light"));
@@ -229,7 +236,7 @@ public:
     [[nodiscard]] bool is_zoomed() const noexcept { return zoomed_; }
 
     void set_slide(int index, bool animate = true) {
-        const int next = std::clamp(index, 0, 2);
+        const int next = std::clamp(index, 0, static_cast<int>(pixmaps_.size()) - 1);
         if (next == current_slide_) {
             return;
         }
@@ -253,7 +260,7 @@ public:
 
     void reload_pixmaps() {
         const bool is_dark = ThemeManager::instance().tokens().is_dark;
-        for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t i = 0; i < pixmaps_.size(); ++i) {
             pixmaps_[i] = QPixmap(onboarding_asset_path(static_cast<int>(i), is_dark));
         }
         update();
@@ -324,7 +331,7 @@ protected:
         p.fillRect(bounds, t.bg_well);
 
         const auto draw_slide = [&](int idx, double opacity) {
-            if (idx < 0 || idx >= 3 || opacity <= 0.01) {
+            if (idx < 0 || idx >= static_cast<int>(pixmaps_.size()) || opacity <= 0.01) {
                 return;
             }
             const QPixmap& pm = pixmaps_[static_cast<std::size_t>(idx)];
@@ -365,7 +372,7 @@ protected:
     }
 
 private:
-    std::array<QPixmap, 3> pixmaps_{};
+    std::array<QPixmap, 4> pixmaps_{};
     QVariantAnimation* ken_burns_anim_ = nullptr;
     QVariantAnimation* crossfade_anim_ = nullptr;
     QVariantAnimation* zoom_anim_ = nullptr;
@@ -484,6 +491,7 @@ void OnboardingDialog::setup_ui() {
         "Library",
         "Reader",
         "Map",
+        "Family",
         "Folders",
         "AI Keys",
         "Ready",
@@ -514,6 +522,7 @@ void OnboardingDialog::setup_ui() {
     stack_->addWidget(build_showcase_page(0));
     stack_->addWidget(build_showcase_page(1));
     stack_->addWidget(build_showcase_page(2));
+    stack_->addWidget(build_showcase_page(3));
     stack_->addWidget(build_folders_page());
     stack_->addWidget(build_keys_page());
     stack_->addWidget(build_ready_page());
@@ -601,7 +610,7 @@ void OnboardingDialog::setup_ui() {
 }
 
 QWidget* OnboardingDialog::build_showcase_page(int slide_index) {
-    const int clamped = std::clamp(slide_index, 0, 2);
+    const int clamped = std::clamp(slide_index, 0, static_cast<int>(showcases_.size()) - 1);
     auto* page = new QWidget(this);
     auto* lay = new QVBoxLayout(page);
     lay->setContentsMargins(0, 6, 0, 0);
@@ -887,10 +896,10 @@ QWidget* OnboardingDialog::build_ready_page() {
 
     auto* thumbs_row = new QHBoxLayout();
     thumbs_row->setSpacing(10);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < static_cast<int>(ready_thumbs_.size()); ++i) {
         auto* thumb = new QLabel(page);
-        thumb->setFixedHeight(112);
-        thumb->setMinimumWidth(180);
+        thumb->setFixedHeight(100);
+        thumb->setMinimumWidth(140);
         thumb->setAlignment(Qt::AlignCenter);
         ready_thumbs_[static_cast<std::size_t>(i)] = thumb;
         thumbs_row->addWidget(thumb, 1);
@@ -911,7 +920,7 @@ void OnboardingDialog::set_step(int step, bool animate) {
     stack_->setCurrentIndex(clamped);
     update_preview_banners();
     update_step_ui(animate);
-    if (animate && clamped >= 0 && clamped < 3 &&
+    if (animate && clamped >= 0 && clamped < static_cast<int>(showcases_.size()) &&
         showcases_[static_cast<std::size_t>(clamped)] != nullptr) {
         showcases_[static_cast<std::size_t>(clamped)]->restart_pan_out();
     }
@@ -972,10 +981,11 @@ void OnboardingDialog::update_step_ui(bool animate) {
 void OnboardingDialog::update_preview_banners() {
     const bool is_dark = ThemeManager::instance().tokens().is_dark;
     const int content_w = std::max(width() - 40, 740);
-    const int thumb_w = std::max((content_w - 20) / 3, 200);
-    apply_cropped_banner(folders_banner_, 3, is_dark, QRectF(0.0, 0.0, 1.0, 0.56), content_w);
+    const int thumb_count = static_cast<int>(ready_thumbs_.size());
+    const int thumb_w = std::max((content_w - 10 * (thumb_count - 1)) / thumb_count, 160);
+    apply_cropped_banner(folders_banner_, 4, is_dark, QRectF(0.0, 0.0, 1.0, 0.56), content_w);
     apply_cropped_banner(keys_banner_, 2, is_dark, QRectF(0.0, 0.10, 1.0, 0.62), content_w);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < thumb_count; ++i) {
         apply_cropped_banner(ready_thumbs_[static_cast<std::size_t>(i)], i, is_dark,
                              QRectF(0.0, 0.0, 1.0, 1.0), thumb_w);
     }

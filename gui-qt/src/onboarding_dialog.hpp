@@ -22,7 +22,7 @@ class CheckBadgeWidget;
 class OnboardingProgressBar;
 class OnboardingShowcase;
 
-/// Interactive, skippable 6-step linear onboarding wizard featuring theme-aware
+/// Interactive, skippable 7-step linear onboarding wizard featuring theme-aware
 /// screenshots with Ken Burns / click-to-zoom animations, Library/Inbox setup
 /// (`~/.mouse/config.json`), and optional API key / embeddings setup.
 class OnboardingDialog final : public QDialog {
@@ -33,10 +33,11 @@ public:
         LibraryTourStep = 0,
         ReaderTourStep = 1,
         MapTourStep = 2,
-        FoldersStep = 3,
-        KeysStep = 4,
-        ReadyStep = 5,
-        StepCount = 6,
+        FamilyTourStep = 3,
+        FoldersStep = 4,
+        KeysStep = 5,
+        ReadyStep = 6,
+        StepCount = 7,
     };
 
     explicit OnboardingDialog(QWidget* parent = nullptr,
@@ -70,16 +71,16 @@ private:
     std::array<QGraphicsOpacityEffect*, StepCount> page_effects_{};
     QVariantAnimation* page_fade_anim_ = nullptr;
 
-    // Steps 1-3: Linear screenshot showcase pages
-    std::array<OnboardingShowcase*, 3> showcases_{};
+    // Steps 1-4: Linear screenshot showcase pages
+    std::array<OnboardingShowcase*, 4> showcases_{};
 
-    // Step 4: Folders
+    // Step 5: Folders
     QLabel* folders_banner_ = nullptr;
     QLineEdit* library_dir_edit_ = nullptr;
     QLineEdit* inbox_dir_edit_ = nullptr;
     QCheckBox* watch_inbox_check_ = nullptr;
 
-    // Step 5: Optional AI key
+    // Step 6: Optional AI key
     QLabel* keys_banner_ = nullptr;
     QComboBox* provider_combo_ = nullptr;
     QLineEdit* api_key_edit_ = nullptr;
@@ -87,10 +88,10 @@ private:
     QLabel* provider_link_label_ = nullptr;
     QLabel* optional_keys_label_ = nullptr;
 
-    // Step 6: Ready
+    // Step 7: Ready
     CheckBadgeWidget* ready_badge_ = nullptr;
     QLabel* ready_summary_label_ = nullptr;
-    std::array<QLabel*, 3> ready_thumbs_{};
+    std::array<QLabel*, 4> ready_thumbs_{};
 
     // Footer & status
     QLabel* error_label_ = nullptr;
