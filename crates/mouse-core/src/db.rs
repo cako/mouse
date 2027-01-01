@@ -70,6 +70,31 @@ pub struct Database {
     db_path: Option<PathBuf>,
 }
 
+fn canonical_arxiv_base_id(arxiv_id: Option<&str>, doi: Option<&str>) -> Option<String> {
+    if let Some(raw) = arxiv_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = crate::arxiv::strip_arxiv_version(raw).to_ascii_lowercase();
+        if !base.is_empty() {
+            return Some(base);
+        }
+    }
+    if let Some(raw_doi) = doi.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw_doi.to_ascii_lowercase();
+        let lower = lower
+            .strip_prefix("https://doi.org/")
+            .or_else(|| lower.strip_prefix("http://doi.org/"))
+            .or_else(|| lower.strip_prefix("doi:"))
+            .unwrap_or(&lower)
+            .trim();
+        if let Some(rest) = lower.strip_prefix("10.48550/arxiv.") {
+            let base = crate::arxiv::strip_arxiv_version(rest).to_ascii_lowercase();
+            if !base.is_empty() {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
 impl Database {
     /// Opens or creates SQLite database at specified path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
@@ -1309,15 +1334,56 @@ impl Database {
             [],
         )?;
 
-        // 2. Link references by matching arXiv ID
-        let resolved_by_arxiv = tx.execute(
-            "UPDATE references_graph
-             SET resolved_document_id = (SELECT id FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id))
-             WHERE resolved_document_id IS NULL AND arxiv_id IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id)
-             )",
-            [],
-        )?;
+        // 2. Link references by matching canonical version-stripped arXiv ID
+        //    (from either `arxiv_id` or DataCite `10.48550/arxiv.<id>` DOIs).
+        let mut arxiv_matches = Vec::new();
+        {
+            let mut doc_map = std::collections::HashMap::<String, String>::new();
+            let mut doc_stmt = tx.prepare(
+                "SELECT id, arxiv_id, doi FROM documents WHERE arxiv_id IS NOT NULL OR doi IS NOT NULL",
+            )?;
+            let doc_rows = doc_stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let arxiv_id: Option<String> = row.get(1)?;
+                let doi: Option<String> = row.get(2)?;
+                Ok((id, arxiv_id, doi))
+            })?;
+            for row in doc_rows.flatten() {
+                if let Some(base) = canonical_arxiv_base_id(row.1.as_deref(), row.2.as_deref()) {
+                    doc_map.entry(base).or_insert(row.0);
+                }
+            }
+            if !doc_map.is_empty() {
+                let mut ref_stmt = tx.prepare(
+                    "SELECT id, source_document_id, arxiv_id, doi FROM references_graph
+                     WHERE resolved_document_id IS NULL AND (arxiv_id IS NOT NULL OR doi IS NOT NULL)",
+                )?;
+                let ref_rows = ref_stmt.query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let src_id: String = row.get(1)?;
+                    let arxiv_id: Option<String> = row.get(2)?;
+                    let doi: Option<String> = row.get(3)?;
+                    Ok((id, src_id, arxiv_id, doi))
+                })?;
+                for row in ref_rows.flatten() {
+                    if let Some(base) = canonical_arxiv_base_id(row.2.as_deref(), row.3.as_deref())
+                    {
+                        if let Some(target_id) = doc_map.get(&base) {
+                            if target_id != &row.1 {
+                                arxiv_matches.push((row.0, target_id.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut resolved_by_arxiv = 0;
+        for (ref_id, target_doc_id) in arxiv_matches {
+            resolved_by_arxiv += tx.execute(
+                "UPDATE references_graph SET resolved_document_id = ?1 WHERE id = ?2 AND resolved_document_id IS NULL",
+                params![target_doc_id, ref_id],
+            )?;
+        }
 
         // 3. Link references by 64-bit SimHash Hamming distance <= 5
         let mut simhash_matches = Vec::new();
@@ -1393,15 +1459,57 @@ impl Database {
             params![doc_id],
         )?;
 
-        // 2. Link references by matching arXiv ID
-        let resolved_by_arxiv = tx.execute(
-            "UPDATE references_graph
-             SET resolved_document_id = (SELECT id FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id))
-             WHERE source_document_id = ?1 AND resolved_document_id IS NULL AND arxiv_id IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM documents WHERE LOWER(documents.arxiv_id) = LOWER(references_graph.arxiv_id)
-             )",
-            params![doc_id],
-        )?;
+        // 2. Link references by matching canonical version-stripped arXiv ID
+        //    (from either `arxiv_id` or DataCite `10.48550/arxiv.<id>` DOIs).
+        let mut arxiv_matches = Vec::new();
+        {
+            let mut doc_map = std::collections::HashMap::<String, String>::new();
+            let mut doc_stmt = tx.prepare(
+                "SELECT id, arxiv_id, doi FROM documents WHERE arxiv_id IS NOT NULL OR doi IS NOT NULL",
+            )?;
+            let doc_rows = doc_stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let arxiv_id: Option<String> = row.get(1)?;
+                let doi: Option<String> = row.get(2)?;
+                Ok((id, arxiv_id, doi))
+            })?;
+            for row in doc_rows.flatten() {
+                if row.0 == doc_id {
+                    continue;
+                }
+                if let Some(base) = canonical_arxiv_base_id(row.1.as_deref(), row.2.as_deref()) {
+                    doc_map.entry(base).or_insert(row.0);
+                }
+            }
+            if !doc_map.is_empty() {
+                let mut ref_stmt = tx.prepare(
+                    "SELECT id, arxiv_id, doi FROM references_graph
+                     WHERE source_document_id = ?1 AND resolved_document_id IS NULL
+                       AND (arxiv_id IS NOT NULL OR doi IS NOT NULL)",
+                )?;
+                let ref_rows = ref_stmt.query_map(params![doc_id], |row| {
+                    let id: String = row.get(0)?;
+                    let arxiv_id: Option<String> = row.get(1)?;
+                    let doi: Option<String> = row.get(2)?;
+                    Ok((id, arxiv_id, doi))
+                })?;
+                for row in ref_rows.flatten() {
+                    if let Some(base) = canonical_arxiv_base_id(row.1.as_deref(), row.2.as_deref())
+                    {
+                        if let Some(target_id) = doc_map.get(&base) {
+                            arxiv_matches.push((row.0, target_id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut resolved_by_arxiv = 0;
+        for (ref_id, target_doc_id) in arxiv_matches {
+            resolved_by_arxiv += tx.execute(
+                "UPDATE references_graph SET resolved_document_id = ?1 WHERE id = ?2 AND resolved_document_id IS NULL",
+                params![target_doc_id, ref_id],
+            )?;
+        }
 
         // 3. Link references by 64-bit SimHash Hamming distance <= 5
         let mut simhash_matches = Vec::new();
@@ -1482,20 +1590,35 @@ impl Database {
                     params![doc_id, doi],
                 )?;
             }
-            if let Some(arxiv) = doc_arxiv
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                incoming_resolved += tx.execute(
-                    "UPDATE references_graph
-                     SET resolved_document_id = ?1
-                     WHERE source_document_id != ?1
-                       AND resolved_document_id IS NULL
-                       AND arxiv_id IS NOT NULL
-                       AND LOWER(arxiv_id) = LOWER(?2)",
-                    params![doc_id, arxiv],
-                )?;
+            if let Some(base) = canonical_arxiv_base_id(doc_arxiv.as_deref(), doc_doi.as_deref()) {
+                let mut incoming_arxiv_ids = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, arxiv_id, doi FROM references_graph
+                         WHERE source_document_id != ?1
+                           AND resolved_document_id IS NULL
+                           AND (arxiv_id IS NOT NULL OR doi IS NOT NULL)",
+                    )?;
+                    let rows = stmt.query_map(params![doc_id], |row| {
+                        let id: String = row.get(0)?;
+                        let ref_arxiv: Option<String> = row.get(1)?;
+                        let ref_doi: Option<String> = row.get(2)?;
+                        Ok((id, ref_arxiv, ref_doi))
+                    })?;
+                    for row in rows.flatten() {
+                        if canonical_arxiv_base_id(row.1.as_deref(), row.2.as_deref()).as_deref()
+                            == Some(base.as_str())
+                        {
+                            incoming_arxiv_ids.push(row.0);
+                        }
+                    }
+                }
+                for ref_id in incoming_arxiv_ids {
+                    incoming_resolved += tx.execute(
+                        "UPDATE references_graph SET resolved_document_id = ?1 WHERE id = ?2 AND resolved_document_id IS NULL",
+                        params![doc_id, ref_id],
+                    )?;
+                }
             }
             if let Some(hash_i64) = doc_simhash {
                 let target_hash = hash_i64 as u64;

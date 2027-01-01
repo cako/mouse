@@ -254,38 +254,48 @@ pub fn citing_passages(text: &str, first_author: &str, year: Option<i32>) -> Vec
         .as_deref()
         .and_then(|r| text.rfind(r))
         .map_or(text, |start| &text[..start]);
-    let number = references
-        .as_deref()
-        .and_then(|r| reference_number(r, &author, &year));
-
     let sentences = sentences(body);
-    let mut passages: Vec<String> = Vec::new();
-    let mut covered = 0;
-    for (i, sentence) in sentences.iter().enumerate() {
-        let cites = names_with_year(&fold_diacritics_lowercase(sentence), &author, &year)
-            || number.is_some_and(|n| cites_number(sentence, n));
-        if !cites {
-            continue;
-        }
-        let start = i.saturating_sub(1).max(covered);
-        let end = (i + 2).min(sentences.len());
-        if start >= end {
-            continue;
-        }
-        let joined = sentences[start..end].join(" ");
-        match passages.last_mut() {
-            // Neighbouring mentions make one passage.
-            Some(last) if start == covered && start > 0 && start + 1 > i => {
-                last.push(' ');
-                last.push_str(&joined);
+    let find_for_year = |target_year: &str| -> Vec<String> {
+        let number = references
+            .as_deref()
+            .and_then(|r| reference_number(r, &author, target_year));
+        let mut passages: Vec<String> = Vec::new();
+        let mut covered = 0;
+        for (i, sentence) in sentences.iter().enumerate() {
+            let cites = names_with_year(&fold_diacritics_lowercase(sentence), &author, target_year)
+                || number.is_some_and(|n| cites_number(sentence, n));
+            if !cites {
+                continue;
             }
-            _ => passages.push(joined),
+            let start = i.saturating_sub(1).max(covered);
+            let end = (i + 2).min(sentences.len());
+            if start >= end {
+                continue;
+            }
+            let joined = sentences[start..end].join(" ");
+            match passages.last_mut() {
+                // Neighbouring mentions make one passage.
+                Some(last) if start == covered && start > 0 && start + 1 > i => {
+                    last.push(' ');
+                    last.push_str(&joined);
+                }
+                _ => passages.push(joined),
+            }
+            covered = end;
         }
-        covered = end;
-    }
-    passages.truncate(MAX_PASSAGES);
-    for passage in &mut passages {
-        *passage = clip(passage, MAX_PASSAGE_CHARS);
+        passages.truncate(MAX_PASSAGES);
+        for passage in &mut passages {
+            *passage = clip(passage, MAX_PASSAGE_CHARS);
+        }
+        passages
+    };
+
+    let mut passages = find_for_year(&year);
+    // arXiv preprints are often cited by their published conference/journal year (year + 1).
+    if passages.is_empty() {
+        if let Ok(y) = year.parse::<i32>() {
+            passages = find_for_year(&(y + 1).to_string());
+        }
     }
     passages
 }

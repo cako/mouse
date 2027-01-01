@@ -397,6 +397,7 @@ impl GeminiExtractor {
                 });
                 if json_object_mode {
                     body["response_format"] = json!({ "type": "json_object" });
+                    body["temperature"] = json!(0);
                 }
                 limit_openrouter_answer(&mut body, max_tokens);
                 let (status_code, text) = self.send_json_post(&url, &body, true)?;
