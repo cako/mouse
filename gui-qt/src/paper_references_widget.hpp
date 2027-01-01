@@ -17,6 +17,7 @@ class QLabel;
 class QLineEdit;
 class QNetworkAccessManager;
 class QNetworkReply;
+class QNetworkRequest;
 class QShowEvent;
 class QTimer;
 class QToolButton;
@@ -58,6 +59,8 @@ private:
     [[nodiscard]] int count_unresolved_doi_refs() const;
     void start_doi_resolution(bool manual_trigger);
     void abort_active_resolution();
+    void send_openalex_batch(const QNetworkRequest& request, std::uint64_t generation,
+                             const std::vector<QString>& batch_dois, const QString& oa_key);
     void start_next_crossref_step(std::uint64_t generation);
     void apply_resolved_metadata(const std::vector<ResolvedRefMetadata>& resolved,
                                  bool persist_to_db);

@@ -4,6 +4,7 @@
 #include "gemini_client.hpp"
 #include "icons.hpp"
 #include "secret_store.hpp"
+#include "shared_rate_limit.hpp"
 #include "theme.hpp"
 
 #include <QAbstractItemView>
@@ -942,6 +943,7 @@ void DoiCrossRefDialog::fetch_metadata() {
             .user_agent = ua,
             .parser = &parse_openalex_work_json,
             .is_arxiv = false,
+            .shared_limit = QStringLiteral("openalex"),
             .extra_header_name = {},
             .extra_header_value = {},
             .api_service = oa_secret.value.isEmpty() ? std::optional<ApiService>{}
@@ -1179,7 +1181,19 @@ void DoiCrossRefDialog::dispatch_current_step(std::uint64_t generation) {
     }
     const FetchStep& step = pending_steps_[step_index_];
     set_status(QStringLiteral("Fetching %1 from %2...").arg(active_fetch_id_, step.source_name));
+    if (step.shared_limit.isEmpty()) {
+        send_current_step(generation);
+        return;
+    }
+    after_shared_rate_limit(step.shared_limit, kOpenAlexSpacing, this,
+                            [this, generation]() { send_current_step(generation); });
+}
 
+void DoiCrossRefDialog::send_current_step(std::uint64_t generation) {
+    if (generation != fetch_generation_ || step_index_ >= pending_steps_.size()) {
+        return;
+    }
+    const FetchStep& step = pending_steps_[step_index_];
     QNetworkRequest req(step.url);
     req.setHeader(QNetworkRequest::UserAgentHeader, step.user_agent);
     req.setRawHeader("Accept", step.accept_header);

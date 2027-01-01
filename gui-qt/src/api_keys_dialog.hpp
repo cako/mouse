@@ -11,6 +11,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QNetworkAccessManager;
+class QNetworkRequest;
 class QPushButton;
 class QTabWidget;
 class QToolButton;
@@ -75,6 +76,7 @@ private:
     void on_add_key_clicked(ServiceTabUi& tab);
     void on_set_active_clicked(ServiceTabUi& tab);
     void on_remove_selected_clicked(ServiceTabUi& tab);
+    void send_key_test(const QNetworkRequest& request, const QString& provider_name);
     void set_testing(bool active);
     void on_test_clicked();
     void on_clear_all_clicked();

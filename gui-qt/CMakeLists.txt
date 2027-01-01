@@ -86,6 +86,8 @@ add_library(mouse_qt_core STATIC
     src/secret_store.cpp
     src/settings.hpp
     src/settings.cpp
+    src/shared_rate_limit.hpp
+    src/shared_rate_limit.cpp
     src/topic_map.hpp
     src/topic_map.cpp
     src/update_checker.hpp

@@ -85,6 +85,8 @@ private:
         bool is_arxiv = false;
         int min_spacing_ms = 0;
         std::uint64_t rate_limit_bucket = 0;
+        /// Provider whose rate limit is shared with the mouse command, or empty.
+        QString shared_limit{};
         int retries_remaining = 0;
         QByteArray extra_header_name;
         QByteArray extra_header_value;
@@ -102,6 +104,7 @@ private:
     void abort_active_fetch();
     void start_next_step(std::uint64_t generation);
     void dispatch_current_step(std::uint64_t generation);
+    void send_current_step(std::uint64_t generation);
     void start_gemini_search_fallback(std::uint64_t generation);
     void start_supplemental_references_fetch(std::uint64_t generation,
                                              std::vector<QString> tried_s2_keys = {},

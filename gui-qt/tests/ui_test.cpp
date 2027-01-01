@@ -7,6 +7,7 @@
 #include "search_chip_bar.hpp"
 #include "search_completer_popup.hpp"
 #include "search_filter_popover.hpp"
+#include "shared_rate_limit.hpp"
 #include "theme.hpp"
 #include "topic_map_widget.hpp"
 #include "workspace_tab_widget.hpp"
@@ -14,6 +15,8 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
+#include <QFile>
 #include <QFrame>
 #include <QKeyEvent>
 #include <QLabel>
@@ -31,8 +34,10 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -1522,6 +1527,39 @@ void test_topic_map_widget_smoke(QApplication& app) {
     MOUSE_CHECK(!activated_id.isEmpty());
 }
 
+/// The turns are shared with the mouse command, which keeps the last request's time in a file.
+void test_shared_rate_limit(QApplication& app) {
+    using std::chrono::milliseconds;
+    const QTemporaryDir dir;
+    const QByteArray before = qgetenv("MOUSE_RATE_LIMIT_DIR");
+    qputenv("MOUSE_RATE_LIMIT_DIR", dir.path().toUtf8());
+    const QString provider = QStringLiteral("test");
+    const auto stamp = [&]() {
+        QFile file(dir.filePath(QStringLiteral("test.lock")));
+        return file.open(QIODevice::ReadOnly) ? file.readAll().toLongLong() : 0;
+    };
+
+    mouse::wait_for_shared_rate_limit(provider, milliseconds(150));
+    const qint64 first = stamp();
+    MOUSE_CHECK(first > 0);
+    mouse::wait_for_shared_rate_limit(provider, milliseconds(150));
+    MOUSE_CHECK(stamp() - first >= 150);
+
+    // The request goes out after the wait, and not at all once its sender is gone.
+    int sent = 0;
+    auto gone = std::make_unique<QObject>();
+    mouse::after_shared_rate_limit(provider, milliseconds(1), gone.get(), [&]() { sent += 100; });
+    gone.reset();
+    mouse::after_shared_rate_limit(provider, milliseconds(1), &app, [&]() { ++sent; });
+    MOUSE_CHECK(sent == 0);
+    const QDeadlineTimer deadline(5000);
+    while (sent == 0 && !deadline.hasExpired()) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    MOUSE_CHECK(sent == 1);
+    qputenv("MOUSE_RATE_LIMIT_DIR", before);
+}
+
 void test_api_keys_dialog(QApplication& app) {
     mouse::ThemeManager::instance().apply(app, QStringLiteral("slate_light"), mouse::ThemeMode::Light);
 
@@ -1824,6 +1862,7 @@ int main(int argc, char* argv[]) {
     test_workspace_tabs_movable_reorder(app);
     test_extract_year_historical_and_modern();
     test_topic_map_widget_smoke(app);
+    test_shared_rate_limit(app);
     test_api_keys_dialog(app);
     test_onboarding_dialog(app);
 

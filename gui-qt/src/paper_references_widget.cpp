@@ -3,6 +3,7 @@
 #include "icons.hpp"
 #include "secret_store.hpp"
 #include "settings.hpp"
+#include "shared_rate_limit.hpp"
 #include "theme.hpp"
 
 #include <QAbstractItemView>
@@ -830,8 +831,20 @@ void PaperReferencesWidget::start_doi_resolution(bool manual_trigger) {
         "Mouse/0.1 (https://github.com/cako/mouse; mailto:mouse-app@users.noreply.github.com)");
     req.setTransferTimeout(15000);
 
-    const QString oa_key = oa_secret.value;
-    QNetworkReply* reply = nam_->get(req);
+    after_shared_rate_limit(
+        QStringLiteral("openalex"), kOpenAlexSpacing, this,
+        [this, req, generation, batch_dois, oa_key = oa_secret.value]() {
+            if (generation == resolve_generation_) {
+                send_openalex_batch(req, generation, batch_dois, oa_key);
+            }
+        });
+}
+
+void PaperReferencesWidget::send_openalex_batch(const QNetworkRequest& request,
+                                                std::uint64_t generation,
+                                                const std::vector<QString>& batch_dois,
+                                                const QString& oa_key) {
+    QNetworkReply* reply = nam_->get(request);
     active_reply_ = reply;
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, generation, batch_dois, oa_key]() {

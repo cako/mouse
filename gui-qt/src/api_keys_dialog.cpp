@@ -2,6 +2,7 @@
 #include "theme.hpp"
 
 #include "gemini_client.hpp"
+#include "shared_rate_limit.hpp"
 
 #include <QDir>
 #include <QFile>
@@ -725,6 +726,47 @@ void ApiKeysDialog::update_test_button_state() {
     test_btn_->setEnabled(has_key);
 }
 
+void ApiKeysDialog::send_key_test(const QNetworkRequest& request, const QString& provider_name) {
+    QPointer<ApiKeysDialog> self(this);
+    NetworkReplyPtr reply(test_nam_->get(request));
+    QNetworkReply* raw_reply = reply.get();
+    connect(raw_reply, &QNetworkReply::finished, this,
+            [self, reply = std::move(reply), provider_name]() mutable {
+                const int status =
+                    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                // Qt's message repeats the address, which holds the key for OpenAlex.
+                const QString err_str = reply->errorString().replace(
+                    reply->url().toString(), reply->url().host());
+                const bool net_ok = (reply->error() == QNetworkReply::NoError);
+                reply.reset();
+                if (!self) {
+                    return;
+                }
+                self->set_testing(false);
+                if (net_ok || status == 200) {
+                    self->feedback_label_->setText(
+                        QStringLiteral("Connected to %1 API successfully.").arg(provider_name));
+                } else if (status == 401 || status == 403) {
+                    self->feedback_label_->setText(
+                        QStringLiteral("%1 rejected the API key (HTTP %2).")
+                            .arg(provider_name)
+                            .arg(status));
+                } else if (status == 429) {
+                    self->feedback_label_->setText(
+                        QStringLiteral(
+                            "%1 API key is reachable but currently rate-limited (HTTP 429).")
+                            .arg(provider_name));
+                } else {
+                    self->feedback_label_->setText(
+                        QStringLiteral("%1 test failed (HTTP %2): %3")
+                            .arg(provider_name)
+                            .arg(status)
+                            .arg(err_str));
+                }
+                self->feedback_label_->show();
+            });
+}
+
 void ApiKeysDialog::set_testing(bool active) {
     save_btn_->setEnabled(!active);
     if (active) {
@@ -818,42 +860,13 @@ void ApiKeysDialog::on_test_clicked() {
                 .arg(provider_name, SecretStore::mask_secret(candidate)));
         feedback_label_->show();
 
-        QPointer<ApiKeysDialog> self(this);
-        NetworkReplyPtr reply(test_nam_->get(req));
-        QNetworkReply* raw_reply = reply.get();
-        connect(raw_reply, &QNetworkReply::finished, this,
-                [self, reply = std::move(reply), provider_name]() mutable {
-                    const int status =
-                        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                    const QString err_str = reply->errorString();
-                    const bool net_ok = (reply->error() == QNetworkReply::NoError);
-                    reply.reset();
-                    if (!self) {
-                        return;
-                    }
-                    self->set_testing(false);
-                    if (net_ok || status == 200) {
-                        self->feedback_label_->setText(
-                            QStringLiteral("Connected to %1 API successfully.").arg(provider_name));
-                    } else if (status == 401 || status == 403) {
-                        self->feedback_label_->setText(
-                            QStringLiteral("%1 rejected the API key (HTTP %2).")
-                                .arg(provider_name)
-                                .arg(status));
-                    } else if (status == 429) {
-                        self->feedback_label_->setText(
-                            QStringLiteral(
-                                "%1 API key is reachable but currently rate-limited (HTTP 429).")
-                                .arg(provider_name));
-                    } else {
-                        self->feedback_label_->setText(
-                            QStringLiteral("%1 test failed (HTTP %2): %3")
-                                .arg(provider_name)
-                                .arg(status)
-                                .arg(err_str));
-                    }
-                    self->feedback_label_->show();
-                });
+        if (is_s2) {
+            send_key_test(req, provider_name);
+        } else {
+            after_shared_rate_limit(
+                QStringLiteral("openalex"), kOpenAlexSpacing, this,
+                [this, req, provider_name]() { send_key_test(req, provider_name); });
+        }
         return;
     }
 
