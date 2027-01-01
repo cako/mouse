@@ -310,6 +310,7 @@ private:
     [[nodiscard]] QString empty_message(const std::vector<FamilyDirection>& sides) const;
     void select_paper(const QString& id);
     void select_link(const QString& earlier, const QString& later, bool toggle = false);
+    void select_all_links();
     void clear_selection();
     void show_card_menu(const QString& id, const QPoint& global_pos);
     void show_link_menu(const QString& earlier, const QString& later, const QPoint& global_pos);

@@ -22,6 +22,7 @@
 #include <QPainterPathStroker>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QShortcut>
 #include <QTextLayout>
 #include <QThreadPool>
 #include <QTimer>
@@ -1355,7 +1356,7 @@ void FamilyTreeTab::setup_ui() {
                        "Dashed arrow: no citation found, the link is inferred.\n"
                        "Faint line: another link between papers on the same side.\n"
                        "Hollow box: not in your library.\n"
-                       "Scroll to zoom, drag to pan.\n"
+                       "Scroll to zoom, drag to pan. Ctrl+A selects all connections; Esc clears.\n"
                        "Double-click a library paper to open it; right-click for more options."),
         false);
     legend_btn_->setObjectName(QStringLiteral("familyLegendButton"));
@@ -1441,6 +1442,14 @@ void FamilyTreeTab::setup_ui() {
     });
     connect(canvas_, &FamilyTreeCanvas::link_clicked, this, &FamilyTreeTab::select_link);
     connect(canvas_, &FamilyTreeCanvas::background_clicked, this, &FamilyTreeTab::clear_selection);
+
+    auto* select_all_shortcut = new QShortcut(QKeySequence::SelectAll, this);
+    select_all_shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(select_all_shortcut, &QShortcut::activated, this, &FamilyTreeTab::select_all_links);
+
+    auto* clear_shortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    clear_shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(clear_shortcut, &QShortcut::activated, this, &FamilyTreeTab::clear_selection);
     connect(canvas_, &FamilyTreeCanvas::card_context_menu_requested, this,
             &FamilyTreeTab::show_card_menu);
     connect(canvas_, &FamilyTreeCanvas::link_context_menu_requested, this,
@@ -1821,6 +1830,18 @@ void FamilyTreeTab::select_link(const QString& earlier, const QString& later, bo
         refresh_link_actions();
         return;
     }
+    selected_earlier_ = selected_links_.back().first;
+    selected_later_ = selected_links_.back().second;
+    canvas_->set_selected_links(selected_links_);
+    show_link_panel();
+}
+
+void FamilyTreeTab::select_all_links() {
+    if (shown_links_.empty()) {
+        return;
+    }
+    selected_paper_.clear();
+    selected_links_ = shown_links_;
     selected_earlier_ = selected_links_.back().first;
     selected_later_ = selected_links_.back().second;
     canvas_->set_selected_links(selected_links_);

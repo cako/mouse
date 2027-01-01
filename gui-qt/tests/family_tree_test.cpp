@@ -22,6 +22,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QShortcut>
 #include <QSplitter>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -1144,6 +1145,14 @@ wait)");
     // Clicking one again with Ctrl toggles it off; clicking empty canvas clears selection.
     click(tab.canvas(), second_arrow, Qt::ControlModifier);
     MOUSE_CHECK(link_button->text() == QStringLiteral("Label this connection"));
+    // Ctrl+A selects all visible connections; Escape clears selection.
+    auto* select_all = tab.findChild<QShortcut*>();
+    MOUSE_CHECK(select_all != nullptr);
+    emit select_all->activated();
+    MOUSE_CHECK(panel("familyPanelTitle").endsWith(QStringLiteral("connections selected")));
+    MOUSE_CHECK(!link_button->isHidden());
+
+    // Clear selection and continue.
     click(tab.canvas(), QPointF(5.0, 5.0));
     MOUSE_CHECK(link_button->isHidden());
     click(tab.canvas(), tab.canvas()->arrow_point(vidale, root));
