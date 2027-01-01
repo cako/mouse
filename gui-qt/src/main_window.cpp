@@ -1667,6 +1667,9 @@ void MainWindow::toggle_maximize() {
     if (currently_maximized || isFullScreen()) {
         showNormal();
     } else {
+#ifdef Q_OS_WIN
+        apply_windows_frameless_style();
+#endif
         showMaximized();
     }
     update_window_controls();
@@ -1686,10 +1689,7 @@ void MainWindow::changeEvent(QEvent* event) {
 void MainWindow::showEvent(QShowEvent* event) {
     QMainWindow::showEvent(event);
 #ifdef Q_OS_WIN
-    if (!win_frame_initialized_) {
-        win_frame_initialized_ = true;
-        apply_windows_frameless_style();
-    }
+    apply_windows_frameless_style();
 #endif
     if (pending_initial_scroll_y_.has_value() && !initial_scroll_restore_scheduled_) {
         initial_scroll_restore_scheduled_ = true;
@@ -1711,11 +1711,18 @@ void MainWindow::showEvent(QShowEvent* event) {
 
 #ifdef Q_OS_WIN
 void MainWindow::apply_windows_frameless_style() {
+    if (win_frame_initialized_) {
+        return;
+    }
     auto* hwnd = reinterpret_cast<HWND>(winId());
     if (hwnd == nullptr) {
         return;
     }
+    win_frame_initialized_ = true;
     LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    // Clear WS_POPUP (set by Qt::FramelessWindowHint) so Windows and the taskbar
+    // treat this as a normal overlapped window instead of a fullscreen popup when maximized.
+    style &= ~static_cast<LONG_PTR>(WS_POPUP);
     style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU | WS_CAPTION;
     ::SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     const MARGINS margins{0, 0, 1, 0};
@@ -1729,12 +1736,23 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
         auto* msg = static_cast<MSG*>(message);
         if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam);
-            if (::IsZoomed(msg->hwnd) && !isFullScreen()) {
+            WINDOWPLACEMENT wp{};
+            wp.length = sizeof(wp);
+            const bool is_maximized =
+                ::IsZoomed(msg->hwnd) ||
+                (::GetWindowPlacement(msg->hwnd, &wp) && wp.showCmd == SW_SHOWMAXIMIZED);
+            if (is_maximized && !isFullScreen()) {
                 MONITORINFO mi{};
                 mi.cbSize = sizeof(mi);
                 HMONITOR mon = ::MonitorFromWindow(msg->hwnd, MONITOR_DEFAULTTONEAREST);
                 if (mon != nullptr && ::GetMonitorInfoW(mon, &mi)) {
-                    params->rgrc[0] = mi.rcWork;
+                    RECT work = mi.rcWork;
+                    // When taskbar auto-hide is enabled (rcWork == rcMonitor), leave 1px
+                    // so Windows does not treat the maximized window as fullscreen.
+                    if (::EqualRect(&work, &mi.rcMonitor) && work.bottom > work.top + 1) {
+                        work.bottom -= 1;
+                    }
+                    params->rgrc[0] = work;
                 }
             }
             *result = 0;
@@ -1747,10 +1765,14 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr
                 mi.cbSize = sizeof(mi);
                 HMONITOR mon = ::MonitorFromWindow(msg->hwnd, MONITOR_DEFAULTTONEAREST);
                 if (mon != nullptr && ::GetMonitorInfoW(mon, &mi)) {
-                    mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
-                    mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
-                    mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
-                    mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                    RECT work = mi.rcWork;
+                    if (::EqualRect(&work, &mi.rcMonitor) && work.bottom > work.top + 1) {
+                        work.bottom -= 1;
+                    }
+                    mmi->ptMaxPosition.x = work.left - mi.rcMonitor.left;
+                    mmi->ptMaxPosition.y = work.top - mi.rcMonitor.top;
+                    mmi->ptMaxSize.x = work.right - work.left;
+                    mmi->ptMaxSize.y = work.bottom - work.top;
                     *result = 0;
                     return true;
                 }
@@ -2266,6 +2288,9 @@ void MainWindow::apply_target_screen() {
     if (windowHandle() == nullptr) {
         create();
     }
+#ifdef Q_OS_WIN
+    apply_windows_frameless_style();
+#endif
     if (QWindow* wh = windowHandle()) {
         wh->setScreen(target);
     }
