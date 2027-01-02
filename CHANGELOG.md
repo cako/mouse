@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.20] - 2027-01-01
+
+### Changed
+- **Release CI & supply-chain security (`.github/workflows`)**: Parallelized Windows release builds into separate `build-windows-rust`, `build-windows-qt`, and `package-windows` jobs, added `ccache` for Linux `mouse-qt` builds, enabled `cache-on-failure` on `rust-cache`, and pinned all GitHub Actions in `ci.yml` and `release.yml` to full commit SHAs.
+
 ## [0.1.19] - 2027-01-01
 
 ### Changed
