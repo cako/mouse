@@ -512,8 +512,17 @@ MainWindow::MainWindow(std::filesystem::path db_path,
       settings_(std::move(settings)),
       search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)),
       ai_search_gen_(std::make_shared<std::atomic<std::uint64_t>>(0)) {
+#ifdef Q_OS_WIN
+    // Do NOT set Qt::FramelessWindowHint on Windows: QWindowsWindow treats
+    // frameless windows specially when maximizing (covering the taskbar /
+    // appearing fullscreen). Instead, keep a normal overlapped window and
+    // remove the native frame in nativeEvent() via WM_NCCALCSIZE + DWM margins.
+    setWindowFlags(Qt::Window | Qt::WindowSystemMenuHint | Qt::WindowMinMaxButtonsHint |
+                   Qt::WindowCloseButtonHint);
+#else
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowMinMaxButtonsHint |
                    Qt::WindowCloseButtonHint);
+#endif
     setMouseTracking(true);
     setup_ui();
     setup_menu_bar();
