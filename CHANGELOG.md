@@ -8,7 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.21] - 2027-01-01
 
 ### Changed
+- **Link labelling (`mouse-core`)**: Preferred decompiled text and resolved cited-year mismatches when extracting passages for citation link labels.
 - **Release build performance (`.github/workflows`, `Cargo.toml`)**: Added `sccache` (backed by GitHub Actions cache) to Windows Rust and Qt release jobs, switched Windows `mouse-qt` CMake builds from MSBuild to Ninja (`msvc-dev-cmd`), and set `[profile.release.package."*"] opt-level = 2` to cut third-party LLVM compile time.
+- **Cargo manifests**: Removed unused `homepage` fields from workspace and crate `Cargo.toml` files.
 
 ## [0.1.20] - 2027-01-01
 
