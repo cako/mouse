@@ -3053,7 +3053,8 @@ pub fn extract_pdf_page1_ocr(path: &Path) -> Option<String> {
     extract_pdf_pages_ocr(path, 1, 1)
 }
 
-/// Extract plain text for an inclusive 1-based page range using pure-Rust `pdf_oxide`.
+/// Extract plain text for an inclusive 1-based page range using pure-Rust `pdf_oxide`'s
+/// full reading-order pipeline (`to_plain_text`, incl. XY-cut for multi-column layouts).
 fn extract_pages_text_with_pdf_oxide(
     path: &Path,
     start_page: usize,
@@ -3069,9 +3070,13 @@ fn extract_pages_text_with_pdf_oxide(
         return None;
     }
     let end_idx = end_page.min(page_count);
+    let options = pdf_oxide::converters::ConversionOptions::default();
     let mut text = String::new();
     for i in start_idx..end_idx {
-        if let Ok(page_text) = doc.extract_text(i) {
+        if let Ok(page_text) = doc
+            .to_plain_text(i, &options)
+            .or_else(|_| doc.extract_text(i))
+        {
             text.push_str(&page_text);
             text.push('\n');
         }
@@ -3079,9 +3084,8 @@ fn extract_pages_text_with_pdf_oxide(
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Extract plain text for an inclusive 1-based page range from a PDF (`pdftotext` when available
-/// for best multi-column layout fidelity, with pure-Rust `pdf_oxide` fallback for Windows/no-Poppler)
-/// or DjVu (`djvutxt`).
+/// Extract plain text for an inclusive 1-based page range from a PDF (pure-Rust `pdf_oxide` primary,
+/// with Poppler `pdftotext` fallback) or DjVu (`djvutxt`).
 pub(crate) fn extract_pages_text(
     path: &Path,
     start_page: usize,
@@ -3109,6 +3113,10 @@ pub(crate) fn extract_pages_text(
             .then(|| String::from_utf8_lossy(&output.stdout).to_string());
     }
 
+    if let Some(text) = extract_pages_text_with_pdf_oxide(path, start, end_page) {
+        return Some(text);
+    }
+
     if let Ok(output) = std::process::Command::new("pdftotext")
         .arg("-f")
         .arg(start.to_string())
@@ -3126,7 +3134,7 @@ pub(crate) fn extract_pages_text(
         }
     }
 
-    extract_pages_text_with_pdf_oxide(path, start, end_page)
+    None
 }
 
 /// Extract text from first 2 pages using pdftotext/djvutxt, falling back to page 1 OCR if text is empty or corrupted
@@ -4881,6 +4889,30 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
                     {
                         return parsed;
                     }
+                } else if !line.contains('/') {
+                    // Handle multi-column author blocks flattened onto one line by layout extractors:
+                    // e.g. "Ashish Vaswani∗ Noam Shazeer∗ ... Google Brain ... a@google.com".
+                    let cut_idx = affil_keywords
+                        .iter()
+                        .filter_map(|kw| lower.find(kw))
+                        .min()
+                        .unwrap_or(line.len());
+                    let prefix = line[..cut_idx].trim();
+                    let by_marker: Vec<&str> = prefix
+                        .split(['∗', '*', '†', '‡'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.contains('@'))
+                        .collect();
+                    if by_marker.len() >= 2 {
+                        let parsed: Vec<Author> = by_marker
+                            .iter()
+                            .flat_map(|seg| crate::scanner::parse_authors_string(seg))
+                            .filter(|a| a.is_plausible() && !a.first_name.trim().is_empty())
+                            .collect();
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
                 }
                 continue;
             }
@@ -4896,21 +4928,38 @@ pub fn extract_candidate_authors_from_text(text: &str) -> Vec<Author> {
 
 /// Heuristic extraction of candidate publication year from PDF header text snippet.
 pub fn extract_year_from_header_text(text: &str) -> Option<i32> {
+    static ARXIV_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)arxiv:[^\s]+\s+(?:\[[^\]]+\]\s+)?\d{1,2}\s+[A-Za-z]{3,9}\s+((?:19|20)\d{2})",
+        )
+        .unwrap()
+    });
     static YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:©|copyright|\b(?:published|accepted|received|in)\b[^\d\n]{0,20}|\b(?:19|20)\d{2}\b)\s*(\d{4})").unwrap()
+        Regex::new(
+            r"(?i)(?:©|copyright|\b(?:published|accepted|received)\b[^\d\n]{0,20})\s*(\d{4})",
+        )
+        .unwrap()
+    });
+    static VENUE_YEAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\((?:[A-Z][A-Za-z0-9\-/]*\s+)((?:19|20)\d{2})\)").unwrap()
     });
     static SIMPLE_YEAR_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b(19\d{2}|20\d{2})\b").unwrap());
-    let snippet = crate::text_utils::safe_truncate_str(text, 1500);
-    if let Some(cap) = YEAR_RE.captures(snippet) {
-        if let Some(m) = cap.get(1) {
-            if let Ok(y) = m.as_str().parse::<i32>() {
-                if (1900..=2030).contains(&y) {
-                    return Some(y);
+
+    let wide = crate::text_utils::safe_truncate_str(text, 4000);
+    for re in [&*ARXIV_DATE_RE, &*YEAR_RE, &*VENUE_YEAR_RE] {
+        if let Some(cap) = re.captures(wide) {
+            if let Some(m) = cap.get(1) {
+                if let Ok(y) = m.as_str().parse::<i32>() {
+                    if (1900..=2030).contains(&y) {
+                        return Some(y);
+                    }
                 }
             }
         }
     }
+
+    let snippet = crate::text_utils::safe_truncate_str(text, 1500);
     for cap in SIMPLE_YEAR_RE.captures_iter(snippet) {
         if let Ok(y) = cap[1].parse::<i32>() {
             if (1950..=2026).contains(&y) {
