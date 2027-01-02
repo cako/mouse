@@ -23,6 +23,8 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install Linux build dependencies
         run: |
@@ -30,6 +32,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build \
             cmake \
+            ccache \
             pkg-config \
             libsqlite3-dev \
             libgl1-mesa-dev \
@@ -38,6 +41,11 @@ jobs:
             libmupdf-dev \
             libdjvulibre-dev \
             poppler-utils
+
+      - name: Cache ccache (mouse-qt)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-qt-release
 
       - name: Install Qt6
         uses: jurplel/install-qt-action@v4
@@ -53,6 +61,8 @@ jobs:
         run: |
           cmake -S gui-qt -B gui-qt/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build gui-qt/build --target mouse-qt --parallel
 
@@ -73,10 +83,10 @@ jobs:
           name: release-linux-x86_64
           path: dist/mouse-*-linux-x86_64.tar.gz
 
-  build-windows:
-    name: Build Windows (x86_64 Installer)
+  build-windows-rust:
+    name: Build Windows Rust (mouse, mouse-mcp)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -87,6 +97,28 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build Rust binaries (mouse.exe, mouse-mcp.exe)
+        run: cargo build --release --locked -p mouse-cli -p mouse-mcp
+
+      - name: Upload Windows Rust binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: win-rust-bins
+          path: |
+            target/release/mouse.exe
+            target/release/mouse-mcp.exe
+
+  build-windows-qt:
+    name: Build Windows Qt (mouse-qt)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Cache vcpkg binary archives
         uses: actions/cache@v6
@@ -110,9 +142,6 @@ jobs:
           modules: qtpdf
           cache: true
 
-      - name: Build Rust binaries (mouse.exe, mouse-mcp.exe)
-        run: cargo build --release --locked -p mouse-cli -p mouse-mcp
-
       - name: Build mouse-qt.exe
         shell: pwsh
         run: |
@@ -121,10 +150,9 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
           cmake --build gui-qt/build --config Release --target mouse-qt --parallel
 
-      - name: Stage bundle with windeployqt and build Inno Setup installer
+      - name: Stage Qt bundle with windeployqt
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
           $stageDir = "dist\mouse-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -134,12 +162,42 @@ jobs:
           if (Test-Path $vcpkgBin) {
             Get-ChildItem "$vcpkgBin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
           }
-          Copy-Item "target\release\mouse.exe" $stageDir
-          Copy-Item "target\release\mouse-mcp.exe" $stageDir
 
           windeployqt --release --no-translations "$stageDir\mouse-qt.exe"
 
-          # Ensure Inno Setup is available and compile the installer (.exe)
+      - name: Upload Windows Qt bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: win-qt-bundle
+          path: dist/mouse-windows-x86_64
+
+  package-windows:
+    name: Package Windows (x86_64 Installer)
+    needs: [build-windows-rust, build-windows-qt]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download Windows Qt bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: win-qt-bundle
+          path: dist/mouse-windows-x86_64
+
+      - name: Download Windows Rust binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: win-rust-bins
+          path: dist/mouse-windows-x86_64
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $stageDir = "dist\mouse-windows-x86_64"
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
             choco install -y innosetup --no-progress
             $env:Path += ";C:\Program Files (x86)\Inno Setup 6"
@@ -154,7 +212,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, package-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
