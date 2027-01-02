@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.19] - 2027-01-01
+
+### Changed
+- **Pure-Rust `pdf_oxide` primary (`mouse-core`)**: Switched `extract_pages_text` to run `pdf_oxide::PdfDocument::to_plain_text` (XY-cut reading order) ahead of Poppler `pdftotext` so Linux and Windows share the same extraction pipeline.
+
+### Fixed
+- **Header year & author heuristics (`mouse-core`)**: Prioritized explicit arXiv stamp dates, copyright/published/accepted/received dates, and parenthesized venue years (up to 4,000 bytes) in `extract_year_from_header_text`, and handled flattened multi-column author+affiliation lines in `extract_candidate_authors_from_text`.
+
 ## [0.1.18] - 2027-01-01
 
 ### Added
