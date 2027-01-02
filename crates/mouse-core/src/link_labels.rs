@@ -93,7 +93,7 @@ impl LinkEvidence {
     ) -> Option<Self> {
         let passages = later_doc
             .and_then(body_text)
-            .map(|text| citing_passages(text, &earlier.first_author, earlier.year))
+            .map(|text| citing_passages_for_paper(text, &earlier))
             .unwrap_or_default();
         let has_abstracts =
             !earlier.abstract_text.trim().is_empty() && !later.abstract_text.trim().is_empty();
@@ -239,12 +239,79 @@ fn printed_abstract(text: &str) -> Option<String> {
 }
 
 fn body_text(doc: &Document) -> Option<&str> {
-    doc.pdftotext_content
-        .as_deref()
-        .or(match doc.fulltext_format {
+    fn non_empty(s: Option<&str>) -> Option<&str> {
+        s.filter(|t| !t.trim().is_empty())
+    }
+    non_empty(doc.decompiled_content.as_deref())
+        .or_else(|| match doc.fulltext_format {
             FulltextFormat::Tex => None,
-            _ => doc.fulltext_content.as_deref(),
+            _ => non_empty(doc.fulltext_content.as_deref()),
         })
+        .or_else(|| non_empty(doc.pdftotext_content.as_deref()))
+}
+
+/// Like [`citing_passages`], but when the stored year is not cited verbatim (e.g. a journal
+/// version cited under its earlier conference/preprint year), looks up the cited year in the
+/// later paper's reference list using the first author and title.
+pub fn citing_passages_for_paper(text: &str, earlier: &LinkPaper) -> Vec<String> {
+    let passages = citing_passages(text, &earlier.first_author, earlier.year);
+    if !passages.is_empty() {
+        return passages;
+    }
+    let author = fold_diacritics_lowercase(earlier.first_author.trim());
+    if author.len() <= 1 || earlier.title.trim().is_empty() {
+        return Vec::new();
+    }
+    let Some(references) = extract_references_snippet_from_text(text) else {
+        return Vec::new();
+    };
+    let Some(cited_year) =
+        cited_year_from_references(&references, &author, &earlier.title, earlier.year)
+    else {
+        return Vec::new();
+    };
+    citing_passages(text, &earlier.first_author, Some(cited_year))
+}
+
+fn cited_year_from_references(
+    references: &str,
+    author: &str,
+    title: &str,
+    expected_year: Option<i32>,
+) -> Option<i32> {
+    static YEAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b((?:19|20)\d{2})\b").expect("valid regex"));
+    const STOPWORDS: &[&str] = &["the", "and", "for", "with", "from", "into", "using", "via"];
+    let folded_title = fold_diacritics_lowercase(title);
+    let title_words: Vec<&str> = folded_title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !STOPWORDS.contains(w))
+        .collect();
+    if title_words.len() < 2 {
+        return None;
+    }
+    let folded_refs = fold_diacritics_lowercase(references);
+    for (at, _) in folded_refs.match_indices(author) {
+        let whole_word = !folded_refs[..at].ends_with(char::is_alphanumeric)
+            && !folded_refs[at + author.len()..].starts_with(char::is_alphanumeric);
+        if !whole_word {
+            continue;
+        }
+        let window: String = folded_refs[at..].chars().take(350).collect();
+        let matched = title_words.iter().filter(|w| window.contains(**w)).count();
+        if matched * 4 < title_words.len() * 3 {
+            continue;
+        }
+        if let Some(m) = YEAR.find(&window) {
+            if let Ok(year) = m.as_str().parse::<i32>() {
+                let close_enough = expected_year.is_none_or(|exp| (year - exp).abs() <= 5);
+                if close_enough {
+                    return Some(year);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The places where `text` cites the paper by `first_author` from `year`: each citing sentence

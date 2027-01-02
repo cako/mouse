@@ -169,6 +169,47 @@ fn a_missing_abstract_is_read_from_the_paper() {
 }
 
 #[test]
+fn body_text_prefers_decompiled_over_pdftotext() {
+    let mut doc = crate::test_utils::mock_document("a", "A");
+    doc.pdftotext_content = Some("garbledpdftotext".into());
+    doc.decompiled_content = Some("clean decompiled text".into());
+    assert_eq!(body_text(&doc), Some("clean decompiled text"));
+
+    doc.decompiled_content = None;
+    doc.fulltext_format = FulltextFormat::Decompiled;
+    doc.fulltext_content = Some("clean fulltext".into());
+    assert_eq!(body_text(&doc), Some("clean fulltext"));
+
+    doc.fulltext_format = FulltextFormat::Tex;
+    doc.fulltext_content = Some(r"\section{Intro}".into());
+    assert_eq!(body_text(&doc), Some("garbledpdftotext"));
+}
+
+#[test]
+fn citing_passages_for_paper_falls_back_to_year_in_reference_list() {
+    let text = "Intro paragraph. We reparameterize the velocity model with a neural network \
+        (Ulyanov et al., 2018). This acts as implicit regularization.\n\
+        References\n\
+        Ulyanov, D., Vedaldi, A., & Lempitsky, V. (2018). Deep image prior. In CVPR (pp. 9446-9454).\n";
+    let earlier = LinkPaper {
+        title: "Deep Image Prior".into(),
+        first_author: "Ulyanov".into(),
+        year: Some(2020),
+        abstract_text: String::new(),
+    };
+    let passages = citing_passages_for_paper(text, &earlier);
+    assert_eq!(passages.len(), 1);
+    assert!(passages[0].contains("Ulyanov et al., 2018"));
+
+    // A far-off year should not match.
+    let too_far = LinkPaper {
+        year: Some(2026),
+        ..earlier
+    };
+    assert!(citing_passages_for_paper(text, &too_far).is_empty());
+}
+
+#[test]
 fn stray_reference_entries_are_not_passages() {
     let text =
         "We thank everyone. Billette, F., and Vinje, V., 1993, A title of a paper: Geophysics.";

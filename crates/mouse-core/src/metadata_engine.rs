@@ -192,7 +192,7 @@ static PII_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bPII:?\s*([S0-9][0-9A-Za-z\(\)\-]{10,25})").unwrap());
 
 static REF_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\n\s*(?:[0-9IVXABCDEF\.]+\s+)?(?:R\s*E\s*F\s*E\s*R\s*E\s*N\s*C\s*E\s*S|B\s*I\s*B\s*L\s*I\s*O\s*G\s*R\s*A\s*P\s*H\s*Y|R\s*E\s*F\s*E\s*R\s*Ê\s*N\s*C\s*I\s*A\s*S|LITERATURE\s+CITED|General\s+References)\s*\n").unwrap()
+    Regex::new(r"(?i)\n\s*(?:(?:[0-9IVXABCDEF\.]+\s+)|(?:#+\s+)|(?:\\(?:sub)*section\*?\{))?(?:R\s*E\s*F\s*E\s*R\s*E\s*N\s*C\s*E\s*S|B\s*I\s*B\s*L\s*I\s*O\s*G\s*R\s*A\s*P\s*H\s*Y|R\s*E\s*F\s*E\s*R\s*Ê\s*N\s*C\s*I\s*A\s*S|LITERATURE\s+CITED|General\s+References)\}?\s*\n").unwrap()
 });
 
 static APP_SECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
