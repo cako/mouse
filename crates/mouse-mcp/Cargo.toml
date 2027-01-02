@@ -5,7 +5,6 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Read-only MCP server for Mouse research paper library and semantic chunk search"
 
 [[bin]]
