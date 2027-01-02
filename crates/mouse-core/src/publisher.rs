@@ -57,26 +57,52 @@ pub fn normalize_publisher(raw: &str) -> String {
     }
 }
 
+/// Returns `true` if `needle` appears in `haystack` as a standalone word
+/// (not preceded or followed by an alphanumeric character).
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel_idx) = haystack[start..].find(needle) {
+        let idx = start + rel_idx;
+        let end = idx + needle.len();
+        let prev_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if prev_ok && next_ok {
+            return true;
+        }
+        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
+    }
+    false
+}
+
 /// Scans document text (e.g. copyright notices or front matter) for recognized publisher authorities.
 pub fn detect_publisher_in_text(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
-    if lower.contains("sociedade brasileira de geofísica") || lower.contains("sbgf") {
+    if lower.contains("sociedade brasileira de geofísica") || contains_word(&lower, "sbgf") {
         Some("Sociedade Brasileira de Geofísica (SBGf)".to_string())
-    } else if lower.contains("society of exploration geophysicists") || lower.contains("seg ") {
+    } else if lower.contains("society of exploration geophysicists") || contains_word(text, "SEG") {
         Some("Society of Exploration Geophysicists (SEG)".to_string())
     } else if lower.contains("acoustical society of america")
         || lower.contains("american institute of physics")
     {
         Some("AIP / Acoustical Society of America".to_string())
-    } else if lower.contains("institute of electrical and electronics") || lower.contains("ieee") {
+    } else if lower.contains("institute of electrical and electronics")
+        || contains_word(&lower, "ieee")
+    {
         Some("IEEE".to_string())
     } else if lower.contains("elsevier") {
         Some("Elsevier".to_string())
     } else if lower.contains("springer") {
         Some("Springer Nature".to_string())
-    } else if lower.contains("american geophysical union") || lower.contains("agu") {
+    } else if lower.contains("american geophysical union") || contains_word(text, "AGU") {
         Some("American Geophysical Union (AGU)".to_string())
-    } else if lower.contains("association for computing machinery") || lower.contains("acm") {
+    } else if lower.contains("association for computing machinery") || contains_word(text, "ACM") {
         Some("ACM".to_string())
     } else if lower.contains("wiley") {
         Some("Wiley".to_string())
@@ -418,6 +444,63 @@ mod tests {
             "Sociedade Brasileira de Geofísica (SBGf)"
         );
         assert_eq!(normalize_publisher("arXiv"), "arXiv");
+    }
+
+    #[test]
+    fn test_detect_publisher_word_boundaries() {
+        // Substrings containing "agu", "seg", "acm" must NOT false-match.
+        assert_eq!(
+            detect_publisher_in_text("The Prague Bulletin of Mathematical Linguistics"),
+            None
+        );
+        assert_eq!(
+            detect_publisher_in_text("Montague grammar and compositional semantics"),
+            None
+        );
+        assert_eq!(detect_publisher_in_text("Meeting held in The Hague."), None);
+        assert_eq!(detect_publisher_in_text("A vague image of bulk"), None);
+        assert_eq!(detect_publisher_in_text("plagued with scattered"), None);
+        assert_eq!(detect_publisher_in_text("Pablo Laguna (Penn State)"), None);
+        assert_eq!(
+            detect_publisher_in_text("Chia Laguna Resort, Sardinia, Italy"),
+            None
+        );
+        assert_eq!(
+            detect_publisher_in_text("lowercase agu should not match"),
+            None
+        );
+        assert_eq!(detect_publisher_in_text("a segment of the waveform"), None);
+        assert_eq!(detect_publisher_in_text("the dracma coin"), None);
+
+        // Actual publisher names and standalone uppercase acronyms must still match.
+        assert_eq!(
+            detect_publisher_in_text("Eos Trans. AGU"),
+            Some("American Geophysical Union (AGU)".to_string())
+        );
+        assert_eq!(
+            detect_publisher_in_text("Published by the American Geophysical Union"),
+            Some("American Geophysical Union (AGU)".to_string())
+        );
+        assert_eq!(
+            detect_publisher_in_text("© AGU, 2020"),
+            Some("American Geophysical Union (AGU)".to_string())
+        );
+        assert_eq!(
+            detect_publisher_in_text("SEG Technical Program Expanded Abstracts"),
+            Some("Society of Exploration Geophysicists (SEG)".to_string())
+        );
+        assert_eq!(
+            detect_publisher_in_text("ACM Computing Surveys"),
+            Some("ACM".to_string())
+        );
+        assert_eq!(
+            detect_publisher_in_text("IEEE Transactions on Signal Processing"),
+            Some("IEEE".to_string())
+        );
+        assert_eq!(
+            detect_publisher_in_text("17th International Congress of the SBGf"),
+            Some("Sociedade Brasileira de Geofísica (SBGf)".to_string())
+        );
     }
 
     #[test]
