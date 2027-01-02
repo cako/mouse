@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.22] - 2027-01-01
+
+### Fixed
+- **Publisher acronym detection (`mouse-core`)**: Matched publisher acronyms on word boundaries in `detect_publisher_in_text` (case-sensitive for `AGU`, `SEG`, `ACM`; case-insensitive for `SBGf`, `IEEE`) to stop false-positive `"American Geophysical Union (AGU)"` tags from words containing `agu` (e.g., *Prague*, *Montague*, *The Hague*, *Laguna*, *vague*, *plagued*).
+- **Windows maximize behavior (`gui-qt`)**: Removed `Qt::FramelessWindowHint` on Windows (relying on `WM_NCCALCSIZE` + `DwmExtendFrameIntoClientArea` + `WM_NCHITTEST` instead) so Qt6's `QWindowsWindow` treats the main window as a normal overlapped window and maximizes to the work area instead of fullscreen.
+
 ## [0.1.21] - 2027-01-01
 
 ### Changed
