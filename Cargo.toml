@@ -45,3 +45,6 @@ split-debuginfo = "unpacked"
 [profile.test.package."*"]
 debug = 0
 
+[profile.release.package."*"]
+opt-level = 2
+

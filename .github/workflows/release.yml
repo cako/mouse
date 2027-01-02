@@ -95,13 +95,23 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-on-failure: true
 
       - name: Build Rust binaries (mouse.exe, mouse-mcp.exe)
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
         run: cargo build --release --locked -p mouse-cli -p mouse-mcp
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
 
       - name: Upload Windows Rust binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -142,13 +152,30 @@ jobs:
           modules: qtpdf
           cache: true
 
+      - name: Set up MSVC dev environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
       - name: Build mouse-qt.exe
         shell: pwsh
+        env:
+          SCCACHE_GHA_ENABLED: "true"
         run: |
-          cmake -S gui-qt -B gui-qt/build `
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y ninja --no-progress
+          }
+          cmake -S gui-qt -B gui-qt/build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
           cmake --build gui-qt/build --config Release --target mouse-qt --parallel
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
 
       - name: Stage Qt bundle with windeployqt
         shell: pwsh
@@ -156,8 +183,10 @@ jobs:
           $stageDir = "dist\mouse-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          Copy-Item "gui-qt\build\Release\mouse-qt.exe" $stageDir
-          Get-ChildItem "gui-qt\build\Release\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
+          $exePath = if (Test-Path "gui-qt\build\mouse-qt.exe") { "gui-qt\build\mouse-qt.exe" } else { "gui-qt\build\Release\mouse-qt.exe" }
+          Copy-Item $exePath $stageDir
+          $dllDir = Split-Path -Parent $exePath
+          Get-ChildItem "$dllDir\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
           $vcpkgBin = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
           if (Test-Path $vcpkgBin) {
             Get-ChildItem "$vcpkgBin\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stageDir -Force
